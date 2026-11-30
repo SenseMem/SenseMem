@@ -1,16 +1,15 @@
 """Focused contract checks for the local FastAPI adapter."""
 
+from __future__ import annotations
+
 import asyncio
 import base64
 import inspect
 import json
-import re
 from collections.abc import Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
-from dataclasses import replace
 from datetime import datetime, timedelta
-from pathlib import Path
 from threading import Event
 from typing import cast
 
@@ -18,11 +17,9 @@ import pytest
 from _api_support import (
     ASSET,
     ENVELOPE_FIELDS,
-    NAMED,
     NOW,
     OCCURRED_FROM,
     OCCURRED_UNTIL,
-    PROFILE,
     MemoryStub,
     _hit,
     _record,
@@ -37,24 +34,12 @@ from opentelemetry.trace import StatusCode, Tracer
 from starlette.requests import Request
 from starlette.types import Message, Scope
 
-import sensemem
 from sensemem.api import streaming as streaming_module
 from sensemem.api.app import create_app as _create_app
 from sensemem.api.schemas import AnswerRequest
 from sensemem.capabilities import MemoryCapabilities
 from sensemem.content import AssetRef, Blob, ContentInput
-from sensemem.context_bundle import ContextBundle
-from sensemem.context_values import ContextBudget, ContextSupplement
-from sensemem.control_values import (
-    ExportBundle,
-    MemoryIntent,
-    MemoryOperation,
-    MemoryOperationRecord,
-    MemoryTrigger,
-    RetentionReport,
-)
 from sensemem.exceptions import (
-    IdentityNotFoundError,
     IndexUnavailableError,
     MemoryNotFoundError,
     ModelError,
@@ -62,15 +47,8 @@ from sensemem.exceptions import (
     StorageError,
     ValidationError,
 )
-from sensemem.identity import (
-    ConsentClaim,
-    ConsentState,
-    PerceptionCoverage,
-    PerceptionKind,
-    PerceptionResult,
-)
 from sensemem.memory import Memory
-from sensemem.records import AnswerChunk, AnswerResult, MemoryRecord, Page, PendingCapture
+from sensemem.records import AnswerChunk, AnswerResult, MemoryRecord, Page, RetentionPolicy
 from sensemem.spatial import ObservationContext, RetrievalScope
 from sensemem.types import AnswerPolicy, MemoryCategory, Modality
 
@@ -78,21 +56,11 @@ from sensemem.types import AnswerPolicy, MemoryCategory, Modality
 def create_app(
     *,
     memory: Memory | MemoryStub,
-    identity_operations: bool = False,
-    embodied_operations: bool = False,
     tracer: Tracer | None = None,
-    deliberate_every: float | None = None,
 ) -> FastAPI:
-    return _create_app(
-        memory=cast(Memory, memory),
-        identity_operations=identity_operations,
-        embodied_operations=embodied_operations,
-        tracer=tracer,
-        deliberate_every=deliberate_every,
-    )
+    return _create_app(memory=cast(Memory, memory), tracer=tracer)
 
 
-# Atomic modalities and native combinations must serialize deterministically.
 CAPABILITIES = MemoryCapabilities(
     embedding=frozenset(Modality) - {Modality.OMNI},
     embedding_model="test-omni",
@@ -101,29 +69,6 @@ CAPABILITIES = MemoryCapabilities(
     generation=frozenset({Modality.TEXT}),
     generation_model="qwen3-omni",
     speaker_recognition=True,
-)
-
-
-CONSENT_OPERATION = MemoryOperationRecord(
-    operation_id=7,
-    operation=MemoryOperation(
-        intent=MemoryIntent.CONSENT,
-        consent=ConsentClaim(
-            identity_id="identity_1",
-            state=ConsentState.WITHDRAWN,
-            note="asked at the door",
-        ),
-    ),
-    trigger=MemoryTrigger.MANUAL,
-    applied_at=NOW,
-    created_ids=("memory_9",),
-)
-PENDING = PendingCapture(
-    memory_id="memory_1",
-    enqueued_at=NOW,
-    attempts=1,
-    last_error="model timed out",
-    awaiting="enrichment",
 )
 
 
@@ -147,6 +92,7 @@ class FakeMemory(MemoryStub):
         memory_type: MemoryCategory = MemoryCategory.SEMANTIC,
         context: ObservationContext | None = None,
     ) -> MemoryRecord:
+        del context
         self._fail()
         copied_metadata = dict(metadata or {})
         self.calls.append(("add", content, occurred_at, occurred_end, copied_metadata, memory_type))
@@ -161,43 +107,6 @@ class FakeMemory(MemoryStub):
             memory_type=memory_type,
         )
 
-    def add_many(
-        self,
-        contents: Sequence[ContentInput],
-        *,
-        occurred_at: Sequence[datetime | None] | None = None,
-        occurred_end: Sequence[datetime | None] | None = None,
-        metadata: Sequence[Mapping[str, object] | None] | None = None,
-        memory_type: MemoryCategory = MemoryCategory.SEMANTIC,
-        context: Sequence[ObservationContext | None] | None = None,
-    ) -> tuple[MemoryRecord, ...]:
-        self._fail()
-        copied = tuple(contents)
-        occurrences = tuple(occurred_at or ())
-        occurrence_ends = tuple(occurred_end or ())
-        metadata_values = tuple(dict(value or {}) for value in metadata or ())
-        self.calls.append(
-            (
-                "add_many",
-                copied,
-                occurrences,
-                occurrence_ends,
-                metadata_values,
-                memory_type,
-            )
-        )
-        return tuple(
-            _record(
-                f"batch_{index}",
-                content if isinstance(content, str) else "Multimodal memory.",
-                occurred_at=occurrences[index] if occurrences else None,
-                occurred_end=occurrence_ends[index] if occurrence_ends else None,
-                metadata=metadata_values[index] if metadata_values else None,
-                memory_type=memory_type,
-            )
-            for index, content in enumerate(copied)
-        )
-
     def ask_stream(
         self,
         question: ContentInput,
@@ -208,6 +117,7 @@ class FakeMemory(MemoryStub):
         scope: RetrievalScope | None = None,
         answer_policy: AnswerPolicy = "strict",
     ) -> Generator[AnswerChunk, None, AnswerResult]:
+        del scope
         self._fail()
         self.calls.append(
             (
@@ -231,6 +141,7 @@ class FakeMemory(MemoryStub):
         return _record(memory_id, "The toolbox is blue.")
 
     def read_asset(self, memory_id: str, asset_id: str) -> Blob:
+        del memory_id, asset_id
         self._fail()
         return Blob(b"source", "image/png", "frame.png")
 
@@ -254,6 +165,7 @@ class FakeMemory(MemoryStub):
         memory_type: MemoryCategory = MemoryCategory.SEMANTIC,
         context: ObservationContext | None = None,
     ) -> MemoryRecord:
+        del context
         self._fail()
         copied_metadata = dict(metadata or {})
         self.calls.append(
@@ -281,63 +193,15 @@ class FakeMemory(MemoryStub):
         )
         return 2
 
-    def pending_captures(
-        self,
-        *,
-        limit: int = 100,
-        memory_ids: Sequence[str] | None = None,
-        cursor: str | None = None,
-    ) -> tuple[PendingCapture, ...]:
-        self._fail()
-        self.calls.append(("pending_captures", limit, tuple(memory_ids) if memory_ids else None))
-        return (PENDING,)
-
-    def record_consent(
-        self,
-        identity_id: str,
-        state: ConsentState,
-        *,
-        note: str | None = None,
-    ) -> MemoryOperationRecord | None:
-        self._fail()
-        self.calls.append(("record_consent", identity_id, state, note))
-        return CONSENT_OPERATION
-
-    def consent(self, identity_id: str) -> ConsentState | None:
-        self._fail()
-        self.calls.append(("consent", identity_id))
-        return ConsentState.WITHDRAWN
-
-    def export(
-        self,
-        *,
-        identity_id: str | None = None,
-        memory_ids: Sequence[str] | None = None,
-    ) -> ExportBundle:
-        self._fail()
-        self.calls.append(
-            ("export", identity_id, None if memory_ids is None else tuple(memory_ids))
-        )
-        return ExportBundle(
-            exported_at=NOW,
-            identity_id=identity_id,
-            identities=(PROFILE,),
-            records=(_record("memory_1", "Ann came by."),),
-            operations=(CONSENT_OPERATION,),
-        )
-
-    def apply_retention(self, *, dry_run: bool = False) -> RetentionReport:
-        self._fail()
-        self.calls.append(("apply_retention", dry_run))
-        return RetentionReport(dry_run=dry_run, forgotten_memory_ids=("mem_1",))
-
 
 def test_resource_routes_map_the_public_memory_values() -> None:
     memory = FakeMemory()
     app = create_app(memory=memory)
 
     with TestClient(app) as client:
-        health = client.get("/healthz")
+        healthz = client.get("/healthz")
+        v1_health = client.get("/v1/health")
+        stats = client.get("/v1/stats")
         created = client.post(
             "/v1/memories",
             json={
@@ -347,20 +211,11 @@ def test_resource_routes_map_the_public_memory_values() -> None:
                 "memory_type": "episodic",
             },
         )
-        batch = client.post(
-            "/v1/memories/batch",
-            json={
-                "contents": [" first ", "second"],
-                "occurred_at": [NOW.isoformat(), None],
-                "occurred_end": [None, None],
-                "metadata": [{"room": "workshop"}, None],
-                "memory_type": "procedural",
-            },
-        )
         page = client.get("/v1/memories", params={"limit": 2, "cursor": "before"})
         found = client.get("/v1/memories/memory_1")
+        asset = client.get("/v1/memories/memory_1/assets/asset_image")
         searched = client.post(
-            "/v1/memories/search",
+            "/v1/search",
             json={
                 "query": " toolbox ",
                 "limit": 3,
@@ -371,7 +226,7 @@ def test_resource_routes_map_the_public_memory_values() -> None:
             },
         )
         answered = client.post(
-            "/v1/answers",
+            "/v1/ask",
             json={
                 "question": " What color is it? ",
                 "limit": 4,
@@ -382,15 +237,16 @@ def test_resource_routes_map_the_public_memory_values() -> None:
         deleted = client.delete("/v1/memories/memory_1")
         openapi = client.get("/openapi.json").json()
 
-    assert health.json()["status"] == "ok"
+    assert healthz.json()["status"] == "ok"
+    assert v1_health.json()["status"] == "ok"
+    assert stats.status_code == 200 and stats.json()["records"] == 1
     assert created.status_code == 201
     assert created.json()["content"] == "The toolbox is blue."
     assert created.json()["memory_type"] == "episodic"
     assert created.json()["metadata"] == {"room": "workshop"}
-    assert [record["content"] for record in batch.json()["memories"]] == ["first", "second"]
-    assert {record["memory_type"] for record in batch.json()["memories"]} == {"procedural"}
     assert page.json()["next_cursor"] == "next"
     assert found.json()["id"] == "memory_1"
+    assert asset.status_code == 200 and asset.content == b"source"
     assert searched.json()["hits"][0]["score"] == 0.9
     assert answered.json()["answer"] == "The toolbox is blue."
     assert answered.json()["abstained"] is False
@@ -398,6 +254,7 @@ def test_resource_routes_map_the_public_memory_values() -> None:
     assert deleted.status_code == 200
     assert deleted.json() == {"deleted": True}
     assert memory.calls == [
+        ("stats",),
         (
             "add",
             "The toolbox is blue.",
@@ -405,14 +262,6 @@ def test_resource_routes_map_the_public_memory_values() -> None:
             None,
             {"room": "workshop"},
             MemoryCategory.EPISODIC,
-        ),
-        (
-            "add_many",
-            ("first", "second"),
-            (NOW, None),
-            (None, None),
-            ({"room": "workshop"}, {}),
-            MemoryCategory.PROCEDURAL,
         ),
         ("list", 2, "before"),
         ("get", "memory_1"),
@@ -433,6 +282,84 @@ def test_resource_routes_map_the_public_memory_values() -> None:
     assert all(name not in serialized_schema for name in ("tenant_id", "user_id", "run_id"))
 
 
+def test_streaming_event_retention_and_entity_routes() -> None:
+    memory = FakeMemory()
+    wav_b64 = base64.b64encode(b"RIFF....WAVE").decode("ascii")
+    with TestClient(create_app(memory=memory)) as client:
+        chunk_res = client.post(
+            "/v1/streams/chunk",
+            json={
+                "stream_id": "cam-1",
+                "occurred_at": NOW.isoformat(),
+                "occurred_end": (NOW + timedelta(seconds=2)).isoformat(),
+                "text": "Entered kitchen",
+                "media": [{"data_base64": wav_b64, "media_type": "audio/wav", "name": "clip.wav"}],
+                "embedding": [1.0, 0.0],
+            },
+        )
+        flush_res = client.post("/v1/streams/cam-1/flush")
+        compact_res = client.post(
+            "/v1/events/compact",
+            json={"stream_id": "cam-1", "episode_gap_seconds": 120.0, "min_atomic_per_episode": 2},
+        )
+        timeline_res = client.get(
+            "/v1/timeline",
+            params={"level": "atomic", "stream_id": "cam-1", "include_live": True, "limit": 10},
+        )
+        events_search = client.post(
+            "/v1/events/search",
+            json={"query": "kitchen", "level": "atomic", "stream_id": "cam-1", "limit": 5},
+        )
+        live_res = client.get("/v1/live-window", params={"stream_id": "cam-1"})
+        zoom_res = client.post(
+            "/v1/events/event_1/zoom",
+            json={"start_ms": 0, "end_ms": 1000, "resolution": "clip", "fps": 2.0, "max_frames": 4},
+        )
+        operate_res = client.post(
+            "/v1/operate",
+            json={
+                "operation": {"operation": "count"},
+                "evidence_ids": ["event_1"],
+                "query": "how many",
+            },
+        )
+        retention_res = client.post(
+            "/v1/retention/apply",
+            json={"max_hot_bytes": 1024, "now": NOW.isoformat()},
+        )
+        put_entity = client.put(
+            "/v1/entities/entity_1",
+            json={"label": "Ann", "state": {"role": "visitor"}},
+        )
+        list_entities = client.get("/v1/entities", params={"limit": 10})
+        get_entity = client.get("/v1/entities/entity_1")
+        del_entity = client.delete("/v1/entities/entity_1")
+
+    assert chunk_res.status_code == 200
+    assert chunk_res.json()["snapshot"]["stream_id"] == "cam-1"
+    assert flush_res.status_code == 200
+    assert flush_res.json()["sealed"]["id"] == "event_1"
+    assert compact_res.status_code == 200 and compact_res.json()["episodes_created"] == 1
+    assert timeline_res.status_code == 200 and timeline_res.json()["entries"][0]["id"] == "event_1"
+    assert events_search.status_code == 200 and events_search.json()["hits"][0]["id"] == "memory_1"
+    assert live_res.status_code == 200 and live_res.json()["snapshots"][0]["stream_id"] == "cam-1"
+    assert zoom_res.status_code == 200
+    assert zoom_res.json()["event_id"] == "event_1"
+    assert zoom_res.json()["assets"][0]["data_base64"] == base64.b64encode(b"clip").decode("ascii")
+    assert operate_res.status_code == 200 and operate_res.json()["answer"] == "1"
+    assert retention_res.status_code == 200 and retention_res.json()["demoted_to_warm"] == 1
+    assert put_entity.status_code == 200 and put_entity.json()["label"] == "Ann"
+    assert list_entities.status_code == 200 and len(list_entities.json()["entities"]) == 1
+    assert get_entity.status_code == 200 and get_entity.json()["entity_id"] == "entity_1"
+    assert del_entity.status_code == 200 and del_entity.json() == {"deleted": True}
+    assert any(
+        call[0] == "apply_retention"
+        and call[1] == RetentionPolicy(max_hot_bytes=1024)
+        and call[2] == NOW
+        for call in memory.calls
+    )
+
+
 def test_answer_stream_sends_deltas_then_one_grounded_result_with_transport_timing() -> None:
     memory = FakeMemory()
     provider = TracerProvider()
@@ -441,7 +368,7 @@ def test_answer_stream_sends_deltas_then_one_grounded_result_with_transport_timi
 
     with TestClient(create_app(memory=memory, tracer=provider.get_tracer("test.rest"))) as client:
         response = client.post(
-            "/v1/answers/stream",
+            "/v1/ask/stream",
             json={"question": " What color is it? ", "limit": 4},
         )
 
@@ -458,7 +385,7 @@ def test_answer_stream_sends_deltas_then_one_grounded_result_with_transport_timi
         span for span in exporter.get_finished_spans() if span.name == "sensemem.http.request"
     )
     attributes = span.attributes or {}
-    assert attributes["http.route"] == "/v1/answers/stream"
+    assert attributes["http.route"] == "/v1/ask/stream"
     assert attributes["sensemem.transport.response_mode"] == "streaming"
     assert attributes["http.response.status_code"] == 200
     time_to_headers = cast(float, attributes["sensemem.transport.server_time_to_headers_ms"])
@@ -477,7 +404,7 @@ def test_answer_stream_failure_before_first_delta_keeps_the_json_error_contract(
     with TestClient(
         create_app(memory=FakeMemory(failure), tracer=provider.get_tracer("test.rest"))
     ) as client:
-        response = client.post("/v1/answers/stream", json={"question": "Where is it?"})
+        response = client.post("/v1/ask/stream", json={"question": "Where is it?"})
     provider.shutdown()
 
     assert response.status_code == 503
@@ -503,6 +430,7 @@ def test_answer_stream_failure_after_a_delta_ends_with_an_error_event() -> None:
             scope: RetrievalScope | None = None,
             answer_policy: AnswerPolicy = "strict",
         ) -> Generator[AnswerChunk, None, AnswerResult]:
+            del question, limit, memory_type, reference_at, scope, answer_policy
             yield AnswerChunk(text="partial answer")
             failure = ModelError(
                 "generation request failed", reason="rate_limited", stage="generate"
@@ -516,7 +444,7 @@ def test_answer_stream_failure_after_a_delta_ends_with_an_error_event() -> None:
     with TestClient(
         create_app(memory=MidstreamFailure(), tracer=provider.get_tracer("test.rest"))
     ) as client:
-        response = client.post("/v1/answers/stream", json={"question": "Where is it?"})
+        response = client.post("/v1/ask/stream", json={"question": "Where is it?"})
     provider.shutdown()
 
     assert response.status_code == 200
@@ -550,6 +478,7 @@ async def test_answer_stream_closes_after_the_transport_send_fails(
             scope: RetrievalScope | None = None,
             answer_policy: AnswerPolicy = "strict",
         ) -> Generator[AnswerChunk, None, AnswerResult]:
+            del question, limit, memory_type, reference_at, scope, answer_policy
             result = AnswerResult(answer="answer")
             try:
                 yield AnswerChunk(text="answer")
@@ -562,7 +491,7 @@ async def test_answer_stream_closes_after_the_transport_send_fails(
     endpoint = next(
         route.original_route.endpoint
         for route in iter_route_contexts(app.routes)
-        if isinstance(route.original_route, APIRoute) and route.path == "/v1/answers/stream"
+        if isinstance(route.original_route, APIRoute) and route.path == "/v1/ask/stream"
     )
     never_disconnect = asyncio.Event()
 
@@ -571,7 +500,7 @@ async def test_answer_stream_closes_after_the_transport_send_fails(
         return {"type": "http.disconnect"}
 
     request = Request(
-        {"type": "http", "method": "POST", "path": "/v1/answers/stream", "headers": []},
+        {"type": "http", "method": "POST", "path": "/v1/ask/stream", "headers": []},
         receive,
     )
     response = await endpoint(AnswerRequest(question="Where is it?"), request)
@@ -586,7 +515,7 @@ async def test_answer_stream_closes_after_the_transport_send_fails(
             "type": "http",
             "asgi": {"version": "3.0", "spec_version": "2.4"},
             "method": "POST",
-            "path": "/v1/answers/stream",
+            "path": "/v1/ask/stream",
             "headers": [],
         },
     )
@@ -615,7 +544,7 @@ async def test_answer_stream_closes_after_disconnect_while_waiting_for_first_chu
         return {"type": "http.disconnect"}
 
     connection = Request(
-        {"type": "http", "method": "POST", "path": "/v1/answers/stream", "headers": []},
+        {"type": "http", "method": "POST", "path": "/v1/ask/stream", "headers": []},
         receive,
     )
     worker = ThreadPoolExecutor(max_workers=1)
@@ -660,7 +589,7 @@ async def test_answer_stream_closes_when_first_chunk_task_is_cancelled() -> None
         return {"type": "http.request"}
 
     connection = Request(
-        {"type": "http", "method": "POST", "path": "/v1/answers/stream", "headers": []},
+        {"type": "http", "method": "POST", "path": "/v1/ask/stream", "headers": []},
         receive,
     )
     worker = ThreadPoolExecutor(max_workers=1)
@@ -737,7 +666,7 @@ def test_ordered_content_parts_map_to_public_inputs_without_exposing_asset_paths
             },
         )
         searched = client.post(
-            "/v1/memories/search",
+            "/v1/search",
             json={
                 "query": [
                     {
@@ -748,7 +677,7 @@ def test_ordered_content_parts_map_to_public_inputs_without_exposing_asset_paths
             },
         )
         answered = client.post(
-            "/v1/answers",
+            "/v1/ask",
             json={
                 "question": [
                     {
@@ -838,46 +767,10 @@ def test_memory_routes_are_sync_for_fastapi_threadpool_execution() -> None:
     ]
 
     assert routes
+    assert len(routes) == 25
     assert {
         route.operation_id for route in routes if inspect.iscoroutinefunction(route.endpoint)
-    } == {"answerStream"}
-
-
-def test_the_documented_v1_route_counts_are_the_real_ones() -> None:
-    """docs/api/rest.md spells out the always-on and gated /v1 route counts in prose.
-
-    Parses "fourteen ... or twenty-three when" from the doc and checks each number against the
-    routes create_app actually registers, once with both opt-in switches off and once with
-    both on, so a route added or removed without a doc update fails here. A tiny local map
-    stands in for test_surface_parity._COUNT_WORDS: that module has no __init__.py, so
-    importing it by dotted path here collides with mypy's own file-based module discovery.
-    """
-    count_words = {14: "fourteen", 23: "twenty-three"}
-
-    def v1_route_count(
-        *, identity_operations: bool = False, embodied_operations: bool = False
-    ) -> int:
-        app = create_app(
-            memory=FakeMemory(),
-            identity_operations=identity_operations,
-            embodied_operations=embodied_operations,
-        )
-        return sum(
-            1
-            for route in iter_route_contexts(app.routes)
-            if isinstance(route.original_route, APIRoute) and (route.path or "").startswith("/v1/")
-        )
-
-    always_on = v1_route_count()
-    gated = v1_route_count(identity_operations=True, embodied_operations=True)
-
-    page = (Path(sensemem.__file__).parents[2] / "docs" / "api" / "rest.md").read_text(
-        encoding="utf-8"
-    )
-    match = re.search(r"exposes (\w+) `Memory` operations under `/v1`, or ([\w-]+) when", page)
-    assert match is not None
-    assert match.group(1) == count_words[always_on]
-    assert match.group(2) == count_words[gated]
+    } == {"askStream"}
 
 
 @pytest.mark.parametrize("field", ["tenant_id", "user_id", "run_id"])
@@ -906,8 +799,8 @@ def test_old_isolation_fields_are_rejected_without_echoing_values(field: str) ->
             {"content": "memory", "occurred_at": "2026-08-27T12:00:00"},
             "occurred_at",
         ),
-        ("/v1/memories/batch", {"contents": []}, "contents"),
-        ("/v1/memories/search", {"query": "memory", "limit": 101}, "limit"),
+        ("/v1/search", {"query": "memory", "limit": 101}, "limit"),
+        ("/v1/events/event_1/zoom", {"start_ms": 100, "end_ms": 50}, "end_ms"),
     ],
 )
 def test_request_boundaries_are_strict(
@@ -919,14 +812,15 @@ def test_request_boundaries_are_strict(
         response = client.post(path, json=payload)
 
     assert response.status_code == 422
-    assert field in response.json()["issues"][0]["location"]
+    location = response.json()["issues"][0]["location"]
+    assert field in location or location == ["body"]
 
 
 def test_search_rejects_a_reversed_occurrence_range_before_memory() -> None:
     memory = FakeMemory()
     with TestClient(create_app(memory=memory)) as client:
         response = client.post(
-            "/v1/memories/search",
+            "/v1/search",
             json={
                 "query": "memory",
                 "occurred_from": OCCURRED_UNTIL.isoformat(),
@@ -944,7 +838,6 @@ def test_search_rejects_a_reversed_occurrence_range_before_memory() -> None:
     [
         (ValidationError("content is invalid"), 422, "validation_error"),
         (MemoryNotFoundError("memory is missing"), 404, "memory_not_found"),
-        (IdentityNotFoundError("speaker is missing"), 404, "identity_not_found"),
         (ModelError("routing failed"), 502, "model_error"),
         (ModelOutputTruncatedError("answer was cut off"), 502, "model_output_truncated"),
         (StorageError("durable write failed"), 503, "storage_error"),
@@ -1017,10 +910,7 @@ def test_status_follows_whether_the_same_call_can_ever_succeed(
 @pytest.mark.parametrize(
     ("failure", "expected_status"),
     [
-        # One oversized-input condition, one status, whichever side noticed it. This used to be
-        # 413 from the request middleware and 502 from the provider path.
         (ModelError("asset exceeds the request budget", reason="payload_too_large"), 413),
-        # Not retryable, so it must not claim to be transient with 503.
         (StorageError("failed to read memory", reason="io_failed"), 500),
     ],
 )
@@ -1050,19 +940,23 @@ def test_health_reports_the_live_composition() -> None:
         "transcription": [],
         "vision": [],
         "face": [],
-        "formation": [],
         "reranking": [],
         "reranking_model": None,
         "generation_model": "qwen3-omni",
         "transcription_space": None,
         "vision_model": None,
         "face_model": None,
-        "formation_model": None,
-        "consolidation_model": None,
         "speaker_recognition": True,
-        # Derived from the backends above: an agent reads which operations it may call instead
-        # of inferring the mapping from a modality set.
-        "operations": ["ask"],
+        "operations": [
+            "apply_retention",
+            "ask",
+            "browse_timeline",
+            "compact_events",
+            "live_window",
+            "operate",
+            "search_events",
+            "zoom_in",
+        ],
     }
 
 
@@ -1132,232 +1026,6 @@ def test_delete_reports_whether_the_memory_existed() -> None:
     assert response.json() == {"deleted": False}
 
 
-def test_batch_creation_carries_every_value_the_memory_identity_uses() -> None:
-    memory = FakeMemory()
-    with TestClient(create_app(memory=memory)) as client:
-        response = client.post(
-            "/v1/memories/batch",
-            json={
-                "contents": ["first", "second"],
-                "occurred_at": [NOW.isoformat(), None],
-                "occurred_end": [None, None],
-                "metadata": [{"room": "workshop"}, None],
-            },
-        )
-
-    assert response.status_code == 201
-    assert memory.calls == [
-        (
-            "add_many",
-            ("first", "second"),
-            (NOW, None),
-            (None, None),
-            ({"room": "workshop"}, {}),
-            MemoryCategory.SEMANTIC,
-        )
-    ]
-    assert response.json()["memories"][0]["occurred_at"] == "2026-08-27T12:00:00Z"
-    assert response.json()["memories"][0]["metadata"] == {"room": "workshop"}
-
-
-def test_the_context_route_returns_the_whole_bundle_without_local_asset_paths() -> None:
-    memory = FakeMemory()
-    with TestClient(create_app(memory=memory)) as client:
-        response = client.post(
-            "/v1/context",
-            json={
-                "goal": "  What should I bring?  ",
-                "budget": {
-                    "selected_proofs": True,
-                    "max_chars": 2_000,
-                    "max_items": 8,
-                    "memory_types": ["episodic", "semantic"],
-                    "min_confidence": 0.5,
-                    "freshness_seconds": 3_600,
-                    "max_latency_ms": 250,
-                },
-                "reference_at": NOW.isoformat(),
-                "allow_partial_sources": True,
-            },
-        )
-
-    assert response.status_code == 200
-    assert memory.calls == [
-        (
-            "compile",
-            "What should I bring?",
-            ContextBudget(
-                max_chars=2_000,
-                selected_proofs=True,
-                max_items=8,
-                memory_types=frozenset({MemoryCategory.EPISODIC, MemoryCategory.SEMANTIC}),
-                min_confidence=0.5,
-                freshness=timedelta(hours=1),
-                max_latency_ms=250,
-            ),
-            NOW,
-            None,
-            True,
-        )
-    ]
-    bundle = response.json()
-    assert bundle["goal"] == "What should I bring?"
-    assert bundle["budget"] == {
-        "selected_proofs": True,
-        "max_chars": 2_000,
-        "max_items": 8,
-        "max_media_items": None,
-        "memory_types": ["episodic", "semantic"],
-        "min_confidence": 0.5,
-        "freshness_seconds": 3_600.0,
-        "max_latency_ms": 250,
-    }
-    assert [hit["id"] for hit in bundle["facts"]] == ["memory_1"]
-    assert [hit["id"] for hit in bundle["episodes"]] == ["memory_2"]
-    # A person the evidence observed whom nobody has named travels beside the ranked hits.
-    assert bundle["actors"] == [{"identity_id": "identity_2", "memory_ids": ["memory_2"]}]
-    # An affect entry is a hit plus its evidence hop: the events formed from the same
-    # observations the cue itself cites, which travel inside context.
-    assert [
-        (cue["id"], cue["context"]["evidence_ids"], cue["event_ids"]) for cue in bundle["affect"]
-    ] == [("memory_3", ["memory_2"], ["memory_9"])]
-    assert bundle["affect"][0]["context"]["basis"] == "model_inference"
-    assert bundle["conflicts"] == [
-        {
-            "lineage_id": "lineage_1",
-            "subject": "ana",
-            "predicate": "location",
-            "values": ["berlin", "paris"],
-            "memory_ids": ["memory_1", "memory_2"],
-        }
-    ]
-    assert bundle["unknowns"] == [
-        {
-            "kind": "budget_excluded",
-            "detail": "3 candidates did not fit 24 items and 16000 chars",
-        },
-        {
-            "kind": "evidence_unavailable",
-            "detail": "a required supporting memory was unavailable",
-        },
-    ]
-    assert bundle["occurred_from"] == "2026-08-27T00:00:00Z"
-    assert bundle["occurred_until"] == "2026-08-28T00:00:00Z"
-    assert bundle["frames"] == ["home/map"]
-    assert bundle["places"] == ["kitchen"]
-    assert bundle["relationships"] == [] and bundle["scene"] == []
-    assert bundle["proofs"] == []
-    assert bundle["omitted"] == 3
-    assert bundle["chars"] == 42
-    assert (bundle["elapsed_ms"], bundle["deadline_exceeded"]) == (7, False)
-    assert bundle["rendered"].startswith("# Context: What should I bring?")
-    # The bundle serializes hits through the same asset model every other route uses.
-    assert bundle["episodes"][0]["assets"] == [
-        {
-            "id": "asset_image",
-            "modality": "image",
-            "media_type": "image/png",
-            "size_bytes": 3,
-            "sha256": "a" * 64,
-            "name": "frame.png",
-        }
-    ]
-    assert "/private/sensemem/assets" not in response.text
-
-
-@pytest.mark.parametrize("value", (1, "true"))
-def test_the_context_route_requires_a_real_boolean_for_partial_sources(value: object) -> None:
-    memory = FakeMemory()
-    with TestClient(create_app(memory=memory)) as client:
-        response = client.post(
-            "/v1/context",
-            json={"goal": "What should I bring?", "allow_partial_sources": value},
-        )
-
-    assert response.status_code == 422
-    assert response.json()["code"] == "validation_error"
-    assert memory.calls == []
-
-
-def test_the_context_route_reports_a_named_actor_too() -> None:
-    """Mirrors the provisional-actor case above for a person a naming assertion already names.
-
-    actors is SearchHitResponse | NamedActorResponse | ProvisionalActorResponse; only the
-    provisional shape was exercised through this route. A NamedActorResponse carries name
-    and naming_assertion_id, which is what discriminates it from the provisional one.
-    """
-    memory = FakeMemory()
-    original_compile = memory.compile
-
-    def compile_with_named_actor(
-        goal: ContentInput,
-        *,
-        budget: ContextBudget | None = None,
-        reference_at: datetime | None = None,
-        scope: RetrievalScope | None = None,
-        allow_partial_sources: bool = False,
-        supplements: Sequence[ContextSupplement] = (),
-    ) -> ContextBundle:
-        bundle = original_compile(
-            goal,
-            budget=budget,
-            reference_at=reference_at,
-            scope=scope,
-            allow_partial_sources=allow_partial_sources,
-            supplements=supplements,
-        )
-        return replace(bundle, actors=(NAMED,))
-
-    memory.compile = compile_with_named_actor  # type: ignore[method-assign]
-
-    with TestClient(create_app(memory=memory)) as client:
-        response = client.post("/v1/context", json={"goal": "Who was there?"})
-
-    assert response.status_code == 200
-    assert response.json()["actors"] == [
-        {
-            "identity_id": "identity_3",
-            "name": "Alice",
-            "memory_ids": ["memory_2"],
-            "naming_assertion_id": "memory_3",
-        }
-    ]
-
-
-def test_the_context_route_defaults_to_the_sdk_budget() -> None:
-    memory = FakeMemory()
-    with TestClient(create_app(memory=memory)) as client:
-        response = client.post("/v1/context", json={"goal": "What should I bring?"})
-
-    assert response.status_code == 200
-    assert memory.calls == [("compile", "What should I bring?", None, None, None, False)]
-    assert response.json()["budget"] == {
-        "selected_proofs": False,
-        "max_chars": 16_000,
-        "max_items": 24,
-        "max_media_items": None,
-        "memory_types": None,
-        "min_confidence": 0.0,
-        "freshness_seconds": None,
-        "max_latency_ms": None,
-    }
-
-
-@pytest.mark.parametrize("freshness", ("1e309", "1e100"))
-def test_the_context_route_rejects_an_unrepresentable_freshness(freshness: str) -> None:
-    memory = FakeMemory()
-    body = f'{{"goal":"What should I bring?","budget":{{"freshness_seconds":{freshness}}}}}'
-
-    with TestClient(create_app(memory=memory)) as client:
-        response = client.post(
-            "/v1/context", content=body, headers={"Content-Type": "application/json"}
-        )
-
-    assert response.status_code == 422
-    assert response.json()["code"] == "validation_error"
-    assert memory.calls == []
-
-
 def test_unexpected_and_framework_errors_keep_the_flat_envelope(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -1402,8 +1070,8 @@ def test_search_keeps_its_default_shape_and_explains_an_empty_result() -> None:
     memory = FakeMemory()
 
     with TestClient(create_app(memory=memory)) as client:
-        plain = client.post("/v1/memories/search", json={"query": "toolbox"})
-        explained = client.post("/v1/memories/search", json={"query": "toolbox", "explain": True})
+        plain = client.post("/v1/search", json={"query": "toolbox"})
+        explained = client.post("/v1/search", json={"query": "toolbox", "explain": True})
 
     assert plain.status_code == 200
     assert plain.json()["hits"][0]["id"] == "memory_1"
@@ -1440,59 +1108,25 @@ def test_search_keeps_its_default_shape_and_explains_an_empty_result() -> None:
     ]
 
 
-def test_reinforce_route_reaches_the_sdk_and_rejects_an_empty_list() -> None:
-    memory = FakeMemory()
-
-    with TestClient(create_app(memory=memory)) as client:
-        reinforced = client.post(
-            "/v1/memories/reinforce", json={"memory_ids": ["memory_1", "memory_1", "memory_2"]}
-        )
-        empty = client.post("/v1/memories/reinforce", json={"memory_ids": []})
-
-    assert reinforced.status_code == 200
-    assert reinforced.json() == {"reinforced": 2}
-    assert memory.calls == [("reinforce", ("memory_1", "memory_1", "memory_2"))]
-    assert empty.status_code == 422
-    assert empty.json()["code"] == "validation_error"
-
-
-def test_capture_settle_and_pending_captures_are_always_on() -> None:
-    """The fast plane is an ordinary application operation, unlike identity and embodied access."""
+def test_capture_and_settle_routes_reach_the_sdk() -> None:
     memory = FakeMemory()
 
     with TestClient(create_app(memory=memory)) as client:
         captured = client.post(
-            "/v1/capture",
+            "/v1/memories/capture",
             json={"content": "The spare key is in the blue toolbox.", "metadata": {"room": "hall"}},
         )
         settled = client.post(
-            "/v1/settle",
+            "/v1/memories/settle",
             json={"limit": 10, "max_attempts": 5, "memory_ids": ["memory_1", "memory_2"]},
         )
-        settled_defaults = client.post("/v1/settle", json={})
-        pending = client.get(
-            "/v1/pending_captures", params={"limit": 5, "memory_ids": ["memory_1"]}
-        )
+        settled_defaults = client.post("/v1/memories/settle", json={})
 
     assert captured.status_code == 201
     assert captured.json()["content"] == "The spare key is in the blue toolbox."
     assert settled.status_code == 200
     assert settled.json() == {"settled": 2}
     assert settled_defaults.json() == {"settled": 2}
-    assert pending.status_code == 200
-    assert pending.json() == {
-        "items": [
-            {
-                "memory_id": "memory_1",
-                "enqueued_at": "2026-08-27T12:00:00Z",
-                "attempts": 1,
-                "last_error": "model timed out",
-                "awaiting": "enrichment",
-                "cursor": PENDING.cursor,
-            }
-        ],
-        "next_cursor": None,
-    }
     assert memory.calls == [
         (
             "capture",
@@ -1504,266 +1138,19 @@ def test_capture_settle_and_pending_captures_are_always_on() -> None:
         ),
         ("settle", 10, 5, ("memory_1", "memory_2")),
         ("settle", 100, 3, None),
-        ("pending_captures", 5, ("memory_1",)),
     ]
-
-
-def test_identity_and_embodied_routes_are_off_by_default_and_404_not_403() -> None:
-    memory = FakeMemory()
-
-    with TestClient(create_app(memory=memory)) as client:
-        speech = client.post("/v1/perception", json={"memory_id": "memory_1"})
-        faces = client.post("/v1/perception", json={"memory_id": "memory_1"})
-        registered = client.post(
-            "/v1/identities", json={"identity_id": "identity_1", "name": "Ann"}
-        )
-        got = client.get("/v1/identities/identity_1")
-        unlinked = client.post("/v1/identities/identity_1/unlink")
-        forgotten = client.delete("/v1/identities/identity_1")
-        stated = client.post("/v1/identities/identity_1/consent", json={"state": "withdrawn"})
-        consent = client.get("/v1/identities/identity_1/consent")
-        exported = client.get("/v1/export", params={"identity_id": "identity_1"})
-        retained = client.post("/v1/retention", json={"dry_run": True})
-        openapi = client.get("/openapi.json").json()
-
-    for response in (
-        speech,
-        faces,
-        registered,
-        got,
-        unlinked,
-        forgotten,
-        stated,
-        consent,
-        exported,
-        retained,
-    ):
-        assert response.status_code == 404
-    assert "/v1/perception" not in openapi["paths"]
-    assert "/v1/identities" not in openapi["paths"]
-    assert "/v1/export" not in openapi["paths"]
-    assert "/v1/retention" not in openapi["paths"]
-    assert memory.calls == []
-
-
-def test_embodied_routes_dispatch_to_the_sdk_when_enabled() -> None:
-    memory = FakeMemory()
-    with TestClient(create_app(memory=memory, embodied_operations=True)) as client:
-        response = client.post("/v1/perception", json={"memory_id": "memory_1"})
-        selected = client.post(
-            "/v1/perception", json={"memory_id": "memory_1", "kinds": ["speech"]}
-        )
-        invalid = client.post(
-            "/v1/perception", json={"memory_id": "memory_1", "kinds": ["unknown"]}
-        )
-        empty = client.post("/v1/perception", json={"memory_id": "memory_1", "kinds": []})
-        old = client.post("/v1/faces", json={"memory_id": "memory_1"})
-    assert response.status_code == selected.status_code == 200
-    assert response.json()["speech"][0]["speaker_id"] == "speaker_1"
-    assert response.json()["faces"][0]["identity_id"] == "identity_1"
-    assert invalid.status_code == empty.status_code == 422
-    assert old.status_code == 404
-    assert memory.calls == [
-        ("perceive", "memory_1", None),
-        ("perceive", "memory_1", frozenset({"speech"})),
-    ]
-
-
-def test_perception_route_preserves_skipped_analysis_coverage_and_its_schema() -> None:
-    class UnconfiguredSpeech(FakeMemory):
-        def perceive(
-            self, memory_id: str, *, kinds: frozenset[PerceptionKind] | None = None
-        ) -> PerceptionResult:
-            return PerceptionResult(
-                coverage=(PerceptionCoverage("speech", "audio_1", "backend_not_configured"),)
-            )
-
-    with TestClient(create_app(memory=UnconfiguredSpeech(), embodied_operations=True)) as client:
-        response = client.post("/v1/perception", json={"memory_id": "memory_1"})
-        schema = client.get("/openapi.json").json()["components"]["schemas"]
-
-    assert response.status_code == 200
-    assert response.json() == {
-        "speech": [],
-        "faces": [],
-        "coverage": [{"kind": "speech", "asset_id": "audio_1", "reason": "backend_not_configured"}],
-    }
-    assert "coverage" in schema["PerceptionResponse"]["properties"]
-    assert set(schema["PerceptionCoverage"]["properties"]) == {"kind", "asset_id", "reason"}
-
-
-def test_answer_recognition_does_not_depend_on_perception_tool_authority() -> None:
-    """Both answer routes recognize evidence without implicitly merging identities."""
-    memory = FakeMemory()
-    with TestClient(create_app(memory=memory)) as client:
-        client.post("/v1/answers", json={"question": "What color is it?"})
-        client.post("/v1/answers/stream", json={"question": "What color is it?"})
-    calls = tuple(memory.calls)
-
-    memory = FakeMemory()
-    with TestClient(create_app(memory=memory, embodied_operations=True)) as client:
-        client.post("/v1/answers", json={"question": "What color is it?"})
-        client.post("/v1/answers/stream", json={"question": "What color is it?"})
-    assert tuple(memory.calls) == calls
-
-
-def test_embodied_routes_map_memory_not_found() -> None:
-    memory = FakeMemory(MemoryNotFoundError("memory is missing"))
-
-    with TestClient(create_app(memory=memory, embodied_operations=True)) as client:
-        response = client.post("/v1/perception", json={"memory_id": "memory_1"})
-
-    assert response.status_code == 404
-    assert response.json()["code"] == "memory_not_found"
-
-
-def test_embodied_routes_map_unsupported_modality() -> None:
-    memory = FakeMemory(ModelError("no face backend", reason="unsupported_modality"))
-
-    with TestClient(create_app(memory=memory, embodied_operations=True)) as client:
-        response = client.post("/v1/perception", json={"memory_id": "memory_1"})
-
-    assert response.status_code == 422
-    assert response.json()["reason"] == "unsupported_modality"
-
-
-def test_identity_routes_dispatch_to_the_sdk_when_enabled() -> None:
-    memory = FakeMemory()
-
-    with TestClient(create_app(memory=memory, identity_operations=True)) as client:
-        registered = client.post(
-            "/v1/identities",
-            json={"identity_id": "identity_1", "name": "Ann", "relationship": "daughter"},
-        )
-        got = client.get("/v1/identities/identity_1")
-        unlinked = client.post("/v1/identities/identity_1/unlink")
-        forgotten = client.delete("/v1/identities/identity_1")
-
-    assert registered.status_code == 200
-    assert registered.json() == {"registered": True}
-    assert got.status_code == 200
-    assert got.json()["identity"]["name"] == "Ann"
-    assert unlinked.status_code == 200
-    assert unlinked.json() == {"restored_identity_id": "identity_2"}
-    assert forgotten.status_code == 200
-    assert forgotten.json()["erasure"]["identity_id"] == "identity_1"
-    assert memory.calls == [
-        ("register_identity", "identity_1", "Ann", "daughter"),
-        ("identity", "identity_1"),
-        ("unlink_identity", "identity_1"),
-        ("forget_identity", "identity_1"),
-    ]
-
-
-@pytest.mark.parametrize(
-    ("name", "relationship"),
-    [
-        ("Alice Smith", "close friend"),
-        ("\u674e\u96f7", "\u670b\u53cb"),
-    ],
-)
-def test_register_identity_accepts_names_with_spaces_and_non_ascii_characters(
-    name: str,
-    relationship: str,
-) -> None:
-    """A person's name is plain text, not a memory-id-shaped token; REST must not reject either."""
-    memory = FakeMemory()
-
-    with TestClient(create_app(memory=memory, identity_operations=True)) as client:
-        response = client.post(
-            "/v1/identities",
-            json={"identity_id": "identity_1", "name": name, "relationship": relationship},
-        )
-
-    assert response.status_code == 200
-    assert response.json() == {"registered": True}
-    # The SDK receives the name and relationship exactly as sent, unmodified.
-    assert memory.calls == [("register_identity", "identity_1", name, relationship)]
-
-
-def test_the_data_subject_rights_dispatch_to_the_sdk_when_identities_are_enabled() -> None:
-    """Consent, export, and retention ride the same switch that gates naming and erasure."""
-    memory = FakeMemory()
-
-    with TestClient(create_app(memory=memory, identity_operations=True)) as client:
-        stated = client.post(
-            "/v1/identities/identity_1/consent",
-            json={"state": "withdrawn", "note": "asked at the door"},
-        )
-        consent = client.get("/v1/identities/identity_1/consent")
-        exported = client.get("/v1/export", params={"identity_id": "identity_1"})
-        retained = client.post("/v1/retention", json={"dry_run": True})
-
-    assert stated.status_code == 200
-    operation = stated.json()["operation"]
-    assert operation["intent"] == "consent"
-    assert operation["consent"] == {
-        "identity_id": "identity_1",
-        "state": "withdrawn",
-        "note": "asked at the door",
-    }
-    assert operation["created_ids"] == ["memory_9"]
-    assert consent.json() == {"consent": "withdrawn"}
-    assert exported.status_code == 200
-    bundle = exported.json()
-    assert bundle["identity_id"] == "identity_1"
-    assert [record["id"] for record in bundle["records"]] == ["memory_1"]
-    assert [profile["name"] for profile in bundle["identities"]] == ["Ann"]
-    assert [row["operation_id"] for row in bundle["operations"]] == [7]
-    assert retained.status_code == 200
-    assert retained.json() == {
-        "dry_run": True,
-        "media_memory_ids": [],
-        "forgotten_memory_ids": ["mem_1"],
-        "cascade_memory_ids": [],
-        "asset_ids": [],
-        "capture_memory_ids": [],
-        "deleted": 1,
-    }
-    assert memory.calls == [
-        ("record_consent", "identity_1", ConsentState.WITHDRAWN, "asked at the door"),
-        ("consent", "identity_1"),
-        ("export", "identity_1", None),
-        ("apply_retention", True),
-    ]
-
-
-def test_get_identity_reports_no_registered_profile_without_failing() -> None:
-    memory = FakeMemory()
-    memory.profile = None
-
-    with TestClient(create_app(memory=memory, identity_operations=True)) as client:
-        response = client.get("/v1/identities/unknown_id")
-
-    assert response.status_code == 200
-    assert response.json() == {"identity": None}
-
-
-def test_identity_routes_map_identity_not_found() -> None:
-    memory = FakeMemory(IdentityNotFoundError("identity does not exist: identity_1"))
-
-    with TestClient(create_app(memory=memory, identity_operations=True)) as client:
-        registered = client.post(
-            "/v1/identities", json={"identity_id": "identity_1", "name": "Ann"}
-        )
-        forgotten = client.delete("/v1/identities/identity_1")
-
-    assert registered.status_code == 404
-    assert registered.json()["code"] == "identity_not_found"
-    assert forgotten.status_code == 404
-    assert forgotten.json()["code"] == "identity_not_found"
 
 
 def test_answer_requests_carry_the_caller_chosen_answer_policy() -> None:
     memory = FakeMemory()
     with TestClient(create_app(memory=memory)) as client:
-        default = client.post("/v1/answers", json={"question": "What color is it?"})
+        default = client.post("/v1/ask", json={"question": "What color is it?"})
         chosen = client.post(
-            "/v1/answers",
+            "/v1/ask",
             json={"question": "What color is it?", "answer_policy": "best_effort"},
         )
         rejected = client.post(
-            "/v1/answers",
+            "/v1/ask",
             json={"question": "What color is it?", "answer_policy": "guess"},
         )
 

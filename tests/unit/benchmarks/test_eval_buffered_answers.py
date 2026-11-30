@@ -92,7 +92,7 @@ async def test_buffered_runner_reaches_sixteen_real_sdk_answers(tmp_path: Path) 
                 directory,
                 embedder=models,
                 answerer=models,
-                settings=MemorySettings(reinforce_on_answer=False),
+                settings=MemorySettings(),
             )
         )
 

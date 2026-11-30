@@ -311,7 +311,6 @@ def test_parallel_ingest_rejects_stateful_modes(extra: list[str]) -> None:
     "section",
     [
         None,
-        "formation: {provider: openai}",
         "speech: {provider: funasr}",
         "face: {provider: opencv, detector_model: detector.onnx, recognizer_model: recognizer.onnx}",
     ],
@@ -327,7 +326,7 @@ def test_cli_rejects_implicit_or_history_dependent_backends(
     with pytest.raises(SystemExit) as caught:
         runner.main(arguments)
     assert caught.value.code == 2
-    assert "without formation, speech, or face backends" in capsys.readouterr().err
+    assert "without speech or face backends" in capsys.readouterr().err
 
 
 @pytest.mark.asyncio

@@ -14,19 +14,13 @@ from sensemem import (
     AnswerResult,
     AssetRef,
     Blob,
-    FormationInput,
-    FormationProposal,
     GenerationRouter,
     MemoryComposition,
-    MemoryOperation,
     MemoryPlugins,
-    MemoryRecord,
     MemorySettings,
     MemorySpec,
-    MemoryTrigger,
     Modality,
     ModelInput,
-    QueryFailure,
     SearchHit,
     SpeechAnalysis,
 )
@@ -38,39 +32,20 @@ from sensemem.benchmarks.quality_support import FixtureEmbedder
 from sensemem.models.base import GenerationRoutingBackend
 
 
-@pytest.mark.parametrize("slot", ("former", "consolidator", "transcriber", "vision_describer"))
+@pytest.mark.parametrize("slot", ("transcriber", "vision_describer"))
 async def test_model_slots_execute_through_the_sdk_without_closing_the_pool_owner(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    slot: Literal["former", "consolidator", "transcriber", "vision_describer"],
+    slot: Literal["transcriber", "vision_describer"],
 ) -> None:
     calls: list[str] = []
     closed: list[bool] = []
 
     class Backend:
-        formation_capabilities = frozenset({Modality.TEXT})
-        formation_model = formation_space = "formation-fixture-v1"
-        consolidation_model = consolidation_recipe = "consolidation-fixture-v1"
         transcription_capabilities = frozenset({Modality.AUDIO})
         transcription_model = transcription_space = "transcription-fixture-v1"
         vision_capabilities = frozenset({Modality.IMAGE})
         vision_model = vision_space = "vision-fixture-v1"
-
-        def form(
-            self, inputs: Sequence[FormationInput]
-        ) -> tuple[tuple[FormationProposal, ...], ...]:
-            calls.append("former")
-            return tuple(() for _input in inputs)
-
-        def consolidate(
-            self,
-            evidence: Sequence[MemoryRecord],
-            *,
-            trigger: MemoryTrigger,
-            query_failure: QueryFailure | None = None,
-        ) -> tuple[MemoryOperation, ...]:
-            calls.append("consolidator")
-            return ()
 
         def transcribe(self, assets: Sequence[AssetRef]) -> tuple[str, ...]:
             calls.append("transcriber")
@@ -86,8 +61,6 @@ async def test_model_slots_execute_through_the_sdk_without_closing_the_pool_owne
     backend = Backend()
     plugins = MemoryPlugins(
         embedder=FixtureEmbedder(),
-        former=backend if slot == "former" else None,
-        consolidator=backend if slot == "consolidator" else None,
         transcriber=backend if slot == "transcriber" else None,
         vision_describer=backend if slot == "vision_describer" else None,
     )
@@ -103,12 +76,8 @@ async def test_model_slots_execute_through_the_sdk_without_closing_the_pool_owne
                 Blob(b"audio fixture", "audio/wav")
                 if slot == "transcriber"
                 else Blob(b"image fixture", "image/png")
-                if slot == "vision_describer"
-                else "The toolbox is blue."
             )
-            record = await memory.add(content)
-            if slot == "consolidator":
-                await memory.consolidate(evidence_ids=(record.id,))
+            await memory.add(content)
         assert slot in calls
         assert closed == []
     finally:

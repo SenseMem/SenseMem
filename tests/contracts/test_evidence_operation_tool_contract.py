@@ -113,7 +113,7 @@ def test_disabled_operation_tool_preserves_structured_answers() -> None:
     ).close()
 
 
-@pytest.mark.parametrize("slot", ["embedding", "formation", "vision", "consolidation"])
+@pytest.mark.parametrize("slot", ["embedding", "vision"])
 def test_operation_tool_is_not_a_shared_completion_field(slot: str) -> None:
     with pytest.raises(SchemaError, match="evidence_operation_tool"):
         MemorySpec.model_validate(

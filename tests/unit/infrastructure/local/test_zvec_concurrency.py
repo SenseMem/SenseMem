@@ -35,7 +35,7 @@ def _document(number: int) -> IndexDocument:
         metadata_json="{}",
         memory_type="episodic" if anchor else "semantic",
         place_id="observatory" if anchor else None,
-        identity_ids=("astronomer",) if anchor else (),
+        entity_ids=("astronomer",) if anchor else (),
     )
 
 

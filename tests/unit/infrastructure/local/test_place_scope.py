@@ -215,38 +215,3 @@ def test_changing_a_place_label_requeues_the_search_index(tmp_path: Path) -> Non
             _memory("relabelled", "the kettle is on", place_id="utility room")
         )
         assert store.index.pending_index_operations() == ()
-
-
-def test_narrowing_place_label_during_formation_requeues_search_index(tmp_path: Path) -> None:
-    """Narrowing a record's `place_id` in `apply_formation` must reproject its Zvec entries."""
-    with LocalStore(tmp_path) as store:
-        store.records.write_memory(_memory("narrowed", "the kettle is on", place_id="kitchen"))
-        store.index.write_embedding(_embedding("narrowed"))
-        store.index.acknowledge_index_operations(store.index.pending_index_operations())
-        assert store.index.pending_index_operations() == ()
-
-        assert store.semantics.apply_formation(
-            (),
-            (),
-            source_memory_ids=("narrowed",),
-            recipe="place-narrowing-test:v1",
-            completed_at=_NOW,
-            evidence=(),
-            narrowed=(("narrowed", "utility room", "{}"),),
-        )
-        reread = store.records.read_memory("narrowed")
-        assert reread is not None and reread.place_id == "utility room"
-        assert [op.embedding_id for op in store.index.pending_index_operations()] == ["narrowed#0"]
-        store.index.acknowledge_index_operations(store.index.pending_index_operations())
-
-        # Narrowing metadata without changing place_id does not enqueue redundant re-indexing.
-        assert store.semantics.apply_formation(
-            (),
-            (),
-            source_memory_ids=("narrowed",),
-            recipe="place-narrowing-test:v2",
-            completed_at=_NOW,
-            evidence=(),
-            narrowed=(("narrowed", "utility room", '{"tag":"same-place"}'),),
-        )
-        assert store.index.pending_index_operations() == ()

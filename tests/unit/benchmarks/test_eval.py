@@ -42,10 +42,7 @@ from sensemem import (
     CandidateBatch,
     CandidateReadPort,
     CandidateRequest,
-    ContextSelection,
-    ContextSelectionRequest,
     DefaultCandidateSource,
-    DefaultContextSelector,
     DefaultQueryPolicy,
     DefaultRankingPolicy,
     IndexUnavailableError,
@@ -138,8 +135,8 @@ from sensemem.benchmarks.model_config import (
 )
 from sensemem.benchmarks.official_scorers import judge_plan, scorer_protocol, task_family
 from sensemem.benchmarks.prompts import (
+    ASSISTANT_SURFACE_TASKS,
     BEST_EFFORT_TASKS,
-    COMPILE_SURFACE_TASKS,
     MEM_GALLERY_QUERY_PROMPT,
     MEM_GALLERY_REFUSAL_PROMPT,
     MEMLENS_QUERY_PROMPT,
@@ -862,13 +859,12 @@ def test_response_cache_namespace_changes_with_the_full_context_budget() -> None
 def test_response_cache_namespace_changes_with_the_answer_surface(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Widening COMPILE_SURFACE_TASKS must not replay a task's cached ask answers as answers
-    from the compiled bundle."""
+    """Widening ASSISTANT_SURFACE_TASKS must not replay a task's cached ask answers."""
 
     arguments = _namespace_arguments()
     before = cache_namespace(arguments, ModelConfig(), {"text": 1})
 
-    monkeypatch.setattr(prompts, "COMPILE_SURFACE_TASKS", frozenset({"locomo-refined"}))
+    monkeypatch.setattr(prompts, "ASSISTANT_SURFACE_TASKS", frozenset({"locomo-refined"}))
 
     assert cache_namespace(arguments, ModelConfig(), {"text": 1}) != before
 
@@ -1255,7 +1251,7 @@ def test_configured_backend_pool_lends_plugins_and_closes_the_owner(
             raise AssertionError("a borrowed plugin must not close its owner")
 
     plugins = MemoryPlugins(embedder=Embedder(), answerer=Answerer(), reranker=Reranker())
-    settings = MemorySettings(minimum_relevance=0.2, reinforce_on_answer=True)
+    settings = MemorySettings(minimum_relevance=0.2)
     resolved = SimpleNamespace(
         plugins=plugins,
         settings=settings,
@@ -1280,12 +1276,7 @@ def test_configured_backend_pool_lends_plugins_and_closes_the_owner(
         memory_config=memory_config,
     )
 
-    # Every configured setting survives, except that measurement turns answer-time reinforcement
-    # off: reinforcing mid-run makes one question's retrieval depend on which earlier questions
-    # answered, so a run would stop being reproducible from its seed.
-    assert pool._settings == replace(settings, reinforce_on_answer=False)
-    assert settings.reinforce_on_answer is True
-    assert pool._settings.reinforce_on_answer is False
+    assert pool._settings == settings
     assert isinstance(configured[0].generation, OpenAIGenerationConfig)
     assert configured[0].generation.modalities == frozenset({Modality.TEXT, Modality.IMAGE})
     assert pool._plugins.answerer is not None
@@ -1325,9 +1316,7 @@ def test_backend_pool_borrows_every_configured_plugin_slot(
         def close(self) -> None:
             closed.append("embedder")
 
-    class Computations(
-        DefaultQueryPolicy, DefaultCandidateSource, DefaultRankingPolicy, DefaultContextSelector
-    ):
+    class Computations(DefaultQueryPolicy, DefaultCandidateSource, DefaultRankingPolicy):
         name = "fixture"
         space = "fixture-interpretation-v1"
 
@@ -1342,10 +1331,6 @@ def test_backend_pool_borrows_every_configured_plugin_slot(
         def rank(self, request: RankingRequest) -> tuple[RankingScore, ...]:
             calls.append("ranking")
             return DefaultRankingPolicy.rank(self, request)
-
-        def select(self, request: ContextSelectionRequest) -> ContextSelection:
-            calls.append("selection")
-            return DefaultContextSelector.select(self, request)
 
         def process(self, input: base_module.ModelInput) -> StageResult:
             calls.append("stage")
@@ -1365,7 +1350,6 @@ def test_backend_pool_borrows_every_configured_plugin_slot(
         query_policy=computations,
         candidate_source=computations,
         ranking_policy=computations,
-        context_selector=computations,
         ingestion_stages=(computations,),
         tools=registry,
     )
@@ -1382,7 +1366,6 @@ def test_backend_pool_borrows_every_configured_plugin_slot(
                 record = await memory.add("The toolbox is blue.")
                 assert "The configured stage ran." in record.content
                 assert (await memory.search("toolbox")).hits[0].id == record.id
-                assert (await memory.compile("toolbox")).facts
                 borrowed = memory.tools
                 assert borrowed is registry
                 assert borrowed.definitions == registry.definitions
@@ -1398,7 +1381,7 @@ def test_backend_pool_borrows_every_configured_plugin_slot(
 
     try:
         asyncio.run(use_memories())
-        assert {"query", "candidates", "ranking", "selection", "stage"} <= set(calls)
+        assert {"query", "candidates", "ranking", "stage"} <= set(calls)
     finally:
         pool.close()
     assert sorted(closed) == ["computations", "embedder"]
@@ -2963,15 +2946,6 @@ def test_ingest_digest_ignores_the_answer_model(tmp_path: Path) -> None:
         arguments,
         config.model_copy(update={"embedding": embedding.model_copy(update={"model": "embed-2"})}),
     )
-    # --deliberate applies consolidation to the store itself, so a run that asks for it must
-    # not resume into one built without it -- or the other way round.
-    assert digest != eval_inputs_module.ingest_digest(
-        task,
-        cast(
-            eval_config_module.Arguments, SimpleNamespace(**vars(arguments) | {"deliberate": True})
-        ),
-        config,
-    )
 
 
 def test_resume_needs_the_run_id_of_the_run_it_continues() -> None:
@@ -4457,8 +4431,6 @@ generation:
     auth_token: provider-body-secret
     nested:
       X-API-Key: nested-provider-secret
-settings:
-  reinforce_on_answer: true
 benchmark:
   judge:
     model: configured-judge
@@ -4527,10 +4499,7 @@ benchmark:
     }
     assert benchmark["judge"]["model"] == "cli-judge"
     assert benchmark["run"]["limit"] == 1
-    # The artifact describes the run that produced the results: the pool pins answer-time
-    # reinforcement off for every product arm, so the file must not echo the input's true.
-    assert memory_config is not None and memory_config.settings.reinforce_on_answer is True
-    assert product["settings"]["reinforce_on_answer"] is False
+    assert memory_config is not None
 
 
 def test_eval_streams_task_results_by_default_and_can_be_disabled() -> None:
@@ -4803,44 +4772,6 @@ def test_eval_memory_config_survives_an_empty_gen_kwargs(tmp_path: Path) -> None
     assert resolved.generation.extra_body is None
 
 
-def test_eval_memory_config_pins_reinforcement_off_without_a_generation_section(
-    tmp_path: Path,
-) -> None:
-    """The reported settings must match the pool's whatever sections the file declares.
-
-    The pin used to live behind the generation rebuild, so a file that left generation to the
-    environment reported reinforce_on_answer: true for a run that had it off.
-    """
-    # The file loader fills a default generation block, so the section-less shape is the one a
-    # host composes directly, which build_memory_composition accepts.
-    config = MemorySpec(
-        data_dir=tmp_path,
-        embedding=OpenAIEmbeddingConfig(provider="openai"),
-        generation=None,
-        settings=MemorySettings(reinforce_on_answer=True),
-    )
-    arguments = cast(
-        eval_config_module.Arguments,
-        SimpleNamespace(gen_kwargs="", seed=0, device=None),
-    )
-
-    resolved = eval_config_module.evaluation_memory_config(
-        config,
-        ModelConfig(),
-        gen_kwargs=arguments.gen_kwargs,
-        seed=arguments.seed,
-        device=arguments.device,
-    )
-
-    assert config.settings.reinforce_on_answer is True
-    assert resolved is not None and resolved.generation is None
-    assert resolved.settings.reinforce_on_answer is False
-    reported_settings = cast(
-        dict[str, object], eval_config_module.memory_config_payload(resolved)["settings"]
-    )
-    assert reported_settings["reinforce_on_answer"] is False
-
-
 def test_committed_example_configuration_still_loads() -> None:
     """The annotated example is documentation that executes, so it must stay loadable.
 
@@ -4856,8 +4787,6 @@ def test_committed_example_configuration_still_loads() -> None:
     assert isinstance(config.generation, OpenAIGenerationConfig)
     assert isinstance(config.embedding, OpenAIEmbeddingConfig)
     assert config.speech is not None
-    # Formation is commented out in the template because enabling it costs an LLM call per write.
-    assert config.formation is None
     assert overrides.judge.model is not None
     assert overrides.download.hf_endpoint == "https://huggingface.co"
 
@@ -5864,12 +5793,12 @@ def test_only_the_tasks_whose_protocol_credits_no_abstention_ask_for_a_guess() -
     assert set(TASKS) >= BEST_EFFORT_TASKS
 
 
-def test_only_personamem_answers_through_the_compile_surface() -> None:
+def test_only_personamem_answers_through_the_assistant_surface() -> None:
     """PersonaMem generates assistant responses; the other tasks answer from memory evidence."""
 
-    assert {"personamem-v3"} == COMPILE_SURFACE_TASKS
-    assert set(TASKS) >= COMPILE_SURFACE_TASKS
-    assert task_answer_surface("personamem-v3") == "compile"
+    assert {"personamem-v3"} == ASSISTANT_SURFACE_TASKS
+    assert set(TASKS) >= ASSISTANT_SURFACE_TASKS
+    assert task_answer_surface("personamem-v3") == "assistant"
     assert task_answer_surface("locomo-refined") == "ask"
 
 

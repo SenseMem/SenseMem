@@ -72,7 +72,7 @@ def test_invalid_image_source_prose_is_rejected_at_both_boundaries(value: object
         OpenAICompletion(generation_image_source_prose=value)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("slot", ["formation", "vision", "consolidation"])
+@pytest.mark.parametrize("slot", ["vision"])
 def test_image_source_prose_is_not_a_shared_completion_option(slot: str) -> None:
     with pytest.raises(SchemaError, match="image_source_prose"):
         MemorySpec.model_validate(

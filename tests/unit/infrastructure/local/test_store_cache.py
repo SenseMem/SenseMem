@@ -7,7 +7,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from threading import Event
@@ -97,8 +97,9 @@ def test_old_snapshot_cannot_publish_into_a_new_generation() -> None:
         replace(_memory("cached", "original"), metadata_json='{"state":"changed"}'),
         replace(_memory("cached", "original"), memory_type="episodic"),
         replace(_memory("cached", "original"), occurred_at=_NOW),
-        replace(_memory("cached", "original"), last_accessed_at=_NOW, access_count=1),
-        replace(_memory("cached", "original"), forgotten_at=_NOW),
+        replace(_memory("cached", "original"), event_level="atomic", stream_id="cam-1"),
+        replace(_memory("cached", "original"), retention_tier="warm"),
+        replace(_memory("cached", "original"), place_id="kitchen"),
     ),
 )
 def test_text_hydration_observes_changed_columns_and_deletion(
@@ -114,10 +115,6 @@ def test_text_hydration_observes_changed_columns_and_deletion(
                 original,
             )
         store.records.write_memory(changed)
-        if changed.access_count:
-            store.records.reinforce_memories((original.memory_id,), accessed_at=_NOW)
-        if changed.forgotten_at is not None:
-            store.records.set_forgotten((original.memory_id,), forgotten_at=_NOW)
         assert store.records.read_memory(original.memory_id) == changed
         assert store.records.read_memories((original.memory_id,)) == (changed,)
         assert store.records.read_memories((original.memory_id,), active_only=True) == (
@@ -159,12 +156,6 @@ def test_unchanged_text_slates_reuse_reads_but_scopes_and_deletion_still_apply(
             assert store.records.read_memories(
                 (second.memory_id, first.memory_id, second.memory_id), active_only=True
             ) == (second, first, second)
-        assert (
-            store.records.read_memories(
-                (first.memory_id,), known_at=_NOW - timedelta(days=1), active_only=True
-            )
-            == ()
-        )
         assert (
             store.records.read_memories((first.memory_id,), place_id="absent", active_only=True)
             == ()

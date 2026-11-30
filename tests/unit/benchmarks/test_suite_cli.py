@@ -24,13 +24,11 @@ def test_global_help_lists_only_supported_runners_without_importing_them(
     printed = capsys.readouterr().out
     assert set(cli.RUNNERS) == {
         "ama-bench",
-        "control-plane",
         "eval",
         "local-index",
         "locomo-refined",
         "review-samples",
     }
-    assert "control-plane" in printed
     assert "eval" in printed
     assert "local-index" in printed
     assert "locomo-refined" in printed

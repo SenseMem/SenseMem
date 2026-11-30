@@ -11,12 +11,17 @@ SOURCE = Path(__file__).resolve().parents[2] / "src" / "sensemem"
 SUBPACKAGES = frozenset({"api", "benchmarks", "infrastructure", "kernel", "models", "prompts"})
 PURE_LEAVES = frozenset(
     {
+        "sensemem.events",
+        "sensemem.stream_values",
+        "sensemem._grounded_literals",
+        "sensemem.evidence_ops",
+        "sensemem.spatial",
+        "sensemem.perception",
+        "sensemem.records",
         "sensemem.types",
         "sensemem.exceptions",
         "sensemem._intervals",
         "sensemem._media_metadata",
-        "sensemem._predicates",
-        "sensemem._corroboration",
         "sensemem._validation",
     }
 )
@@ -263,3 +268,73 @@ def test_openai_components_do_not_import_composing_sdk_facades() -> None:
         if edge.source.startswith("sensemem.models._openai_") and edge.target in OPENAI_FACADES
     ]
     assert _format(violations) == []
+
+
+def _top_level_imported_roots(path: Path) -> list[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    roots: list[str] = []
+    stack: list[ast.stmt] = list(tree.body)
+    while stack:
+        stmt = stack.pop()
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(stmt, ast.If):
+            if "TYPE_CHECKING" not in ast.unparse(stmt.test):
+                stack.extend(stmt.body)
+            stack.extend(stmt.orelse)
+        elif isinstance(stmt, ast.Try):
+            stack.extend(stmt.body)
+            stack.extend(stmt.orelse)
+            stack.extend(stmt.finalbody)
+            for handler in stmt.handlers:
+                stack.extend(handler.body)
+        elif isinstance(stmt, ast.Import):
+            roots.extend(alias.name.split(".", 1)[0] for alias in stmt.names)
+        elif isinstance(stmt, ast.ImportFrom) and stmt.module:
+            roots.append(stmt.module.split(".", 1)[0])
+    return roots
+
+
+def _all_imported_targets(path: Path) -> list[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    targets: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            targets.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            targets.append(node.module)
+    return targets
+
+
+def test_live_window_and_boundary_have_no_sqlite_or_model_sdks() -> None:
+    forbidden_prefixes = (
+        "sqlite3",
+        "sensemem.infrastructure.local.store",
+        "sensemem.models",
+        "openai",
+        "torch",
+        "torchaudio",
+        "torchvision",
+        "transformers",
+        "sentence_transformers",
+        "vllm",
+        "funasr",
+        "librosa",
+        "soundfile",
+    )
+    for rel in ("kernel/live_window.py", "kernel/boundary.py"):
+        targets = _all_imported_targets(SOURCE / rel)
+        bad = [
+            target
+            for target in targets
+            if any(
+                target == prefix or target.startswith(f"{prefix}.") for prefix in forbidden_prefixes
+            )
+        ]
+        assert bad == [], f"{rel} imported forbidden modules: {bad}"
+
+
+def test_media_codec_keeps_av_and_pil_lazy() -> None:
+    roots = _top_level_imported_roots(SOURCE / "infrastructure/local/media_codec.py")
+    assert "av" not in roots
+    assert "PIL" not in roots

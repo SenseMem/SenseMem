@@ -14,7 +14,6 @@ import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from datetime import datetime, timezone
 from pathlib import Path
 from textwrap import dedent
 from types import SimpleNamespace
@@ -22,20 +21,11 @@ from typing import cast
 
 import pytest
 from _benchmark_support import make_arguments as _arguments
-from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.trace import StatusCode
 
 from sensemem import (
-    AssetRef,
     AsyncMemory,
-    ContentPart,
-    ContextBudget,
-    ContextSupplement,
-    MemoryCategory,
-    Modality,
-    SearchHit,
 )
 from sensemem._telemetry import (
     CAPTURE_TIME_TO_SEARCHABLE,
@@ -66,10 +56,6 @@ from sensemem.benchmarks.eval_telemetry import (
     ASK_RETRIEVAL_SPAN,
     BENCHMARK_ARM,
     BENCHMARK_ARM_SPAN,
-    BENCHMARK_COMPILE_CHARS,
-    BENCHMARK_COMPILE_ITEMS,
-    BENCHMARK_COMPILE_MEDIA_ITEMS,
-    BENCHMARK_COMPILE_SPAN,
     BENCHMARK_INGEST_ITEMS,
     BENCHMARK_INGEST_SPAN,
     BENCHMARK_JUDGE_SPAN,
@@ -80,7 +66,6 @@ from sensemem.benchmarks.eval_telemetry import (
     storage_bytes,
 )
 from sensemem.benchmarks.task_catalog import TaskSpec
-from sensemem.context import compile_context
 
 
 def _span(
@@ -626,99 +611,10 @@ def test_storage_bytes_separates_media_rows_and_vectors(tmp_path: Path) -> None:
     }
 
 
-# family 6: fast-plane and compiler telemetry (capture, settle, compile)
+# family 6: fast-plane telemetry (capture, settle)
 
 
-def _asset(asset_id: str) -> AssetRef:
-    """A resolved image asset, which is what a record's assets must be."""
-    return AssetRef(
-        id=asset_id,
-        modality=Modality.IMAGE,
-        media_type="image/png",
-        size_bytes=1,
-        sha256="a" * 64,
-        path=Path(f"{asset_id}.png"),
-    )
-
-
-def test_compile_telemetry_counts_every_grounded_media_part() -> None:
-    """One omni memory with two assets is two media parts, the quantity the budget bounds.
-
-    The count was of hits carrying any asset, so a bundle grounding a still and a clip from one
-    observation reported the same single part as a bundle grounding only the still, and
-    multi-asset artifacts undercounted the compiler's real media spend.
-    """
-    reference = datetime(2026, 9, 3, 12, tzinfo=timezone.utc)
-    hit = SearchHit(
-        id="omni",
-        content="a still and a clip from one observation",
-        score=0.9,
-        created_at=reference,
-        memory_type=MemoryCategory.EPISODIC,
-        modality=Modality.IMAGE,
-        assets=(
-            _asset("asset-still"),
-            _asset("asset-second-still"),
-        ),
-    )
-    bundle = compile_context(
-        "what happened",
-        (hit,),
-        budget=ContextBudget(),
-        reference_at=reference,
-    )
-    assert len(bundle.hits) == 1
-
-    provider = TracerProvider()
-    exporter = InMemorySpanExporter()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    with eval_answers_module._compile_span(provider.get_tracer("test"), bundle):
-        pass
-
-    attributes = exporter.get_finished_spans()[-1].attributes
-    assert attributes is not None
-    assert attributes[BENCHMARK_COMPILE_ITEMS] == 1
-    assert attributes[BENCHMARK_COMPILE_MEDIA_ITEMS] == 2
-
-
-def test_compile_telemetry_counts_text_only_sources_and_temporary_supplements() -> None:
-    reference = datetime(2026, 11, 16, tzinfo=timezone.utc)
-    bundle = compile_context(
-        "inspection",
-        (
-            SearchHit(
-                id="note", content="The valve needs inspection.", score=0.9, created_at=reference
-            ),
-            SearchHit(
-                id="image",
-                content="Inspection camera context.",
-                score=0.8,
-                created_at=reference,
-                assets=(_asset("camera"),),
-                modality=Modality.IMAGE,
-                parts=(
-                    ContentPart("text", "Inspection camera context."),
-                    ContentPart("asset", "camera"),
-                ),
-            ),
-        ),
-        budget=ContextBudget(max_media_items=0),
-        reference_at=reference,
-        supplements=(ContextSupplement(content="The current tool is a meter.", source="host"),),
-    )
-    assert len(bundle.hits) == len(bundle.projections) == len(bundle.supplements) == 1
-    provider = TracerProvider()
-    exporter = InMemorySpanExporter()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    with eval_answers_module._compile_span(provider.get_tracer("test"), bundle):
-        pass
-    attributes = exporter.get_finished_spans()[-1].attributes
-    assert attributes is not None
-    assert attributes[BENCHMARK_COMPILE_ITEMS] == 3
-    assert attributes[BENCHMARK_COMPILE_MEDIA_ITEMS] == 0
-
-
-def test_capture_settle_and_compile_spans_are_aggregated_separately() -> None:
+def test_capture_and_settle_spans_are_aggregated_separately() -> None:
     result = _aggregate(
         (
             _span("sensemem.capture", end_ms=10, kind="operation"),
@@ -728,17 +624,6 @@ def test_capture_settle_and_compile_spans_are_aggregated_separately() -> None:
                 end_ms=40,
                 kind="operation",
                 attributes={CAPTURE_TIME_TO_SEARCHABLE: 55.0},
-            ),
-            _span("sensemem.compile", end_ms=30, kind="operation"),
-            _span(
-                BENCHMARK_COMPILE_SPAN,
-                end_ms=1,
-                kind="stage",
-                attributes={
-                    BENCHMARK_COMPILE_CHARS: 900,
-                    BENCHMARK_COMPILE_ITEMS: 3,
-                    BENCHMARK_COMPILE_MEDIA_ITEMS: 1,
-                },
             ),
         )
     )
@@ -761,25 +646,13 @@ def test_capture_settle_and_compile_spans_are_aggregated_separately() -> None:
         40.0
     )
 
-    compile_block = cast(Mapping[str, object], result["compile"])
-    assert compile_block["span"] == "sensemem.compile"
-    assert compile_block["count"] == 1
-    bundle_chars = cast(Mapping[str, object], compile_block["bundle_chars"])
-    assert bundle_chars["count"] == 1
-    assert bundle_chars["p50"] == pytest.approx(900)
-    bundle_items = cast(Mapping[str, object], compile_block["bundle_items"])
-    assert bundle_items["p50"] == pytest.approx(3)
-    bundle_media_items = cast(Mapping[str, object], compile_block["bundle_media_items"])
-    assert bundle_media_items["p50"] == pytest.approx(1)
 
-
-def test_capture_settle_and_compile_report_nothing_when_unexercised() -> None:
+def test_capture_and_settle_report_nothing_when_unexercised() -> None:
     result = _aggregate((_span(ASK_RETRIEVAL_SPAN, end_ms=5),))
 
     assert cast(Mapping[str, object], result["capture"])["count"] == 0
     assert cast(Mapping[str, object], result["time_to_searchable_ms"])["count"] == 0
     assert cast(Mapping[str, object], result["formation"])["count"] == 0
-    assert cast(Mapping[str, object], result["compile"])["count"] == 0
 
 
 # controls: random ranker, blind answer, and R@20 next to R@1

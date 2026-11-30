@@ -1,20 +1,17 @@
-"""Streaming content parts, commit acknowledgements, and prefetch revision contracts."""
+"""Streaming content parts, commit acknowledgements, and stream chunk contracts."""
 
-from datetime import datetime, timezone
-from typing import cast
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from pydantic import TypeAdapter
 
 from sensemem import (
-    AsyncMemory,
-    AsyncOmniPrefetch,
     ContentPart,
-    ContextBudget,
-    MemoryCategory,
     MemoryRecord,
-    PrefetchResult,
-    PrefetchUpdate,
+    SearchResult,
+    StreamChunk,
     StreamCommit,
     StreamInput,
     ValidationError,
@@ -53,7 +50,7 @@ def test_stream_commit_retrieval_contract(
     record = MemoryRecord(
         id="captured", content="observation", created_at=datetime(2026, 10, 8, tzinfo=timezone.utc)
     )
-    prefetch = PrefetchResult(hits=()) if has_prefetch else None
+    prefetch = SearchResult(hits=()) if has_prefetch else None
     valid = has_prefetch != (retrieval_error is not None) or (
         pending_settlement and not has_prefetch and retrieval_error is None
     )
@@ -70,19 +67,20 @@ def test_stream_commit_retrieval_contract(
             StreamCommit(record, prefetch, retrieval_error, pending_settlement=pending_settlement)
 
 
-def test_prefetch_updates_carry_valid_request_local_revisions() -> None:
-    result = PrefetchResult(hits=())
-    assert result.bundle is None
-    assert PrefetchUpdate(1, result).result is result
-    for invalid in (0, -1, True):
-        with pytest.raises(ValidationError):
-            PrefetchUpdate(invalid, result)
-
-
-def test_compiled_prefetch_does_not_silently_ignore_search_filters() -> None:
-    with pytest.raises(ValidationError, match="budget filters"):
-        AsyncOmniPrefetch(
-            cast(AsyncMemory, object()),
-            budget=ContextBudget(),
-            memory_type=MemoryCategory.EPISODIC,
+def test_stream_chunk_validates_timestamps_and_embedding() -> None:
+    now = datetime(2026, 10, 8, tzinfo=timezone.utc)
+    chunk = StreamChunk(
+        stream_id="cam-1",
+        occurred_at=now,
+        occurred_end=now + timedelta(seconds=1),
+        text="hello",
+        embedding=(1.0, 0.0),
+    )
+    assert chunk.stream_id == "cam-1"
+    with pytest.raises(ValidationError):
+        StreamChunk(
+            stream_id="cam-1",
+            occurred_at=now,
+            occurred_end=now + timedelta(seconds=1),
+            embedding=(float("nan"),),
         )

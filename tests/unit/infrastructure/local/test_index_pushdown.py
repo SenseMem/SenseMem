@@ -31,7 +31,7 @@ def _document(
     values: tuple[float, ...],
     *,
     place_id: str | None = None,
-    identity_ids: tuple[str, ...] = (),
+    entity_ids: tuple[str, ...] = (),
 ) -> IndexDocument:
     return IndexDocument(
         embedding=StoredEmbedding(
@@ -47,7 +47,7 @@ def _document(
         metadata_json="{}",
         occurred_at=_NOW,
         place_id=place_id,
-        identity_ids=identity_ids,
+        entity_ids=entity_ids,
     )
 
 
@@ -66,8 +66,8 @@ def test_identity_and_place_scopes_reach_the_matches_a_window_would_lose(
     documents = [_document(f"crowd{index:03d}", _off_axis(index)) for index in range(_CROWD)]
     far = (math.cos(1.5), math.sin(1.5))
     documents += [
-        _document("aliceone", far, identity_ids=("identity-alice",)),
-        _document("alicetwo", far, identity_ids=("identity-alice", "identity-bob")),
+        _document("aliceone", far, entity_ids=("identity-alice",)),
+        _document("alicetwo", far, entity_ids=("identity-alice", "identity-bob")),
         _document("kitchenone", far, place_id="kitchen"),
         _document("kitchentwo", far, place_id="kitchen"),
     ]

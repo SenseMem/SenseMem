@@ -1,43 +1,40 @@
 """Shared values and result fixtures for REST and MCP adapter tests."""
 
+from __future__ import annotations
+
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from sensemem._capacity import Capacity
-from sensemem.content import AssetRef, ContentInput
-from sensemem.context_bundle import ContextBundle
-from sensemem.context_values import (
-    AffectCue,
-    ContextBudget,
-    ContextConflict,
-    ContextSupplement,
-    ContextUnknown,
-    ContextUnknownKind,
-    NamedActor,
-    ProvisionalActor,
-)
-from sensemem.identity import (
-    FaceObservation,
-    IdentityErasure,
-    IdentityProfile,
-    PerceptionKind,
-    PerceptionResult,
-    SpeakerSegment,
-)
+from sensemem.content import AssetRef, Blob, ContentInput
+from sensemem.events import CompactionReport
+from sensemem.evidence_ops import EvidenceOperationOutcome
 from sensemem.records import (
     AnswerResult,
+    EntityState,
+    LiveWindowSnapshot,
     MemoryRecord,
+    RetentionPolicy,
+    RetentionReport,
     RetrievalCandidateTrace,
     RetrievalRejection,
     RetrievalTrace,
     SearchHit,
     SearchResult,
+    TimelineEntry,
+    ZoomResult,
 )
-from sensemem.semantics import RecordSemantics
 from sensemem.spatial import RetrievalScope
-from sensemem.types import AnswerPolicy, EvidenceBasis, MemoryCategory, Modality, RecordKind
+from sensemem.stream_values import StreamChunk
+from sensemem.types import (
+    AnswerPolicy,
+    EventLevel,
+    MemoryCategory,
+    Modality,
+    RetentionTier,
+    ZoomResolution,
+)
 
 NOW = datetime(2026, 8, 27, 12, 0, tzinfo=timezone.utc)
 OCCURRED_FROM = datetime(2026, 8, 27, tzinfo=timezone.utc)
@@ -61,83 +58,15 @@ ASSET = AssetRef(
     name="frame.png",
     path=Path("/private/sensemem/assets/frame.png"),
 )
-PROVISIONAL = ProvisionalActor(identity_id="identity_2", memory_ids=("memory_2",))
-AFFECT_CONTEXT = RecordSemantics(
-    kind=RecordKind.AFFECT,
-    basis=EvidenceBasis.MODEL_INFERENCE,
-    confidence=0.72,
-    valid_from=None,
-    valid_until=None,
-    recorded_at=NOW,
-    evidence_ids=("memory_2",),
-    cue_modality=Modality.AUDIO,
-    valence=-0.2,
-    arousal=0.8,
-)
-NAMED = NamedActor(
-    identity_id="identity_3",
-    name="Alice",
-    memory_ids=("memory_2",),
-    naming_assertion_id="memory_3",
-)
-CONFLICT = ContextConflict(
-    lineage_id="lineage_1",
-    subject="ana",
-    predicate="location",
-    values=("berlin", "paris"),
-    memory_ids=("memory_1", "memory_2"),
-)
-UNKNOWN = ContextUnknown(
-    kind=ContextUnknownKind.BUDGET_EXCLUDED,
-    detail="3 candidates did not fit 24 items and 16000 chars",
-)
-EVIDENCE_UNAVAILABLE = ContextUnknown(
-    kind=ContextUnknownKind.EVIDENCE_UNAVAILABLE,
-    detail="a required supporting memory was unavailable",
-)
-SEGMENT = SpeakerSegment(
-    asset_id="b" * 64,
-    start_ms=0,
-    end_ms=1500,
-    text="Where is the toolbox?",
-    speaker_id="speaker_1",
-    speaker_name="Ann",
-    identity_score=0.82,
-)
-FACE = FaceObservation(
-    asset_id="c" * 64,
-    bounding_box=(0.1, 0.2, 0.3, 0.4),
-    identity_id="identity_1",
-    identity_name="Ann",
-    identity_score=0.77,
-    observed_at_ms=250,
-)
-ERASURE = IdentityErasure(
-    identity_id="identity_1",
-    alias_ids=("identity_4",),
-    face_exemplars=3,
-    voice_exemplars=2,
-    face_observations=7,
-    speech_segments=11,
-)
-PROFILE = IdentityProfile(
-    identity_id="identity_1",
-    name="Ann",
-    relationship="daughter",
-    confirmed=True,
-    evidence_ids=("memory_1",),
-)
 
 
 class MemoryStub:
     """Record SDK calls shared by the REST and MCP transport fixtures."""
 
-    def __init__(self, failure: Exception | None = None, *, restored: str = "identity_2") -> None:
+    def __init__(self, failure: Exception | None = None) -> None:
         self.calls: list[tuple[object, ...]] = []
         self.close_count = 0
         self.failure = failure
-        self.profile: IdentityProfile | None = PROFILE
-        self.restored: str | None = restored
 
     def search(
         self,
@@ -151,6 +80,7 @@ class MemoryStub:
         scope: RetrievalScope | None = None,
         explain: bool = False,
     ) -> SearchResult:
+        del scope
         self._fail()
         self.calls.append(
             (
@@ -165,28 +95,6 @@ class MemoryStub:
         )
         return SearchResult(hits=() if explain else (_hit(),), trace=_trace() if explain else None)
 
-    def compile(
-        self,
-        goal: ContentInput,
-        *,
-        budget: ContextBudget | None = None,
-        reference_at: datetime | None = None,
-        scope: RetrievalScope | None = None,
-        allow_partial_sources: bool = False,
-        supplements: Sequence[ContextSupplement] = (),
-    ) -> ContextBundle:
-        self._fail()
-        call = ("compile", goal, budget, reference_at, scope, allow_partial_sources)
-        self.calls.append((*call, supplements) if supplements else call)
-        return replace(
-            _bundle(budget or ContextBudget(), reference_at or NOW), supplements=tuple(supplements)
-        )
-
-    def reinforce(self, memory_ids: Sequence[str]) -> int:
-        self._fail()
-        self.calls.append(("reinforce", tuple(memory_ids)))
-        return len(tuple(dict.fromkeys(memory_ids)))
-
     def ask(
         self,
         question: ContentInput,
@@ -197,41 +105,171 @@ class MemoryStub:
         scope: RetrievalScope | None = None,
         answer_policy: AnswerPolicy = "strict",
     ) -> AnswerResult:
+        del scope
         self._fail()
         self.calls.append(("ask", question, limit, memory_type, reference_at, answer_policy))
         return AnswerResult(answer="The toolbox is blue.", hits=(_hit(),))
 
-    def perceive(
-        self, memory_id: str, *, kinds: frozenset[PerceptionKind] | None = None
-    ) -> PerceptionResult:
-        self._fail()
-        self.calls.append(("perceive", memory_id, kinds))
-        return PerceptionResult(speech=(SEGMENT,), faces=(FACE,))
-
-    def register_identity(
+    def browse_timeline(
         self,
-        identity_id: str,
-        name: str,
         *,
-        relationship: str | None = None,
-    ) -> None:
+        start: datetime | None = None,
+        end: datetime | None = None,
+        level: EventLevel | None = None,
+        stream_id: str | None = None,
+        include_live: bool = True,
+        limit: int = 50,
+    ) -> tuple[TimelineEntry, ...]:
         self._fail()
-        self.calls.append(("register_identity", identity_id, name, relationship))
+        self.calls.append(("browse_timeline", start, end, level, stream_id, include_live, limit))
+        return (_timeline_entry(),)
 
-    def identity(self, identity_id: str) -> IdentityProfile | None:
+    def search_events(
+        self,
+        query: ContentInput,
+        *,
+        limit: int = 10,
+        level: EventLevel | None = None,
+        occurred_from: datetime | None = None,
+        occurred_until: datetime | None = None,
+        stream_id: str | None = None,
+        include_live: bool = True,
+    ) -> SearchResult:
         self._fail()
-        self.calls.append(("identity", identity_id))
-        return self.profile
+        self.calls.append(
+            (
+                "search_events",
+                query,
+                limit,
+                level,
+                occurred_from,
+                occurred_until,
+                stream_id,
+                include_live,
+            )
+        )
+        return SearchResult(hits=(_hit(),))
 
-    def unlink_identity(self, alias_id: str) -> str | None:
+    def live_window(self, stream_id: str | None = None) -> tuple[LiveWindowSnapshot, ...]:
         self._fail()
-        self.calls.append(("unlink_identity", alias_id))
-        return self.restored
+        self.calls.append(("live_window", stream_id))
+        return (_live_snapshot(),)
 
-    def forget_identity(self, identity_id: str) -> IdentityErasure:
+    def zoom_in(
+        self,
+        event_id: str,
+        *,
+        start_ms: int | None = None,
+        end_ms: int | None = None,
+        resolution: ZoomResolution = ZoomResolution.CLIP,
+        fps: float = 2.0,
+        max_frames: int = 16,
+    ) -> ZoomResult:
         self._fail()
-        self.calls.append(("forget_identity", identity_id))
-        return ERASURE
+        self.calls.append(("zoom_in", event_id, start_ms, end_ms, resolution, fps, max_frames))
+        return _zoom_result(event_id, resolution=resolution, start_ms=start_ms, end_ms=end_ms)
+
+    def operate(
+        self,
+        operation: str | Mapping[str, object],
+        *,
+        evidence_ids: Sequence[str] | None = None,
+        query: str = "",
+    ) -> EvidenceOperationOutcome:
+        self._fail()
+        self.calls.append(("operate", operation, tuple(evidence_ids or ()), query))
+        return _operate_outcome()
+
+    def ingest_chunk(self, chunk: StreamChunk) -> tuple[LiveWindowSnapshot, MemoryRecord | None]:
+        self._fail()
+        self.calls.append(("ingest_chunk", chunk))
+        return _live_snapshot(stream_id=chunk.stream_id), None
+
+    def flush_stream(self, stream_id: str) -> MemoryRecord | None:
+        self._fail()
+        self.calls.append(("flush_stream", stream_id))
+        return _record(
+            memory_id="event_1",
+            event_level=EventLevel.ATOMIC,
+            stream_id=stream_id,
+        )
+
+    def compact_events(
+        self,
+        *,
+        stream_id: str | None = None,
+        episode_gap_seconds: float = 300.0,
+        min_atomic_per_episode: int = 2,
+    ) -> CompactionReport:
+        self._fail()
+        self.calls.append(
+            ("compact_events", stream_id, episode_gap_seconds, min_atomic_per_episode)
+        )
+        return CompactionReport(
+            episodes_created=1,
+            days_created=1,
+            atomic_compacted=2,
+            episodes_compacted=1,
+        )
+
+    def apply_retention(
+        self,
+        policy: RetentionPolicy | None = None,
+        *,
+        now: datetime | None = None,
+    ) -> RetentionReport:
+        self._fail()
+        self.calls.append(("apply_retention", policy, now))
+        return RetentionReport(
+            demoted_to_warm=1,
+            demoted_to_cold=0,
+            bytes_reclaimed=1024,
+            hot_bytes=0,
+            warm_bytes=256,
+        )
+
+    def upsert_entity(
+        self,
+        entity_id: str,
+        *,
+        label: str | None = None,
+        state: Mapping[str, object] | None = None,
+    ) -> EntityState:
+        self._fail()
+        self.calls.append(("upsert_entity", entity_id, label, dict(state or {})))
+        return _entity_state(entity_id, label=label, state=state)
+
+    def get_entity(self, entity_id: str) -> EntityState | None:
+        self._fail()
+        self.calls.append(("get_entity", entity_id))
+        return _entity_state(entity_id)
+
+    def list_entities(self, *, limit: int = 100) -> tuple[EntityState, ...]:
+        self._fail()
+        self.calls.append(("list_entities", limit))
+        return (_entity_state("entity_1"),)
+
+    def delete_entity(self, entity_id: str) -> bool:
+        self._fail()
+        self.calls.append(("delete_entity", entity_id))
+        return True
+
+    def stats(self) -> dict[str, object]:
+        self._fail()
+        self.calls.append(("stats",))
+        return {
+            "records": 1,
+            "earliest": NOW,
+            "latest": NOW,
+            "modalities": ["text"],
+            "entities": 1,
+            "named_entities": 1,
+            "hot_bytes": 128,
+            "warm_bytes": 0,
+            "cold_bytes": 0,
+            "live_streams": 1,
+            "live_chunks": 2,
+        }
 
     def close(self) -> None:
         self.close_count += 1
@@ -257,12 +295,20 @@ def _record(
     assets: tuple[AssetRef, ...] = (),
     modality: Modality = Modality.TEXT,
     memory_type: MemoryCategory = MemoryCategory.SEMANTIC,
+    event_level: EventLevel = EventLevel.RAW,
+    stream_id: str | None = None,
+    source_event_ids: tuple[str, ...] = (),
+    retention_tier: RetentionTier = RetentionTier.HOT,
 ) -> MemoryRecord:
     return MemoryRecord(
         id=memory_id,
         content=content,
         modality=modality,
         memory_type=memory_type,
+        event_level=event_level,
+        stream_id=stream_id,
+        source_event_ids=source_event_ids,
+        retention_tier=retention_tier,
         assets=assets,
         created_at=NOW,
         occurred_at=occurred_at,
@@ -271,56 +317,78 @@ def _record(
     )
 
 
-def _bundle(budget: ContextBudget, reference_at: datetime) -> ContextBundle:
-    """Two populated sections, empty ones, one conflict, and one explicit unknown."""
-    return ContextBundle(
-        goal="What should I bring?",
-        reference_at=reference_at,
-        budget=budget,
-        actors=(PROVISIONAL,),
-        relationships=(),
-        scene=(),
-        episodes=(_media_hit(),),
-        facts=(_hit(),),
-        procedures=(),
-        affect=(_affect_cue(),),
-        traits=(),
-        conflicts=(CONFLICT,),
-        unknowns=(UNKNOWN, EVIDENCE_UNAVAILABLE),
-        occurred_from=OCCURRED_FROM,
-        occurred_until=OCCURRED_UNTIL,
-        frames=("home/map",),
-        places=("kitchen",),
-        omitted=3,
-        chars=42,
-        elapsed_ms=7,
-        deadline_exceeded=False,
+def _timeline_entry(event_id: str = "event_1") -> TimelineEntry:
+    return TimelineEntry(
+        id=event_id,
+        level=EventLevel.ATOMIC,
+        stream_id="cam-1",
+        occurred_at=NOW,
+        occurred_end=NOW + timedelta(seconds=2),
+        summary="The toolbox is blue.",
+        thumbnail_asset_id=None,
+        retention_tier=RetentionTier.HOT,
+        source_event_ids=(),
+        is_live=False,
     )
 
 
-def _affect_cue() -> AffectCue:
-    """One affect entry, whose evidence hop must reach the wire beside the hit fields."""
-    return AffectCue(
-        id="memory_3",
-        content="The user sounded tense.",
-        score=0.6,
-        memory_type=MemoryCategory.EPISODIC,
-        created_at=NOW,
-        context=AFFECT_CONTEXT,
-        event_ids=("memory_9",),
+def _live_snapshot(stream_id: str = "cam-1") -> LiveWindowSnapshot:
+    return LiveWindowSnapshot(
+        stream_id=stream_id,
+        open_event_id=f"live-{stream_id}-1",
+        started_at=NOW,
+        updated_at=NOW,
+        chunk_count=1,
+        summary="The toolbox is blue.",
+        recent_text="The toolbox is blue.",
+        asset_ids=(),
+        duration_ms=1000,
     )
 
 
-def _media_hit() -> SearchHit:
-    """A hit carrying a stored asset, whose local path must never be serialized."""
-    return SearchHit(
-        id="memory_2",
-        content="The toolbox is blue.",
-        score=0.7,
-        modality=Modality.IMAGE,
-        memory_type=MemoryCategory.EPISODIC,
-        assets=(ASSET,),
+def _zoom_result(
+    event_id: str = "event_1",
+    *,
+    resolution: ZoomResolution = ZoomResolution.CLIP,
+    start_ms: int | None = None,
+    end_ms: int | None = None,
+) -> ZoomResult:
+    return ZoomResult(
+        event_id=event_id,
+        resolution=resolution,
+        start_ms=start_ms,
+        end_ms=end_ms,
+        retention_tier=RetentionTier.HOT,
+        degraded=False,
+        assets=(Blob(b"clip", "video/mp4", "clip.mp4"),),
+        transcript="The toolbox is blue.",
+        metadata={"stream_id": "cam-1"},
+    )
+
+
+def _operate_outcome() -> EvidenceOperationOutcome:
+    return EvidenceOperationOutcome(
+        status="executed",
+        answer="1",
+        hits=(_hit(),),
+        reason=None,
+        missing=(),
+        scope_assurance="model_assessed",
+    )
+
+
+def _entity_state(
+    entity_id: str = "entity_1",
+    *,
+    label: str | None = "Ann",
+    state: Mapping[str, object] | None = None,
+) -> EntityState:
+    return EntityState(
+        entity_id=entity_id,
+        label=label,
+        state={"role": "visitor"} if state is None else dict(state),
         created_at=NOW,
+        updated_at=NOW,
     )
 
 
@@ -331,8 +399,18 @@ def _trace() -> RetrievalTrace:
                 memory_id="memory_1",
                 index_ids=("index_1",),
                 dense_relevance=0.42,
+                dense_confidence=None,
+                lexical_relevance=None,
+                lexical_rerank_bonus=None,
+                lexical_match=False,
                 gate_relevance=0.31,
+                base_relevance=None,
+                reinforcement_factor=None,
+                temporal_factor=None,
+                retention_factor=None,
                 final_score=0.4,
+                reranking_score=None,
+                rank=None,
                 rejected_by=RetrievalRejection.MINIMUM_RELEVANCE,
             ),
         ),

@@ -26,8 +26,6 @@ from sensemem import (
     AnswerPolicy,
     AnswerResult,
     AsyncMemory,
-    Blob,
-    ContextBudget,
     EmbedTask,
     Memory,
     MemoryPlugins,
@@ -470,7 +468,7 @@ def test_baseline_refusals_are_decoded_and_counted(
     assert outcome.abstention_reason == "insufficient_evidence"
 
 
-@pytest.mark.parametrize("arm_name", ("blind", "full-context", "compile"))
+@pytest.mark.parametrize("arm_name", ("blind", "full-context"))
 def test_baseline_samples_record_the_policy_that_generated_the_answer(arm_name: str) -> None:
     task, unit, question = _task("memlens-32k")
     sample = build_sample_result(
@@ -850,54 +848,11 @@ def test_every_arm_answers_the_same_questions_against_one_ingest(tmp_path: Path)
     assert samples[2].metrics["retrieval_recall@10"] == 1.0
 
 
-def test_compile_arm_answers_from_a_rendered_bundle_via_the_public_sdk(tmp_path: Path) -> None:
-    """The compile arm against a real, isolated AsyncMemory -- the public SDK, no doubles."""
-    generator = _RecordingGenerator("Ada")
-    arm = Arm("compile", generator=cast(eval_arms_module.BaselineGenerator, generator))
-    _, _, question = _task()
-
-    async def run() -> eval_results_module.AnswerOutcome | BaseException:
-        async with AsyncMemory(
-            Memory(tmp_path, embedder=_TinyEmbedder(), settings=MemorySettings(minimum_relevance=0))
-        ) as memory:
-            await memory.add("Ada signed the contract")
-            await memory.add("a lunch invitation")
-            answered = await answer_many(
-                memory,
-                (question,),
-                options=EvaluationOptions(
-                    request_concurrency=1,
-                    recall_limit=20,
-                    compile_budget=ContextBudget(max_items=5, max_chars=2_000),
-                ),
-                arm=arm,
-                task_name="atm-bench",
-                unit_id="unit",
-            )
-            return answered[0]
-
-    outcome = asyncio.run(run())
-    assert not isinstance(outcome, BaseException)
-
-    assert outcome.prediction == "Ada"
-    assert outcome.compiled_items is not None and outcome.compiled_items >= 1
-    assert outcome.compiled_chars is not None and outcome.compiled_chars > 0
-    assert len(outcome.memory_ids) == outcome.compiled_items
-    assert len(generator.calls) == 1
-    question_text, rendered_context = generator.calls[0]
-    assert question_text == "who signed it?"
-    # Fed the compiled bundle, not the stuffed corpus a full-context arm would build.
-    assert rendered_context is not None
-    assert rendered_context.startswith("# Context: who signed it?")
-    assert "Ada signed the contract" in rendered_context
-
-
-def test_the_product_arm_answers_a_compile_surface_task_from_the_compiled_bundle(
+def test_the_product_arm_answers_an_assistant_surface_task_via_search_and_generator(
     tmp_path: Path,
 ) -> None:
-    """On a task task_answer_surface maps to compile, the product arm is Memory.compile
-    plus the generator standing in for the host assistant -- under the assistant prompt, not the
-    baseline's "answer only, guess" one -- and never reaches Memory.ask."""
+    """On a task task_answer_surface maps to assistant, the product arm uses Memory.search
+    plus the generator standing in for the host assistant -- under the assistant prompt."""
     generator = _RecordingGenerator("a post in your voice")
     arm = Arm(DEFAULT_ARM, generator=cast(eval_arms_module.BaselineGenerator, generator))
     _, _, question = _task(labelled=False)
@@ -910,11 +865,7 @@ def test_the_product_arm_answers_a_compile_surface_task_from_the_compiled_bundle
             answered = await answer_many(
                 memory,
                 (question,),
-                options=EvaluationOptions(
-                    request_concurrency=1,
-                    recall_limit=20,
-                    compile_budget=ContextBudget(max_items=5, max_chars=2_000),
-                ),
+                options=EvaluationOptions(request_concurrency=1, recall_limit=20),
                 arm=arm,
                 task_name="personamem-v3",
                 unit_id="unit",
@@ -924,16 +875,13 @@ def test_the_product_arm_answers_a_compile_surface_task_from_the_compiled_bundle
     outcome = asyncio.run(run())
     assert not isinstance(outcome, BaseException)
     assert outcome.prediction == "a post in your voice"
-    assert outcome.compiled_items is not None and outcome.compiled_items >= 1
     assert len(generator.calls) == 1
     _, rendered = generator.calls[0]
-    assert rendered is not None and rendered.startswith("# Context: who signed it?")
+    assert rendered is not None and "Ada signed the contract" in rendered
     assert (
-        generator.media_calls[0]["system_prompt"] == baseline_prompts.COMPILE_SURFACE_SYSTEM_PROMPT
+        generator.media_calls[0]["system_prompt"]
+        == baseline_prompts.ASSISTANT_SURFACE_SYSTEM_PROMPT
     )
-    # No ask request was made, so the row records no policy; and with no ranked list to
-    # observe the row is not flagged as a missing retrieval diagnostic.
-    assert outcome.retrieval_diagnostic_error is None
     task, unit, _ = _task("personamem-v3", labelled=False)
     row = build_sample_result(
         task, unit, question, outcome, ingest_failures=0, predict_only=True, log_samples=False
@@ -943,7 +891,7 @@ def test_the_product_arm_answers_a_compile_surface_task_from_the_compiled_bundle
 
 
 def test_the_product_arm_keeps_asking_on_an_ask_surface_task_even_with_a_generator() -> None:
-    """A multi-task run lends the product arm a generator for its compile-surface task; that
+    """A multi-task run lends the product arm a generator for its assistant-surface task; that
     must not turn its other tasks into a full-context baseline."""
     generator = _RecordingGenerator()
     arm = Arm(DEFAULT_ARM, generator=cast(eval_arms_module.BaselineGenerator, generator))
@@ -957,306 +905,38 @@ def test_the_product_arm_keeps_asking_on_an_ask_surface_task_even_with_a_generat
     assert generator.calls == []
 
 
-def test_the_generator_is_built_for_the_product_arm_only_when_a_task_needs_the_compile_surface() -> (
+def test_the_generator_is_built_for_the_product_arm_only_when_a_task_needs_the_assistant_surface() -> (
     None
 ):
     assert eval_arms_module.generator_arms(("sensemem",), ("locomo-refined",)) == frozenset()
     assert eval_arms_module.generator_arms(("sensemem",), ("personamem-v3",)) == {"sensemem"}
     assert eval_arms_module.generator_arms(("sensemem", "blind"), ("locomo-refined",)) == {"blind"}
-    assert eval_arms_module.generator_arms(("compile", "random"), ("personamem-v3",)) == {"compile"}
 
 
-def test_compile_arm_records_partial_sources_separately_from_full_evidence(
-    tmp_path: Path,
-) -> None:
-    generator = _RecordingGenerator("Ada")
-    arm = Arm(
-        "compile",
-        generator=cast(eval_arms_module.BaselineGenerator, generator),
-        allow_partial_sources=True,
-    )
-    task, unit, question = _task()
-    source_text = (
-        "Conversation header\n"
-        + "a" * 2_300
-        + " Ada signed the contract. "
-        + "b" * 2_300
-        + " Later text may qualify that statement."
-    )
-
-    async def run() -> eval_results_module.AnswerOutcome | BaseException:
-        async with AsyncMemory(
-            Memory(
-                tmp_path,
-                embedder=_ExcerptEmbedder(),
-                settings=MemorySettings(minimum_relevance=0),
-            )
-        ) as memory:
-            source = await memory.add(source_text)
-            answered = await answer_many(
-                memory,
-                (question,),
-                options=EvaluationOptions(
-                    request_concurrency=1,
-                    recall_limit=20,
-                    compile_budget=ContextBudget(max_items=1, max_chars=3_000),
-                ),
-                arm=arm,
-                task_name="atm-bench",
-                unit_id="unit",
-            )
-            outcome = answered[0]
-            if isinstance(outcome, eval_results_module.AnswerOutcome):
-                assert outcome.excerpt_source_ids == (source.id,)
-            return outcome
-
-    outcome = asyncio.run(run())
-    assert not isinstance(outcome, BaseException)
-    assert outcome.memory_ids == ()
-    assert outcome.evidence == ()
-    assert len(outcome.excerpt_evidence) == 1
-    assert outcome.compiled_items == 1
-    assert outcome.compiled_chars is not None and outcome.compiled_chars <= 3_000
-    assert generator.calls[0][1] is not None
-    assert "partial source" in generator.calls[0][1]
-
-    sample = build_sample_result(
-        task,
-        unit,
-        question,
-        outcome,
-        ingest_failures=0,
-        predict_only=True,
-        log_samples=False,
-        arm=arm,
-    )
-    document = sample.json()
-    assert document["excerpt_source_ids"] == outcome.excerpt_source_ids
-    assert document["excerpt_evidence"]
-    assert sample.metrics["compile_bundle_excerpts"] == 1.0
-
-
-def test_compile_arm_counts_a_text_only_projection_without_full_evidence(tmp_path: Path) -> None:
-    generator = _RecordingGenerator("Ada")
-    arm = Arm("compile", generator=cast(eval_arms_module.BaselineGenerator, generator))
-    _task_value, _unit, question = _task()
-
-    async def run() -> eval_results_module.AnswerOutcome | BaseException:
-        async with AsyncMemory(
-            Memory(
-                tmp_path,
-                embedder=_TinyEmbedder(),
-                settings=MemorySettings(minimum_relevance=0),
-            )
-        ) as memory:
-            await memory.add(
-                (
-                    "Ada inspects the valve in two clips.",
-                    Blob(b"first clip", "video/mp4"),
-                    Blob(b"second clip", "video/mp4"),
-                )
-            )
-            return (
-                await answer_many(
-                    memory,
-                    (question,),
-                    options=EvaluationOptions(request_concurrency=1, recall_limit=20),
-                    arm=arm,
-                    task_name="atm-bench",
-                    unit_id="unit",
-                )
-            )[0]
-
-    outcome = asyncio.run(run())
-    assert not isinstance(outcome, BaseException)
-    assert outcome.compiled_items == 1
-    assert outcome.memory_ids == () and outcome.evidence == ()
-    assert outcome.generation_evidence == ()
-    assert generator.calls[0][1] is not None
-    assert "text-only source" in generator.calls[0][1]
-
-
-def test_compile_arm_records_media_projection_without_full_source_credit(tmp_path: Path) -> None:
-    generator = _RecordingGenerator("The text says Ada signed it; the video was not supplied.")
-    arm = Arm("compile", generator=cast(eval_arms_module.BaselineGenerator, generator))
-    task, unit, question = _task()
-
-    async def run() -> eval_results_module.AnswerOutcome | BaseException:
-        async with AsyncMemory(
-            Memory(tmp_path, embedder=_TinyEmbedder(), settings=MemorySettings(minimum_relevance=0))
-        ) as memory:
-            source = await memory.add(
-                ("Ada signed the contract.", Blob(b"native video fixture", "video/mp4"))
-            )
-            answered = await answer_many(
-                memory,
-                (question,),
-                options=EvaluationOptions(
-                    request_concurrency=1,
-                    recall_limit=20,
-                    compile_budget=ContextBudget(max_media_items=0),
-                ),
-                arm=arm,
-                task_name="atm-bench",
-                unit_id="unit",
-            )
-            outcome = answered[0]
-            if isinstance(outcome, eval_results_module.AnswerOutcome):
-                assert outcome.projection_source_ids == (source.id,)
-            return outcome
-
-    outcome = asyncio.run(run())
-    assert not isinstance(outcome, BaseException)
-    assert outcome.evidence == () and outcome.generation_evidence == ()
-    assert outcome.excerpt_evidence == () and len(outcome.projection_evidence) == 1
-    assert outcome.compiled_items == 1
-    assert generator.calls[0][1] is not None
-    assert "native media omitted" in generator.calls[0][1]
-    assert generator.media_calls[0]["evidence_hits"] == ()
-    sample = build_sample_result(
-        task,
-        unit,
-        question,
-        outcome,
-        ingest_failures=0,
-        predict_only=True,
-        log_samples=False,
-        arm=arm,
-    )
-    assert sample.metrics["compile_bundle_projections"] == 1
-    assert sample.json()["projection_source_ids"] == outcome.projection_source_ids
-    assert sample.json()["projection_evidence"]
-
-
-def test_compile_arm_sends_query_and_evidence_images_on_the_final_provider_wire(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Native media follows the selected public bundle without consulting gold metadata."""
-
-    requests: list[dict[str, object]] = []
-
-    class Completions:
-        async def create(self, **request: object) -> object:
-            requests.append(request)
-            return SimpleNamespace(
-                choices=[SimpleNamespace(message=SimpleNamespace(content="robot"))],
-                usage=None,
-            )
-
-    class Client:
-        def __init__(self, **options: object) -> None:
-            requests.append({"client": options})
-            self.chat = SimpleNamespace(completions=Completions())
-
-        async def close(self) -> None:
-            return None
-
-    monkeypatch.setattr(openai, "AsyncOpenAI", Client)
-    query_image = tmp_path / "query.png"
-    query_image.write_bytes(b"query-image")
-    evidence_image = tmp_path / "evidence.png"
-    evidence_image.write_bytes(b"evidence-image")
-    question = EvalQuestion(
-        "q-image",
-        ("Which robot is shown?", query_image),
-        references=("robot",),
-        metadata={},
-        source_question="Which robot is shown?",
-    )
-    generator = eval_arms_module.BaselineGenerator(
-        ModelConfig(
-            generation_model="gpt-5-mini",
-            generation_base_url="http://generate/v1",
-            generation_api_key="secret",
-            generation_capabilities=frozenset({Modality.TEXT, Modality.IMAGE}),
-        ),
-        seed=42,
-        gen_kwargs="",
-    )
-
-    async def run() -> eval_results_module.AnswerOutcome | BaseException:
-        async with AsyncMemory(Memory(tmp_path / "store", embedder=_TinyEmbedder())) as memory:
-            await memory.add(
-                ("The evidence shows a robot.", evidence_image),
-                occurred_at=datetime(2026, 1, 2, tzinfo=timezone.utc),
-                metadata={"source_id": "turn-1"},
-            )
-            answered = await answer_many(
-                memory,
-                (question,),
-                options=EvaluationOptions(
-                    request_concurrency=1,
-                    recall_limit=20,
-                    compile_budget=ContextBudget(max_items=5, max_chars=16_000),
-                ),
-                arm=Arm("compile", generator=generator),
-                task_name="mem-gallery",
-                unit_id="gallery",
-            )
-            return answered[0]
-
-    try:
-        outcome = asyncio.run(run())
-    finally:
-        asyncio.run(generator.close())
-    assert not isinstance(outcome, BaseException)
-    assert outcome.error is None
-    assert len(requests) == 2
-    messages = cast(list[dict[str, object]], requests[1]["messages"])
-    content = cast(list[dict[str, object]], messages[1]["content"])
-    image_urls = [
-        cast(dict[str, str], part["image_url"])["url"]
-        for part in content
-        if part["type"] == "image_url"
-    ]
-    assert image_urls == [
-        "data:image/png;base64,cXVlcnktaW1hZ2U=",
-        "data:image/png;base64,ZXZpZGVuY2UtaW1hZ2U=",
-    ]
-    context_input = json.loads(cast(str, content[0]["text"]))
-    assert "The evidence shows a robot." in context_input["context"]
-    assert context_input["question"] == "Which robot is shown?"
-    assert baseline_prompts._CONTEXT_INPUT_PROMPT in cast(str, messages[0]["content"])
-    # Each JSON binding is followed by the product's attachment marker and then the media it
-    # announces, so the wire reads: context, query binding, marker, image, memory binding,
-    # marker, image.
-    assert [part["type"] for part in content] == [
-        "text",
-        "text",
-        "text",
-        "image_url",
-        "text",
-        "text",
-        "image_url",
-    ]
-    assert [cast(str, content[index]["text"]) for index in (2, 5)] == [
-        "attachment 1",
-        "attachment 2",
-    ]
-    question_binding = json.loads(cast(str, content[1]["text"]))
-    evidence_binding = json.loads(cast(str, content[4]["text"]))["memory_assets"]
-    assert question_binding == {
-        "query_assets": [hashlib.sha256(b"query-image").hexdigest()],
-    }
-    assert evidence_binding["asset_ids"] == [hashlib.sha256(b"evidence-image").hexdigest()]
-    assert evidence_binding["memory_id"] in outcome.memory_ids
-    assert evidence_binding["memory_type"] == "semantic"
-    assert evidence_binding["source_id"] == "turn-1"
-    assert evidence_binding["event_time"] == "2026-01-02T00:00:00+00:00"
-    assert "content" not in evidence_binding
-    wire_text = "\n".join(cast(str, part["text"]) for part in content if part["type"] == "text")
-    assert wire_text.count("The evidence shows a robot.") == 1
-
-
-def test_ingest_capture_produces_real_capture_settle_spans_for_the_compile_arm(
+def test_ingest_capture_produces_real_capture_settle_spans_for_the_product_arm(
     tmp_path: Path,
 ) -> None:
     """--ingest capture drives capture()/settle() through the public SDK, so
     eval_telemetry reports real capture-acknowledgement and time-to-searchable numbers
-    instead of an empty block, and the compile arm still answers off the settled store.
-    """
-    generator = _RecordingGenerator("Ada")
+    instead of an empty block."""
+
+    class _Answerer:
+        generation_capabilities = frozenset({Modality.TEXT})
+
+        def answer(
+            self,
+            question: ModelInput,
+            hits: Sequence[SearchHit],
+            *,
+            answer_policy: AnswerPolicy = "strict",
+            exhaustive: bool = False,
+        ) -> AnswerResult:
+            del question, answer_policy, exhaustive
+            return AnswerResult("Ada", hits=tuple(hits))
+
+        def close(self) -> None:
+            pass
+
     task, _, _ = _task()
     telemetry = EvaluationTelemetry()
 
@@ -1265,6 +945,7 @@ def test_ingest_capture_produces_real_capture_settle_spans_for_the_compile_arm(
             Memory(
                 path,
                 embedder=_TinyEmbedder(),
+                answerer=_Answerer(),
                 settings=MemorySettings(minimum_relevance=0),
                 tracer=telemetry.tracer,
             )
@@ -1285,29 +966,22 @@ def test_ingest_capture_produces_real_capture_settle_spans_for_the_compile_arm(
                         unit_concurrency=1,
                         request_concurrency=1,
                         recall_limit=5,
-                        compile_budget=ContextBudget(max_items=5, max_chars=2_000),
                         ingest_mode="capture",
                     ),
-                    arms=(
-                        Arm(
-                            "compile",
-                            generator=cast(eval_arms_module.BaselineGenerator, generator),
-                        ),
-                    ),
+                    arms=(Arm(DEFAULT_ARM),),
                     tracer=telemetry.tracer,
                 )
             )
-        performance = telemetry.result(task.spec.name, arm="compile", question_count=1)
+        performance = telemetry.result(task.spec.name, arm=DEFAULT_ARM, question_count=1)
     finally:
         telemetry.close()
 
     assert len(samples) == 1
     sample = samples[0]
-    assert sample.arm == "compile"
+    assert sample.arm == DEFAULT_ARM
     assert sample.error_code is None
     assert sample.ingest_failure_count == 0
     assert sample.prediction == "Ada"
-    assert sample.metrics["compile_bundle_items"] >= 1.0
 
     capture = cast(Mapping[str, object], performance["capture"])
     assert cast(int, capture["count"]) >= 1
@@ -1638,11 +1312,11 @@ def test_results_report_each_arm_beside_the_product_arm(search_replay: bool) -> 
     )
     assert definitions[DEFAULT_ARM]["answer_surface"] == {"atm-bench-main": "ask"}
     assert (
-        definitions[DEFAULT_ARM]["compile_surface_prompt"]
-        == baseline_prompts.COMPILE_SURFACE_PROMPT_VERSION
+        definitions[DEFAULT_ARM]["assistant_surface_prompt"]
+        == baseline_prompts.ASSISTANT_SURFACE_PROMPT_VERSION
     )
     assert cast(str, definitions[DEFAULT_ARM]["retrieval"]).startswith(
-        "Memory.ask in-answer ranked list; no second scoring search"
+        "Memory.ask in-answer ranked list, or Memory.search hits on assistant tasks; no second scoring search"
     )
     assert definitions["blind"]["prompt"] == baseline_prompts.BLIND_PROMPT_VERSION
     assert definitions["blind"]["official_metrics"] is False
@@ -1656,7 +1330,7 @@ def test_results_report_each_arm_beside_the_product_arm(search_replay: bool) -> 
 
 
 @pytest.mark.parametrize(("stream_answers", "expected_concurrency"), [(True, 8), (False, 16)])
-def test_product_budget_provenance_distinguishes_ask_and_compile_tasks(
+def test_product_budget_provenance_distinguishes_ask_and_assistant_tasks(
     stream_answers: bool, expected_concurrency: int
 ) -> None:
     arguments = cast(
@@ -1667,9 +1341,6 @@ def test_product_budget_provenance_distinguishes_ask_and_compile_tasks(
             tasks=("memlens-32k", "personamem-v3"),
             answer_policy=None,
             full_context_chars=1000,
-            compile_max_chars=128,
-            compile_max_items=3,
-            compile_allow_partial_sources=False,
             seed=7,
             ingest="add",
             ingest_concurrency=1,
@@ -1681,7 +1352,7 @@ def test_product_budget_provenance_distinguishes_ask_and_compile_tasks(
     definitions = cast(dict[str, dict[str, object]], provenance["definitions"])
     budgets = cast(dict[str, dict[str, object]], definitions[DEFAULT_ARM]["budget_by_task"])
 
-    assert budgets["personamem-v3"] == {"surface": "compile", "max_chars": 128, "max_items": 3}
+    assert budgets["personamem-v3"] == {"surface": "assistant", "recall_limit": 20}
     assert budgets["memlens-32k"]["surface"] == "ask"
     assert provenance["answer_delivery"] == ("streamed" if stream_answers else "buffered")
     assert provenance["effective_ask_concurrency"] == expected_concurrency
@@ -1799,7 +1470,7 @@ def test_baseline_generator_uses_the_configured_generation_model(
         generator.answer(
             'Who signed it? Answer with the name in "quotes".',
             injected_context,
-            system_prompt=baseline_prompts.COMPILE_SURFACE_SYSTEM_PROMPT,
+            system_prompt=baseline_prompts.ASSISTANT_SURFACE_SYSTEM_PROMPT,
         )
     )
     generator._answer_style = "concise"
@@ -1840,7 +1511,7 @@ def test_baseline_generator_uses_the_configured_generation_model(
     )
     compiled_messages = cast(list[dict[str, str]], requests[5]["messages"])
     assert compiled_messages[0]["content"] == (
-        baseline_prompts.COMPILE_SURFACE_SYSTEM_PROMPT + baseline_prompts._CONTEXT_INPUT_PROMPT
+        baseline_prompts.ASSISTANT_SURFACE_SYSTEM_PROMPT + baseline_prompts._CONTEXT_INPUT_PROMPT
     )
     assert json.loads(compiled_messages[1]["content"]) == {
         "context": injected_context,

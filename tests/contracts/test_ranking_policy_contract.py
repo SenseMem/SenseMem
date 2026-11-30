@@ -1,13 +1,11 @@
 """External scoring policies share the SDK path without gaining candidate or write authority."""
 
 from collections.abc import Sequence
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
 from sensemem import (
-    ContextBudget,
     EmbedTask,
     Memory,
     MemorySettings,
@@ -57,7 +55,7 @@ class PreferGarden:
         self.closed += 1
 
 
-def test_external_policy_controls_search_and_compile_without_rewriting_records(
+def test_external_policy_controls_search_without_rewriting_records(
     tmp_path: Path,
 ) -> None:
     policy = PreferGarden()
@@ -73,7 +71,6 @@ def test_external_policy_controls_search_and_compile_without_rewriting_records(
         assert [hit.score for hit in result.hits] == [0.9, 0.2]
         assert result.trace is not None
         assert result.trace.candidates[0].final_score in {0.9, 0.2}
-        assert memory.compile("shared", budget=ContextBudget(max_items=1)).hits[0].id == garden.id
         assert policy.requests[0].query == "shared"
         assert {candidate.memory.content for candidate in policy.requests[0].candidates} == {
             "shared garden",
@@ -113,10 +110,22 @@ def test_invalid_policy_proposals_fail_explicitly_without_leaking_error_bodies(
         assert len(memory.list().items) == 2
 
 
-def test_policy_only_receives_scoped_records_and_cannot_override_observation_confidence(
+def test_policy_only_receives_scoped_records_and_cannot_bypass_relevance_gate(
     tmp_path: Path,
 ) -> None:
-    policy = PreferGarden()
+    class LowRelevancePolicy(PreferGarden):
+        def rank(self, request: RankingRequest) -> Sequence[RankingScore]:
+            self.requests.append(request)
+            return tuple(
+                RankingScore(
+                    candidate.memory.id,
+                    0.9 if "garden" in candidate.memory.content else 0.7,
+                    0.2 if "garden" in candidate.memory.content else 0.8,
+                )
+                for candidate in request.candidates
+            )
+
+    policy = LowRelevancePolicy()
     with Memory(
         tmp_path,
         embedder=FixtureEmbedder(),
@@ -124,57 +133,12 @@ def test_policy_only_receives_scoped_records_and_cannot_override_observation_con
         settings=MemorySettings(minimum_relevance=0.5, ambiguity_margin=0),
     ) as memory:
         kitchen = memory.add("shared kitchen", context=ObservationContext(place_id="kitchen"))
-        memory.add("shared garden", context=ObservationContext(place_id="garden", confidence=0.1))
+        memory.add("shared garden", context=ObservationContext(place_id="garden"))
         assert [hit.id for hit in memory.search("shared").hits] == [kitchen.id]
         assert not memory.search("shared", scope=RetrievalScope(place_id="garden")).hits
         assert {candidate.memory.place_id for candidate in policy.requests[-1].candidates} == {
             "garden"
         }
-
-
-def test_policy_can_rank_from_raw_update_and_access_history_without_bypassing_the_gate(
-    tmp_path: Path,
-) -> None:
-    class AccessHistoryPolicy(PreferGarden):
-        def rank(self, request: RankingRequest) -> Sequence[RankingScore]:
-            self.requests.append(request)
-            scores = []
-            for candidate in request.candidates:
-                history = candidate.memory
-                anchor = history.last_accessed_at or history.updated_at or history.created_at
-                age_days = max(0.0, (request.reference_at - anchor).total_seconds() / 86_400)
-                score = 0.2 + 0.3 * min(history.access_count, 2) + 0.1 / (1.0 + age_days)
-                scores.append(RankingScore(history.id, score, 0.8))
-            return tuple(scores)
-
-    policy = AccessHistoryPolicy()
-    with Memory(
-        tmp_path,
-        embedder=FixtureEmbedder(),
-        ranking_policy=policy,
-        settings=MemorySettings(minimum_relevance=0.5, ambiguity_margin=0),
-    ) as memory:
-        older = memory.add(
-            "shared older", occurred_at=datetime.now(timezone.utc) - timedelta(days=30)
-        )
-        fresh = memory.add("shared fresh")
-        uncertain = memory.add("shared uncertain", context=ObservationContext(confidence=0.1))
-        assert memory.reinforce((older.id, uncertain.id)) == 2
-        assert memory.reinforce((uncertain.id,)) == 1
-        result = memory.search("shared")
-        assert [hit.id for hit in result.hits] == [older.id, fresh.id]
-        candidates = {
-            candidate.memory.id: candidate.memory for candidate in policy.requests[0].candidates
-        }
-        older_candidate = candidates[older.id]
-        assert older_candidate.updated_at == older.created_at
-        assert older_candidate.last_accessed_at is not None
-        assert older_candidate.last_accessed_at >= older.created_at
-        assert older_candidate.access_count == 1
-        assert candidates[fresh.id].last_accessed_at is None
-        assert candidates[fresh.id].access_count == 0
-        assert candidates[uncertain.id].access_count == 2
-    assert policy.closed == 1
 
 
 @pytest.mark.parametrize("score", [True, -0.1, 1.1, float("inf"), float("nan")])

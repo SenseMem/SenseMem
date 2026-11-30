@@ -3,7 +3,6 @@
 import ast
 import json
 from collections.abc import Sequence
-from dataclasses import asdict
 from pathlib import Path
 from typing import cast
 
@@ -13,11 +12,9 @@ import sensemem.models
 from sensemem import (
     AnswerPolicy,
     AnswerResult,
-    AssetRef,
     Blob,
     EmbedTask,
     EvidenceGeneration,
-    FaceAnalysis,
     GenerationRouter,
     Memory,
     MemoryCapabilities,
@@ -28,7 +25,6 @@ from sensemem import (
     ValidationError,
 )
 from sensemem.api.errors import exception_response
-from sensemem.api.responses import PerceptionResponse as WirePerception
 
 TEXT = frozenset({Modality.TEXT})
 ALL = frozenset({Modality.TEXT, Modality.IMAGE, Modality.VIDEO, Modality.AUDIO})
@@ -92,45 +88,6 @@ def test_declared_native_combinations_match_execution(tmp_path: Path, wrapping: 
         with pytest.raises(ModelError) as failure:
             memory.ask(("question", Blob(b"image", "image/png"), Blob(b"clip", "video/mp4")))
         assert failure.value.reason == "unsupported_modality"
-
-
-def test_perception_distinguishes_missing_backend_from_empty_detection(tmp_path: Path) -> None:
-    class EmptyFaces:
-        face_capabilities = frozenset({Modality.IMAGE})
-        face_model = "contract-faces"
-        face_space = "contract-faces:2"
-        face_analysis_space = "contract-faces:analysis"
-
-        def analyze(self, assets: Sequence[AssetRef]) -> tuple[FaceAnalysis, ...]:
-            return tuple(FaceAnalysis(()) for _ in assets)
-
-        def close(self) -> None:
-            pass
-
-    directory = tmp_path / "store"
-    with Memory(directory, embedder=Embedder()) as memory:
-        record = memory.capture((Blob(b"image", "image/png"), Blob(b"clip", "video/mp4")))
-        skipped = memory.perceive(record.id)
-        assert not skipped.speech and not skipped.faces
-        assert not any(entry.processed for entry in skipped.coverage)
-        assert {entry.reason for entry in skipped.coverage if entry.kind == "faces"} == {
-            "backend_not_configured"
-        }
-    with Memory(directory, embedder=Embedder(), face_analyzer=EmptyFaces()) as memory:
-        analyzed = memory.perceive(record.id)
-        assert not analyzed.speech and not analyzed.faces
-        faces = [entry for entry in analyzed.coverage if entry.kind == "faces"]
-        assert sum(entry.processed for entry in faces) == 1
-        assert {entry.reason for entry in faces} == {None, "unsupported_modality"}
-        assert WirePerception.model_validate(analyzed).model_dump(mode="json")["coverage"] == [
-            {**asdict(entry)} for entry in analyzed.coverage
-        ]
-        image = memory.capture(Blob(b"image", "image/png"))
-        selected = memory.perceive(image.id, kinds=frozenset({"faces"}))
-        assert {entry.reason for entry in selected.coverage if entry.kind == "speech"} == {
-            "not_requested"
-        }
-        assert all(entry.processed for entry in selected.coverage if entry.kind == "faces")
 
 
 def test_model_clients_do_not_import_kernel_implementation() -> None:

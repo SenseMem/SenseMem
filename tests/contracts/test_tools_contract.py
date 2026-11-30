@@ -10,7 +10,6 @@ import pytest
 from pydantic import BaseModel, RootModel
 
 from sensemem import (
-    Blob,
     EmbedTask,
     Memory,
     Modality,
@@ -134,36 +133,27 @@ class _MemoryToolEmbedder:
         pass
 
 
-def test_compile_tool_separates_complete_sources_from_text_only_delivery(tmp_path: Path) -> None:
+def test_memory_tools_register_progressive_recall_contracts(tmp_path: Path) -> None:
     with Memory(tmp_path, embedder=_MemoryToolEmbedder()) as memory:
-        complete = memory.add("Inspect valve V-62 tomorrow.")
-        projected = memory.add(
-            (
-                "Inspect valve V-62 in both clips.",
-                Blob(b"first clip", "video/mp4"),
-                Blob(b"second clip", "video/mp4"),
-            )
-        )
+        added = memory.add("Inspect valve V-62 tomorrow.")
         for tool in memory_tools(memory):
             memory.tools.register(tool)
-        definition = next(
-            item.document() for item in memory.tools.definitions if item.name == "compile_context"
+        names = {item.name for item in memory.tools.definitions}
+        assert {
+            "browse_timeline",
+            "search_events",
+            "live_window",
+            "zoom_in",
+            "operate",
+            "add_memory",
+            "get_memory",
+        } <= names
+        found = memory.tools.execute(
+            ToolCall("search", "search_events", {"query": "V-62", "include_live": False})
         )
-        schema = definition["output_schema"]
-        assert isinstance(schema, dict)
-        assert set(schema["required"]) == {
-            "context",
-            "source_ids",
-            "excerpt_source_ids",
-            "projection_source_ids",
-            "omitted",
-        }
-        result = memory.tools.execute(ToolCall("compile", "compile_context", {"goal": "V-62"}))
-        assert result.error is None and result.output is not None
-        assert result.output["source_ids"] == (complete.id,)
-        assert result.output["excerpt_source_ids"] == ()
-        assert result.output["projection_source_ids"] == (projected.id,)
-        rendered = result.output["context"]
-        assert isinstance(rendered, str)
-        assert "Inspect valve V-62 in both clips." in rendered
-        assert "native media omitted" in rendered and "not a complete proof" in rendered
+        assert found.error is None and found.output is not None
+        hits = found.output["hits"]
+        assert isinstance(hits, tuple) and len(hits) == 1
+        fetched = memory.tools.execute(ToolCall("get", "get_memory", {"memory_id": added.id}))
+        assert fetched.error is None and fetched.output is not None
+        assert fetched.output["id"] == added.id

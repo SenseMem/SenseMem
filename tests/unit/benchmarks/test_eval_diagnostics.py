@@ -13,29 +13,23 @@ from typing import cast
 
 import pytest
 
-from sensemem import AnswerChunk, AnswerResult, AsyncMemory, ContextBudget, ContextBundle, SearchHit
+from sensemem import AnswerChunk, AnswerResult, AsyncMemory, SearchHit
 from sensemem._telemetry import _record_generation_inputs, _record_retrieval_results
-from sensemem.benchmarks.eval_adapters import EvalQuestion, EvalUnit, LoadedTask, MemoryItem
+from sensemem.benchmarks.eval_adapters import EvalQuestion
 from sensemem.benchmarks.eval_answers import (
     _answer_span,
     answer_many,
-    cache_outcome,
-    cached_results,
 )
-from sensemem.benchmarks.eval_arms import Arm, BaselineGenerator
 from sensemem.benchmarks.eval_cache import CachedAnswer, ResponseCache
 from sensemem.benchmarks.eval_config import EvaluationOptions
 from sensemem.benchmarks.eval_report import with_grounding_loss
 from sensemem.benchmarks.eval_results import (
-    AnswerOutcome,
     EvidenceInterval,
     SampleResult,
     quality_diagnostics,
     summarize_diagnostics,
 )
 from sensemem.benchmarks.eval_telemetry import EvaluationTelemetry
-from sensemem.benchmarks.task_catalog import TaskSpec
-from sensemem.context import compile_context
 
 
 def _sample(**changes: object) -> SampleResult:
@@ -270,116 +264,6 @@ def test_cache_preserves_original_trace_and_organization_without_inventing_reque
         assert restored == answer
     finally:
         cache.close()
-
-
-def test_compile_partial_organization_survives_response_cache(tmp_path: Path) -> None:
-    question = EvalQuestion("q", ("question",), references=("answer",))
-    unit = EvalUnit("unit", (MemoryItem("s2", ("fact",)),), (question,))
-    task = LoadedTask(
-        TaskSpec("fixture", "Fixture", "fixture.json", "v1", "owner/repo", "0" * 40),
-        tmp_path / "fixture.json",
-        "d" * 64,
-        (unit,),
-    )
-    partial = (EvidenceInterval("m2", "s2", None, None),)
-    outcome = AnswerOutcome(
-        "answer",
-        1.0,
-        0.0,
-        (),
-        (),
-        generation_evidence=(),
-        excerpt_source_ids=("m2",),
-        excerpt_evidence=partial,
-    )
-    arm = Arm("compile")
-    cache = ResponseCache(tmp_path / "responses.db", "run", "fixture")
-    try:
-        cache_outcome(cache, task, unit, question, outcome, 0, arm=arm)
-        sample = cached_results(cache, task, unit, arm=arm, predict_only=False, log_samples=False)[
-            ("compile", "q")
-        ]
-        assert sample.excerpt_evidence == partial
-        assert sample.excerpt_source_ids == ("m2",)
-        assert _layers(sample)["organization"]["partial_source_ids"] == ["s2"]
-    finally:
-        cache.close()
-
-
-def test_compile_text_only_organization_survives_response_cache(tmp_path: Path) -> None:
-    question = EvalQuestion("q", ("question",), references=("answer",))
-    unit = EvalUnit("unit", (MemoryItem("s2", ("fact",)),), (question,))
-    task = LoadedTask(
-        TaskSpec("fixture", "Fixture", "fixture.json", "v1", "owner/repo", "0" * 40),
-        tmp_path / "fixture.json",
-        "d" * 64,
-        (unit,),
-    )
-    projected = (EvidenceInterval("m2", "s2", None, None),)
-    outcome = AnswerOutcome(
-        "answer",
-        1.0,
-        0.0,
-        (),
-        (),
-        generation_evidence=(),
-        projection_source_ids=("m2",),
-        projection_evidence=projected,
-    )
-    arm = Arm("compile")
-    cache = ResponseCache(tmp_path / "responses.db", "run", "fixture")
-    try:
-        cache_outcome(cache, task, unit, question, outcome, 0, arm=arm)
-        sample = cached_results(cache, task, unit, arm=arm, predict_only=False, log_samples=False)[
-            ("compile", "q")
-        ]
-        assert sample.projection_evidence == projected
-        assert sample.projection_source_ids == ("m2",)
-        assert sample.evidence == () and sample.generation_evidence == ()
-        organization = _layers(sample)["organization"]
-        assert organization["text_only_source_ids"] == ["s2"]
-        assert organization["source_coverage"] is None
-    finally:
-        cache.close()
-
-
-@pytest.mark.asyncio
-async def test_failed_compile_generation_retains_the_organization_boundary() -> None:
-
-    class BrokenGenerator:
-        async def answer(self, *_args: object, **_kwargs: object) -> str:
-            raise ValueError("generation failed")
-
-    hit = SearchHit(
-        id="m",
-        content="fact",
-        score=1.0,
-        created_at=datetime(2026, 10, 27, tzinfo=timezone.utc),
-        metadata={"source_id": "s1"},
-    )
-
-    class CompiledMemory:
-        async def compile(self, *_args: object, **_kwargs: object) -> ContextBundle:
-            return compile_context(
-                "question",
-                (hit,),
-                budget=ContextBudget(),
-                reference_at=hit.created_at,
-            )
-
-    outcome = (
-        await answer_many(
-            cast(AsyncMemory, CompiledMemory()),
-            (EvalQuestion("q", ("question",), references=("answer",)),),
-            options=EvaluationOptions(request_concurrency=1, recall_limit=3),
-            arm=Arm("compile", generator=cast(BaselineGenerator, BrokenGenerator())),
-            task_name="fixture",
-            unit_id="unit",
-        )
-    )[0]
-    assert not isinstance(outcome, BaseException)
-    assert isinstance(outcome.error, ValueError)
-    assert outcome.generation_evidence == (EvidenceInterval("m", "s1", None, None),)
 
 
 def test_review_export_is_stratified_reproducible_and_has_no_synthetic_gold(
