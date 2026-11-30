@@ -102,7 +102,7 @@ def test_prepares_next_chunk_during_inference_and_stops_one_chunk_ahead(
 
     monkeypatch.setattr(runtime, "fetch_image", fetch)
     monkeypatch.setattr(runtime, "classify", classify)
-    model = Qwen3VLReranker.load("org/model", revision=REVISION, batch_size=1)
+    model = Qwen3VLReranker(model_id="org/model", revision=REVISION, batch_size=1)
     try:
         documents = tuple(
             ModelInput(assets=(asset(tmp_path, name, Modality.IMAGE),)) for name in "abc"
@@ -138,7 +138,7 @@ def test_other_requests_prepare_while_inference_is_locked_and_close_waits(
 
     monkeypatch.setattr(runtime, "fetch_image", fetch)
     monkeypatch.setattr(runtime, "classify", classify)
-    model = Qwen3VLReranker.load("org/model", revision=REVISION)
+    model = Qwen3VLReranker(model_id="org/model", revision=REVISION)
     query = ModelInput(text="question")
     try:
         with ThreadPoolExecutor(max_workers=3) as executor:
@@ -195,7 +195,7 @@ def test_releases_active_and_prefetched_images_on_failure(
 
     monkeypatch.setattr(runtime, "fetch_image", fetch)
     monkeypatch.setattr(runtime, "classify", classify)
-    model = Qwen3VLReranker.load("org/model", revision=REVISION, batch_size=1)
+    model = Qwen3VLReranker(model_id="org/model", revision=REVISION, batch_size=1)
     try:
         with pytest.raises(ModelError, match="reranking model failed"):
             model.rerank(
@@ -217,8 +217,8 @@ def test_video_cache_reuses_sha_across_paths_and_queries_with_timing(
     tmp_path: Path, runtime: FakeRerankingRuntime, budget: int, decodes: int
 ) -> None:
     video = asset(tmp_path)
-    model = Qwen3VLReranker.load(
-        "org/model", revision=REVISION, video_frames=4, video_cache_bytes=budget
+    model = Qwen3VLReranker(
+        model_id="org/model", revision=REVISION, video_frames=4, video_cache_bytes=budget
     )
     try:
         for index in range(2):
@@ -257,7 +257,7 @@ def test_chunked_calls_report_actual_inference_count(runtime: FakeRerankingRunti
     provider = TracerProvider()
     exporter = InMemorySpanExporter()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
-    model = Qwen3VLReranker.load("org/model", revision=REVISION, batch_size=2)
+    model = Qwen3VLReranker(model_id="org/model", revision=REVISION, batch_size=2)
     try:
         with provider.get_tracer(__name__).start_as_current_span("rerank"):
             assert (
@@ -284,7 +284,7 @@ def test_each_chunk_rejects_wrong_score_count(
         return [SimpleNamespace(outputs=SimpleNamespace(probs=[0.5])) for _ in range(count)]
 
     monkeypatch.setattr(runtime, "classify", classify)
-    model = Qwen3VLReranker.load("org/model", revision=REVISION, batch_size=1)
+    model = Qwen3VLReranker(model_id="org/model", revision=REVISION, batch_size=1)
     try:
         with pytest.raises(ModelError) as error:
             model.rerank(ModelInput(text="question"), (ModelInput(text="a"), ModelInput(text="b")))

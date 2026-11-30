@@ -244,7 +244,7 @@ hits; abstention adds no reinforcement. Use `--app` to construct a memory with a
 `ask` and `perceive` recognize evidence while keeping face and voice identities separate. A host
 can confirm a binding with a `merge` identity operation through local `apply --operation`; see the
 [SDK confirmation contract](python-identity.md#cross-modal-identity-binding). The operation is logged
-and reversible. The former `--link-identities` option has been removed.
+and reversible.
 
 ### Content and JSONL input
 

@@ -96,7 +96,7 @@ def test_load_resolves_revision_and_uses_safe_crossencoder_arguments(
         return SimpleNamespace(CrossEncoder=factory)
 
     monkeypatch.setattr(sentence_transformers, "import_module", importer)
-    model = SentenceTransformersReranker.load("org/model", device="cpu", max_length=512)
+    model = SentenceTransformersReranker(model_id="org/model", device="cpu", max_length=512)
     assert imported == ["huggingface_hub", "sentence_transformers"]
     assert arguments == {
         "model": "org/model",
@@ -134,4 +134,4 @@ def test_reranker_rejects_mutable_revision_and_missing_optional_dependency(
 
     monkeypatch.setattr(sentence_transformers, "import_module", missing)
     with pytest.raises(ModelError, match="local extra"):
-        SentenceTransformersReranker.load("org/model", revision=REVISION)
+        SentenceTransformersReranker(model_id="org/model", revision=REVISION)

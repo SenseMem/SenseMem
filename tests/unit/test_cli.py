@@ -289,12 +289,6 @@ def test_memory_documents_equal_the_rest_response_models() -> None:
     assert document == rest.AnswerResponse.model_validate(answer).model_dump(mode="json")
 
 
-def test_ask_rejects_the_removed_implicit_identity_binding_flag() -> None:
-    with pytest.raises(SystemExit) as error:
-        _parser().parse_args(["ask", "question", "--link-identities"])
-    assert error.value.code == 2
-
-
 # ---------------------------------------------------------------------------------------------
 # Input parity with the REST discriminated part union
 

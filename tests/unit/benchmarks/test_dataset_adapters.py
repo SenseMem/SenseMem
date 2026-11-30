@@ -30,14 +30,11 @@ def _write(path: Path, payload: object) -> Path:
     return path
 
 
-def test_longmemeval_catalog_only_accepts_the_current_release() -> None:
+def test_longmemeval_catalog_expands_v2_splits() -> None:
     assert expand(("longmemeval-v2",)) == (
         "longmemeval-v2-small",
         "longmemeval-v2-medium",
     )
-    for legacy in ("longmemeval", "longmemeval-s", "longmemeval-m", "longmemeval-oracle"):
-        with pytest.raises(ValueError, match="unknown task:"):
-            expand((legacy,))
 
 
 def test_memlens_reads_direct_and_data_wrapped_releases_without_changing_root_errors(

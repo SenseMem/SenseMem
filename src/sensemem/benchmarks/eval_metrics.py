@@ -896,7 +896,7 @@ def _comparisons(
         previous_rows = tuple(
             row
             for row in baseline
-            if row.get("task") == task.spec.name and row.get("arm", DEFAULT_ARM) == DEFAULT_ARM
+            if row.get("task") == task.spec.name and row["arm"] == DEFAULT_ARM
         )
         digests = {row.get("evaluation_sha256") for row in previous_rows}
         if previous_rows and digests != {task.evaluation_sha256}:

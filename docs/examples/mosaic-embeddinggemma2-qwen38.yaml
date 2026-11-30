@@ -46,7 +46,6 @@ reranking: null
 formation: null
 consolidation: null
 face: null
-retention: null
 benchmark:
   judge:
     model: qwen3.7-plus

@@ -408,36 +408,6 @@ class Qwen3VLReranker:
         self._engine: _ScoringEngine | None = engine
         self._gate = LifecycleGate()
 
-    @classmethod
-    def load(
-        cls,
-        model_id: str,
-        *,
-        revision: str | None = None,
-        device: str | None = None,
-        batch_size: int = 32,
-        max_length: int = 8192,
-        gpu_memory_utilization: float = 0.9,
-        image_limit: int = 8,
-        video_limit: int = 2,
-        image_max_pixels: int = 262144,
-        video_frames: int = 8,
-        video_cache_bytes: int = 268435456,
-    ) -> Qwen3VLReranker:
-        return cls(
-            model_id=model_id,
-            revision=revision,
-            device=device,
-            batch_size=batch_size,
-            max_length=max_length,
-            gpu_memory_utilization=gpu_memory_utilization,
-            image_limit=image_limit,
-            video_limit=video_limit,
-            image_max_pixels=image_max_pixels,
-            video_frames=video_frames,
-            video_cache_bytes=video_cache_bytes,
-        )
-
     @property
     def reranking_capabilities(self) -> frozenset[Modality]:
         return frozenset({Modality.TEXT, Modality.IMAGE, Modality.VIDEO})

@@ -147,7 +147,7 @@ predicate result or licensed total. Report counts of actual additions, not merel
 | `memory_budget_records` | `None` | Active-record budget creating PRESSURE work; never automatic deletion |
 | `query_failure_window_seconds` | `3600.0` | Window for repeated near-equal empty recalls |
 | `query_failure_history` | `512` | Bounded retained empty-query signal rows |
-| `retention` | Empty | Internal policy value; declarative files use top-level retention |
+| `retention` | Empty | Explicit physical retention policy (`media_days`, `forgotten_days`, `capture_failure_days`) |
 
 See [formation history and retention](lifecycle.md), [independent evidence](../typed-memory.md#experimental-independent-evidence),
 [decay](../memory-types-time-and-decay.md#decay-and-reinforcement), and

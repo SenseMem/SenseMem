@@ -14,6 +14,7 @@ from typing import Any, cast
 from fastapi.testclient import TestClient
 
 from sensemem import cli
+from sensemem._capacity import Capacity
 from sensemem.api import app as rest
 from sensemem.api import mcp as mcp_adapter
 from sensemem.capabilities import MemoryCapabilities
@@ -48,6 +49,12 @@ class _Declared:
     @property
     def capabilities(self) -> MemoryCapabilities:
         return EVERYTHING
+
+    def _request_capacity(self) -> Capacity:
+        return Capacity(32)
+
+    def _stream_workers(self) -> None:
+        return None
 
 
 class _Embedder:

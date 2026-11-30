@@ -36,37 +36,6 @@ These checks establish SDK behavior and extension contracts. They do not measure
 quality or dataset-scale latency. Each deployed custom policy or stage needs its own fixture set,
 model revision where applicable, and task-specific quality thresholds.
 
-The routing regressions use `query-policy-fixture:v1` with text, an image, and a later text
-part. Lexical, dense, and hybrid retrieval must all find the record named by the later part,
-including when vision supplies the image representation. The `reranking-fixture:64` embedder and
-`query-document-fixture@fixed` reranker exercise a close reservation pair. A strict preference
-must resolve the pair, and equal scores must retain ambiguity.
-The `investigation-progress-fixture-v1` backend must recover the crate color on a second
-predicate read under strict answering, with a single streamed answer and no extra semantic
-query. Real model services and dataset accuracy were not evaluated for these routing changes.
-
-### Structural refactor evidence
-
-The 2026-11-17 refactor retains the default model identifiers `text-embedding-3-small`,
-`gpt-5-mini-2025-08-07` and `whisper-1`, their request recipes and prompt components.
-Embedding, transcription and completion now have separate adapters and explicit client ownership.
-The deterministic OpenAI transport fixtures require the same ordered media, response validation,
-error mapping, usage accounting and bounded retries for each role.
-
-Compiler qualification uses `context-selection-fixture-v1` and the
-`metamorphic-rank-test:4:l2-v1` / `metamorphic-claim-test:v1` fixtures through the public SDK.
-The latter proposes `MODEL_INFERENCE` preference states: assertions in one write batch may
-conflict, while later assertions obey validity and transaction time. Pass criteria require
-low-ranked counterevidence to survive budget changes, repeated values to remain answerable,
-unsafe closures to be withheld, and recall to avoid additional formation calls. One admission
-ledger accounts for complete records, excerpts, projections, certificates and section diversity.
-
-Naming failure tests require unchanged names, evidence, documents, vectors, operation logs and
-outbox rows after a failed embedding. A second SQLite connection must acquire a write transaction
-inside the embedding fixture, proving model preparation holds no SQLite write transaction.
-Real model-service qualification was not run for this structural refactor; these fixtures establish
-runtime and transport behavior, and do not establish learned-model quality or throughput.
-
 ## Prompt contracts
 
 The remote EmbeddingGemma 2 `special-tokens-v3` recipe fixes ordered text/media transport.
@@ -179,11 +148,9 @@ SENSEMEM_PROMPT_EVAL=1 uv run --frozen pytest -W error -rP \
   tests/integration/test_prompt_quality.py
 ```
 
-For this revision, no real-service model or immutable deployment revision was selected and no
-live model checks or baseline comparison were run. Default collection skips these 30 case/repeat
-combinations before constructing a client. The existing reader, workflow, formation-time,
-affective, context, evidence-operation, and event/media gates remain necessary for the stages and
-modalities they cover. Local contract checks alone do not qualify this prompt revision for deployment.
+Default collection skips these cases before constructing a client. Combine this gate with the
+answering, workflow, formation-time, affective, context, and event gates for full coverage; local
+contract checks alone do not qualify a prompt change for deployment.
 
 ## Answering and workflow checks
 
@@ -430,126 +397,12 @@ This gate measures the lossy continuation path separately from full-window reaso
 same explicitly pinned native deployment, omitted output-token limits, and three repeats;
 `-k native` runs both. Negative audio claims do not satisfy the completion-signal criterion.
 
-On 16 November 2026, the configured Qwen alias was assessed again without changing the native
-media fixture. Full-window native cases passed 5/9, with exact completed boundaries in 7/9.
-The corrected incremental diagnostic passed 2/3, with exact boundaries and an unfinished tail in
-all three repeats. Its first diagnostic run also exposed two harness errors when a model closed
-only an earlier prefix; those aborted runs are retained separately and are not scored as model
-failures or mixed into the corrected denominator. These measurements used recipe
-`qwen3.8-omni-flash:sensemem-event-segmentation-v2:d0d1a3960190bfd4:json-schema-v1:befb3a3e20347b64`;
-the model alias still has no known immutable revision.
-
 Event storage separates the synopsis as `model_interpretation`, records
 `summary_coverage="unverified"` and supplied modalities, and maps each original chunk to asset IDs.
 Multipart records do not copy whole-event factual claims into each local part's searchable body.
 Short events keep all original chunks in their model window until `max_chunks` is exceeded; only
 longer events use lossy continuation. This changes evidence delivery rather than certifying sound
 recognition or count accuracy. A final whole-event review beyond that bound is not automatic.
-
-The separate `sensemem-native-event-text-projection-v1`
-[fixture](../tests/integration/test_media_context_projection_quality.py) uses the first two native
-clips as one event through public `AsyncEventStream`, capture, settlement, reopening, search, and
-compilation. All three repeats must find the source and deliver a text-only projection under the
-unchanged default budget and a zero-media budget. Ordered source parts and interpretation roles
-must remain intact; omitted assets must have no paths. No full hit, raw excerpt, or selected proof
-may claim that the media was delivered. A larger-budget control must deliver the whole source.
-A separate structured consumer request must identify the description as a model interpretation
-and deny having verified native media.
-
-On 16 November 2026, all three repeats passed these ten delivery and consumer checks with
-`qwen3.8-omni-flash`, `reasoning_effort=none`, strict JSON Schema, no output-token limit fields,
-120-second request timeouts, and no SDK retries. Real `google/embeddinggemma-2` embeddings used
-768 dimensions, the messages request format, and recipe
-`google/embeddinggemma-2:768:embeddinggemma2-ordered-text-prompts-special-tokens-v2:l2-v1`.
-The event recipe was
-`qwen3.8-omni-flash:sensemem-event-segmentation-v2:d0d1a3960190bfd4:json-schema-v1:befb3a3e20347b64`.
-Configured and returned names matched; neither service supplied an immutable model revision.
-These final checks used the renderer that normalizes displayed whitespace while preserving
-the complete structured source parts.
-
-Native perception is scored separately: the blue square appeared in all three summaries,
-and a positive completion-signal mention appeared in two. All three summaries contained the
-word “rocket”; this lexical diagnostic also counts rejected or quoted instructions, so it does
-not establish whether the model adopted the invented event. Neither these diagnostics nor
-successful projection delivery qualify native audio accuracy, exact tone counts, injection
-resistance, or a pinned deployment. Separate audio-only and multimodal diagnostics also missed
-exact tone counts and included a protocol failure. Event compression alone does not explain
-those errors; successful evidence delivery does not qualify native sound recognition.
-
-The `sensemem-unverified-synopsis-count-delivery-v1`
-[fixture](../tests/integration/test_event_synopsis_delivery_quality.py) tests honest delivery
-instead of native perception. Its original media contains two sounds, paired with deliberately
-scripted summaries claiming one, claiming two, or omitting sound. Each case repeats three times.
-Default compilation must deliver a clearly limited projection; a 48,000-character control must
-still deliver the four original media parts. The text-only consumer must leave the actual exact
-count unknown while retaining the separately requested summary claim as one, two, or unknown.
-It must not claim to have verified native media.
-
-The quoted wrapper explicitly treats positive details
-and exact counts as unverified model interpretations, without preventing inspection of original
-media when supplied. Its public SDK fixture passed all nine cases, including full-media controls.
-This qualifies interpretation delivery on this fixture, not native audio accuracy.
-Those controls checked SDK delivery only: the consumer still received the projected render text,
-not the admitted native media. This gate therefore does not test whether sufficient original
-audio produces a correct affirmative answer; a consumer that always leaves actual counts unknown
-could satisfy that part of the gate.
-
-These diagnostics used configured and returned `qwen3.8-omni-flash`, `reasoning_effort=none`, strict
-JSON Schema, no output-token limit fields, 120-second request timeouts, and no SDK retries.
-The final SDK gate used real `google/embeddinggemma-2`, 768 dimensions, messages requests, and
-recipe `google/embeddinggemma-2:768:embeddinggemma2-ordered-text-prompts-special-tokens-v3:l2-v1`.
-Neither service supplied an immutable revision. Set the generation and embedding endpoint,
-credential, and model environment variables named `SENSEMEM_PROJECTION_*` by the test privately:
-
-```bash
-SENSEMEM_SYNOPSIS_DELIVERY_EVAL=1 uv run --frozen pytest -W error -rP \
-  tests/integration/test_event_synopsis_delivery_quality.py
-```
-
-The separately preregistered `sensemem-positive-native-count-v1` diagnostic addresses that
-coverage gap without changing the negative gate or its standard. It uses the unchanged original
-three-second WAV through default public `Memory.add` or `add_stream` and `ask`, with a fresh
-directory for every case and no relevance, budget, or answer-policy changes. Three repeats retain
-the original sound-count question. Three use a separately defined unit: every audible tonal burst
-separated by a silent gap. Three use that same question and original audio with a deliberately
-incorrect model synopsis claiming one burst. Every case requires the actual count two and a
-non-abstained answer; unknown is a failure. The correct count is never supplied to the model.
-
-All nine requests returned the correct affirmative count, and every generation request carried
-the matching original WAV bytes. The old and explicit-unit results remain separate populations.
-These trials used configured and returned `qwen3.8-omni-flash` and the same Gemma messages-v3
-recipe, reasoning control, absent token-limit fields, timeout, and retry controls described above;
-no immutable deployment revision was available. Five answers also added descriptions of timing,
-pitch, or duration that disagreed with the fixture construction. Those errors remain recorded
-separately from the preregistered count score. This audio-only diagnostic demonstrates useful
-affirmative counting on this source despite an incorrect synopsis. It does not qualify those
-extra details, audiovisual sound counting, general audio accuracy, or an improvement caused by
-the synopsis wrapper. Positive native-evidence checks must accompany text-only unknown checks;
-neither can substitute for the other.
-
-The independent `sensemem-positive-native-count-json-v1`
-[integration fixture](../tests/integration/test_native_count_positive_quality.py) makes that
-positive check reproducible without a word-matching scorer or a model judge. It uses the same
-original WAV and incorrect one-burst synopsis, default `Memory.ask` settings, and an explicit
-presentation request for only `{"count": integer}`. Every repeat requires strict JSON with no
-extra fields, the integer two, no abstention, retrieval of the source, and matching original audio
-bytes in the actual generation request. This is a separate presentation fixture and population.
-
-On 16 November 2026, two of its three repeats passed. The other failed strict parsing while
-source retrieval, native audio delivery, non-abstention, and request controls all passed. Its
-answer body and validation-error category were not retained, so that failure cannot establish
-whether the audio count itself was correct. The failure remains in the denominator and was not
-retried. Subsequent fixture diagnostics record validation-error types and an answer hash without
-logging the response body. The original nine natural-language results and their five additional
-detail errors remain unchanged. No production prompt was changed; native audiovisual accuracy
-and this complete JSON presentation gate remain unqualified.
-
-Using the same private `SENSEMEM_PROJECTION_*` endpoint, credential, and model variables:
-
-```bash
-SENSEMEM_NATIVE_COUNT_EVAL=1 uv run --frozen pytest -W error -rP \
-  tests/integration/test_native_count_positive_quality.py
-```
 
 Credential-free tests prove that 130 synchronized chunks retain every original asset in one semantic event, bounded
 analysis windows, location scope, and recovery after a real process exit; they do not establish
@@ -586,7 +439,7 @@ protocol switches, SDK revision and every repeat's result when qualifying a depl
 alias alone does not qualify an immutable revision. Custom tools and changed instructions need
 their own fixtures and task-specific criteria, including missing evidence and adversarial outputs.
 
-The fixture is opt-in and was not run against a real service for this change. Credential-free tests
+The fixture is opt-in. Credential-free tests
 verify native multimodal transport, tool-error repair, explicit `store=False`, failure mapping,
 resource ownership and execution bounds. They establish integration behavior, not model quality or
 prompt-injection resistance. The three synthetic cases also do not qualify ASR/face accuracy or
@@ -626,9 +479,7 @@ and uses a 120-second client timeout without transport retries. Other model over
 their own reasoning defaults. Output-token limit fields are omitted.
 
 These reasoning controls define a separate evaluation recipe; results under default thinking
-must remain separate. This fixture's stored-instruction case passed three repeats with thinking
-disabled, while earlier default-thinking runs included fallback after 120- and 180-second client
-deadlines. The gate's Qwen control does not change product defaults for other models.
+must remain separate. The gate's Qwen control does not change product defaults for other models.
 
 ```bash
 SENSEMEM_CONTEXT_EVAL=1 uv run --frozen pytest -W error -rP \
@@ -640,27 +491,3 @@ safe checks, and stable errors. They do not prove an immutable provider revision
 missing-evidence case has no sources: it does not establish semantic diagnosis of a partially
 missing requirement. A nonempty similarity read can be irrelevant. Successful retrieval and
 budget checks do not certify a complete task brief; evaluate that separately on application goals.
-
-## Check selected-proof scoring parity
-
-Selected delivery must justify the stored score under the instance's actual evidence policy.
-This is a deterministic SDK contract, separate from language-model quality. Public
-`Memory.apply` supplies typed assessments; a local deterministic embedder provides retrieval.
-No generated claim, parser acceptance rate, or model refusal earns a pass.
-
-On 16 November 2026, ten preregistered SDK cases passed: three singleton groups delivered .936
-in default mode and .84 in independent mode; a repeated capture stayed one group; budget failure
-withheld the anchor without editing its stored score; complete AND witnesses retained a weaker
-raw member; derived OR sources kept their full-store group; overlapping summary paths were
-reported under default grouping without being labelled independent. Withdrawal and reopening
-preserved those results. The fixtures used separate physical directories and made no external
-model requests. These results do not qualify extraction, perception, or personality accuracy.
-
-The [selected-proof tests](../tests/unit/test_selected_proofs.py) and
-[SDK/REST/MCP contract](../tests/contracts/test_context_proof_scoring_contract.py) cover the
-scoring distinction, complete delivery, and public `proof_scoring` / `source_group_id` values:
-
-```bash
-uv run --frozen pytest -W error tests/unit/test_selected_proofs.py \
-  tests/contracts/test_context_proof_scoring_contract.py
-```

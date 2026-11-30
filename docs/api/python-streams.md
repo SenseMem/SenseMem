@@ -241,10 +241,8 @@ retains unfinished state between calls. See [capture recovery](../omni-streaming
 
 Checkpoint format v5 pins `max_chunks` and `max_buffer_bytes` to preserve storage-part boundaries
 during recovery; a different bound is rejected before processing. It retains the durable `pending`
-list and each media reference's `size_bytes`. Earlier v1–v4 manifests are rejected; the runtime
-contains no format migration. Finish an old
-checkpoint with its original runtime before upgrading, or back up its manifest, media, and memory
-store together for explicit operator handling. Do not replace a checkpoint in an active instance.
+list and each media reference's `size_bytes`. Unsupported manifest versions are rejected without
+migration. Do not replace a checkpoint in an active instance.
 The bundled event recipe is v3, preserving within-observation part order, source roles, and native
 media references. Changing that recipe also requires finishing pending checkpoints with their
 original segmenter. Checkpoint format and model recipe are separate versioned contracts.

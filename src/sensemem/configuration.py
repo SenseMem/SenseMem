@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Literal, Self, TypeVar, cast
 
@@ -29,7 +29,6 @@ from sensemem._resources import Closable, close_quietly
 from sensemem._validation import absolute_http_url, server_base_url
 from sensemem.candidate_sources import CandidateSource, DefaultCandidateSource
 from sensemem.context_selection import ContextSelector, DefaultContextSelector
-from sensemem.control_values import RetentionPolicy
 from sensemem.exceptions import ValidationError
 from sensemem.infrastructure.local.gazetteer import OfflineGazetteer
 from sensemem.infrastructure.local.source_metadata import GazetteerEnricher
@@ -396,11 +395,6 @@ class MemorySpec(_ConfigModel):
     ingestion_stages: tuple[PluginConfig, ...] = ()
     tools: tuple[PluginConfig, ...] = ()
     settings: MemorySettings = Field(default_factory=MemorySettings)
-    # Its own section rather than a `settings` field: every other setting shapes what recall
-    # returns and can be changed back, and this one deletes. It reaches `Memory` as
-    # `MemorySettings.retention`, which is the same value under the name `from_plugins` reads;
-    # declaring it twice is refused rather than silently resolved.
-    retention: RetentionPolicy | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -431,7 +425,6 @@ def build_memory_composition(
     returned composition or transfer its plugins to a ``Memory`` instance.
     """
     config = _validated_config(spec)
-    settings = _with_retention(config)
     completions: list[tuple[_OpenAICompletionConfig, Closable]] = []
     catalog = _builtin_factories(completions=completions)
     if factories:
@@ -526,7 +519,7 @@ def build_memory_composition(
             tools=tools,
         )
         cleanup.pop_all()
-    return MemoryComposition(config.data_dir, plugins, settings)
+    return MemoryComposition(config.data_dir, plugins, config.settings)
 
 
 def _track(plugin: _CapabilityT, resources: list[Closable]) -> _CapabilityT:
@@ -687,17 +680,6 @@ def _build_reranking(config: RerankingProviderConfig) -> RerankingBackend:
         batch_size=config.batch_size,
         max_length=config.max_length,
     )
-
-
-def _with_retention(config: MemorySpec) -> MemorySettings:
-    """Fold the top-level `retention` section into the settings `Memory` is constructed from."""
-    if config.retention is None:
-        return config.settings
-    if config.settings.retention != RetentionPolicy():
-        raise ValidationError(
-            "config.retention: declared both as its own section and as settings.retention"
-        )
-    return replace(config.settings, retention=config.retention)
 
 
 def _validated_config(value: MemorySpec | Mapping[str, object]) -> MemorySpec:

@@ -3,10 +3,6 @@
 REST and MCP validate the same ordered `input_text`, `input_image`, and `input_file` union and
 normalize it into the same public `ContentInput`. This module is that decoder; the transports
 only wrap it in their own request and tool models.
-
-`_InputText`, `_InputImage`, and `_InputFile` keep their leading underscore because FastAPI names
-OpenAPI schema components after the class: renaming one is a published REST contract change, not a
-style fix.
 """
 
 from __future__ import annotations
@@ -118,7 +114,7 @@ def context_supplements(values: Sequence[ContextSupplementInput]) -> tuple[Conte
     )
 
 
-class _InputText(StrictModel):
+class InputText(StrictModel):
     type: Literal["input_text"]
     text: Text
 
@@ -134,7 +130,7 @@ class _DecodedMedia:
         return Blob(data=self.data, media_type=self.media_type, name=self.name)
 
 
-class _InputImage(StrictModel):
+class InputImage(StrictModel):
     model_config = ConfigDict(frozen=True)
 
     type: Literal["input_image"]
@@ -143,7 +139,7 @@ class _InputImage(StrictModel):
     _value: _DecodedMedia | AssetRef | None = PrivateAttr(default=None)
 
     @model_validator(mode="after")
-    def require_one_source(self) -> _InputImage:
+    def require_one_source(self) -> InputImage:
         if self._value is not None:
             return self
         _one_source(image_url=self.image_url, file_id=self.file_id)
@@ -158,7 +154,7 @@ class _InputImage(StrictModel):
         return self
 
 
-class _InputFile(StrictModel):
+class InputFile(StrictModel):
     model_config = ConfigDict(frozen=True)
 
     type: Literal["input_file"]
@@ -170,7 +166,7 @@ class _InputFile(StrictModel):
     _value: _DecodedMedia | AssetRef | None = PrivateAttr(default=None)
 
     @model_validator(mode="after")
-    def require_one_source(self) -> _InputFile:
+    def require_one_source(self) -> InputFile:
         if self._value is not None:
             return self
         _one_source(file_url=self.file_url, file_data=self.file_data, file_id=self.file_id)
@@ -202,7 +198,7 @@ class _InputFile(StrictModel):
 
 
 InputPart: TypeAlias = Annotated[
-    _InputText | _InputImage | _InputFile,
+    InputText | InputImage | InputFile,
     Field(discriminator="type"),
 ]
 Parts = Annotated[tuple[InputPart, ...], Field(min_length=1, max_length=MAX_CONTENT_PARTS)]
@@ -237,17 +233,15 @@ def decode_content(value: object) -> ContentInput:
 
 
 def _part_atom(part: InputPart) -> str | Blob | AssetRef:
-    if isinstance(part, _InputText):
+    if isinstance(part, InputText):
         return part.text
     assert part._value is not None
     return part._value.blob if isinstance(part._value, _DecodedMedia) else part._value
 
 
-# The compilation bounds both transports accept. REST publishes it as `ContextBudgetRequest` and
-# MCP under this name, so REST subclasses rather than reuses the class: each SDK names its schema
-# component after the class, and renaming one is a published contract change. No docstring, for
-# the same reason -- it would become a schema `description` neither surface publishes today.
 class ContextBudgetInput(StrictModel):
+    """Compilation bounds shared by REST and MCP context requests."""
+
     max_chars: Chars = _BUDGET.max_chars
     max_items: Limit = _BUDGET.max_items
     # Grounded media parts, not their price: 0 compiles a text-only bundle, null lets

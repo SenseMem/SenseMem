@@ -44,8 +44,8 @@ def test_oversized_pairs_fail_before_any_inference(
     monkeypatch.setattr(
         reranking, "import_module", lambda name: SimpleNamespace(LLM=lambda **kwargs: llm)
     )
-    model = Qwen3VLReranker.load(
-        "org/model", revision=REVISION, batch_size=1, max_length=max_length
+    model = Qwen3VLReranker(
+        model_id="org/model", revision=REVISION, batch_size=1, max_length=max_length
     )
     with pytest.raises(ModelError) as error:
         model.rerank(ModelInput(text=query), tuple(ModelInput(text=text) for text in documents))
@@ -73,8 +73,8 @@ def test_pair_at_context_limit_keeps_query_document_and_template(
     monkeypatch.setattr(
         reranking, "import_module", lambda name: SimpleNamespace(LLM=lambda **kwargs: llm)
     )
-    model = Qwen3VLReranker.load(
-        "org/model",
+    model = Qwen3VLReranker(
+        model_id="org/model",
         revision=REVISION,
         batch_size=1,
         max_length=max(len(prompt.encode("utf-8")) for prompt in prompts),
@@ -142,7 +142,7 @@ def test_visual_context_errors_are_classified_without_dropping_media_or_retrying
         "import_module",
         lambda name: SimpleNamespace(LLM=lambda **kwargs: llm) if name == "vllm" else loader,
     )
-    model = Qwen3VLReranker.load("org/model", revision=REVISION)
+    model = Qwen3VLReranker(model_id="org/model", revision=REVISION)
     asset = AssetRef(
         "source",
         path=tmp_path / "source",

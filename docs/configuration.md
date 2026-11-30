@@ -95,7 +95,7 @@ or consolidation.
 | Derive typed memory after writes | `formation` | [Automatic formation](configuration/lifecycle.md#automatic-memory-formation) |
 | Propose deliberate memory changes | `consolidation` | [Memory management](configuration/lifecycle.md#agentic-memory-management) |
 | Change retrieval, grounding, or identity thresholds | `settings` | [Runtime settings](configuration/settings.md) |
-| Declare explicit physical retention | Top-level `retention` | [Retention](configuration/lifecycle.md#retention-policy) |
+| Declare explicit physical retention | `settings.retention` | [Retention](configuration/lifecycle.md#retention-policy) |
 
 For native media, declare the modalities the deployed endpoint accepts. Add matching speech or
 vision backends for caption/transcript routes. `memory.capabilities` describes the resolved

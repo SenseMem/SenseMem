@@ -243,7 +243,7 @@ originals and allows speech to continue. It does not raise limits or end voice t
 
 Checkpoints under `--data-dir/live-events/` are v5 manifests with sibling `.json.media/` directories.
 The manifest pins `max_chunks` and `max_buffer_bytes` to preserve storage-part boundaries; explicit
-SDK resumption requires the same values, model, and recipe. Older v1–v4 checkpoint formats are
+SDK resumption requires the same values, model, and recipe. Unsupported checkpoint formats are
 rejected without migration.
 New calls create new streams. The demo does not reopen historical checkpoints automatically.
 Committed records remain readable after restart. Explicit reopening is a separate

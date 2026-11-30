@@ -19,7 +19,9 @@ implementation components; the supported SDK imports remain those exported from 
 | `context.py` | Context reading guides and rendering of selected evidence, partial sources, projections, and provenance. |
 | `tools.py` | Descriptions of the SDK's bundled tools. |
 | `mcp.py` | MCP server instructions, tool descriptions, parameter guidance, and resource descriptions. |
-| `demo.py` | The local audio/video demo's session instructions and tool description. |
+
+The local audio/video demo keeps its own session instructions and tool description outside the
+package in `examples/live/prompts.py`.
 
 Prompt components are pure: they do not open storage, call a model, or import the kernel,
 provider adapters, API transports, or benchmark package. The kernel decides retrieval scope,

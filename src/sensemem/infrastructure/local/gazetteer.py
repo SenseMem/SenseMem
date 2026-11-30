@@ -18,14 +18,13 @@ from typing import cast
 
 from sensemem.exceptions import StorageError, ValidationError
 
-_INDEX_RECIPE = "offline-osm-named-geometries-v1-aeqd-wgs84-step0005"
-_MULTI_INDEX_RECIPE = "offline-osm-named-geometries-v2-aeqd-wgs84-step0005"
+_INDEX_RECIPE = "offline-osm-named-geometries-v2-aeqd-wgs84-step0005"
 _ATTRIBUTION = "© OpenStreetMap contributors; ODbL 1.0"
 _LICENSE_URL = "https://www.openstreetmap.org/copyright"
 _MAX_PREFILTER_ROWS = 10_000
 _MAX_GEOMETRY_BYTES = 32 * 1024 * 1024
 _NAME_KEYS = ("name:en", "name", "official_name", "alt_name")
-_GeometryRow = tuple[str, int, str, str, bytes] | tuple[str, int, str, str, bytes, int]
+_GeometryRow = tuple[str, int, str, str, bytes, int]
 
 
 def _number(value: object, name: str, low: float, high: float) -> float:
@@ -75,58 +74,58 @@ def _metadata(connection: sqlite3.Connection) -> dict[str, object]:
         key: json.loads(value)
         for key, value in connection.execute("SELECT key,value FROM metadata")
     }
-    recipe = metadata["recipe"]
     if (
-        recipe not in {_INDEX_RECIPE, _MULTI_INDEX_RECIPE}
+        metadata["recipe"] != _INDEX_RECIPE
         or metadata["attribution"] != _ATTRIBUTION
         or metadata["license_url"] != _LICENSE_URL
         or metadata["geometry_segment_max_degrees"] != 0.0005
         or metadata["complete_world_or_region_map"] is not False
     ):
         raise ValueError("unsupported index provenance")
-    multiple = recipe == _MULTI_INDEX_RECIPE
     expected = {
         "metadata": ("key", "value"),
-        "features": ("id", "osm_type", "osm_id", "kind", "tags_json", "geometry_wkb")
-        + (("source_index",) if multiple else ()),
+        "features": (
+            "id",
+            "osm_type",
+            "osm_id",
+            "kind",
+            "tags_json",
+            "geometry_wkb",
+            "source_index",
+        ),
         "bounds": ("id", "min_lon", "max_lon", "min_lat", "max_lat"),
     }
     for table, columns in expected.items():
         if tuple(row[1] for row in connection.execute(f"PRAGMA table_info({table})")) != columns:
             raise ValueError("unsupported index schema")
-    if multiple:
-        sources = metadata["sources"]
-        if "source" in metadata or not isinstance(sources, list) or len(sources) < 2:
-            raise ValueError("multiple sources required without a single source")
-        for source in sources:
-            _validate_source(source)
-        if (
-            connection.execute(
-                "SELECT 1 FROM features WHERE typeof(source_index)!='integer' "
-                "OR source_index<0 OR source_index>=? LIMIT 1",
-                (len(sources),),
-            ).fetchone()
-            is not None
-        ):
-            raise ValueError("invalid feature source index")
-        if (
-            connection.execute(
-                "SELECT 1 FROM features GROUP BY osm_type,osm_id HAVING count(*)>1 LIMIT 1"
-            ).fetchone()
-            is not None
-        ):
-            raise ValueError("duplicate OSM feature identity")
-    else:
-        if "sources" in metadata:
-            raise ValueError("single-source index cannot declare multiple sources")
-        _validate_source(metadata["source"])
+    sources = metadata["sources"]
+    if "source" in metadata or not isinstance(sources, list) or not sources:
+        raise ValueError("at least one source is required without a legacy single source")
+    for source in sources:
+        _validate_source(source)
+    if (
+        connection.execute(
+            "SELECT 1 FROM features WHERE typeof(source_index)!='integer' "
+            "OR source_index<0 OR source_index>=? LIMIT 1",
+            (len(sources),),
+        ).fetchone()
+        is not None
+    ):
+        raise ValueError("invalid feature source index")
+    if (
+        connection.execute(
+            "SELECT 1 FROM features GROUP BY osm_type,osm_id HAVING count(*)>1 LIMIT 1"
+        ).fetchone()
+        is not None
+    ):
+        raise ValueError("duplicate OSM feature identity")
     return metadata
 
 
 class OfflineGazetteer:
     """Pinned external map candidates near capture GPS, never asserted photo identities.
 
-    This accepts the documented named-geometry v1 or v2 SQLite index. Its sources, license and
+    This accepts the documented named-geometry v2 SQLite index. Its sources, license and
     complete main-file SHA are checked at construction. The input must be a checkpointed,
     immutable snapshot; SQLite WAL/SHM files are never part of the accepted input.
     No memory data is written, no index is downloaded and no coordinate is sent over a network.
@@ -203,11 +202,7 @@ class OfflineGazetteer:
         return copy.deepcopy(
             {
                 "index_sha256": self._index_sha256,
-                **(
-                    {"source": self._metadata["source"]}
-                    if "source" in self._metadata
-                    else {"sources": self._metadata["sources"]}
-                ),
+                "sources": self._metadata["sources"],
                 "attribution": self._metadata["attribution"],
                 "license_url": self._metadata["license_url"],
                 "geometry_recipe": self._metadata["recipe"],
@@ -251,11 +246,7 @@ class OfflineGazetteer:
             "global_complete": False,
             "photo_identity_confidence": "unknown",
         }
-        sources = (
-            [self._metadata["source"]]
-            if "source" in self._metadata
-            else cast(list[object], self._metadata["sources"])
-        )
+        sources = cast(list[object], self._metadata["sources"])
         allowed = []
         for index, value in enumerate(sources):
             west, south, east, north = cast(list[float], _mapping(value)["extract_bbox_lonlat"])
@@ -269,7 +260,7 @@ class OfflineGazetteer:
                     connection,
                     latitude,
                     longitude,
-                    source_indices=tuple(allowed) if "sources" in self._metadata else None,
+                    source_indices=tuple(allowed),
                 )
             if rows is None:
                 return {**result, "reason": "candidate_scan_limit", "lookup_incomplete": True}
@@ -289,7 +280,7 @@ class OfflineGazetteer:
         latitude: float,
         longitude: float,
         *,
-        source_indices: tuple[int, ...] | None = None,
+        source_indices: tuple[int, ...],
     ) -> list[_GeometryRow] | None:
         delta_lat = self._radius_m / 110_000
         max_lat = min(90, abs(latitude) + delta_lat)
@@ -301,21 +292,14 @@ class OfflineGazetteer:
             intervals.append((-180, longitude + delta_lon - 360))
         found: dict[int, _GeometryRow] = {}
         used = 0
-        source_column = ",f.source_index" if source_indices is not None else ""
-        source_filter = (
-            " AND f.source_index IN (" + ",".join("?" for _ in source_indices) + ")"
-            if source_indices is not None
-            else ""
-        )
+        source_filter = " AND f.source_index IN (" + ",".join("?" for _ in source_indices) + ")"
         for low, high in intervals:
             for identifier, *values in connection.execute(
-                "SELECT f.id,f.osm_type,f.osm_id,f.kind,f.tags_json,f.geometry_wkb"
-                + source_column
-                + " "
+                "SELECT f.id,f.osm_type,f.osm_id,f.kind,f.tags_json,f.geometry_wkb,f.source_index "
                 "FROM bounds b JOIN features f ON f.id=b.id "
                 "WHERE b.min_lon<=? AND b.max_lon>=? AND b.min_lat<=? AND b.max_lat>=?"
                 + source_filter,
-                (high, low, latitude + delta_lat, latitude - delta_lat, *(source_indices or ())),
+                (high, low, latitude + delta_lat, latitude - delta_lat, *source_indices),
             ):
                 if identifier not in found:
                     used += len(values[4])
@@ -400,7 +384,7 @@ def _nearby_geometries(
                 "coordinate_on_boundary": boundary,
                 "spatial_relation": relation,
                 "_distance": distance,
-                **({"source_index": row[5]} if len(row) == 6 else {}),
+                "source_index": row[5],
             }
             candidates.append(candidate)
         except (ValueError, KeyError, TypeError, GEOSException, pyproj.exceptions.ProjError):

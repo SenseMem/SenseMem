@@ -90,15 +90,9 @@ class AnswerRequest(StrictModel):
     answer_policy: AnswerPolicy = "strict"
 
 
-# The shared bounds under the name FastAPI publishes as the OpenAPI component; no fields and no
-# docstring of its own, so the schema stays what it was.
-class ContextBudgetRequest(ContextBudgetInput):
-    pass
-
-
 class ContextRequest(StrictModel):
     goal: Content
-    budget: ContextBudgetRequest | None = None
+    budget: ContextBudgetInput | None = None
     reference_at: AwareDatetime | None = None
     scope: RetrievalScope | None = None
     allow_partial_sources: Annotated[bool, Field(strict=True)] = False

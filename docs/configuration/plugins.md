@@ -124,8 +124,8 @@ with Memory.from_config(config, factories=factories) as memory:
     print(result.document())
 ```
 
-`Memory.from_config()` also accepts this shape as a plain mapping. `settings` and top-level
-`retention` retain their existing meanings. Declaring a registered backend does not add an
+`Memory.from_config()` also accepts this shape as a plain mapping. `settings` (including
+`settings.retention`) retains its existing meaning. Declaring a registered backend does not add an
 automatic Pipeline stage; its existing memory capability determines where the kernel uses it.
 The host chooses when to invoke additional tools directly or through an agent.
 

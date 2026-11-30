@@ -102,19 +102,18 @@ def test_local_embedding_config_forwards_precision_and_encoder_selection(
     }
 
 
-def test_conflicting_retention_is_rejected_before_constructing_backends(
+def test_top_level_retention_is_rejected_before_constructing_backends(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def unexpected_build(_config: configuration.EmbeddingProviderConfig) -> TinyEmbedder:
         pytest.fail("invalid configuration must not allocate a backend")
 
     monkeypatch.setattr(configuration, "_build_embedding", unexpected_build)
-    with pytest.raises(ValidationError, match="declared both"):
+    with pytest.raises(ValidationError, match="retention"):
         build_memory_composition(
             {
                 "embedding": {"provider": "openai"},
                 "retention": {"media_days": 7},
-                "settings": {"retention": {"forgotten_days": 1}},
             }
         )
 

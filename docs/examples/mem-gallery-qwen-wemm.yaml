@@ -45,7 +45,6 @@ generation:
   stream: false
   timeout: 180.0
   video_limit: 2
-retention: null
 settings:
   ambiguity_margin: 0.01
   decay_half_life_days: null

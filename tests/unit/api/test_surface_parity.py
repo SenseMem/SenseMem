@@ -20,6 +20,7 @@ from pydantic import BaseModel
 
 import sensemem
 from sensemem import Memory, cli
+from sensemem._capacity import Capacity
 from sensemem.api import app as rest
 from sensemem.api import content, errors, responses, schemas
 from sensemem.api import mcp as mcp_adapter
@@ -233,6 +234,12 @@ class _UnusedMemory:
     @property
     def capabilities(self) -> MemoryCapabilities:
         return CAPABILITIES
+
+    def _request_capacity(self) -> Capacity:
+        return Capacity(32)
+
+    def _stream_workers(self) -> None:
+        return None
 
 
 @pytest.mark.parametrize("operation", sorted(SHARED_OPERATIONS))
@@ -643,12 +650,10 @@ def test_the_context_budget_transport_defaults_come_from_the_sdk_value() -> None
         "max_latency_ms": budget.max_latency_ms,
     }
 
-    # One declaration, published under two component names; both must default from the SDK.
-    for model in (schemas.ContextBudgetRequest, content.ContextBudgetInput):
-        assert {
-            name: field.get_default(call_default_factory=True)
-            for name, field in model.model_fields.items()
-        } == expected, model.__name__
+    assert {
+        name: field.get_default(call_default_factory=True)
+        for name, field in content.ContextBudgetInput.model_fields.items()
+    } == expected
 
 
 def test_the_mcp_instructions_publish_the_declared_capability_view() -> None:

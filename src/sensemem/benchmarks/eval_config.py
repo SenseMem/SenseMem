@@ -125,8 +125,6 @@ _PARTIAL_SAMPLES_FILE = "samples.partial.jsonl"
 
 _MEDIA_MANIFEST_FILE = "media-manifest.jsonl"
 
-_MODALITY_BY_SUFFIX = MODALITY_BY_SUFFIX
-
 
 @dataclass(frozen=True, slots=True)
 class _Arguments:
@@ -237,19 +235,19 @@ def _build_parser(prog: str | None) -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--full-context-chars",
-        type=_positive_int,
+        type=positive_int,
         default=None,
         help="character budget the full-context arm stuffs into one prompt",
     )
     parser.add_argument(
         "--compile-max-items",
-        type=_positive_int,
+        type=positive_int,
         default=None,
         help="ContextBudget.max_items for the compile arm",
     )
     parser.add_argument(
         "--compile-max-chars",
-        type=_positive_int,
+        type=positive_int,
         default=None,
         help="ContextBudget.max_chars for the compile arm",
     )
@@ -343,17 +341,17 @@ def _build_parser(prog: str | None) -> argparse.ArgumentParser:
         help="generation settings; supports temperature, max_tokens and enable_thinking",
     )
     parser.add_argument("--batch-size", "-b", default=None)
-    parser.add_argument("--max-batch-size", type=_positive_int, default=None)
-    parser.add_argument("--unit-concurrency", type=_positive_int, default=None)
+    parser.add_argument("--max-batch-size", type=positive_int, default=None)
+    parser.add_argument("--unit-concurrency", type=positive_int, default=None)
     parser.add_argument(
         "--ingest-concurrency",
-        type=_positive_int,
+        type=positive_int,
         default=None,
         help="concurrent add_many chunks per unit; requires add without history-dependent backends",
     )
-    parser.add_argument("--request-concurrency", type=_positive_int, default=None)
-    parser.add_argument("--judge-concurrency", type=_positive_int, default=None)
-    parser.add_argument("--recall-limit", type=_positive_int, default=None)
+    parser.add_argument("--request-concurrency", type=positive_int, default=None)
+    parser.add_argument("--judge-concurrency", type=positive_int, default=None)
+    parser.add_argument("--recall-limit", type=positive_int, default=None)
     parser.add_argument(
         "--answer-policy",
         choices=get_args(AnswerPolicy),
@@ -364,7 +362,7 @@ def _build_parser(prog: str | None) -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--seed", type=_seed_values, default=None)
-    parser.add_argument("--bootstrap-samples", type=_positive_int, default=None)
+    parser.add_argument("--bootstrap-samples", type=positive_int, default=None)
     parser.add_argument(
         "--repeat-index",
         type=_nonnegative_int,
@@ -894,7 +892,7 @@ def _evaluation_config(
         for memory in unit.memories
         for atom in memory.content
         if isinstance(atom, Path)
-        and (modality := _MODALITY_BY_SUFFIX.get(atom.suffix.casefold())) is not None
+        and (modality := MODALITY_BY_SUFFIX.get(atom.suffix.casefold())) is not None
     )
     required.update(
         modality
@@ -903,7 +901,7 @@ def _evaluation_config(
         for question in unit.questions
         for atom in question.content
         if isinstance(atom, Path)
-        and (modality := _MODALITY_BY_SUFFIX.get(atom.suffix.casefold())) is not None
+        and (modality := MODALITY_BY_SUFFIX.get(atom.suffix.casefold())) is not None
     )
     return replace(
         config,
@@ -1195,9 +1193,6 @@ def _generation_temperature(
     if temperature != 0:
         raise ValueError(f"{model} does not support the configured temperature")
     return None
-
-
-_positive_int = positive_int
 
 
 def _nonnegative_float(value: str) -> float:

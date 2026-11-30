@@ -37,21 +37,10 @@ SentenceTransformersEmbedder(
     dtype: Literal["auto", "float32", "bfloat16"] = "auto",
     modalities: Iterable[Modality] | None = None,
 )
-
-SentenceTransformersEmbedder.load(
-    model_id: str,
-    *,
-    revision: str | None = None,
-    dimension: int | None = None,
-    device: str | None = None,
-    batch_size: int = 32,
-    dtype: Literal["auto", "float32", "bfloat16"] = "auto",
-    modalities: Iterable[Modality] | None = None,
-) -> SentenceTransformersEmbedder
 ```
 
 A supplied encoder implements supports, `get_embedding_dimension`, `encode_query`, and `encode_document`.
-Without one, constructor/load immediately load the checkpoint. Explicit revision is a complete
+Without one, the constructor immediately loads the checkpoint. Explicit revision is a complete
 40-character commit; omission resolves the Hub revision and needs access. An injected encoder
 needs an immutable model _commit_hash or explicit revision. Remote model code is disabled.
 
@@ -78,15 +67,6 @@ SentenceTransformersReranker(
     batch_size: int = 32,
     max_length: int = 1024,
 )
-
-SentenceTransformersReranker.load(
-    model_id: str,
-    *,
-    revision: str | None = None,
-    device: str | None = None,
-    batch_size: int = 32,
-    max_length: int = 1024,
-) -> SentenceTransformersReranker
 ```
 
 Loads a pinned cross-encoder when no encoder is supplied. Omitted revision resolves through Hub;
@@ -140,21 +120,6 @@ Qwen3VLReranker(
     video_frames: int = 8,
     video_cache_bytes: int = 268435456,
 )
-
-Qwen3VLReranker.load(
-    model_id: str,
-    *,
-    revision: str | None = None,
-    device: str | None = None,
-    batch_size: int = 32,
-    max_length: int = 8192,
-    gpu_memory_utilization: float = 0.9,
-    image_limit: int = 8,
-    video_limit: int = 2,
-    image_max_pixels: int = 262144,
-    video_frames: int = 8,
-    video_cache_bytes: int = 268435456,
-) -> Qwen3VLReranker
 ```
 
 Requires the reranking extra on Linux x86-64/CUDA. Device is `None` or cuda; CPU/MPS/cuda:N are
@@ -455,34 +420,26 @@ not an assertion about what a photo depicts. The source snapshot may postdate ca
 properties. No persistent database connection is held between lookups. Multiple instances may
 share this immutable external index; it is not a SenseMem `data_dir` or an isolation boundary.
 
-The single-region v1 index has SQLite tables `metadata(key,value)`,
-`features(id,osm_type,osm_id,kind,tags_json,geometry_wkb)` and RTree
+The index has SQLite tables `metadata(key,value)`,
+`features(id,osm_type,osm_id,kind,tags_json,geometry_wkb,source_index)` and RTree
 `bounds(id,min_lon,max_lon,min_lat,max_lat)`. Metadata values are JSON. Its recipe is exactly
-`offline-osm-named-geometries-v1-aeqd-wgs84-step0005`; source geometry must be densified to at
-most 0.0005 degrees. Source metadata requires an HTTPS URL, source SHA256, ISO snapshot date,
-`extract_bbox_lonlat` and optional header fields. Attribution is
-`© OpenStreetMap contributors; ODbL 1.0`, with license URL
+`offline-osm-named-geometries-v2-aeqd-wgs84-step0005`; source geometry must be densified to at
+most 0.0005 degrees. Metadata declares `sources`, a non-empty ordered list of source mappings, each
+requiring an HTTPS URL, source SHA256, ISO snapshot date, `extract_bbox_lonlat` and optional header
+fields. Attribution is `© OpenStreetMap contributors; ODbL 1.0`, with license URL
 `https://www.openstreetmap.org/copyright`. The index declares
 `geometry_segment_max_degrees=0.0005` and `complete_world_or_region_map=false`.
-No alternate schema is migrated or guessed, and the SDK does not build an index from raw OSM.
+An invalid `source_index` or duplicate `(osm_type, osm_id)` feature rejects the index; each feature
+belongs to exactly one source. No alternate schema is migrated or guessed, and the SDK does not
+build an index from raw OSM.
 
-A multi-region index uses the explicit recipe
-`offline-osm-named-geometries-v2-aeqd-wgs84-step0005`. Its `features` table adds
-`source_index` after the six v1 columns; `bounds` is unchanged. Metadata replaces `source`
-with `sources`, an ordered list of at least two complete source mappings with the same
-provenance fields described above. Mixing `source` and `sources`, an invalid source index,
-or duplicate `(osm_type, osm_id)` features rejects the index. Each feature belongs to exactly
-one source; the adapter does not choose between duplicate copies of an OSM feature.
-
-The constructor is unchanged. For v2, `nearby` and `provenance` return the complete `sources`
-list instead of `source`, and each candidate carries its original zero-based `source_index`.
-A lookup first admits sources whose own extract bounds contain the coordinate, then sorts
-their geometry candidates together by distance before applying the same candidate limit.
-The answer context includes `map_sources` in stable source-index order for only the sources
-represented by the candidates actually admitted under the budget. Each entry identifies its
-source index, URL, PBF SHA, snapshot date and replication timestamp; there is no synthesized
-single date or source file. Source headers and candidates share the character budget,
-including every repeated metadata occurrence. V1 retains its existing single-source fields.
+`nearby` and `provenance` return the complete `sources` list, and each candidate carries its
+original zero-based `source_index`. A lookup first admits sources whose own extract bounds contain
+the coordinate, then sorts their geometry candidates together by distance before applying the same
+candidate limit. The answer context includes `map_sources` in stable source-index order for only
+the sources represented by the candidates actually admitted under the budget. Each entry identifies
+its source index, URL, PBF SHA, snapshot date and replication timestamp. Source headers and
+candidates share the character budget, including every repeated metadata occurrence.
 
 Supply a complete, checkpointed main SQLite snapshot and keep it immutable. Only that main file
 is SHA-verified and queried, using SQLite's immutable read-only mode; adjacent WAL/SHM files

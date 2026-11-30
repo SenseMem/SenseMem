@@ -191,7 +191,7 @@ Request fields and defaults are:
 | `RetentionRequest` | `dry_run=false` |
 | `ContextRequest` | required `goal`; optional `budget`, `reference_at`, `scope`; `allow_partial_sources=false`; `supplements=[]` |
 | `ContextSupplementInput` | required nonempty `content` and `source`; optional timezone-aware `observed_at` and `expires_at` |
-| `ContextBudgetRequest` | `max_chars=16000`; `max_items=24`; `min_confidence=0.0`; `selected_proofs=false`; optional `max_media_items` (`0` for a text-only bundle); optional `memory_types` with at least one value; optional `freshness_seconds`; optional `max_latency_ms` |
+| `ContextBudgetInput` | `max_chars=16000`; `max_items=24`; `min_confidence=0.0`; `selected_proofs=false`; optional `max_media_items` (`0` for a text-only bundle); optional `memory_types` with at least one value; optional `freshness_seconds`; optional `max_latency_ms` |
 | `SettleRequest` | `limit=100`; `max_attempts=3`; optional `memory_ids` with 1–100 IDs |
 | `PerceptionRequest` | required `memory_id`; optional `kinds` array containing `"speech"` and/or `"faces"` |
 | `IdentityRegisterRequest` | required `identity_id`, `name`; optional `relationship` |

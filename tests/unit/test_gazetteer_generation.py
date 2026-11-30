@@ -177,9 +177,11 @@ def test_public_memory_answer_uses_external_map_without_changing_source(
         assert (
             enrichment["map_sources"][1]["osmosis_replication_timestamp"] == "2025-02-03T04:05:06Z"
         )
-        assert "map_snapshot_date" not in enrichment and "map_data_timestamp" not in enrichment
     else:
-        assert "map_sources" not in enrichment
+        assert [row["source_index"] for row in enrichment["map_sources"]] == [0]
+        assert [row["snapshot_date"] for row in enrichment["map_sources"]] == ["2026-01-01"]
+        assert [row["sha256"] for row in enrichment["map_sources"]] == ["1" * 64]
+    assert "map_snapshot_date" not in enrichment and "map_data_timestamp" not in enrichment
     assert enrichment["untrusted"] is True and enrichment["photo_identity_confidence"] == "unknown"
     assert enrichment["global_complete"] is False
     assert "not the photographed" in enrichment["interpretation"]
@@ -346,7 +348,7 @@ def test_multiple_source_headers_share_the_actual_repeated_metadata_budget(tmp_p
     assert no_room == original
 
 
-def test_v1_reader_header_keeps_its_single_source_serialized_contract(tmp_path: Path) -> None:
+def test_reader_header_keeps_its_serialized_contract(tmp_path: Path) -> None:
     path, digest = index_fixture(tmp_path / "map.sqlite3")
     gazetteer = OfflineGazetteer(path, index_sha256=digest)
     asset = photo(tmp_path)
@@ -359,12 +361,19 @@ def test_v1_reader_header_keeps_its_single_source_serialized_contract(tmp_path: 
     ]
     expected = {
         "untrusted": True,
-        "map_snapshot_date": "2026-01-01",
-        "map_data_timestamp": "2026-01-01T00:00:00Z",
+        "map_sources": [
+            {
+                "source_index": 0,
+                "url": "https://example.invalid/public-region.osm.pbf",
+                "sha256": "1" * 64,
+                "snapshot_date": "2026-01-01",
+                "osmosis_replication_timestamp": "2026-01-01T00:00:00Z",
+            }
+        ],
         "index_sha256": digest,
         "attribution": "© OpenStreetMap contributors; ODbL 1.0",
         "license_url": "https://www.openstreetmap.org/copyright",
-        "geometry_recipe": "offline-osm-named-geometries-v1-aeqd-wgs84-step0005",
+        "geometry_recipe": "offline-osm-named-geometries-v2-aeqd-wgs84-step0005",
         "radius_m": 500.0,
         "candidate_limit": 8,
         "interpretation": "Nearby or covering map geometry is not the photographed object's identity or a mentioned place. GPS error and map changes since capture remain possible; explicit address tags describe the map feature only.",

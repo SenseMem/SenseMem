@@ -27,7 +27,6 @@ from pydantic import (
 )
 
 from sensemem import Memory
-from sensemem._capacity import Capacity
 from sensemem.api.content import (
     Content,
     ContextBudgetInput,
@@ -519,7 +518,7 @@ def _register_identity_tools(
 
 
 def _request_admission(memory: Memory) -> ServerMiddleware[None]:
-    slots = memory._request_capacity() if isinstance(memory, Memory) else Capacity(32)
+    slots = memory._request_capacity()
 
     async def admit(
         context: ServerRequestContext[None, object], call_next: CallNext

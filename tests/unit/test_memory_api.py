@@ -3912,23 +3912,26 @@ def test_composite_query_keeps_aggregate_and_focused_retrieval_keys(tmp_path: Pa
             )
         )
         composite = models.embed_inputs[-1]
-        lexical_query = _FakeIndex.instances[-1].lexical_queries[-1]
+        lexical_queries = list(_FakeIndex.instances[-1].lexical_queries)
         memory.search("find the red frame")
         single = models.embed_inputs[-1]
 
     assert [value.modalities for value in composite] == [
         {Modality.TEXT, Modality.IMAGE},
-        {Modality.TEXT, Modality.IMAGE},
+        {Modality.TEXT},
         {Modality.TEXT},
         {Modality.IMAGE},
     ]
     assert "Answer with the matching evidence only." in composite[0].text
     assert [value.text for value in composite[1:]] == [
         "find the red frame",
-        "find the red frame",
+        "Answer with the matching evidence only.",
         "",
     ]
-    assert lexical_query == "find the red frame"
+    assert lexical_queries == [
+        "find the red frame",
+        "find the red frame\n\nAnswer with the matching evidence only.",
+    ]
     assert len(single) == 1
     assert models.embed_tasks[-2:] == [EmbedTask.QUERY, EmbedTask.QUERY]
 
@@ -8762,10 +8765,10 @@ def test_a_thin_best_effort_answer_buys_one_replan_round(
     assert answered.abstained is False
 
 
-def test_a_refusal_the_caller_asked_for_is_not_replanned_behind_their_back(
+def test_strict_answer_policy_also_replans_after_an_abstention(
     tmp_path: Path,
 ) -> None:
-    """Under `strict` the abstention is the caller's answer, not a failure to work around."""
+    """Abstention triggers recall replanning up to `recall_rounds` under `strict` too."""
     models = _FakeModels()
     models.recall_plan = _plan("set", {"op": "match", "terms": ["wrench"]})
     models.abstentions = 1
@@ -8774,9 +8777,9 @@ def test_a_refusal_the_caller_asked_for_is_not_replanned_behind_their_back(
 
         answered = memory.ask("how many wrenches?")
 
-    assert len(models.plan_calls) == 1
-    assert len(models.answer_calls) == 1
-    assert answered.abstained is True
+    assert len(models.plan_calls) == 2
+    assert len(models.answer_calls) == 2
+    assert answered.abstained is False
 
 
 def test_one_round_is_a_configured_ceiling_on_replanning(tmp_path: Path) -> None:
@@ -8798,8 +8801,7 @@ def test_a_streaming_caller_sees_only_the_round_that_stands(tmp_path: Path) -> N
     Two complete answers with no boundary between them is not something a caller can render, and
     a caller who concatenated the deltas would hold text the terminal result contradicts. So a
     round a later one may replace is held until it is known to stand, and the answer streamed is
-    the answer returned. The last round -- and every round under `strict`, where no replan is
-    possible -- streams as the provider produces it.
+    the answer returned. The last round streams as the provider produces it.
     """
     models = _FakeModels()
     models.recall_plan = _plan("set", {"op": "match", "terms": ["wrench"]})

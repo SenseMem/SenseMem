@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
+from sensemem._capacity import Capacity
 from sensemem.content import AssetRef, ContentInput
 from sensemem.context_bundle import ContextBundle
 from sensemem.context_values import (
@@ -234,6 +235,12 @@ class MemoryStub:
 
     def close(self) -> None:
         self.close_count += 1
+
+    def _request_capacity(self) -> Capacity:
+        return Capacity(32)
+
+    def _stream_workers(self) -> None:
+        return None
 
     def _fail(self) -> None:
         if self.failure is not None:

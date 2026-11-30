@@ -143,29 +143,6 @@ class SentenceTransformersEmbedder:
             recipe, self._model_id, self._revision, self._dimension, dtype=precision
         )
 
-    @classmethod
-    def load(
-        cls,
-        model_id: str,
-        *,
-        revision: str | None = None,
-        dimension: int | None = None,
-        device: str | None = None,
-        batch_size: int = 32,
-        dtype: Literal["auto", "float32", "bfloat16"] = "auto",
-        modalities: Iterable[Modality] | None = None,
-    ) -> SentenceTransformersEmbedder:
-        """Resolve and load an immutable model revision."""
-        return cls(
-            model_id=model_id,
-            revision=revision,
-            dimension=dimension,
-            device=device,
-            batch_size=batch_size,
-            dtype=dtype,
-            modalities=modalities,
-        )
-
     @property
     def embedding_capabilities(self) -> frozenset[Modality]:
         return self._capabilities
@@ -583,25 +560,6 @@ class SentenceTransformersReranker:
         self._encoder = encoder
         self._lock = threading.RLock()
         self._closed = False
-
-    @classmethod
-    def load(
-        cls,
-        model_id: str,
-        *,
-        revision: str | None = None,
-        device: str | None = None,
-        batch_size: int = 32,
-        max_length: int = 1024,
-    ) -> SentenceTransformersReranker:
-        """Resolve an immutable revision and load the optional local model."""
-        return cls(
-            model_id=model_id,
-            revision=revision,
-            device=device,
-            batch_size=batch_size,
-            max_length=max_length,
-        )
 
     @property
     def reranking_capabilities(self) -> frozenset[Modality]:

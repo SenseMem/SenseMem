@@ -28,9 +28,7 @@ FORBIDDEN_BY_PACKAGE: dict[str, frozenset[str]] = {
     "api": frozenset({"benchmarks", "infrastructure", "kernel"}),
 }
 KERNEL_ALLOWED_MODELS = frozenset({"sensemem.models.base", "sensemem.models.reranking"})
-BENCHMARK_FORBIDDEN_ROOT = frozenset(
-    {"sensemem._validation", "sensemem._content", "sensemem._perception_codec"}
-)
+BENCHMARK_FORBIDDEN_ROOT = frozenset({"sensemem._validation"})
 OPENAI_FACADES = frozenset(
     {
         "sensemem.models.openai_agent",

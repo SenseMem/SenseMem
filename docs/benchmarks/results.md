@@ -34,9 +34,8 @@ increases. Shading gives 95% persona-cluster bootstrap intervals from 2,000 resa
 70 personas, conditional on fixed predictions.*
 
 Follow the [MOSAIC reproduction guide](mosaic-native.md) for service setup and full-run commands.
-The [configuration](../examples/mosaic-embeddinggemma2-qwen38.yaml) and
-[measurement summary](runs/mosaic-native-2026-11-06.json) preserve the scoring populations,
-model-service information, and input identities.
+The [configuration](../examples/mosaic-embeddinggemma2-qwen38.yaml) preserves the model-service
+settings and run parameters for this evaluation.
 
 ## Evidence-grounded answers on ATM-Bench
 

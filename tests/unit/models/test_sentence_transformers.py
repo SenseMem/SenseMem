@@ -434,7 +434,9 @@ def test_embeddinggemma2_loader_uses_safe_precision(
         ),
     }
     monkeypatch.setattr(sentence_transformers, "import_module", modules.__getitem__)
-    SentenceTransformersEmbedder.load("google/embeddinggemma-2", revision=REVISION, device=device)
+    SentenceTransformersEmbedder(
+        model_id="google/embeddinggemma-2", revision=REVISION, device=device
+    )
 
     assert calls == [
         {
@@ -476,8 +478,11 @@ def test_embeddinggemma2_loads_only_selected_towers_and_limits_routes(
         "import_module",
         lambda _name: SimpleNamespace(SentenceTransformer=factory),
     )
-    embedder = SentenceTransformersEmbedder.load(
-        "google/embeddinggemma-2", revision=REVISION, dtype="float32", modalities=modalities
+    embedder = SentenceTransformersEmbedder(
+        model_id="google/embeddinggemma-2",
+        revision=REVISION,
+        dtype="float32",
+        modalities=modalities,
     )
     assert calls[0].get("config_kwargs", {}) == disabled
     assert calls[0]["model_kwargs"] == {"dtype": "float32"}
@@ -499,14 +504,17 @@ def test_embeddinggemma2_precision_changes_space_but_tower_selection_does_not(
         "import_module",
         lambda _name: SimpleNamespace(SentenceTransformer=lambda *_args, **_kwargs: encoder),
     )
-    full = SentenceTransformersEmbedder.load(
-        "google/embeddinggemma-2", revision=REVISION, dtype="float32"
+    full = SentenceTransformersEmbedder(
+        model_id="google/embeddinggemma-2", revision=REVISION, dtype="float32"
     )
-    text = SentenceTransformersEmbedder.load(
-        "google/embeddinggemma-2", revision=REVISION, dtype="float32", modalities=(Modality.TEXT,)
+    text = SentenceTransformersEmbedder(
+        model_id="google/embeddinggemma-2",
+        revision=REVISION,
+        dtype="float32",
+        modalities=(Modality.TEXT,),
     )
-    bf16 = SentenceTransformersEmbedder.load(
-        "google/embeddinggemma-2", revision=REVISION, dtype="bfloat16"
+    bf16 = SentenceTransformersEmbedder(
+        model_id="google/embeddinggemma-2", revision=REVISION, dtype="bfloat16"
     )
     previous = SentenceTransformersEmbedder(
         encoder, model_id="google/embeddinggemma-2", revision=REVISION
@@ -675,7 +683,9 @@ def test_embeddinggemma2_video_decoder_uses_pyav_and_keeps_sampling(
 
     encoder = VideoEncoder([[1.0, 0.0]])
     monkeypatch.setattr(sentence_transformers, "import_module", importer)
-    SentenceTransformersEmbedder.load("google/embeddinggemma-2", revision=REVISION, device="cpu")
+    SentenceTransformersEmbedder(
+        model_id="google/embeddinggemma-2", revision=REVISION, device="cpu"
+    )
 
     def sample(_metadata: object) -> list[int]:
         return [0]
@@ -737,8 +747,8 @@ def test_standard_loader_passes_the_immutable_revision_directly(
         raise ImportError(name)
 
     monkeypatch.setattr(sentence_transformers, "import_module", importer)
-    loaded = SentenceTransformersEmbedder.load(
-        "org/custom",
+    loaded = SentenceTransformersEmbedder(
+        model_id="org/custom",
         revision=REVISION,
         dimension=2,
         device="cpu",
@@ -779,7 +789,7 @@ def test_loader_resolves_an_omitted_revision_before_loading(
         "sentence_transformers": SimpleNamespace(SentenceTransformer=factory),
     }
     monkeypatch.setattr(sentence_transformers, "import_module", modules.__getitem__)
-    inferred = SentenceTransformersEmbedder.load("org/text")
+    inferred = SentenceTransformersEmbedder(model_id="org/text")
     pinned = SentenceTransformersEmbedder(encoder, model_id="org/text", revision=REVISION)
 
     assert calls == ["org/text", ("org/text", REVISION)]
@@ -796,7 +806,7 @@ def test_loader_rejects_unresolved_revisions_before_loading(
 
     monkeypatch.setattr(sentence_transformers, "import_module", imported)
     with pytest.raises(ModelError, match=r"resolve.*revision"):
-        SentenceTransformersEmbedder.load("org/text")
+        SentenceTransformersEmbedder(model_id="org/text")
 
 
 def test_revision_resolution_maps_hub_failures(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -809,7 +819,7 @@ def test_revision_resolution_maps_hub_failures(monkeypatch: pytest.MonkeyPatch) 
         lambda _name: SimpleNamespace(model_info=model_info),
     )
     with pytest.raises(ModelError, match=r"resolve.*revision"):
-        SentenceTransformersEmbedder.load("org/text")
+        SentenceTransformersEmbedder(model_id="org/text")
 
 
 def test_optional_dependency_and_mutable_revision_fail_before_execution(
@@ -823,15 +833,15 @@ def test_optional_dependency_and_mutable_revision_fail_before_execution(
 
     monkeypatch.setattr(sentence_transformers, "import_module", missing)
     with pytest.raises(ValidationError, match="immutable"):
-        SentenceTransformersEmbedder.load("org/custom", revision="main")
+        SentenceTransformersEmbedder(model_id="org/custom", revision="main")
     assert imported == []
 
     with pytest.raises(ModelError, match="local extra"):
-        SentenceTransformersEmbedder.load("org/text", revision=REVISION)
+        SentenceTransformersEmbedder(model_id="org/text", revision=REVISION)
     assert imported == ["sentence_transformers"]
 
     with pytest.raises(ModelError, match="local extra"):
-        SentenceTransformersEmbedder.load("org/text")
+        SentenceTransformersEmbedder(model_id="org/text")
     assert imported == ["sentence_transformers", "huggingface_hub"]
 
 

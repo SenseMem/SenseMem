@@ -1,4 +1,4 @@
-"""A small named-geometry v1 external index, with no benchmark inputs."""
+"""Small named-geometry v2 external indexes, with no benchmark inputs."""
 
 from __future__ import annotations
 
@@ -54,14 +54,16 @@ def index_fixture(path: Path) -> tuple[Path, str]:
         ),
     )
     metadata: dict[str, Any] = {
-        "recipe": "offline-osm-named-geometries-v1-aeqd-wgs84-step0005",
-        "source": {
-            "url": "https://example.invalid/public-region.osm.pbf",
-            "snapshot_date": "2026-01-01",
-            "sha256": "1" * 64,
-            "extract_bbox_lonlat": [-1, -1, 1, 1],
-            "header": {"osmosis_replication_timestamp": "2026-01-01T00:00:00Z"},
-        },
+        "recipe": "offline-osm-named-geometries-v2-aeqd-wgs84-step0005",
+        "sources": [
+            {
+                "url": "https://example.invalid/public-region.osm.pbf",
+                "snapshot_date": "2026-01-01",
+                "sha256": "1" * 64,
+                "extract_bbox_lonlat": [-1, -1, 1, 1],
+                "header": {"osmosis_replication_timestamp": "2026-01-01T00:00:00Z"},
+            }
+        ],
         "attribution": "© OpenStreetMap contributors; ODbL 1.0",
         "license_url": "https://www.openstreetmap.org/copyright",
         "geometry_segment_max_degrees": 0.0005,
@@ -70,7 +72,7 @@ def index_fixture(path: Path) -> tuple[Path, str]:
     with closing(sqlite3.connect(path)) as connection, connection:
         connection.executescript(
             "CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);"
-            "CREATE TABLE features(id INTEGER PRIMARY KEY,osm_type TEXT,osm_id INTEGER,kind TEXT,tags_json TEXT,geometry_wkb BLOB,UNIQUE(osm_type,osm_id));"
+            "CREATE TABLE features(id INTEGER PRIMARY KEY,osm_type TEXT,osm_id INTEGER,kind TEXT,tags_json TEXT,geometry_wkb BLOB,source_index INTEGER,UNIQUE(osm_type,osm_id));"
             "CREATE VIRTUAL TABLE bounds USING rtree(id,min_lon,max_lon,min_lat,max_lat);"
         )
         connection.executemany(
@@ -80,8 +82,8 @@ def index_fixture(path: Path) -> tuple[Path, str]:
         for index, (osm_type, osm_id, kind, tags, shape) in enumerate(features):
             shape = pytest.importorskip("shapely").segmentize(shape, 0.0005)
             connection.execute(
-                "INSERT INTO features VALUES(?,?,?,?,?,?)",
-                (index, osm_type, osm_id, kind, json.dumps(tags), shape.wkb),
+                "INSERT INTO features VALUES(?,?,?,?,?,?,?)",
+                (index, osm_type, osm_id, kind, json.dumps(tags), shape.wkb, 0),
             )
             west, south, east, north = shape.bounds
             connection.execute(
@@ -96,8 +98,8 @@ def multi_index_fixture(path: Path) -> tuple[Path, str]:
     index_fixture(path)
     with closing(sqlite3.connect(path)) as connection, connection:
         source = json.loads(
-            connection.execute("SELECT value FROM metadata WHERE key='source'").fetchone()[0]
-        )
+            connection.execute("SELECT value FROM metadata WHERE key='sources'").fetchone()[0]
+        )[0]
         second = {
             **source,
             "url": "https://example.invalid/second-region.osm.pbf",
@@ -106,15 +108,10 @@ def multi_index_fixture(path: Path) -> tuple[Path, str]:
             "extract_bbox_lonlat": [0.04, 0.02, 11, 11],
             "header": {"osmosis_replication_timestamp": "2025-02-03T04:05:06Z"},
         }
-        connection.execute("DELETE FROM metadata WHERE key='source'")
         connection.execute(
-            "INSERT INTO metadata VALUES('sources',?)", (json.dumps([source, second]),)
+            "UPDATE metadata SET value=? WHERE key='sources'",
+            (json.dumps([source, second]),),
         )
-        connection.execute(
-            "UPDATE metadata SET value=? WHERE key='recipe'",
-            (json.dumps("offline-osm-named-geometries-v2-aeqd-wgs84-step0005"),),
-        )
-        connection.execute("ALTER TABLE features ADD COLUMN source_index INTEGER")
         connection.execute("DELETE FROM features")
         connection.execute("DELETE FROM bounds")
         values = [

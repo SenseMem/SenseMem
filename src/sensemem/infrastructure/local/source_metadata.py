@@ -66,19 +66,10 @@ def enrich_metadata(
         available += len(candidates)
         if not candidates:
             continue
-        sources = cast(list[Mapping[str, object]] | None, response.get("sources"))
-        if sources is None:
-            source = cast(Mapping[str, object], response["source"])
-            header = cast(Mapping[str, object], source.get("header", {}))
-            source_fields: dict[str, object] = {
-                "map_snapshot_date": source["snapshot_date"],
-                "map_data_timestamp": header.get("osmosis_replication_timestamp"),
-            }
-        else:
-            source_fields = {"map_sources": []}
+        sources = cast(list[Mapping[str, object]], response["sources"])
         enrichment = {
             "untrusted": True,
-            **source_fields,
+            "map_sources": [],
             "index_sha256": gazetteer.index_sha256,
             "attribution": response["attribution"],
             "license_url": response["license_url"],
@@ -93,9 +84,9 @@ def enrich_metadata(
         chosen_payload: dict[str, object] | None = None
         cost = 0
         for candidate in candidates:
-            trial = {**enrichment, "candidates": [*chosen, candidate]}
-            if sources is not None:
-                trial["map_sources"] = [
+            trial = {
+                **enrichment,
+                "map_sources": [
                     {
                         "source_index": index,
                         "url": sources[index]["url"],
@@ -108,7 +99,9 @@ def enrich_metadata(
                     for index in sorted(
                         {cast(int, value["source_index"]) for value in [*chosen, candidate]}
                     )
-                ]
+                ],
+                "candidates": [*chosen, candidate],
+            }
             added = (len(_json_text({"offline_osm_candidates": trial})) - 1) * occurrences[
                 identifier
             ]

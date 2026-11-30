@@ -93,11 +93,11 @@ resolved mapping and keeps the read bounded by delivered items.
 
 ## Benchmark reading route
 
-`benchmarks/eval.py` owns CLI and run orchestration. `eval_options.py` contains immutable values;
+`benchmarks/eval.py` owns CLI and run orchestration. `eval_config.py` contains immutable options;
 clients, stores, caches, semaphores and observers remain explicit arguments. `eval_inputs.py`
 owns corpus boundaries and cache identities, `eval_ingest.py` owns checkpointed ingestion,
 `eval_answers.py` owns question execution, `eval_runner.py` owns isolated units and replay,
-`eval_samples.py` owns observed/cached sample conversion, and `eval_report.py` owns reports.
+`eval_results.py` owns result and sample structures, and `eval_report.py` owns reports.
 `IngestRunState` belongs to one run, including concurrent units; there are no process-global
 failure flags or deliberation counters. Runner v28 invalidates older response-cache identities.
 Official scorers and pinned prompt provenance remain in their existing components.

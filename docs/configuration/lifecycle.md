@@ -122,13 +122,14 @@ that fits its latency, power, and inference budget.
 
 ## Retention policy
 
-Retention is an explicit top-level section:
+Retention is declared under `settings.retention`:
 
 ```yaml
-retention:
-  media_days: 30
-  forgotten_days: 90
-  capture_failure_days: 7
+settings:
+  retention:
+    media_days: 30
+    forgotten_days: 90
+    capture_failure_days: 7
 ```
 
 | Field | Default | Effect when the host runs retention |
@@ -144,5 +145,4 @@ Start with `memory.apply_retention(dry_run=True)` and review its IDs/cascades be
 The CLI exposes `sensemem apply-retention`. Physical deletion cannot be rolled back.
 The [data-subject API](../api/python-identity.md#data-subject-rights) owns report fields and limits.
 
-Direct injection uses `MemorySettings(retention=RetentionPolicy(...))`. Declarative files prefer
-the top-level section; declaring retention there and inside settings is rejected.
+Direct injection uses the same `MemorySettings(retention=RetentionPolicy(...))` field.

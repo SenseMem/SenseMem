@@ -103,7 +103,7 @@ def test_validation_and_missing_vllm_dependency(monkeypatch: pytest.MonkeyPatch)
 
     monkeypatch.setattr(reranking, "import_module", missing)
     with pytest.raises(ModelError, match="reranking extra"):
-        Qwen3VLReranker.load("org/model", revision=REVISION)
+        Qwen3VLReranker(model_id="org/model", revision=REVISION)
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda:1", "mps"])
@@ -184,8 +184,8 @@ def test_vllm_batches_native_media_in_order_reuses_query_and_closes_images(
         }[name]
 
     monkeypatch.setattr(reranking, "import_module", importer)
-    model = Qwen3VLReranker.load(
-        "org/model", revision=REVISION, batch_size=2, gpu_memory_utilization=0.8
+    model = Qwen3VLReranker(
+        model_id="org/model", revision=REVISION, batch_size=2, gpu_memory_utilization=0.8
     )
     photo = AssetRef(
         id="photo",
@@ -283,7 +283,7 @@ def test_vllm_rejects_invalid_classifier_outputs(
     monkeypatch.setattr(
         reranking, "import_module", lambda name: SimpleNamespace(LLM=lambda **kwargs: llm)
     )
-    model = Qwen3VLReranker.load("org/model", revision=REVISION)
+    model = Qwen3VLReranker(model_id="org/model", revision=REVISION)
     with pytest.raises(ModelError) as error:
         model.rerank(ModelInput(text="question"), (ModelInput(text="source"),))
     assert error.value.reason == "response_invalid"
@@ -308,7 +308,7 @@ def test_media_limit_applies_to_query_plus_document_and_never_drops_media(
         "import_module",
         lambda name: SimpleNamespace(LLM=lambda **kwargs: llm) if name == "vllm" else loader,
     )
-    model = Qwen3VLReranker.load("org/model", revision=REVISION, image_limit=1)
+    model = Qwen3VLReranker(model_id="org/model", revision=REVISION, image_limit=1)
     image = AssetRef(
         "image",
         modality=Modality.IMAGE,

@@ -14,10 +14,10 @@ This guide provides the service setup, input protocol, and reproduction commands
 | Correct refusal rate | 53.2374% | 74 / 139 unanswerable questions |
 | False refusal rate | 0.5102% | 4 / 784 answerable questions |
 
-The 2026-11-06 measurement covers all 923 questions across 70 personas. Scheduled answerable
-questions remain in the denominator, with request failures scored as zero. The
-[configuration](../examples/mosaic-embeddinggemma2-qwen38.yaml) and
-[measurement summary](runs/mosaic-native-2026-11-06.json) retain the exact values and completion counts.
+The 2026-11-06 measurement covers all 923 questions across 70 personas (921 completed answers and
+2 failed reader requests). Scheduled answerable questions remain in the denominator, with request
+failures scored as zero. The [configuration](../examples/mosaic-embeddinggemma2-qwen38.yaml)
+preserves the model-service settings and run parameters.
 
 ## Model services
 
@@ -49,8 +49,8 @@ The judge uses the same endpoint and key by default. Set `SENSEMEM_JUDGE_BASE_UR
 Reader thinking is disabled with `reasoning_effort: none`; the MOSAIC judge uses temperature 0,
 4,096 output tokens, `thinking.type: disabled`, and `enable_thinking: false`.
 
-Record the resolved embedding, reader, and judge revisions with new measurements. Service aliases
-identify the requested models; the measurement summary retains the available model identities.
+Record the resolved embedding, reader, and judge revisions with new measurements, since service
+aliases identify only the requested models.
 
 ## Download and run
 
@@ -89,7 +89,7 @@ commit and model-service versions when recording a new measurement.
 Annotations use the [pinned MOSAIC release](https://huggingface.co/datasets/gzone0111/MOSAIC/tree/c4567178d7430d87484db1ab207f5c8aaa26199a).
 Reader instructions and scoring follow the
 [upstream evaluator](https://github.com/HKUST-KnowComp/MOSAIC/tree/82dc5ccf8063f41b28145f0c0e49747549aff457).
-The summary and task catalog retain exact input and scorer identities.
+The task catalog retains exact input and scorer identities.
 
 Each persona owns a separate physical SenseMem store. Sessions are deduplicated by session ID
 and ordered by timestamp; text chunks retain visible conversation text and media chunks retain
@@ -103,8 +103,7 @@ each followed by a space, with special tokens enabled.
 
 The public CLI sends inline media. The recorded measurement also used verified original assets
 from the official CDN after SDK media admission, preserving evidence selection and part order.
-Its summary records that transport condition. Account for inline payload size when sizing your
-gateway.
+Account for inline payload size when sizing your gateway.
 
 The headline is the mean judge score over answerable questions. Refusal rates use MOSAIC's
 refusal-phrase matcher and separate answerable/unanswerable denominators. The measurement covers

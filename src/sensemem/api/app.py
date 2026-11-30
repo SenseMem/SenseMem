@@ -276,7 +276,7 @@ def create_app(
     served = _ROUTED_OPERATIONS | (
         _EMBODIED_ROUTED_OPERATIONS if embodied_operations else frozenset()
     )
-    stream_workers = memory._stream_workers() if isinstance(memory, Memory) else None
+    stream_workers = memory._stream_workers()
     app = FastAPI(
         title="SenseMem",
         version=version("sensemem"),
@@ -288,7 +288,7 @@ def create_app(
     app.add_middleware(_RequestBodyLimit)
     app.add_middleware(
         _RequestCapacity,
-        capacity=memory._request_capacity() if isinstance(memory, Memory) else Capacity(32),
+        capacity=memory._request_capacity(),
     )
     app.add_middleware(
         _RequestTelemetry,

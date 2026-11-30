@@ -95,7 +95,7 @@ claim slots. Request builders, answer parsers, context conflict reporting, and a
 closure completion share those rules. Building a model request does not import its response parser.
 
 Shared components depend on values and contracts rather than runtime implementations.
-Top-level `_content.py` validates ordered content and snapshots it for materialization, prefetch,
+Top-level `content.py` validates ordered content and snapshots it for materialization, prefetch,
 and temporary context suppliers. `recall.py` owns the read bounds enforced by both recall plans
 and SQLite primitives. `_capacity.py` owns process-local admission for protocol adapters, kernel
 workers, and SQLite connections; local file-descriptor accounting stays in

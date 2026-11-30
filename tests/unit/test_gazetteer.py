@@ -64,10 +64,10 @@ def test_provenance_explicit_tags_shared_readers_and_cache_are_detached(tmp_path
     assert values[0]["global_complete"] is False
     candidates.clear()
     assert first.nearby(0.022, 0.049)["candidates"]
-    source = first.provenance["source"]
-    assert isinstance(source, dict)
-    source.clear()
-    assert first.provenance["source"]
+    sources = first.provenance["sources"]
+    assert isinstance(sources, list) and isinstance(sources[0], dict)
+    sources[0].clear()
+    assert cast(list[dict[str, Any]], first.provenance["sources"])[0]["url"]
 
 
 def test_changed_index_is_rejected_even_for_cached_coordinates(tmp_path: Path) -> None:
@@ -162,7 +162,7 @@ def test_unknown_or_unpinned_index_is_not_migrated(tmp_path: Path, change: str) 
             else:
                 key, value = {
                     "recipe": ("recipe", "another-schema"),
-                    "source": ("source", {}),
+                    "source": ("sources", [{}]),
                     "license": ("license_url", ""),
                 }[change]
                 connection.execute(
@@ -242,7 +242,7 @@ def test_multiple_source_indices_are_validated_before_queries(
 @pytest.mark.parametrize(
     "change",
     [
-        "single_source",
+        "empty_sources",
         "mixed_source",
         "missing_column",
         "v1_recipe",
@@ -256,10 +256,8 @@ def test_multiple_source_schema_and_provenance_fail_closed(tmp_path: Path, chang
         sources = json.loads(
             db.execute("SELECT value FROM metadata WHERE key='sources'").fetchone()[0]
         )
-        if change == "single_source":
-            db.execute(
-                "UPDATE metadata SET value=? WHERE key='sources'", (json.dumps(sources[:1]),)
-            )
+        if change == "empty_sources":
+            db.execute("UPDATE metadata SET value='[]' WHERE key='sources'")
         elif change == "mixed_source":
             db.execute("INSERT INTO metadata VALUES('source',?)", (json.dumps(sources[0]),))
         elif change == "missing_column":
@@ -267,7 +265,7 @@ def test_multiple_source_schema_and_provenance_fail_closed(tmp_path: Path, chang
         elif change == "v1_recipe":
             db.execute(
                 "UPDATE metadata SET value=? WHERE key='recipe'",
-                (json.dumps(implementation._INDEX_RECIPE),),
+                (json.dumps("offline-osm-named-geometries-v1-aeqd-wgs84-step0005"),),
             )
         elif change == "bad_provenance":
             sources[1]["sha256"] = "unbound"
