@@ -14,11 +14,7 @@ from sensemem import (
     CandidateReadPort,
     CandidateRequest,
     CandidateSource,
-    ContextSelection,
-    ContextSelectionRequest,
-    ContextSelector,
     DefaultCandidateSource,
-    DefaultContextSelector,
     DefaultQueryPolicy,
     DefaultRankingPolicy,
     IngestionStage,
@@ -46,7 +42,6 @@ class SharedPlugin(TinyEmbedder):
         self.closed = 0
         self.processed = 0
         self.ranked = 0
-        self.selected = 0
         self.planned = 0
         self.sourced = 0
 
@@ -65,10 +60,6 @@ class SharedPlugin(TinyEmbedder):
     def rank(self, request: RankingRequest) -> tuple[RankingScore, ...]:
         self.ranked += 1
         return DefaultRankingPolicy().rank(request)
-
-    def select(self, request: ContextSelectionRequest) -> ContextSelection:
-        self.selected += 1
-        return DefaultContextSelector().select(request)
 
     def close(self) -> None:
         self.closed += 1
@@ -104,7 +95,6 @@ def test_bundled_and_application_factories_share_product_paths_and_resource_owne
             {
                 "embedding": {"factory": "sensemem.embedding.openai", "options": {"dimension": 4}},
                 "ranking_policy": {"factory": "application"},
-                "context_selector": {"factory": "application"},
                 "query_policy": {"factory": "application"},
                 "candidate_source": {"factory": "application"},
             }
@@ -112,18 +102,15 @@ def test_bundled_and_application_factories_share_product_paths_and_resource_owne
     else:
         config["embedding"] = {"provider": "openai", "dimension": 4}
         config["ranking_policy"] = {"factory": "application"}
-        config["context_selector"] = {"factory": "application"}
         config["query_policy"] = {"factory": "application"}
         config["candidate_source"] = {"factory": "application"}
     with Memory.from_config(config, factories={"application": lambda _: shared}) as memory:
         record = memory.add("The key is in the workshop")
         assert memory.search("key").hits[0].id == record.id
-        assert memory.compile("key").hits[0].id == record.id
         assert shared.processed == 1
-        assert shared.ranked >= 2
-        assert shared.selected >= 1
-        assert shared.planned >= 2
-        assert shared.sourced >= 2
+        assert shared.ranked >= 1
+        assert shared.planned >= 1
+        assert shared.sourced >= 1
         assert shared.closed == 0
     assert len(received) == 1
     assert isinstance(received[0], configuration.OpenAIEmbeddingConfig)
@@ -138,14 +125,12 @@ def test_registered_builtin_default_policies_use_the_common_catalog(tmp_path: Pa
             "data_dir": str(tmp_path / "unopened"),
             "embedding": {"factory": "application"},
             "ranking_policy": {"factory": "sensemem.ranking.default"},
-            "context_selector": {"factory": "sensemem.context.default"},
             "query_policy": {"factory": "sensemem.query.default"},
             "candidate_source": {"factory": "sensemem.candidates.default"},
         },
         factories={"application": lambda _: shared},
     )
     assert isinstance(composition.plugins.ranking_policy, DefaultRankingPolicy)
-    assert isinstance(composition.plugins.context_selector, DefaultContextSelector)
     assert isinstance(composition.plugins.query_policy, DefaultQueryPolicy)
     assert isinstance(composition.plugins.candidate_source, DefaultCandidateSource)
     assert not composition.data_dir.exists()
@@ -155,7 +140,7 @@ def test_registered_builtin_default_policies_use_the_common_catalog(tmp_path: Pa
 
 @pytest.mark.parametrize(
     "slot",
-    ["ranking_policy", "context_selector", "query_policy", "candidate_source", "ingestion_stages"],
+    ["ranking_policy", "query_policy", "candidate_source", "ingestion_stages"],
 )
 def test_invalid_computation_roles_close_every_resource_before_storage_opens(
     tmp_path: Path, slot: str
@@ -179,7 +164,7 @@ def test_invalid_computation_roles_close_every_resource_before_storage_opens(
 
 @pytest.mark.parametrize(
     "slot",
-    ["ranking_policy", "context_selector", "query_policy", "candidate_source", "ingestion_stages"],
+    ["ranking_policy", "query_policy", "candidate_source", "ingestion_stages"],
 )
 def test_direct_computation_roles_are_validated_before_storage_opens(
     tmp_path: Path, slot: str
@@ -189,8 +174,6 @@ def test_direct_computation_roles_are_validated_before_storage_opens(
     with pytest.raises(ValidationError, match=rf"plugins\.{slot}"):
         if slot == "ranking_policy":
             Memory(data_dir, embedder=shared, ranking_policy=cast(RankingPolicy, wrong))
-        elif slot == "context_selector":
-            Memory(data_dir, embedder=shared, context_selector=cast(ContextSelector, wrong))
         elif slot == "query_policy":
             Memory(data_dir, embedder=shared, query_policy=cast(QueryPolicy, wrong))
         elif slot == "candidate_source":

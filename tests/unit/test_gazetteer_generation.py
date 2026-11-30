@@ -143,7 +143,7 @@ def test_public_memory_answer_uses_external_map_without_changing_source(
             tmp_path / "memory",
             embedder=TinyEmbedder(),
             answerer=answerer,
-            settings=MemorySettings(reinforce_on_answer=False, minimum_relevance=0),
+            settings=MemorySettings(minimum_relevance=0),
         ) as memory:
             assert asset.path is not None
             source = memory.add(asset.path, metadata={"source_id": "caller-photo"})

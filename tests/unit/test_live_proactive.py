@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from _feature_support import ATOMIC_MODALITIES, TinyEmbedder
 from fastapi.testclient import TestClient
+from fixtures.live import GenerationStub
 from pydantic import ValidationError
 
 from examples.live import app as demo
@@ -19,30 +20,14 @@ from sensemem import (
     AnswerResult,
     AsyncMemory,
     Blob,
-    EventObservation,
-    EventSegment,
-    EvidenceBasis,
-    FormationProposal,
     Memory,
-    MemoryIntent,
-    MemoryOperation,
+    MemoryNotFoundError,
     MemorySettings,
     MemorySpec,
     ModelInput,
     ObservationContext,
-    RecordKind,
     SearchHit,
 )
-
-
-class Segmenter:
-    event_model = "proactive-fixture"
-    event_recipe = "proactive-fixture:v1"
-
-    def segment_events(
-        self, observations: Sequence[EventObservation], *, end_of_stream: bool = False
-    ) -> tuple[EventSegment, ...]:
-        return ()
 
 
 class Reviewer:
@@ -103,7 +88,7 @@ def test_source_review_and_proactive_dialogue_preserve_origin(
 
     monkeypatch.setattr(demo, "LiveRuntime", ObservedRuntime)
 
-    def factory(config: MemorySpec) -> tuple[AsyncMemory, Segmenter]:
+    def factory(config: MemorySpec) -> tuple[AsyncMemory, GenerationStub]:
         return AsyncMemory(
             Memory(
                 config.data_dir,
@@ -111,7 +96,7 @@ def test_source_review_and_proactive_dialogue_preserve_origin(
                 answerer=reviewer,
                 settings=MemorySettings(minimum_relevance=0, ambiguity_margin=0),
             )
-        ), Segmenter()
+        ), GenerationStub()
 
     config = MemorySpec.model_validate(
         {
@@ -156,9 +141,10 @@ def test_source_review_and_proactive_dialogue_preserve_origin(
             assert await runtime.assess_event(event, runtime.memory_revision, "memory") is None
             reviewer.result = '{"speak":false,"utterance":"","reason":"none"}'
             assert await runtime.assess_event(event, runtime.memory_revision, "audio") is None
-            await memory.forget((record.id,))
+            await memory.delete(record.id)
             assert await runtime._revalidate_review((record,)) is None
-            assert await runtime.assess_event(event, runtime.memory_revision, "memory") is None
+            with pytest.raises(MemoryNotFoundError):
+                await runtime.assess_event(event, runtime.memory_revision, "memory")
             return proposal
 
         assert client.portal is not None
@@ -211,7 +197,10 @@ async def test_unrelated_write_does_not_withdraw_intact_reviewed_evidence(tmp_pa
     )
     runtime = LiveRuntime(
         config,
-        lambda config: (AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())), Segmenter()),
+        lambda config: (
+            AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())),
+            GenerationStub(),
+        ),
         "wss://realtime.example.test/v1/realtime",
     )
     try:
@@ -222,65 +211,8 @@ async def test_unrelated_write_does_not_withdraw_intact_reviewed_evidence(tmp_pa
         runtime.memory_changed(schedule=False)
         assert runtime.memory_revision > revision
         assert await runtime._revalidate_review((source,)) == runtime.memory_revision
-        await memory.forget((source.id,))
+        await memory.delete(source.id)
         runtime.memory_changed(schedule=False)
         assert await runtime._revalidate_review((source,)) is None
-    finally:
-        await runtime.close()
-
-
-async def test_withdrawn_support_rejects_a_reviewed_hit_that_becomes_hidden(tmp_path: Path) -> None:
-
-    config = MemorySpec.model_validate({"data_dir": tmp_path, "embedding": {"provider": "openai"}})
-    runtime = LiveRuntime(
-        config,
-        lambda config: (
-            AsyncMemory(
-                Memory(
-                    config.data_dir,
-                    embedder=TinyEmbedder(),
-                    settings=MemorySettings(independent_evidence=True, minimum_relevance=0),
-                )
-            ),
-            Segmenter(),
-        ),
-        "wss://realtime.example.test/v1/realtime",
-    )
-    try:
-        memory = await runtime.open_memory()
-        roots = (await memory.add("First independent event"), await memory.add("Second event"))
-        proposal = FormationProposal(
-            kind=RecordKind.TRAIT,
-            basis=EvidenceBasis.MODEL_INFERENCE,
-            content="Ada is patient",
-            subject="Ada",
-            predicate="disposition",
-            value="patient",
-            confidence=0.6,
-        )
-        first = await memory.apply(
-            MemoryOperation(
-                intent=MemoryIntent.CONSOLIDATE, evidence_ids=(roots[0].id,), proposal=proposal
-            )
-        )
-        second = await memory.apply(
-            MemoryOperation(
-                intent=MemoryIntent.CONSOLIDATE, evidence_ids=(roots[1].id,), proposal=proposal
-            )
-        )
-        reviewed_hit = next(
-            hit
-            for hit in (await memory.search("patient", limit=10)).hits
-            if hit.id == first.created_ids[0]
-        )
-        assert await runtime._revalidate_review((reviewed_hit,)) == runtime.memory_revision
-        assert await memory.rollback(second.operation_id)
-        runtime.memory_changed(schedule=False)
-        hidden = await memory.get(reviewed_hit.id)
-        assert hidden.forgotten_at is None
-        assert hidden.context is not None and not hidden.context.visible
-        assert hidden.context.retired_at is None
-        assert reviewed_hit.id not in {hit.id for hit in (await memory.search("patient")).hits}
-        assert await runtime._revalidate_review((reviewed_hit,)) is None
     finally:
         await runtime.close()

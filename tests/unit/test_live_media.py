@@ -18,7 +18,7 @@ import pytest
 from examples.live import media
 from examples.live.capture import EventCapture
 from examples.live.media import MAX_BUFFER_BYTES, MediaReceiver, _BufferedMediaInput
-from sensemem import EventChunk, ValidationError
+from sensemem import EventChunk, StreamChunk, ValidationError
 
 
 def _recording(*, video: bool = True, frame_count: int = 24) -> bytes:
@@ -68,7 +68,8 @@ def _receiver(
         def __init__(self) -> None:
             self.chunks: list[EventChunk] = []
 
-        async def push(self, chunk: EventChunk) -> None:
+        async def push(self, chunk: EventChunk | StreamChunk) -> None:
+            assert isinstance(chunk, EventChunk)
             self.chunks.append(chunk)
             if progress is not None:
                 progress.set()

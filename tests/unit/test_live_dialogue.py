@@ -19,6 +19,7 @@ from typing import cast
 import pytest
 from _feature_support import TinyEmbedder
 from fastapi.testclient import TestClient
+from fixtures.live import GenerationStub
 
 from examples.live.app import LiveRuntime, create_app
 from examples.live.perception import FrameEvidence, PerceptionContext, PerceptionResult
@@ -28,9 +29,6 @@ from sensemem import (
     AnswerResult,
     AsyncMemory,
     EmbedTask,
-    EventObservation,
-    EventSegment,
-    EvidenceBasis,
     Memory,
     MemoryCategory,
     MemoryRecord,
@@ -41,16 +39,6 @@ from sensemem import (
     SearchHit,
     StorageError,
 )
-
-
-class Segmenter:
-    event_model = "dialogue-fixture"
-    event_recipe = "dialogue-fixture:v1"
-
-    def segment_events(
-        self, observations: Sequence[EventObservation], *, end_of_stream: bool = False
-    ) -> tuple[EventSegment, ...]:
-        return ()
 
 
 def _config(path: Path) -> MemorySpec:
@@ -75,10 +63,10 @@ def test_native_reply_is_saved_without_inventing_a_user_transcript(tmp_path: Pat
 
     opened: list[Memory] = []
 
-    def factory(config: MemorySpec) -> tuple[AsyncMemory, Segmenter]:
+    def factory(config: MemorySpec) -> tuple[AsyncMemory, GenerationStub]:
         memory = Memory(config.data_dir, embedder=TinyEmbedder())
         opened.append(memory)
-        return AsyncMemory(memory), Segmenter()
+        return AsyncMemory(memory), GenerationStub()
 
     with TestClient(create_app(_config(tmp_path), memory_factory=factory)) as client:
         source_id = client.post("/api/session").json()["source_id"]
@@ -131,10 +119,10 @@ def test_native_rendered_pcm_is_attributed_preserved_and_replayable_after_restar
 
     monkeypatch.setattr(LiveRuntime, "start_capture", start)
 
-    def factory(config: MemorySpec) -> tuple[AsyncMemory, Segmenter]:
+    def factory(config: MemorySpec) -> tuple[AsyncMemory, GenerationStub]:
         memory = Memory(config.data_dir, embedder=TinyEmbedder())
         opened.append(memory)
-        return AsyncMemory(memory), Segmenter()
+        return AsyncMemory(memory), GenerationStub()
 
     with TestClient(create_app(_config(tmp_path), memory_factory=factory)) as client:
         payload = _payload(client.post("/api/session").json()["source_id"])
@@ -190,10 +178,10 @@ def test_native_interrupted_audio_without_a_generated_subtitle_is_saved(tmp_path
 
     opened: list[Memory] = []
 
-    def factory(config: MemorySpec) -> tuple[AsyncMemory, Segmenter]:
+    def factory(config: MemorySpec) -> tuple[AsyncMemory, GenerationStub]:
         memory = Memory(config.data_dir, embedder=TinyEmbedder())
         opened.append(memory)
-        return AsyncMemory(memory), Segmenter()
+        return AsyncMemory(memory), GenerationStub()
 
     with TestClient(create_app(_config(tmp_path), memory_factory=factory)) as client:
         payload = _payload(client.post("/api/session").json()["source_id"])
@@ -251,7 +239,7 @@ def test_native_invalid_playback_is_rejected_without_capturing(
             _config(tmp_path),
             memory_factory=lambda config: (
                 AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())),
-                Segmenter(),
+                GenerationStub(),
             ),
         )
     ) as client:
@@ -284,7 +272,7 @@ def test_native_empty_or_oversized_playback_does_not_reach_storage(
             _config(tmp_path),
             memory_factory=lambda config: (
                 AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())),
-                Segmenter(),
+                GenerationStub(),
             ),
         )
     ) as client:
@@ -317,8 +305,8 @@ def test_native_reply_rejects_unattributed_trigger_evidence(
     tmp_path: Path, field: str, value: object
 ) -> None:
 
-    def factory(config: MemorySpec) -> tuple[AsyncMemory, Segmenter]:
-        return AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())), Segmenter()
+    def factory(config: MemorySpec) -> tuple[AsyncMemory, GenerationStub]:
+        return AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())), GenerationStub()
 
     with TestClient(create_app(_config(tmp_path), memory_factory=factory)) as client:
         payload = _payload(client.post("/api/session").json()["source_id"])
@@ -331,10 +319,10 @@ def test_realtime_reply_retains_final_asr_as_client_reported_text(tmp_path: Path
 
     opened: list[Memory] = []
 
-    def factory(config: MemorySpec) -> tuple[AsyncMemory, Segmenter]:
+    def factory(config: MemorySpec) -> tuple[AsyncMemory, GenerationStub]:
         memory = Memory(config.data_dir, embedder=TinyEmbedder())
         opened.append(memory)
-        return AsyncMemory(memory), Segmenter()
+        return AsyncMemory(memory), GenerationStub()
 
     with TestClient(create_app(_config(tmp_path), memory_factory=factory)) as client:
         payload = _payload(client.post("/api/session").json()["source_id"])
@@ -365,14 +353,14 @@ def test_dialogue_acknowledges_before_embedding_and_survives_restart(tmp_path: P
                 assert release.wait(10), "test did not release the embedding model"
             return super().embed(inputs, task)
 
-    def factory(config: MemorySpec) -> tuple[AsyncMemory, Segmenter]:
+    def factory(config: MemorySpec) -> tuple[AsyncMemory, GenerationStub]:
         local = Memory(
             config.data_dir,
             embedder=BlockingEmbedder(),
             settings=MemorySettings(minimum_relevance=0, ambiguity_margin=0),
         )
         opened.append(local)
-        return AsyncMemory(local), Segmenter()
+        return AsyncMemory(local), GenerationStub()
 
     with TestClient(create_app(_config(tmp_path), memory_factory=factory)) as client:
         session = client.post("/api/session")
@@ -395,9 +383,6 @@ def test_dialogue_acknowledges_before_embedding_and_survives_restart(tmp_path: P
                 memory_id = response.json()["id"]
                 record = opened[0].get(memory_id)
                 assert record.memory_type is MemoryCategory.EPISODIC
-                assert record.context is not None
-                assert record.context.basis is EvidenceBasis.OBSERVATION
-                assert record.context.source_id == source_id
                 assert record.occurred_at == datetime.fromisoformat(str(payload["started_at"]))
                 assert record.occurred_end == datetime.fromisoformat(str(payload["completed_at"]))
                 assert record.content == (
@@ -441,7 +426,7 @@ def test_dialogue_acknowledges_before_embedding_and_survives_restart(tmp_path: P
         assert reopened.get(memory_id).metadata == record.metadata
         assert reopened.pending_captures() == ()
         assert memory_id in {hit.id for hit in reopened.search(str(assistant["text"])).hits}
-        assert str(assistant["text"]) in reopened.compile(str(assistant["text"])).render()
+        assert memory_id in {hit.id for hit in reopened.search_events(str(assistant["text"])).hits}
 
 
 @pytest.mark.parametrize(
@@ -477,8 +462,8 @@ def test_dialogue_rejects_invalid_input_before_capture(
     tmp_path: Path, field: str, value: object, monkeypatch: pytest.MonkeyPatch
 ) -> None:
 
-    def factory(config: MemorySpec) -> tuple[AsyncMemory, Segmenter]:
-        return AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())), Segmenter()
+    def factory(config: MemorySpec) -> tuple[AsyncMemory, GenerationStub]:
+        return AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())), GenerationStub()
 
     async def unexpected_capture(*_args: object, **_kwargs: object) -> MemoryRecord:
         pytest.fail("invalid dialogue reached memory capture")
@@ -502,10 +487,10 @@ def test_dialogue_storage_failure_does_not_expose_provider_body(
 
     opened: list[AsyncMemory] = []
 
-    def factory(config: MemorySpec) -> tuple[AsyncMemory, Segmenter]:
+    def factory(config: MemorySpec) -> tuple[AsyncMemory, GenerationStub]:
         memory = AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder()))
         opened.append(memory)
-        return memory, Segmenter()
+        return memory, GenerationStub()
 
     async def fail_capture(*_args: object, **_kwargs: object) -> MemoryRecord:
         raise StorageError("private provider body: secret dialogue and credential")
@@ -525,7 +510,7 @@ def visual_dialogue(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[tuple[TestClient, Memory, dict[str, object]]]:
 
-    class VisualSegmenter(Segmenter):
+    class VisualBackend(GenerationStub):
         generation_capabilities = frozenset({Modality.TEXT, Modality.IMAGE})
 
         def answer(
@@ -543,9 +528,9 @@ def visual_dialogue(
 
     opened: list[Memory] = []
     runtimes: list[LiveRuntime] = []
-    generation = VisualSegmenter()
+    generation = VisualBackend()
 
-    def factory(config: MemorySpec) -> tuple[AsyncMemory, Segmenter]:
+    def factory(config: MemorySpec) -> tuple[AsyncMemory, VisualBackend]:
         memory = Memory(config.data_dir, embedder=TinyEmbedder())
         opened.append(memory)
         return AsyncMemory(memory), generation
@@ -635,8 +620,7 @@ def test_perception_dialogue_requires_actual_issued_timed_frame_provenance(
         )
     assert dialogue["evidence_ids"] == []
     assert dialogue["event_id"] == payload["event_id"]
-    assert record.context is not None and record.context.source_id == payload["source_id"]
-    assert record.context.basis is EvidenceBasis.OBSERVATION
+    assert dialogue["source_id"] == payload["source_id"]
 
 
 def test_perception_http_rejects_unissued_or_altered_source_and_frame_identity(

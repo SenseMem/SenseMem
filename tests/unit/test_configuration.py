@@ -2,12 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import threading
-from collections.abc import Iterator, Sequence
-from contextlib import closing, contextmanager
-from datetime import datetime, timezone
-from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -26,37 +21,20 @@ import sensemem.configuration as configuration
 import sensemem.models.openai_completion as completion_adapter
 import sensemem.recipes as recipes_module
 from sensemem import (
-    AnswerPolicy,
-    AnswerResult,
     Blob,
-    EvidenceBasis,
     EvidenceGeneration,
-    FormationInput,
-    FormationProposal,
     Memory,
-    MemoryIntent,
-    MemoryOperation,
-    MemoryPlugins,
-    MemoryRecord,
     MemorySettings,
     MemorySpec,
-    MemoryTrigger,
     Modality,
-    ObservationContext,
     OpenAIEmbedder,
-    QueryFailure,
-    RecordKind,
     RetrievalMode,
-    SearchHit,
 )
 from sensemem._telemetry import MODEL_MODULE, TOKEN_TOTAL, VISION_BATCHES_FAILED
 from sensemem.configuration import build_memory_composition
 from sensemem.exceptions import ValidationError
-from sensemem.kernel.contracts import declared_capabilities
 from sensemem.models.base import (
-    FormationBackend,
     GenerationBackend,
-    ModelInput,
     VisionDescriptionBackend,
 )
 from sensemem.types import IndexQuantization
@@ -250,7 +228,6 @@ def test_local_policy_defaults_stay_pinned_to_their_recorded_provenance() -> Non
         ambiguity_margin=0.01,
         evidence_budget_chars=24_000,
         decay_half_life_days=None,
-        reinforce_on_answer=False,
         speaker_similarity=0.78,
         speaker_margin=0.05,
         face_similarity=0.363,
@@ -262,264 +239,6 @@ def test_local_policy_defaults_stay_pinned_to_their_recorded_provenance() -> Non
         MemorySpec.model_validate({"embedding": {"provider": "openai"}}).settings
         == MemorySettings()
     )
-
-
-def test_a_former_is_declaratively_reachable_but_never_implicit(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    built: list[dict[str, object]] = []
-
-    # Stands in for OpenAICompletion, which is one object implementing every completion role.
-    class _Models(TinyEmbedder):
-        generation_capabilities = frozenset({Modality.TEXT})
-        formation_capabilities = frozenset({Modality.TEXT})
-        formation_model = "gpt-5-mini"
-        formation_space = "gpt-5-mini:sensemem-formation-v1:test"
-
-        def answer(
-            self,
-            question: ModelInput,
-            hits: Sequence[SearchHit],
-            *,
-            answer_policy: AnswerPolicy = "strict",
-            exhaustive: bool = False,
-        ) -> AnswerResult:
-            raise AssertionError("composition must not call the model")
-
-        def form(
-            self,
-            inputs: Sequence[FormationInput],
-        ) -> tuple[tuple[FormationProposal, ...], ...]:
-            return tuple(() for _value in inputs)
-
-    def build(_backend_type: object, **values: object) -> object:
-        built.append(values)
-        return _Models()
-
-    monkeypatch.setattr(recipes_module, "_owned_openai", build)
-    base = {"data_dir": tmp_path, "embedding": {"provider": "openai"}}
-
-    # Configuring generation must not enable formation: a former is a model call per observation on
-    # the write path, so it stays opt-in even when a bundled generation backend is already present.
-    assert MemorySpec.model_validate(base).formation is None
-    with_generation = configuration.build_memory_composition(
-        {**base, "generation": {"provider": "openai"}}
-    )
-    try:
-        assert with_generation.plugins.answerer is not None
-        assert with_generation.plugins.former is None
-    finally:
-        with_generation.close()
-
-    # Asking for one reaches MemoryPlugins.former, through its own build, with its own knobs.
-    built.clear()
-    composition = configuration.build_memory_composition(
-        {**base, "formation": {"provider": "openai", "model": "gpt-5", "temperature": 0.0}}
-    )
-    try:
-        assert composition.plugins.former is not None
-        assert composition.plugins.answerer is None
-    finally:
-        composition.close()
-
-    # The former is built through its own call with its own knobs, not aliased off the embedder.
-    assert len(built) == 2
-    assert built[-1] == {
-        "generation_model": "gpt-5",
-        "generation_capabilities": frozenset({Modality.TEXT}),
-        "generation_response_format": "json_schema",
-        "generation_store": False,
-        "generation_temperature": 0.0,
-    }
-    # video_limit shapes an answer, not a formation proposal, so it is not part of this slot.
-    with pytest.raises(PydanticValidationError, match="extra_forbidden"):
-        MemorySpec.model_validate({**base, "formation": {"provider": "openai", "video_limit": 4}})
-    # The declarative name for the describer slot is vision, matching generation and
-    # formation; the plugin field name is not a configuration key.
-    with pytest.raises(PydanticValidationError, match="extra_forbidden"):
-        MemorySpec.model_validate({**base, "vision_describer": {"provider": "openai"}})
-
-
-# One reply carrying the two capabilities the audit said only a former can supply: a bitemporal
-# trait with a validity window, and an affect proposal with valence and arousal.
-_LOCAL_FORMATION_REPLY = json.dumps(
-    {
-        "items": [
-            {
-                "observation_id": "observation_0",
-                "proposals": [
-                    {
-                        "kind": "trait",
-                        "evidence_observation_ids": ["observation_0"],
-                        "content": "Ada drinks tea in the morning.",
-                        "subject": "Ada",
-                        "predicate": "prefers",
-                        "value": "tea",
-                        "confidence": 0.8,
-                        "valid_from": "2026-09-01T08:00:00+00:00",
-                        "valid_until": "2026-09-02T08:00:00+00:00",
-                    },
-                    {
-                        "kind": "affect",
-                        "evidence_observation_ids": ["observation_0"],
-                        "content": "Ada sounded relieved.",
-                        "subject": "Ada",
-                        "value": "relief",
-                        "confidence": 0.6,
-                        "cue_modality": "text",
-                        "valence": 0.5,
-                        "arousal": 0.2,
-                    },
-                ],
-            }
-        ]
-    }
-)
-
-
-@contextmanager
-def _local_openai_server(reply: str) -> Iterator[tuple[str, list[dict[str, object]]]]:
-    """Serve the slice of chat completions a former needs, over a real localhost socket.
-
-    A local llama.cpp, vLLM, or Ollama endpoint is reached through base_url and nothing else, so
-    a stub that replaced the SDK client would prove only that the configuration field parses. This
-    is the smallest thing that proves the wire path: stdlib server, no network, no model.
-    """
-    received: list[dict[str, object]] = []
-
-    class _Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
-
-        def do_POST(self) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            request = json.loads(self.rfile.read(length))
-            received.append({"path": self.path, "request": request})
-            body = json.dumps(
-                {
-                    "id": "local-completion",
-                    "object": "chat.completion",
-                    "created": 0,
-                    "model": request["model"],
-                    "choices": [
-                        {
-                            "index": 0,
-                            "finish_reason": "stop",
-                            "message": {"role": "assistant", "content": reply},
-                        }
-                    ],
-                }
-            ).encode()
-            self.send_response(HTTPStatus.OK)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, format: str, *args: object) -> None:
-            return
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
-    worker = threading.Thread(target=server.serve_forever, daemon=True)
-    worker.start()
-    try:
-        yield f"http://127.0.0.1:{server.server_address[1]}/v1", received
-    finally:
-        server.shutdown()
-        worker.join(timeout=30)
-        server.server_close()
-
-
-def test_a_local_openai_compatible_server_fills_the_former_slot(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # The bundled former inherits base_url from the shared OpenAI connection fields, so an
-    # OpenAI-compatible local server already satisfies FormationBackend with no new adapter and
-    # no new dependency. Two servers, because generation and formation are separate slots over
-    # separate clients: the write-path call must land on the former's endpoint only.
-    monkeypatch.setenv("OPENAI_API_KEY", "a-local-server-ignores-this")
-    with (
-        _local_openai_server(_LOCAL_FORMATION_REPLY) as (answer_url, answer_requests),
-        _local_openai_server(_LOCAL_FORMATION_REPLY) as (former_url, former_requests),
-    ):
-        composition = configuration.build_memory_composition(
-            {
-                "data_dir": tmp_path,
-                "embedding": {"provider": "openai", "base_url": answer_url},
-                "generation": {"provider": "openai", "base_url": answer_url},
-                "formation": {
-                    "provider": "openai",
-                    "model": "qwen3-8b-local",
-                    "base_url": former_url,
-                    "response_format": "json_object",
-                    "temperature": 0.0,
-                    "max_retries": 0,
-                },
-            }
-        )
-        try:
-            former = composition.plugins.former
-            assert former is not None
-            assert former.formation_model == "qwen3-8b-local"
-            proposals = former.form(
-                [
-                    FormationInput(
-                        memory_id="observation-1",
-                        content=ModelInput(text="Ada said she prefers tea, and sounded relieved."),
-                        context=ObservationContext(),
-                    )
-                ]
-            )
-        finally:
-            composition.close()
-
-    assert [request["path"] for request in former_requests] == ["/v1/chat/completions"]
-    assert answer_requests == []
-    # What the local server must implement, pinned so the documented requirement stays true.
-    sent = cast(dict[str, object], former_requests[0]["request"])
-    assert sent["model"] == "qwen3-8b-local"
-    assert sent["response_format"] == {"type": "json_object"}
-    assert sent["temperature"] == 0.0
-
-    assert len(proposals) == 1
-    trait, affect = proposals[0]
-    assert (trait.kind, trait.subject, trait.predicate, trait.value) == (
-        RecordKind.TRAIT,
-        "Ada",
-        "prefers",
-        "tea",
-    )
-    assert trait.basis is EvidenceBasis.MODEL_INFERENCE
-    assert trait.valid_from == datetime(2026, 9, 1, 8, tzinfo=timezone.utc)
-    assert trait.valid_until == datetime(2026, 9, 2, 8, tzinfo=timezone.utc)
-    assert (affect.kind, affect.valence, affect.arousal, affect.cue_modality) == (
-        RecordKind.AFFECT,
-        0.5,
-        0.2,
-        Modality.TEXT,
-    )
-
-
-def test_a_local_former_still_needs_a_credential_in_the_environment(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Declarative configuration deliberately has no credential field, so the official SDK's own
-    # environment lookup applies even to an endpoint that authenticates nobody: a local deployment
-    # must still export a placeholder key. That cost is documented in docs/configuration/ rather
-    # than worked around here, because a credential inside configuration data is the worse trade.
-    for name in ("OPENAI_API_KEY", "OPENAI_ADMIN_KEY"):
-        monkeypatch.delenv(name, raising=False)
-
-    with pytest.raises(openai.OpenAIError):
-        configuration.build_memory_composition(
-            {
-                "data_dir": tmp_path,
-                "embedding": {"provider": "openai", "base_url": "http://127.0.0.1:1/v1"},
-                "formation": {"provider": "openai", "base_url": "http://127.0.0.1:1/v1"},
-            }
-        )
 
 
 def test_declarative_error_paths_match_the_input_shape() -> None:
@@ -720,289 +439,6 @@ def test_declarative_openai_embedding_rejects_a_model_that_declares_no_modality(
                 }
             }
         )
-
-
-def test_builtin_openai_formation_config_maps_friendly_names_to_the_sdk_adapter(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured: dict[str, object] = {}
-    marker = cast(FormationBackend, object())
-
-    def build(_backend_type: object, **values: object) -> FormationBackend:
-        captured.update(values)
-        return marker
-
-    monkeypatch.setattr(recipes_module, "_owned_openai", build)
-    spec = configuration.OpenAIFormationConfig(
-        provider="openai",
-        model="gpt-5-mini",
-        modalities=frozenset({Modality.TEXT, Modality.IMAGE}),
-        temperature=0.0,
-        seed=7,
-        max_tokens=2048,
-        base_url="http://localhost:11434/v1",
-    )
-
-    assert configuration._build_formation(spec) is marker
-    # The bundled adapter derives its formation contract from the generation controls, and
-    # video_limit is answer-only, so it must not appear here.
-    assert captured == {
-        "base_url": "http://localhost:11434/v1",
-        "generation_model": "gpt-5-mini",
-        "generation_capabilities": frozenset({Modality.TEXT, Modality.IMAGE}),
-        "generation_response_format": "json_schema",
-        "generation_store": False,
-        "generation_temperature": 0.0,
-        "generation_seed": 7,
-        "generation_max_tokens": 2048,
-    }
-
-
-class _FormingEmbedder(TinyEmbedder):
-    """One bundled-adapter stand-in covering every slot the openai provider can fill."""
-
-    formation_capabilities = frozenset({Modality.TEXT})
-    formation_model = "tiny-former"
-    formation_space = "tiny-former:v1"
-    generation_capabilities = frozenset({Modality.TEXT})
-
-    def answer(
-        self,
-        question: ModelInput,
-        hits: Sequence[SearchHit],
-        *,
-        answer_policy: AnswerPolicy = "strict",
-        exhaustive: bool = False,
-    ) -> AnswerResult:
-        raise AssertionError("not called")
-
-    def __init__(self) -> None:
-        self.formed: list[str] = []
-
-    def form(
-        self,
-        inputs: Sequence[FormationInput],
-    ) -> tuple[tuple[FormationProposal, ...], ...]:
-        self.formed.extend(value.memory_id for value in inputs)
-        return tuple(
-            (
-                FormationProposal(
-                    kind=RecordKind.ENTITY,
-                    content=f"Berlin is a city mentioned by {value.memory_id}.",
-                    subject="Berlin",
-                    predicate="is_a",
-                    value="city",
-                    confidence=0.9,
-                ),
-            )
-            for value in inputs
-        )
-
-
-def _formation_stub(monkeypatch: pytest.MonkeyPatch) -> _FormingEmbedder:
-    backend = _FormingEmbedder()
-
-    def build(_backend_type: object, **_values: object) -> _FormingEmbedder:
-        return backend
-
-    monkeypatch.setattr(recipes_module, "_owned_openai", build)
-    return backend
-
-
-def test_declarative_formation_slot_reaches_the_write_path(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """former had no declarative provider, so every from_config deployment and every
-    benchmark run produced zero derived memories. Closing the slot is only worth anything if a
-    JSON config actually installs the backend and add actually calls it."""
-    backend = _formation_stub(monkeypatch)
-
-    with Memory.from_config(
-        {
-            "data_dir": tmp_path,
-            "embedding": {"provider": "openai", "model": "tiny-test", "dimension": 4},
-            "formation": {
-                "provider": "openai",
-                "model": "gpt-5-mini",
-                "modalities": ["text"],
-                "max_tokens": 2048,
-            },
-        }
-    ) as memory:
-        source = memory.add("Ada moved to Berlin in March.")
-        records = memory.list(limit=10).items
-
-    assert backend.formed == [source.id]
-    derived = [record for record in records if record.id != source.id]
-    assert [record.content for record in derived] == [f"Berlin is a city mentioned by {source.id}."]
-    context = derived[0].context
-    assert context is not None
-    assert context.kind is RecordKind.ENTITY
-    assert context.basis is EvidenceBasis.MODEL_INFERENCE
-
-
-def test_declarative_formation_stays_off_unless_it_is_configured(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Formation is an extra LLM round-trip on the write path, so omitting the slot must keep the
-    non-extracting write path rather than opting a deployment in through some other slot."""
-    backend = _formation_stub(monkeypatch)
-
-    composition = build_memory_composition(
-        {
-            "data_dir": tmp_path,
-            "embedding": {"provider": "openai", "model": "tiny-test", "dimension": 4},
-            "generation": {"provider": "openai", "model": "gpt-5-mini"},
-        }
-    )
-    try:
-        assert composition.plugins.former is None
-        with Memory.from_plugins(
-            tmp_path, plugins=composition.plugins, settings=composition.settings
-        ) as memory:
-            memory.add("Ada moved to Berlin in March.")
-    finally:
-        composition.close()
-
-    assert backend.formed == []
-
-
-def test_declarative_consolidation_slot_reaches_the_control_plane(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Without this slot the control plane needed a Python app loader to be reachable at all."""
-    backend = _ConsolidatingEmbedder()
-    monkeypatch.setattr(recipes_module, "_owned_openai", lambda _backend_type, **_v: backend)
-
-    with Memory.from_config(
-        {
-            "data_dir": tmp_path,
-            "embedding": {"provider": "openai", "model": "tiny-test", "dimension": 4},
-            "consolidation": {"provider": "openai", "model": "gpt-5-mini"},
-            "settings": {"memory_budget_records": 1},
-        }
-    ) as memory:
-        assert "consolidate" in memory.capabilities.operations
-        assert memory.capabilities.document()["consolidation_model"] == "tiny-consolidator"
-        source = memory.add("Ada moved to Berlin in March.")
-        memory.add("An unrelated standing note.")
-        report = memory.consolidate(evidence_ids=(source.id,), trigger=MemoryTrigger.PRESSURE)
-
-    assert backend.shown == [(source.id,)]
-    assert [record.operation.intent for record in report.operations] == [MemoryIntent.FORGET]
-
-
-def test_declarative_consolidation_stays_off_and_reuses_an_identical_client(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    built: list[object] = []
-
-    def build(_backend_type: object, **_values: object) -> _ConsolidatingEmbedder:
-        built.append(_ConsolidatingEmbedder())
-        return cast(_ConsolidatingEmbedder, built[-1])
-
-    monkeypatch.setattr(recipes_module, "_owned_openai", build)
-    generation = {"provider": "openai", "model": "gpt-5-mini"}
-    base = {
-        "data_dir": tmp_path,
-        "embedding": {"provider": "openai", "model": "tiny-test", "dimension": 4},
-    }
-
-    off = build_memory_composition({**base, "generation": generation})
-    try:
-        assert off.plugins.consolidator is None
-        assert "consolidate" not in declared_capabilities(embedder=off.plugins.embedder).operations
-    finally:
-        off.close()
-
-    built.clear()
-    shared = build_memory_composition(
-        {**base, "generation": generation, "consolidation": dict(generation)}
-    )
-    try:
-        # One client, not two, when the two slots declare exactly the same completion values.
-        assert id(shared.plugins.consolidator) == id(shared.plugins.answerer)
-        assert len(built) == 2  # the embedder and the one shared completion adapter
-    finally:
-        shared.close()
-
-    built.clear()
-    separate = build_memory_composition(
-        {
-            **base,
-            "generation": generation,
-            "consolidation": {**generation, "base_url": "http://localhost:11434/v1"},
-        }
-    )
-    try:
-        assert id(separate.plugins.consolidator) != id(separate.plugins.answerer)
-        assert len(built) == 3
-    finally:
-        separate.close()
-
-
-class _ConsolidatingEmbedder(TinyEmbedder):
-    """One bundled-adapter stand-in that also fills the consolidation slot."""
-
-    generation_capabilities = frozenset({Modality.TEXT})
-    consolidation_model = "tiny-consolidator"
-    consolidation_recipe = "tiny-consolidator:v1"
-
-    def __init__(self) -> None:
-        self.shown: list[tuple[str, ...]] = []
-
-    def answer(
-        self,
-        question: ModelInput,
-        hits: Sequence[SearchHit],
-        *,
-        answer_policy: AnswerPolicy = "strict",
-        exhaustive: bool = False,
-    ) -> AnswerResult:
-        raise AssertionError("not called")
-
-    def consolidate(
-        self,
-        evidence: Sequence[MemoryRecord],
-        *,
-        trigger: MemoryTrigger,
-        query_failure: QueryFailure | None = None,
-    ) -> tuple[MemoryOperation, ...]:
-        self.shown.append(tuple(record.id for record in evidence))
-        return tuple(
-            MemoryOperation(intent=MemoryIntent.FORGET, target_ids=(record.id,))
-            for record in evidence
-        )
-
-
-def test_composition_closes_the_optional_former(tmp_path: Path) -> None:
-    class Former:
-        formation_capabilities = frozenset({Modality.TEXT})
-        formation_model = "test"
-        formation_space = "test:v1"
-
-        def __init__(self) -> None:
-            self.closed = False
-
-        def form(
-            self,
-            inputs: Sequence[FormationInput],
-        ) -> tuple[tuple[FormationProposal, ...], ...]:
-            return tuple(() for _value in inputs)
-
-        def close(self) -> None:
-            self.closed = True
-
-    former = Former()
-    composition = configuration.MemoryComposition(
-        tmp_path,
-        MemoryPlugins(embedder=TinyEmbedder(), former=former),
-        MemorySettings(),
-    )
-
-    composition.close()
-
-    assert former.closed is True
 
 
 def _caption_response(*captions: str) -> httpx.Response:
@@ -1399,7 +835,7 @@ def test_generation_request_budget_requires_a_positive_integer(value: object) ->
         completion_adapter.OpenAICompletion(generation_request_max_bytes=cast(int, value))
 
 
-def test_routed_generation_owns_children_and_does_not_impersonate_consolidation(
+def test_routed_generation_owns_children(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -1434,12 +870,10 @@ def test_routed_generation_owns_children_and_does_not_impersonate_consolidation(
             "data_dir": tmp_path,
             "embedding": {"provider": "openai"},
             "generation": generation,
-            "consolidation": {"provider": "openai", "model": "fixture"},
         }
     )
     try:
-        assert len(built) == 4
-        assert composition.plugins.consolidator is built[-1]
+        assert len(built) == 3
         assert composition.plugins.answerer is not None
         assert composition.plugins.answerer.generation_capabilities == {
             Modality.TEXT,

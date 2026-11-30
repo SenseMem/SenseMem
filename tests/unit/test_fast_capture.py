@@ -22,15 +22,12 @@ from sensemem import (
     AssetRef,
     Blob,
     EmbedTask,
-    FormationInput,
-    FormationProposal,
     Memory,
     MemorySettings,
     Modality,
     ModelError,
     ModelInput,
     ObservationContext,
-    RecordKind,
     RetrievalScope,
     StreamInput,
     ValidationError,
@@ -83,32 +80,6 @@ class CountingTranscriber:
         pass
 
 
-class CountingFormer:
-    formation_capabilities = ATOMIC_MODALITIES
-    formation_model = "capture-test-former"
-    formation_space = "capture-test-former:v1"
-
-    def __init__(self) -> None:
-        self.calls = 0
-
-    def form(self, inputs: Sequence[FormationInput]) -> tuple[tuple[FormationProposal, ...], ...]:
-        self.calls += 1
-        return tuple(
-            (
-                FormationProposal(
-                    kind=RecordKind.ENTITY,
-                    content="The user is an entity",
-                    subject="user",
-                    confidence=0.9,
-                ),
-            )
-            for _value in inputs
-        )
-
-    def close(self) -> None:
-        pass
-
-
 def _queue_rows(data_dir: Path) -> list[tuple[str, int, str | None]]:
     with closing(sqlite3.connect(data_dir / "state.sqlite3")) as connection:
         return [
@@ -123,17 +94,14 @@ def test_a_capture_is_durable_and_listable_but_only_searchable_once_settled(
     tmp_path: Path,
 ) -> None:
     embedder = CountingEmbedder()
-    former = CountingFormer()
     with Memory(
         tmp_path,
         embedder=embedder,
-        former=former,
         settings=MemorySettings(minimum_relevance=0),
     ) as memory:
         record = memory.capture("the spare key is in the blue toolbox")
 
         assert embedder.calls == 0
-        assert former.calls == 0
         assert len(memory.pending_captures()) == 1
         assert memory.get(record.id) == record
         assert [item.id for item in memory.list().items] == [record.id]
@@ -142,11 +110,7 @@ def test_a_capture_is_durable_and_listable_but_only_searchable_once_settled(
         assert memory.settle() == 1
         assert memory.pending_captures() == ()
         assert record.id in {hit.id for hit in memory.search("spare key").hits}
-        assert former.calls == 1
-
-        # A second pass has nothing left to do and never re-forms a settled source.
         assert memory.settle() == 0
-        assert former.calls == 1
 
 
 def test_repeating_a_capture_is_idempotent_and_still_calls_no_model(tmp_path: Path) -> None:
@@ -196,11 +160,9 @@ def test_capture_preserves_place_and_uses_it_in_the_stable_id(tmp_path: Path) ->
 
 def test_adding_captured_content_settles_it_under_the_same_id(tmp_path: Path) -> None:
     embedder = CountingEmbedder()
-    former = CountingFormer()
     with Memory(
         tmp_path,
         embedder=embedder,
-        former=former,
         settings=MemorySettings(minimum_relevance=0),
     ) as memory:
         captured = memory.capture("the blue toolbox sits on the workbench")
@@ -208,7 +170,6 @@ def test_adding_captured_content_settles_it_under_the_same_id(tmp_path: Path) ->
 
         assert added.id == captured.id
         assert memory.pending_captures() == ()
-        assert former.calls == 1
         assert captured.id in {hit.id for hit in memory.search("blue toolbox").hits}
 
         # add_many shares the same enrichment path.
@@ -355,50 +316,6 @@ def test_capture_refuses_media_no_configured_model_will_ever_embed(tmp_path: Pat
         assert memory.list().items == ()
 
 
-def test_an_add_that_crashed_before_forming_is_completed_by_the_next_settle(
-    tmp_path: Path,
-) -> None:
-    def crash(*_arguments: object, **_keywords: object) -> None:
-        raise RuntimeError("simulated crash after the add commit")
-
-    former = CountingFormer()
-    embedder = CountingEmbedder()
-    with Memory(
-        tmp_path, embedder=embedder, former=former, settings=MemorySettings(minimum_relevance=0)
-    ) as memory:
-        memory._formation.form_sources = crash  # type: ignore[method-assign]
-        with pytest.raises(RuntimeError):
-            memory.add("the fuse box is behind the coats")
-
-    # The record is committed and searchable but unformed, and the queue row is the only thing
-    # that says so.
-    (queued,) = _queue_rows(tmp_path)
-    embedded = embedder.calls
-    with Memory(
-        tmp_path, embedder=embedder, former=former, settings=MemorySettings(minimum_relevance=0)
-    ) as memory:
-        assert [row.memory_id for row in memory.pending_captures()] == [queued[0]]
-        # Settling an already-embedded row owes formation only; re-running the model stages would
-        # buy the same vectors twice.
-        memory._ingestion._enrich_row = crash  # type: ignore[method-assign]
-        assert memory.settle() == 1
-
-        # Formation ran exactly once. The single extra embed is the record it proposed.
-        assert former.calls == 1
-        assert embedder.calls == embedded + 1
-        assert memory.pending_captures() == ()
-        derived = [
-            item
-            for item in memory.list().items
-            if item.context is not None and item.context.kind is RecordKind.ENTITY
-        ]
-        assert len(derived) == 1
-
-        # A second pass has nothing left to do.
-        assert memory.settle() == 0
-        assert former.calls == 1
-
-
 def test_the_settle_span_reports_time_to_searchable_separately(tmp_path: Path) -> None:
     provider = TracerProvider()
     exporter = InMemorySpanExporter()
@@ -536,48 +453,6 @@ def test_settle_names_records_on_the_command_line(tmp_path: Path) -> None:
         assert [row.memory_id for row in memory.pending_captures()] == [poisoned.id]
 
 
-class FlakyFormer(CountingFormer):
-    """A former that fails on its first call and behaves on the next."""
-
-    def form(self, inputs: Sequence[FormationInput]) -> tuple[tuple[FormationProposal, ...], ...]:
-        if self.calls == 0:
-            self.calls += 1
-            raise RuntimeError("simulated formation outage")
-        return super().form(inputs)
-
-
-def test_a_formation_failure_keeps_the_capture_queued_until_it_forms(tmp_path: Path) -> None:
-    former = FlakyFormer()
-    with Memory(
-        tmp_path,
-        embedder=CountingEmbedder(),
-        former=former,
-        settings=MemorySettings(minimum_relevance=0),
-    ) as memory:
-        record = memory.capture("the spare key is in the blue toolbox")
-
-        with pytest.raises(ModelError) as failure:
-            memory.settle()
-
-        # The record is embedded and searchable, but formation is still owed, so the queue row
-        # survives with the failure recorded instead of the source staying silently unformed.
-        assert failure.value.subject == record.id
-        assert {hit.id for hit in memory.search("spare key").hits} == {record.id}
-        assert len(memory.pending_captures()) == 1
-        assert _queue_rows(tmp_path)[0][1] == 1
-
-        assert memory.settle() == 1
-        assert memory.pending_captures() == ()
-        assert former.calls == 2
-        derived = [
-            item
-            for item in memory.list().items
-            if item.context is not None and item.context.kind is RecordKind.ENTITY
-        ]
-        assert len(derived) == 1 and derived[0].context is not None
-        assert derived[0].context.evidence_ids == (record.id,)
-
-
 def test_settling_describes_an_image_a_text_only_embedder_cannot_take(tmp_path: Path) -> None:
 
     describer = RecordingVisionDescriber()
@@ -658,32 +533,6 @@ def test_settling_appends_derived_text_and_leaves_the_captured_evidence_intact(
         assert [(asset.id, asset.sha256) for asset in settled.assets] == [
             (asset.id, asset.sha256) for asset in assets
         ]
-
-
-def test_pending_captures_name_the_stage_a_record_is_stopped_at(tmp_path: Path) -> None:
-    former = FlakyFormer()
-    with Memory(
-        tmp_path,
-        embedder=CountingEmbedder(),
-        former=former,
-        settings=MemorySettings(minimum_relevance=0),
-    ) as memory:
-        record = memory.capture("the spare key is in the blue toolbox")
-        (pending,) = memory.pending_captures()
-        assert pending.awaiting == "enrichment"
-        assert memory.search("spare key").hits == ()
-
-        with pytest.raises(ModelError):
-            memory.settle()
-
-        # Embedded, indexed, and searchable already; only formation is still owed, which the
-        # attempt count and the error text alone could not tell an operator.
-        (pending,) = memory.pending_captures()
-        assert pending.awaiting == "formation"
-        assert {hit.id for hit in memory.search("spare key").hits} == {record.id}
-
-        assert memory.settle() == 1
-        assert memory.pending_captures() == ()
 
 
 def test_settle_can_name_the_records_it_runs_and_ignores_the_ceiling_for_them(

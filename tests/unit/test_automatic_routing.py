@@ -16,13 +16,10 @@ from sensemem import (
     AssetRef,
     Blob,
     EmbedTask,
-    FormationInput,
-    FormationProposal,
     IndexUnavailableError,
     Memory,
     MemorySettings,
     Modality,
-    ModelError,
     ModelInput,
     RetrievalMode,
     SearchHit,
@@ -115,22 +112,6 @@ class Answerer:
         pass
 
 
-class Former:
-    formation_capabilities = TEXT
-    formation_model = "audit-former"
-    formation_space = "audit-former:v1"
-
-    def __init__(self) -> None:
-        self.calls = 0
-
-    def form(self, inputs: Sequence[FormationInput]) -> tuple[tuple[FormationProposal, ...], ...]:
-        self.calls += 1
-        return ((),) * len(inputs)
-
-    def close(self) -> None:
-        pass
-
-
 @pytest.mark.parametrize("mode", (RetrievalMode.HYBRID, RetrievalMode.DENSE))
 def test_image_description_rescues_a_text_embedder_query(
     tmp_path: Path, mode: RetrievalMode
@@ -187,20 +168,6 @@ def test_speech_plugins_share_the_video_transcription_route(tmp_path: Path) -> N
         assert memory.add(Blob(b"video", "video/mp4")).content
         # Audio does have a working fallback in this same composition.
         assert memory.add(Blob(b"audio", "audio/wav")).content
-
-
-def test_captioned_images_reach_a_text_former(tmp_path: Path) -> None:
-    former = Former()
-    with Memory(
-        tmp_path, embedder=Embedder(), vision_describer=Describer(), former=former
-    ) as memory:
-        memory.add("ALPHA-947")
-        assert former.calls == 1
-        image = memory.add(Blob(b"image", "image/png"))
-        assert "ALPHA-947" in image.content
-        assert former.calls == 2
-        # The capture queue also reports no remaining formation work.
-        assert memory.pending_captures() == ()
 
 
 def test_speech_indexing_does_not_lock_the_instance_during_embedding(tmp_path: Path) -> None:
@@ -279,22 +246,9 @@ def test_waiting_settlement_resumes_from_committed_enrichment(
             assert release.wait(10)
             return super().embed(inputs, task)
 
-    class RetryFormer(Former):
-        def form(
-            self, inputs: Sequence[FormationInput]
-        ) -> tuple[tuple[FormationProposal, ...], ...]:
-            self.calls += 1
-            assert all("ALPHA-947" in value.content.text for value in inputs)
-            if self.calls == 1:
-                raise ModelError("retry formation")
-            return ((),) * len(inputs)
-
-    former = RetryFormer()
     monkeypatch.setattr(Ingestion, "_claim_settlement", claim)
     with (
-        Memory(
-            tmp_path, embedder=BlockingEmbedder(), vision_describer=Describer(), former=former
-        ) as memory,
+        Memory(tmp_path, embedder=BlockingEmbedder(), vision_describer=Describer()) as memory,
         ThreadPoolExecutor(max_workers=2) as pool,
     ):
         record = memory.capture(Blob(b"image", "image/png"))
@@ -305,10 +259,8 @@ def test_waiting_settlement_resumes_from_committed_enrichment(
             assert waiting.wait(5)
         finally:
             release.set()
-        with pytest.raises(ModelError):
-            first.result(timeout=10)
-        assert second.result(timeout=10) == 1
-        assert former.calls == 2
+        assert first.result(timeout=10) == 1
+        assert second.result(timeout=10) == 0
         assert memory.pending_captures() == ()
 
 

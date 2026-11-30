@@ -26,7 +26,7 @@ from sensemem import (
     RetrievalScope,
     SearchHit,
 )
-from sensemem.context import evidence_cost
+from sensemem.kernel.grounding import evidence_cost
 
 NOW = datetime(2026, 9, 15, tzinfo=timezone.utc)
 CODE = Blob(b"original code pixels", "image/png")
@@ -126,7 +126,6 @@ def _memory(
             retrieval_mode=RetrievalMode.DENSE,
             minimum_relevance=minimum_relevance,
             ambiguity_margin=0.0,
-            reinforce_on_answer=False,
             query_vision=False,
             recall_planning=planning,
             recall_query_expansion=semantic,
@@ -243,22 +242,6 @@ def test_neighbor_rows_do_not_escape_requested_memory_type(tmp_path: Path) -> No
         memory.ask(QUERY, limit=1, memory_type=MemoryCategory.EPISODIC)
         assert {hit.id for hit in answerer.calls[-1][1]} == {code.id}
         assert plot.id not in {hit.id for hit in answerer.calls[-1][1]}
-
-
-def test_neighbor_hydration_keeps_valid_time_scope(tmp_path: Path) -> None:
-    answerer = _Answerer()
-    with _memory(tmp_path, answerer) as memory:
-        code = memory.add(
-            ("code source", CODE), occurred_at=NOW, context=ObservationContext(valid_from=NOW)
-        )
-        expired = memory.add(
-            ("plot result", PLOT),
-            occurred_at=NOW,
-            context=ObservationContext(valid_from=NOW, valid_until=NOW + timedelta(days=1)),
-        )
-        memory.ask(QUERY, limit=1, scope=RetrievalScope(valid_at=NOW + timedelta(days=2)))
-        assert {hit.id for hit in answerer.calls[-1][1]} == {code.id}
-        assert expired.id not in {hit.id for hit in answerer.calls[-1][1]}
 
 
 def test_repeated_assets_and_multiple_source_records_use_one_joint_added_row_cap(

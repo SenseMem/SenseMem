@@ -1,26 +1,19 @@
 """Provider output admission stays separate from request construction and model calls."""
 
 import json
-from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
 
-from sensemem import FormationInput, ModelInput, ObservationContext
 from sensemem.exceptions import ModelError, ModelOutputTruncatedError
 from sensemem.models._openai_output import (
-    _consolidation_results,
     _embedding_vectors,
     _evidence_operation_response,
-    _formation_results,
     _InvalidStructuredResponse,
     _json_completion_text,
     _parse_media_requests,
     _visual_description,
 )
-from sensemem.records import MemoryRecord
-
-NOW = datetime(2026, 11, 14, tzinfo=timezone.utc)
 
 
 @pytest.mark.parametrize(
@@ -91,52 +84,6 @@ def test_embeddings_restore_provider_order_and_reject_repeated_indices() -> None
     )
     with pytest.raises(ModelError, match="embedding response was invalid"):
         _embedding_vectors(SimpleNamespace(data=[first, first]), 2, 2)
-
-
-def test_formation_uses_only_the_targets_supplied_history_aliases() -> None:
-    first_history = MemoryRecord(id="first-history", content="Ada is the visitor.", created_at=NOW)
-    other_history = MemoryRecord(id="other-history", content="Ben is the visitor.", created_at=NOW)
-    inputs = (
-        FormationInput(
-            "first", ModelInput(text="She arrived."), ObservationContext(), history=(first_history,)
-        ),
-        FormationInput(
-            "second", ModelInput(text="He left."), ObservationContext(), history=(other_history,)
-        ),
-    )
-    proposals = [
-        {
-            "kind": "event",
-            "content": "Ada arrived.",
-            "confidence": 0.9,
-            "evidence_observation_ids": ["observation_0", history],
-        }
-        for history in ("history_0", "history_1")
-    ]
-    content = json.dumps(
-        {
-            "items": [
-                {"observation_id": "observation_0", "proposals": proposals},
-                {"observation_id": "observation_1", "proposals": []},
-            ]
-        }
-    )
-    first, second = _formation_results(
-        content,
-        inputs,
-        source_aliases=({"first-history": "history_0"}, {"other-history": "history_1"}),
-    )
-    assert len(first) == 1 and second == ()
-    assert first[0].evidence_ids == ("first", "first-history")
-
-
-def test_invalid_consolidation_key_does_not_echo_provider_content() -> None:
-    with pytest.raises(_InvalidStructuredResponse) as raised:
-        _consolidation_results(
-            '{"operations":[{"intent":"reinforce","private response":true}]}', ()
-        )
-    assert raised.value.stage == "consolidate"
-    assert "private response" not in str(raised.value)
 
 
 def test_visual_output_separates_standing_facts_and_only_stated_speaker_names() -> None:

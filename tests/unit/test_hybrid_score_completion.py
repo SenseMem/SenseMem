@@ -10,7 +10,7 @@ from random import Random
 
 import pytest
 
-from sensemem import Memory, MemorySettings, RetrievalScope
+from sensemem import Memory, MemorySettings
 from sensemem.exceptions import StorageError
 from sensemem.infrastructure.local.scoring import max_cosine_scores
 from sensemem.infrastructure.local.store import IndexDocument, StoredEmbedding
@@ -285,16 +285,6 @@ def test_completion_reads_only_records_that_survive_type_time_and_known_at_scope
         ).hits
         assert [hit.id for hit in hits] == [included.id]
         assert requested == [(included.id,)]
-
-        requested.clear()
-        assert (
-            memory.search(
-                "rare",
-                scope=RetrievalScope(known_at=datetime(2000, 1, 1, tzinfo=timezone.utc)),
-            ).hits
-            == ()
-        )
-        assert requested == []
 
 
 def test_corrupt_persisted_vector_uses_the_storage_error_path(

@@ -73,12 +73,10 @@ def _matches_object(value: object, schema: Mapping[str, object]) -> bool:
         ("answer", prompts.STRUCTURED_ANSWER_PROMPT),
         ("recall_plan", prompts.RECALL_PLAN_SYSTEM_PROMPT),
         ("recall_plan", prompts.RECALL_SEMANTIC_SYSTEM_PROMPT),
-        ("formation", prompts.FORMATION_SYSTEM_PROMPT),
         ("media_selection", prompts.MEDIA_DIAGNOSTIC_PROMPT),
         ("vision", prompts.VISION_SYSTEM_PROMPT),
-        ("consolidation", prompts.CONSOLIDATION_SYSTEM_PROMPT),
     ],
-    ids=("events", "answers", "recall", "semantic-recall", "formation", "media", "vision", "merge"),
+    ids=("events", "answers", "recall", "semantic-recall", "media", "vision"),
 )
 def test_complete_prompt_examples_match_response_structure(
     schema_name: SchemaName, prompt: str

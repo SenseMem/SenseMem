@@ -146,7 +146,7 @@ def test_native_time_fts_survives_dense_queries_optimization_and_reopening(
         metadata_json="{}",
         occurred_at=start,
         place_id="kitchen",
-        identity_ids=("alice",),
+        entity_ids=("alice",),
     )
     documents = tuple(
         replace(

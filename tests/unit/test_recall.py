@@ -838,7 +838,6 @@ def test_point_plan_does_not_apply_predicate_row_caps_to_ranked_tail(
             evidence_budget_chars=10_000,
             recall_set_budget_chars=10_000,
             recall_set_max_rows=3,
-            reinforce_on_answer=False,
         ),
     ) as memory:
         records = [memory.add(f"record {index}") for index in range(8)]
@@ -910,7 +909,6 @@ def test_replanning_uses_the_current_predicate_without_accumulating_previous_pre
             minimum_relevance=0.5,
             ambiguity_margin=0,
             evidence_budget_chars=10_000,
-            reinforce_on_answer=False,
         ),
     ) as memory:
         memory.add("anchor", occurred_at=_CLOCK.replace(day=5))
@@ -1015,7 +1013,6 @@ def _memory(path: Path, models: _InvestigatingModels, *, queries: int = 3) -> Me
             recall_rounds=4,
             recall_max_queries=queries,
             evidence_budget_chars=64000,
-            reinforce_on_answer=False,
         ),
     )
     memory.add("anchor: the outing dispatch code is VELA-72.")

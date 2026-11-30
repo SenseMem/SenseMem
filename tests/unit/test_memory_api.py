@@ -11,7 +11,7 @@ import shutil
 import sqlite3
 from collections.abc import AsyncIterator, Generator, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import MISSING, asdict, dataclass, fields, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -32,7 +32,6 @@ from sensemem import (
     FaceEmbedding,
     MemoryPlugins,
     MemorySettings,
-    QueryFailure,
     RetrievalRejection,
     SpeakerEmbedding,
     SpeechAnalysis,
@@ -41,8 +40,6 @@ from sensemem import (
 from sensemem._telemetry import (
     ASYNC_QUEUE_TIME,
     EMBEDDING_TASK,
-    IDENTITY_MATCHED,
-    IDENTITY_OBSERVATIONS,
     MODEL_REQUEST_COUNT,
     MODEL_TTFT,
     OPERATION_TTFT,
@@ -53,8 +50,6 @@ from sensemem._telemetry import (
     RECALL_QUERY_NEW_CANDIDATES,
     RECALL_QUERY_SELECTED,
     TOKEN_COMPLETE,
-    TOKEN_EXPECTED_REQUEST_COUNT,
-    TOKEN_REPORTED_REQUEST_COUNT,
     TOKEN_TOTAL,
     _observe_generation_inputs,
     _observe_retrieval_results,
@@ -63,23 +58,13 @@ from sensemem._telemetry import (
     record_unmetered_model_usage,
 )
 from sensemem.content import AssetRef, Blob, ContentInput
-from sensemem.context_values import ContextBudget, ProvisionalActor
-from sensemem.control import dump_operation
-from sensemem.control_values import (
-    MemoryIntent,
-    MemoryOperation,
-    MemoryOperationRecord,
-    MemoryTrigger,
-)
 from sensemem.exceptions import (
-    IdentityNotFoundError,
     IndexUnavailableError,
     MemoryNotFoundError,
     ModelError,
     StorageError,
     ValidationError,
 )
-from sensemem.identity import IdentityChange, IdentityProfile
 from sensemem.infrastructure.local.assets import AssetStore
 from sensemem.infrastructure.local.store import (
     IndexDocument,
@@ -94,29 +79,23 @@ from sensemem.infrastructure.local.store.media import MediaAnalyses
 from sensemem.infrastructure.local.store.records import MemoryRecords
 from sensemem.infrastructure.local.zvec_index import IndexHit
 from sensemem.kernel.derived import derived_text
-from sensemem.kernel.ranking import ranking_factors
 from sensemem.kernel.runtime import translate_index_errors
 from sensemem.kernel.temporal import parse_temporal_range
 from sensemem.memory import AsyncMemory, Memory
-from sensemem.models.base import EmbedTask, FormationInput, ModelInput, StreamingGenerationBackend
+from sensemem.models.base import EmbedTask, ModelInput, StreamingGenerationBackend
 from sensemem.models.openai_completion import OpenAICompletion
 from sensemem.ranking_policy import LEXICAL_FULL_COVERAGE_RELEVANCE
 from sensemem.recall import fallback_recall_program
-from sensemem.records import AnswerResult, MemoryRecord, SearchHit, SearchResult
-from sensemem.semantics import FormationProposal
-from sensemem.spatial import ObservationContext, RetrievalScope, SpatialContext
+from sensemem.records import AnswerResult, MemoryRecord, SearchHit
+from sensemem.spatial import ObservationContext, RetrievalScope
 from sensemem.stream_values import StreamInput
-from sensemem.streams import AsyncOmniPrefetch
 from sensemem.types import (
     AbstentionReason,
     AnswerPolicy,
-    EvidenceBasis,
     IndexQuantization,
     MemoryCategory,
     Modality,
-    RecordKind,
     RetrievalMode,
-    SpatialAnchor,
 )
 
 ALL_INPUT_MODALITIES = frozenset({Modality.TEXT, Modality.IMAGE, Modality.VIDEO, Modality.AUDIO})
@@ -412,7 +391,7 @@ class _FakeIndex:
         identity_id: str | None,
     ) -> bool:
         return (place_id is None or document.place_id == place_id) and (
-            identity_id is None or identity_id in document.identity_ids
+            identity_id is None or identity_id in document.entity_ids
         )
 
     def lexical_search(
@@ -539,7 +518,6 @@ def _memory(
     index_speech: bool = MemorySettings().index_speech,
     index_quantization: IndexQuantization = IndexQuantization.NONE,
     retrieval_mode: RetrievalMode = RetrievalMode.HYBRID,
-    reinforce_on_answer: bool = True,
     recall_planning: bool = MemorySettings().recall_planning,
     recall_query_expansion: bool = False,
     recall_max_queries: int = MemorySettings().recall_max_queries,
@@ -562,7 +540,6 @@ def _memory(
             index_speech=index_speech,
             index_quantization=index_quantization,
             retrieval_mode=retrieval_mode,
-            reinforce_on_answer=reinforce_on_answer,
             recall_planning=recall_planning,
             recall_query_expansion=recall_query_expansion,
             recall_max_queries=recall_max_queries,
@@ -744,7 +721,7 @@ def test_ask_observes_the_pre_grounding_ranking(
     def broken_observer(_results: object) -> None:
         raise RuntimeError("observer failure")
 
-    with _memory(tmp_path, models, reinforce_on_answer=False) as memory:
+    with _memory(tmp_path, models) as memory:
         memory.add_many(tuple(f"red evidence {index}" for index in range(9)))
         with _observe_retrieval_results(observed.append):
             result = memory.ask("red", limit=3)
@@ -769,7 +746,7 @@ def test_generation_observer_sees_selected_evidence_and_reports_observer_errors(
     def broken_observer(_hits: object) -> None:
         raise RuntimeError("observer failure")
 
-    with _memory(tmp_path, _FakeModels(), reinforce_on_answer=False) as memory:
+    with _memory(tmp_path, _FakeModels()) as memory:
         memory.add_many(tuple(f"red evidence {index}" for index in range(9)))
         with _observe_generation_inputs(observed.append):
             result = memory.ask("red", limit=3)
@@ -795,7 +772,6 @@ def test_ask_observes_ranking_before_parallel_speech_failure(tmp_path: Path) -> 
         _FakeModels(),
         transcriber=FailingSpeech(),
         index_speech=False,
-        reinforce_on_answer=False,
         ambiguity_margin=0,
     ) as memory:
         memory.add_many(tuple(f"red evidence {index}" for index in range(3)))
@@ -985,59 +961,6 @@ def test_memory_traces_end_to_end_stages_and_streaming_ttft(tmp_path: Path) -> N
         if span.name == "sensemem.model.embedding" and span.attributes is not None
     }
     assert embedding_tasks == {EmbedTask.DOCUMENT.value, EmbedTask.QUERY.value}
-
-
-def test_formation_and_consolidation_report_unmetered_requests_as_incomplete(
-    tmp_path: Path,
-) -> None:
-    class ReasoningModels:
-        formation_capabilities = frozenset({Modality.TEXT})
-        formation_model = "formation-test"
-        formation_space = "formation-test:empty-v1"
-        consolidation_model = "consolidation-test"
-        consolidation_recipe = "consolidation-test:empty-v1"
-
-        def form(
-            self,
-            inputs: Sequence[FormationInput],
-        ) -> tuple[tuple[FormationProposal, ...], ...]:
-            return tuple(() for _value in inputs)
-
-        def consolidate(
-            self,
-            evidence: Sequence[MemoryRecord],
-            *,
-            trigger: MemoryTrigger,
-            query_failure: QueryFailure | None = None,
-        ) -> tuple[MemoryOperation, ...]:
-            return ()
-
-        def close(self) -> None:
-            pass
-
-    provider = TracerProvider()
-    exporter = InMemorySpanExporter()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    reasoners = ReasoningModels()
-    with Memory(
-        tmp_path,
-        embedder=_FakeModels(),
-        former=reasoners,
-        consolidator=reasoners,
-        tracer=provider.get_tracer("test"),
-    ) as memory:
-        record = memory.add("red formation evidence")
-        memory.consolidate(evidence_ids=(record.id,))
-    provider.shutdown()
-
-    spans = {span.name: span for span in exporter.get_finished_spans()}
-    for name in ("sensemem.model.formation", "sensemem.model.consolidation"):
-        attributes = spans[name].attributes
-        assert attributes is not None
-        assert attributes[MODEL_REQUEST_COUNT] == 1
-        assert attributes[TOKEN_EXPECTED_REQUEST_COUNT] == 1
-        assert attributes[TOKEN_REPORTED_REQUEST_COUNT] == 0
-        assert attributes[TOKEN_COMPLETE] is False
 
 
 def test_trace_errors_never_export_exception_details(tmp_path: Path) -> None:
@@ -1733,7 +1656,7 @@ def test_natural_today_anchor_sets_relative_time_unless_reference_is_explicit(
     )
 
 
-def test_decay_reranks_softly_and_requires_explicit_reinforcement(tmp_path: Path) -> None:
+def test_decay_reranks_softly(tmp_path: Path) -> None:
     reference = datetime(2026, 8, 27, 12, tzinfo=timezone.utc)
     with _memory(
         tmp_path,
@@ -1752,34 +1675,6 @@ def test_decay_reranks_softly_and_requires_explicit_reinforcement(tmp_path: Path
         hit = memory.search("shared memory", limit=1, reference_at=reference).hits[0]
         assert hit.id == fresh.id
         assert 0.0 < hit.score < 1.0
-        stored = memory._store.records.read_memory(fresh.id)
-        assert stored is not None
-        assert stored.access_count == 0
-        assert memory.reinforce((fresh.id, fresh.id, "missing")) == 1
-
-    with LocalStore(tmp_path) as store:
-        stored = store.records.read_memory(fresh.id)
-        assert stored is not None
-        assert stored.access_count == 1
-        assert stored.last_accessed_at is not None
-        assert (
-            ranking_factors(
-                stored,
-                reference_at=stored.last_accessed_at,
-                temporal_range=None,
-                decay_half_life=None,
-            )[0]
-            > 1.0
-        )
-        assert (
-            ranking_factors(
-                stored,
-                reference_at=reference,
-                temporal_range=None,
-                decay_half_life=None,
-            )[0]
-            == 1.0
-        )
 
 
 @pytest.mark.parametrize("days", [True, 0, -1, float("nan"), float("inf"), "7"])
@@ -1816,27 +1711,15 @@ def test_temporal_proximity_is_a_soft_score_not_a_hard_sort_key(tmp_path: Path) 
 
 
 def test_scope_filter_expands_past_unscoped_top_k_candidates(tmp_path: Path) -> None:
-    wrong = SpatialContext(
-        frame_id="wrong-map",
-        anchor=SpatialAnchor.SUBJECT,
-        x=0,
-        y=0,
-    )
-    near = SpatialContext(
-        frame_id="home-map",
-        anchor=SpatialAnchor.SUBJECT,
-        x=1,
-        y=1,
-    )
     with _memory(tmp_path, _FakeModels()) as memory:
         distractors = tuple(
             memory.add(
                 f"distractor {index}",
-                context=ObservationContext(spatial=wrong),
+                context=ObservationContext(place_id="wrong"),
             )
             for index in range(140)
         )
-        target = memory.add("scoped target", context=ObservationContext(spatial=near))
+        target = memory.add("scoped target", context=ObservationContext(place_id="home"))
         index = _FakeIndex.instances[-1]
         aggregate_ids = {
             document.embedding.memory_id: document.embedding.embedding_id
@@ -1852,7 +1735,7 @@ def test_scope_filter_expands_past_unscoped_top_k_candidates(tmp_path: Path) -> 
         hits = memory.search(
             "scoped target",
             limit=1,
-            scope=RetrievalScope(near=near, radius_m=0.1),
+            scope=RetrievalScope(place_id="home"),
         ).hits
 
         assert [hit.id for hit in hits] == [target.id]
@@ -1861,10 +1744,7 @@ def test_scope_filter_expands_past_unscoped_top_k_candidates(tmp_path: Path) -> 
         bounded = memory.search(
             "scoped target",
             limit=1,
-            scope=RetrievalScope(
-                near=replace(near, frame_id="missing-map"),
-                radius_m=0.1,
-            ),
+            scope=RetrievalScope(place_id="missing"),
             explain=True,
         )
         assert bounded.trace is not None
@@ -2179,14 +2059,14 @@ def test_ambiguity_gate_only_rejects_single_result_retrieval(tmp_path: Path) -> 
         assert memory.search("what").hits == ()
 
 
-def test_ask_without_answerer_fails_before_retrieval_or_reinforcement(tmp_path: Path) -> None:
+def test_ask_without_answerer_fails_before_retrieval(tmp_path: Path) -> None:
     models = _FakeModels()
     with Memory(
         tmp_path,
         embedder=models,
         settings=MemorySettings(decay_half_life_days=7),
     ) as memory:
-        record = memory.add("red target")
+        memory.add("red target")
         index = _FakeIndex.instances[-1]
 
         with pytest.raises(ModelError, match="answer backend is not configured") as unconfigured:
@@ -2194,9 +2074,6 @@ def test_ask_without_answerer_fails_before_retrieval_or_reinforcement(tmp_path: 
         assert unconfigured.value.reason == "backend_not_configured"
         assert unconfigured.value.retryable is False
 
-        stored = memory._store.records.read_memory(record.id)
-        assert stored is not None
-        assert stored.access_count == 0
         assert models.embed_tasks == [EmbedTask.DOCUMENT]
         assert index.dense_search_calls == 0
         assert index.lexical_search_calls == 0
@@ -2446,8 +2323,6 @@ def test_memory_rejects_invalid_composition_values(tmp_path: Path) -> None:
         ("transcriber", "SpeechBackend or TranscriptionBackend"),
         ("vision_describer", "VisionDescriptionBackend"),
         ("face_analyzer", "FaceBackend"),
-        ("former", "FormationBackend"),
-        ("consolidator", "ConsolidationBackend"),
         ("reranker", "RerankingBackend"),
     ],
 )
@@ -2526,664 +2401,6 @@ def test_plugin_composition_stays_in_constructor_parity() -> None:
         assert parameters[field.name].default == default
 
 
-def test_explicit_speech_is_lazy_and_recognizes_a_speaker_across_recordings(
-    tmp_path: Path,
-) -> None:
-    embedder = _FakeEmbedder()
-    transcriber = _FakeSpeech()
-
-    # index_speech=False is the subject: analysis deferred to speech(). The default-on path
-    # is covered by test_speech_backend_analysis_is_indexed_by_default.
-    with Memory(
-        tmp_path,
-        embedder=embedder,
-        transcriber=transcriber,
-        settings=MemorySettings(index_speech=False),
-    ) as memory:
-        first = memory.add(Blob(b"first recording", "audio/wav", "first.wav"))
-        second = memory.add(Blob(b"second recording", "audio/wav", "second.wav"))
-        assert transcriber.calls == []
-
-        first_speech = memory.perceive(first.id, kinds=frozenset({"speech"})).speech
-        second_speech = memory.perceive(second.id, kinds=frozenset({"speech"})).speech
-        speaker_id = first_speech[0].speaker_id
-        assert speaker_id is not None
-        assert second_speech[0].speaker_id == speaker_id
-        assert first_speech[0].identity_score is None
-        assert second_speech[0].identity_score == pytest.approx(1.0)
-        memory.register_identity(speaker_id, "Alice")
-        assert (
-            memory.perceive(first.id, kinds=frozenset({"speech"})).speech[0].speaker_name == "Alice"
-        )
-        memory.register_identity(speaker_id, "Alicia")
-        assert (
-            memory.perceive(second.id, kinds=frozenset({"speech"})).speech[0].speaker_name
-            == "Alicia"
-        )
-        with pytest.raises(IdentityNotFoundError):
-            memory.register_identity("speaker_missing", "Nobody")
-        with pytest.raises(ValidationError):
-            memory.register_identity(speaker_id, "bad\nname")
-        assert len(transcriber.calls) == 2
-
-    assert transcriber.closed is True
-
-
-def test_face_and_voice_recognition_share_one_durable_identity(tmp_path: Path) -> None:
-    speech = _FakeSpeech()
-    faces = _FakeFace()
-
-    with Memory(
-        tmp_path,
-        embedder=_FakeEmbedder(),
-        transcriber=speech,
-        face_analyzer=faces,
-    ) as memory:
-        first = memory.add(Blob(b"first video", "video/mp4", "first.mp4"))
-        second = memory.add(Blob(b"second video", "video/mp4", "second.mp4"))
-
-        # Observing both modalities does not claim one person.
-        assert (
-            memory.perceive(first.id).faces[0].identity_id
-            != memory.perceive(first.id, kinds=frozenset({"speech"})).speech[0].speaker_id
-        )
-
-        # The host explicitly confirms the pairing on the second observation.
-        _confirm_identity(memory, second.id)
-        identity_id = memory.perceive(first.id).faces[0].identity_id
-        assert (
-            identity_id
-            == memory.perceive(first.id, kinds=frozenset({"speech"})).speech[0].speaker_id
-        )
-        assert _confirm_identity(memory, second.id) == identity_id
-        assert (
-            memory.perceive(second.id, kinds=frozenset({"speech"})).speech[0].speaker_id
-            == identity_id
-        )
-
-        memory.register_identity(identity_id, "Alice")
-        assert memory.perceive(first.id).faces[0].identity_name == "Alice"
-        assert (
-            memory.perceive(second.id, kinds=frozenset({"speech"})).speech[0].speaker_name
-            == "Alice"
-        )
-        with pytest.raises(IdentityNotFoundError):
-            memory.register_identity("identity_missing", "Nobody")
-
-    assert faces.closed is True
-    assert speech.closed is True
-
-
-def _confirm_identity(memory: Memory, memory_id: str) -> str:
-    """The host confirms a face-and-voice binding, choosing the face ID as survivor."""
-    perceived = memory.perceive(memory_id)
-    face_id = perceived.faces[0].identity_id
-    voice_id = perceived.speech[0].speaker_id
-    assert voice_id is not None
-    if face_id != voice_id:
-        memory.apply(
-            MemoryOperation(
-                intent=MemoryIntent.MERGE,
-                identity=IdentityChange(identity_id=face_id, moved_ids=(voice_id,)),
-                rationale="the host confirmed that this face produced this voice",
-            )
-        )
-    return face_id
-
-
-def _linked_identity(memory: Memory) -> str:
-    """Confirm one face-and-voice merge and return the surviving identity ID."""
-    record = memory.add(Blob(b"one person video", "video/mp4", "person.mp4"))
-    identity_id = _confirm_identity(memory, record.id)
-    assert (
-        identity_id == memory.perceive(record.id, kinds=frozenset({"speech"})).speech[0].speaker_id
-    )
-    return identity_id
-
-
-def test_identity_registration_round_trips_a_relationship(tmp_path: Path) -> None:
-    with Memory(
-        tmp_path,
-        embedder=_FakeEmbedder(),
-        transcriber=_FakeSpeech(),
-        face_analyzer=_FakeFace(),
-        settings=MemorySettings(),
-    ) as memory:
-        identity_id = _linked_identity(memory)
-        assert memory.identity(identity_id) == IdentityProfile(identity_id=identity_id)
-
-        memory.register_identity(identity_id, "Alice", relationship="sister")
-        assert memory.identity(identity_id) == IdentityProfile(
-            identity_id=identity_id, name="Alice", relationship="sister", confirmed=True
-        )
-
-        # Renaming without naming a relationship must not discard the recorded one.
-        memory.register_identity(identity_id, "Alicia")
-        assert memory.identity(identity_id) == IdentityProfile(
-            identity_id=identity_id, name="Alicia", relationship="sister", confirmed=True
-        )
-
-        assert memory.identity("identity_missing") is None
-
-
-def test_identity_resolves_a_merged_away_id_to_the_surviving_person(tmp_path: Path) -> None:
-    """A caller holding an observation from before a merge must still reach the person."""
-    with Memory(
-        tmp_path,
-        embedder=_FakeEmbedder(),
-        transcriber=_FakeSpeech(),
-        face_analyzer=_FakeFace(),
-    ) as memory:
-        first = memory.add(Blob(b"first video", "video/mp4", "first.mp4"))
-        face_id = memory.perceive(first.id).faces[0].identity_id
-        voice_id = memory.perceive(first.id, kinds=frozenset({"speech"})).speech[0].speaker_id
-        assert voice_id is not None and face_id != voice_id
-
-        second = memory.add(Blob(b"second video", "video/mp4", "second.mp4"))
-        _confirm_identity(memory, second.id)
-        survivor = memory.perceive(first.id).faces[0].identity_id
-        merged_away = face_id if survivor == voice_id else voice_id
-
-        memory.register_identity(survivor, "Alice", relationship="sister")
-        assert memory.identity(merged_away) == IdentityProfile(
-            identity_id=survivor, name="Alice", relationship="sister", confirmed=True
-        )
-
-
-def test_unlink_identity_reverses_a_corroborated_merge(tmp_path: Path) -> None:
-    with Memory(
-        tmp_path,
-        embedder=_FakeEmbedder(),
-        transcriber=_FakeSpeech(),
-        face_analyzer=_FakeFace(),
-    ) as memory:
-        first = memory.add(Blob(b"first video", "video/mp4", "first.mp4"))
-        face_id = memory.perceive(first.id).faces[0].identity_id
-        voice_id = memory.perceive(first.id, kinds=frozenset({"speech"})).speech[0].speaker_id
-        assert voice_id is not None
-
-        second = memory.add(Blob(b"second video", "video/mp4", "second.mp4"))
-        _confirm_identity(memory, second.id)
-        survivor = memory.perceive(first.id).faces[0].identity_id
-        merged_away = face_id if survivor == voice_id else voice_id
-        memory.register_identity(survivor, "Alice", relationship="sister")
-
-        assert memory.unlink_identity(merged_away) == merged_away
-
-        # Two identities again, and the survivor keeps its registration while the restored
-        # half carries none, because the name was asserted about the merged person.
-        assert (
-            memory.perceive(first.id).faces[0].identity_id
-            != memory.perceive(first.id, kinds=frozenset({"speech"})).speech[0].speaker_id
-        )
-        assert memory.identity(survivor) == IdentityProfile(
-            identity_id=survivor, name="Alice", relationship="sister", confirmed=True
-        )
-        assert memory.identity(merged_away) == IdentityProfile(identity_id=merged_away)
-
-        assert memory.unlink_identity("identity_missing") is None
-        memory.perceive(first.id)
-        memory.perceive(second.id)
-        assert memory._store.identities.identity_link_plan(survivor, merged_away) is None
-        assert _confirm_identity(memory, first.id) == survivor
-        bindings = [
-            row for row in memory.operations() if row.operation.intent is MemoryIntent.MERGE
-        ]
-        assert len(bindings) == 2
-        assert bindings[0].operation_id != bindings[1].operation_id
-
-
-def test_naming_a_person_records_a_typed_assertion_bound_to_the_identity(tmp_path: Path) -> None:
-    """A name is knowledge about a person, not a label on a row.
-
-    No former and no consolidator are configured here on purpose: naming rests on the host's
-    authority, so it must not require a reasoning backend to be reachable.
-    """
-    with Memory(
-        tmp_path,
-        embedder=_FakeEmbedder(),
-        transcriber=_FakeSpeech(),
-        face_analyzer=_FakeFace(),
-        settings=MemorySettings(),
-    ) as memory:
-        identity_id = _linked_identity(memory)
-        memory.register_identity(identity_id, "Alice", relationship="sister")
-
-        assertions = [
-            record
-            for record in memory.list().items
-            if record.context is not None and record.context.kind is RecordKind.ENTITY
-        ]
-        assert len(assertions) == 1
-        context = assertions[0].context
-        assert context is not None
-        assert assertions[0].content == "Alice is a recognized person, sister."
-        assert context.identity_id == identity_id
-        assert context.basis is EvidenceBasis.USER_STATEMENT
-        assert context.subject == "Alice"
-        assert context.value == "sister"
-        assert context.visible is True
-        assert context.evidence_ids == ()
-
-        # Re-asserting the same claim is idempotent; a rename supersedes through one lineage.
-        memory.register_identity(identity_id, "Alice")
-        renamed_id = memory.list().items[0].id
-        memory.register_identity(identity_id, "Alicia")
-        contents = {hit.content for hit in memory.search("Alicia").hits}
-
-    assert renamed_id == assertions[0].id
-    assert "Alicia is a recognized person, sister." in contents
-    assert "Alice is a recognized person, sister." not in contents
-
-
-@pytest.mark.parametrize("saturated", (False, True))
-def test_naming_is_auditable_and_rollback_restores_the_previous_name(
-    tmp_path: Path, saturated: bool
-) -> None:
-    """Mishearing a name must be reversible in both directions, index included."""
-    with Memory(
-        tmp_path,
-        embedder=_FakeEmbedder(),
-        transcriber=_FakeSpeech(),
-        face_analyzer=_FakeFace(),
-        settings=MemorySettings(index_speech=True),
-    ) as memory:
-        record = memory.add(Blob(b"one person video", "video/mp4", "person.mp4"))
-        identity_id = _confirm_identity(memory, record.id)
-
-        memory.register_identity(identity_id, "Li", relationship="neighbour")
-        memory.register_identity(identity_id, "Li Hua")
-
-        logged = memory.operations()
-        # Two host namings and the host-confirmed binding all carry manual authority.
-        assert [entry.trigger for entry in logged] == [
-            MemoryTrigger.MANUAL,
-            MemoryTrigger.MANUAL,
-            MemoryTrigger.MANUAL,
-        ]
-        assert memory.identity(identity_id) == IdentityProfile(
-            identity_id=identity_id, name="Li Hua", relationship="neighbour", confirmed=True
-        )
-        assert '"speaker_name":"Li Hua"' in memory.get(record.id).content
-
-        with ExitStack() as leases:
-            for _ in range(31 if saturated else 0):
-                leases.enter_context(memory._lifecycle.operation())
-            assert memory.rollback(logged[0].operation_id) is True
-
-        # The retracted name is gone from the projection, the registry, and the indexed text.
-        assert memory.identity(identity_id) == IdentityProfile(
-            identity_id=identity_id, name="Li", relationship="neighbour", confirmed=True
-        )
-        assert '"speaker_name":"Li"' in memory.get(record.id).content
-        contents = {hit.content for hit in memory.search("Li").hits}
-        assert "Li is a recognized person, neighbour." in contents
-        assert "Li Hua is a recognized person, neighbour." not in contents
-
-        # Rolling the same operation back twice is a no-op, and erasure takes the name with it.
-        assert memory.rollback(logged[0].operation_id) is False
-        memory.forget_identity(identity_id)
-        assert all("recognized person" not in hit.content for hit in memory.search("Li").hits)
-        assert '"speaker_name":null' in memory.get(record.id).content
-
-
-def test_failed_rollback_embedding_preserves_names_and_is_retryable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    embedder = _FakeEmbedder()
-    with Memory(
-        tmp_path,
-        embedder=embedder,
-        transcriber=_FakeSpeech(),
-        face_analyzer=_FakeFace(),
-        settings=MemorySettings(index_speech=True),
-    ) as memory:
-        record = memory.add(Blob(b"one person video", "video/mp4", "person.mp4"))
-        identity_id = _confirm_identity(memory, record.id)
-        memory.register_identity(identity_id, "Li")
-        memory.register_identity(identity_id, "Li Hua")
-        operation_id = memory.operations()[0].operation_id
-
-        def fail(
-            _inputs: Sequence[ModelInput], task: EmbedTask = EmbedTask.DOCUMENT
-        ) -> tuple[tuple[float, ...], ...]:
-            raise ModelError("injected embedding failure", reason="model_failed")
-
-        with monkeypatch.context() as patch:
-            patch.setattr(embedder, "embed", fail)
-            with pytest.raises(ModelError):
-                memory.rollback(operation_id)
-        assert memory.operations()[0].rolled_back_at is None
-        profile = memory.identity(identity_id)
-        assert profile is not None and profile.name == "Li Hua"
-        assert '"speaker_name":"Li Hua"' in memory.get(record.id).content
-        assert memory.rollback(operation_id)
-        assert '"speaker_name":"Li"' in memory.get(record.id).content
-
-
-def test_deleting_the_standing_assertion_does_not_resurrect_a_retracted_name(
-    tmp_path: Path,
-) -> None:
-    """The projection reads standing assertions only, so a retraction cannot come back.
-
-    Deleting the assertion a name currently projects must leave the person unnamed. Falling
-    back to an assertion that a rollback retired would let a retracted name return through the
-    delete path, which is the same audit-versus-registry contradiction the rollback ordering
-    guard exists to prevent.
-    """
-    with Memory(
-        tmp_path,
-        embedder=_FakeEmbedder(),
-        transcriber=_FakeSpeech(),
-        face_analyzer=_FakeFace(),
-        settings=MemorySettings(index_speech=True),
-    ) as memory:
-        record = memory.add(Blob(b"one person video", "video/mp4", "person.mp4"))
-        identity_id = _confirm_identity(memory, record.id)
-
-        memory.register_identity(identity_id, "Li")
-        memory.register_identity(identity_id, "Li Hua")
-        superseding = next(
-            entry
-            for entry in memory.operations()
-            if entry.operation.claim is not None and entry.operation.claim.name == "Li Hua"
-        )
-        assert memory.rollback(superseding.operation_id) is True
-
-        standing = next(
-            item.id
-            for item in memory.list().items
-            if item.context is not None
-            and item.context.kind is RecordKind.ENTITY
-            and item.context.identity_id == identity_id
-            and item.context.subject == "Li"
-        )
-        assert memory.delete(standing) is True
-
-        profile = memory.identity(identity_id)
-        assert profile is not None and profile.name is None
-        content = memory.get(record.id).content
-        assert '"speaker_name":"Li"' not in content
-        assert '"speaker_name":"Li Hua"' not in content
-
-
-def test_naming_rollbacks_happen_newest_standing_first(tmp_path: Path) -> None:
-    """A reversal that changes nothing must say so, and must not resurrect a retracted name.
-
-    Reversing a naming operation that a later naming already displaced used to return True and
-    change nothing, after which reversing the standing one restored the middle name even though
-    its own operation was marked rolled back: the audit trail said the name was retracted while
-    the registry answered to it.
-    """
-    with Memory(
-        tmp_path,
-        embedder=_FakeEmbedder(),
-        transcriber=_FakeSpeech(),
-        face_analyzer=_FakeFace(),
-        settings=MemorySettings(index_speech=True),
-    ) as memory:
-        record = memory.add(Blob(b"one person video", "video/mp4", "person.mp4"))
-        identity_id = _confirm_identity(memory, record.id)
-
-        memory.register_identity(identity_id, "Li")
-        memory.register_identity(identity_id, "Li Hua")
-        memory.register_identity(identity_id, "Li Hua Ming")
-        by_name = {
-            entry.operation.claim.name: entry
-            for entry in memory.operations()
-            if entry.operation.claim is not None
-        }
-
-        # The middle assertion is not in force, so reversing it is refused rather than claimed.
-        assert memory.rollback(by_name["Li Hua"].operation_id) is False
-        assert memory.identity(identity_id).name == "Li Hua Ming"  # type: ignore[union-attr]
-        assert '"speaker_name":"Li Hua Ming"' in memory.get(record.id).content
-        standing = {
-            entry.operation_id for entry in memory.operations() if entry.rolled_back_at is not None
-        }
-        assert standing == set()
-
-        # Reversing the standing one restores its predecessor, name and index together.
-        assert memory.rollback(by_name["Li Hua Ming"].operation_id) is True
-        assert memory.identity(identity_id).name == "Li Hua"  # type: ignore[union-attr]
-        assert '"speaker_name":"Li Hua"' in memory.get(record.id).content
-
-        # Now the middle one is in force, so the same call that was refused above succeeds.
-        assert memory.rollback(by_name["Li Hua"].operation_id) is True
-        assert memory.identity(identity_id).name == "Li"  # type: ignore[union-attr]
-        assert '"speaker_name":"Li"' in memory.get(record.id).content
-        assert all(
-            "Li Hua" not in hit.content
-            for hit in memory.search("recognized person").hits
-            if hit.context is not None and hit.context.identity_id == identity_id
-        )
-
-
-@pytest.mark.parametrize("reversal", ("unlink", "rollback_merge", "rollback_split"))
-def test_unlink_identity_stops_the_index_quoting_the_other_persons_name(
-    tmp_path: Path, reversal: str
-) -> None:
-    """Reversing a merge must repaint the indexed text, not only the identity rows.
-
-    A merge writes the surviving person's name into every stored transcript projection of the
-    voice it absorbed. Restoring that voice as its own unnamed identity while leaving the name
-    burned into memory_records.content makes the reversal a lie: search still answers to the
-    retracted name, and the retrieved transcript still attributes the words to the wrong person.
-    """
-    with Memory(
-        tmp_path,
-        embedder=_FakeEmbedder(),
-        transcriber=_FakeSpeech(),
-        face_analyzer=_FakeFace(),
-        settings=MemorySettings(index_speech=True),
-    ) as memory:
-        first = memory.add(Blob(b"first video", "video/mp4", "first.mp4"))
-        face_id = memory.perceive(first.id).faces[0].identity_id
-        voice_id = memory.perceive(first.id, kinds=frozenset({"speech"})).speech[0].speaker_id
-        assert voice_id is not None
-
-        # Naming the face first makes it the merge target, so the voice is the half that is
-        # merged away and later restored -- the direction in which a name is burned in.
-        memory.register_identity(face_id, "Bob")
-        second = memory.add(Blob(b"second video", "video/mp4", "second.mp4"))
-        _confirm_identity(memory, second.id)
-        assert (
-            memory.perceive(first.id, kinds=frozenset({"speech"})).speech[0].speaker_id == face_id
-        )
-        assert '"speaker_name":"Bob"' in memory.get(first.id).content
-
-        if reversal == "rollback_merge":
-            assert memory.rollback(_merge_row(memory).operation_id)
-        else:
-            assert memory.unlink_identity(voice_id) == voice_id
-
-        assert memory.identity(voice_id) == IdentityProfile(identity_id=voice_id)
-        for record in (first, second):
-            content = memory.get(record.id).content
-            assert "Bob" not in content
-            assert f'"speaker_id":"{voice_id}"' in content
-        # Bob is still Bob, so his naming assertion stands; what must be gone is every document
-        # of the restored person's memories that answered to it.
-        index = _FakeIndex.instances[-1]
-        assert all(
-            "Bob" not in document.content
-            for document in index.documents.values()
-            if document.embedding.memory_id in {first.id, second.id}
-        )
-        assert {hit.id for hit in index.lexical_search("Bob")} == {
-            document.embedding.embedding_id
-            for document in index.documents.values()
-            if document.content == "Bob is a recognized person."
-        }
-        if reversal == "rollback_split":
-            split = next(
-                row
-                for row in memory.operations()
-                if row.operation.intent is MemoryIntent.CORRECT
-                and row.operation.identity is not None
-            )
-            assert memory.rollback(split.operation_id)
-            for record in (first, second):
-                assert (
-                    memory.perceive(record.id, kinds=frozenset({"speech"})).speech[0].speaker_id
-                    == face_id
-                )
-                content = memory.get(record.id).content
-                assert f'"speaker_id":"{face_id}"' in content
-                assert '"speaker_name":"Bob"' in content
-
-
-@pytest.mark.parametrize("value", ["x" * 256, "bad\nline", ""])
-def test_identity_relationship_rejects_unusable_text(tmp_path: Path, value: str) -> None:
-    with Memory(
-        tmp_path,
-        embedder=_FakeEmbedder(),
-        transcriber=_FakeSpeech(),
-        face_analyzer=_FakeFace(),
-        settings=MemorySettings(),
-    ) as memory:
-        identity_id = _linked_identity(memory)
-        with pytest.raises(ValidationError):
-            memory.register_identity(identity_id, "Alice", relationship=value)
-
-
-def test_new_identity_operations_refuse_a_closed_memory(tmp_path: Path) -> None:
-    """Both must enter the operation guard that every other public operation uses."""
-    memory = Memory(tmp_path, embedder=_FakeEmbedder())
-    memory.close()
-
-    with pytest.raises(StorageError, match="Memory is closed"):
-        memory.identity("identity_missing")
-    with pytest.raises(StorageError, match="Memory is closed"):
-        memory.unlink_identity("identity_missing")
-
-
-def test_repeated_cross_modal_co_occurrence_never_establishes_a_binding(tmp_path: Path) -> None:
-    """Repeated wearer speech beside a listener's face is still no speaking-face evidence."""
-    with Memory(
-        tmp_path,
-        embedder=_FakeEmbedder(),
-        transcriber=_FakeSpeech(),
-        face_analyzer=_FakeFace(),
-    ) as memory:
-        for index in range(5):
-            record = memory.add(Blob(f"video {index}".encode(), "video/mp4", f"v{index}.mp4"))
-            perceived = memory.perceive(record.id)
-            assert perceived.faces[0].identity_id != perceived.speech[0].speaker_id
-        assert memory.operations() == ()
-
-
-def test_face_voice_merge_atomically_refreshes_speech_index_and_keeps_alias(
-    tmp_path: Path,
-) -> None:
-    class FailingRefreshEmbedder(_FakeEmbedder):
-        fail_documents = False
-
-        def embed(
-            self,
-            inputs: Sequence[ModelInput],
-            task: EmbedTask = EmbedTask.DOCUMENT,
-        ) -> tuple[tuple[float, ...], ...]:
-            if self.fail_documents and task is EmbedTask.DOCUMENT:
-                raise RuntimeError("embedding failed")
-            return super().embed(inputs, task)
-
-    embedder = FailingRefreshEmbedder()
-    with Memory(
-        tmp_path,
-        embedder=embedder,
-        transcriber=_FakeSpeech(),
-        face_analyzer=_FakeFace(),
-        settings=MemorySettings(index_speech=True),
-        # Exercises merge mechanics, not the corroboration policy: bind on the first asset
-        # so this test's own subject stays the only variable.
-    ) as memory:
-        image = memory.add(Blob(b"known face", "image/png", "face.png"))
-        face_id = memory.perceive(image.id).faces[0].identity_id
-        video = memory.add(Blob(b"new voice video", "video/mp4", "voice.mp4"))
-        voice_id = memory.perceive(video.id, kinds=frozenset({"speech"})).speech[0].speaker_id
-        assert voice_id is not None and voice_id != face_id
-        assert voice_id in memory.get(video.id).content
-
-        embedder.fail_documents = True
-        with pytest.raises(ModelError, match="embed"):
-            _confirm_identity(memory, video.id)
-        assert memory._store.identities.resolve_identity_id(voice_id) == voice_id
-        assert (
-            memory.perceive(video.id, kinds=frozenset({"speech"})).speech[0].speaker_id == voice_id
-        )
-        assert voice_id in memory.get(video.id).content
-
-        embedder.fail_documents = False
-        assert _confirm_identity(memory, video.id) == face_id
-        assert memory._store.identities.resolve_identity_id(voice_id) == face_id
-        assert (
-            memory.perceive(video.id, kinds=frozenset({"speech"})).speech[0].speaker_id == face_id
-        )
-        refreshed = memory.get(video.id)
-        assert face_id in refreshed.content
-        assert voice_id not in refreshed.content
-        documents = tuple(
-            document
-            for document in _FakeIndex.instances[-1].documents.values()
-            if document.embedding.memory_id == video.id
-        )
-        assert documents and all(voice_id not in document.content for document in documents)
-
-        memory.register_identity(voice_id, "Alice")
-        assert (
-            memory.perceive(video.id, kinds=frozenset({"speech"})).speech[0].speaker_name == "Alice"
-        )
-        assert '"speaker_name":"Alice"' in memory.get(video.id).content
-
-
-def test_faces_requires_an_explicit_face_backend(tmp_path: Path) -> None:
-    with Memory(tmp_path, embedder=_FakeEmbedder()) as memory:
-        record = memory.add(Blob(b"image", "image/png", "face.png"))
-        with pytest.raises(ModelError, match="face backend"):
-            memory.perceive(record.id, kinds=frozenset({"faces"}))
-
-
-@pytest.mark.parametrize("content", ("a text observation", Blob(b"image", "image/png", "face.png")))
-def test_face_backend_can_be_enabled_after_storing_observations(
-    tmp_path: Path, content: ContentInput
-) -> None:
-    with Memory(tmp_path, embedder=_FakeEmbedder()) as memory:
-        record = memory.add(content)
-
-    with Memory(tmp_path, embedder=_FakeEmbedder(), face_analyzer=_FakeFace()) as memory:
-        assert memory.get(record.id) == record
-        if isinstance(content, Blob):
-            assert memory.perceive(record.id).faces
-
-
-@pytest.mark.parametrize(
-    "missing",
-    (("face.space_id",), ("face.analysis_space_id",), ("face.space_id", "face.analysis_space_id")),
-)
-def test_existing_face_analyses_require_both_space_markers(
-    tmp_path: Path, missing: tuple[str, ...]
-) -> None:
-    with Memory(tmp_path, embedder=_FakeEmbedder(), face_analyzer=_FakeFace()) as memory:
-        record = memory.add(Blob(b"image", "image/png", "face.png"))
-        assert memory.perceive(record.id).faces
-    with LocalStore(tmp_path) as store:
-        store.update_metadata(dict.fromkeys(missing))
-
-    with pytest.raises(StorageError, match=r"metadata.*missing"):
-        Memory(tmp_path, embedder=_FakeEmbedder(), face_analyzer=_FakeFace())
-
-
-def test_face_only_identity_uses_generic_registration(tmp_path: Path) -> None:
-    with Memory(tmp_path, embedder=_FakeEmbedder(), face_analyzer=_FakeFace()) as memory:
-        record = memory.add(Blob(b"image", "image/png", "face.png"))
-        identity_id = memory.perceive(record.id).faces[0].identity_id
-
-        memory.register_identity(identity_id, "Alice")
-        memory.register_identity(identity_id, "Alice")
-        assert memory.perceive(record.id).faces[0].identity_name == "Alice"
-
-
 def test_face_embedding_recipe_change_fails_fast(tmp_path: Path) -> None:
     with Memory(tmp_path, embedder=_FakeEmbedder(), face_analyzer=_FakeFace()):
         pass
@@ -3192,319 +2409,6 @@ def test_face_embedding_recipe_change_fails_fast(tmp_path: Path) -> None:
     incompatible.face_space = "fake-sface:2:different"
     with pytest.raises(StorageError, match=r"face\.space_id"):
         Memory(tmp_path, embedder=_FakeEmbedder(), face_analyzer=incompatible)
-
-
-class _BlindFace(_FakeFace):
-    """A configured face backend whose detection threshold finds nothing."""
-
-    def analyze(self, assets: Sequence[AssetRef]) -> tuple[FaceAnalysis, ...]:
-        batch = tuple(assets)
-        self.calls.append(batch)
-        return tuple(FaceAnalysis(()) for _asset in batch)
-
-
-class _RepeatedFace(_FakeFace):
-    """One person detected in two sampled frames of the same video."""
-
-    def analyze(self, assets: Sequence[AssetRef]) -> tuple[FaceAnalysis, ...]:
-        batch = tuple(assets)
-        self.calls.append(batch)
-        return tuple(
-            FaceAnalysis(
-                (
-                    FaceEmbedding("face-0", (0.0, 1.0), (0.1, 0.1, 0.4, 0.5), 100),
-                    FaceEmbedding("face-1", (0.0, 1.0), (0.1, 0.1, 0.4, 0.5), 200),
-                )
-            )
-            for _asset in batch
-        )
-
-
-def _identity_attributes(
-    exporter: InMemorySpanExporter,
-    name: str,
-) -> tuple[dict[str, object], ...]:
-    return tuple(
-        dict(span.attributes or {}) for span in exporter.get_finished_spans() if span.name == name
-    )
-
-
-def _identity_recorder() -> tuple[TracerProvider, InMemorySpanExporter]:
-    provider = TracerProvider()
-    exporter = InMemorySpanExporter()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    return provider, exporter
-
-
-def test_face_recognition_records_new_then_matched_identity_counts(tmp_path: Path) -> None:
-    provider, exporter = _identity_recorder()
-    with Memory(
-        tmp_path,
-        embedder=_FakeEmbedder(),
-        face_analyzer=_FakeFace(),
-        tracer=provider.get_tracer("test"),
-    ) as memory:
-        first = memory.add(Blob(b"first face", "image/png", "first.png"))
-        second = memory.add(Blob(b"second face", "image/png", "second.png"))
-        first_identity = memory.perceive(first.id).faces[0].identity_id
-        second_identity = memory.perceive(second.id).faces[0].identity_id
-    provider.shutdown()
-
-    assert first_identity == second_identity
-    created, matched = _identity_attributes(exporter, "sensemem.identity.faces")
-    assert created == {
-        "sensemem.span.kind": "stage",
-        "sensemem.identity.observations": 1,
-        "sensemem.identity.identities": 1,
-        "sensemem.identity.matched_existing": 0,
-        "sensemem.identity.created": 1,
-        "sensemem.identity.cached": False,
-    }
-    assert matched == {
-        "sensemem.span.kind": "stage",
-        "sensemem.identity.observations": 1,
-        "sensemem.identity.identities": 1,
-        "sensemem.identity.matched_existing": 1,
-        "sensemem.identity.created": 0,
-        "sensemem.identity.cached": False,
-    }
-
-
-def test_face_recognition_counts_observations_apart_from_identities(tmp_path: Path) -> None:
-    provider, exporter = _identity_recorder()
-    with Memory(
-        tmp_path,
-        embedder=_FakeEmbedder(),
-        face_analyzer=_RepeatedFace(),
-        tracer=provider.get_tracer("test"),
-    ) as memory:
-        record = memory.add(Blob(b"one person twice", "video/mp4", "person.mp4"))
-        observations = memory.perceive(record.id).faces
-    provider.shutdown()
-
-    assert len({observation.identity_id for observation in observations}) == 1
-    (recorded,) = _identity_attributes(exporter, "sensemem.identity.faces")
-    assert recorded == {
-        "sensemem.span.kind": "stage",
-        "sensemem.identity.observations": 2,
-        "sensemem.identity.identities": 1,
-        "sensemem.identity.matched_existing": 1,
-        "sensemem.identity.created": 1,
-        "sensemem.identity.cached": False,
-    }
-
-
-def test_face_recognition_records_zero_detections(tmp_path: Path) -> None:
-    provider, exporter = _identity_recorder()
-    analyzer = _BlindFace()
-    with Memory(
-        tmp_path,
-        embedder=_FakeEmbedder(),
-        face_analyzer=analyzer,
-        tracer=provider.get_tracer("test"),
-    ) as memory:
-        record = memory.add(Blob(b"crowd without frontal faces", "image/png", "crowd.png"))
-        assert memory.perceive(record.id).faces == ()
-    provider.shutdown()
-
-    assert len(analyzer.calls) == 1
-    recorded = _identity_attributes(exporter, "sensemem.identity.faces")
-    assert len(recorded) == 1
-    assert recorded[0] == {
-        "sensemem.span.kind": "stage",
-        "sensemem.identity.observations": 0,
-        "sensemem.identity.identities": 0,
-        "sensemem.identity.matched_existing": 0,
-        "sensemem.identity.created": 0,
-        "sensemem.identity.cached": False,
-    }
-
-
-def test_cached_face_analysis_reports_counts_and_is_marked_cached(tmp_path: Path) -> None:
-    provider, exporter = _identity_recorder()
-    analyzer = _FakeFace()
-    with Memory(
-        tmp_path,
-        embedder=_FakeEmbedder(),
-        face_analyzer=analyzer,
-        tracer=provider.get_tracer("test"),
-    ) as memory:
-        record = memory.add(Blob(b"one face", "image/png", "face.png"))
-        analyzed = memory.perceive(record.id).faces
-        assert memory.perceive(record.id).faces == analyzed
-    provider.shutdown()
-
-    assert len(analyzer.calls) == 1
-    fresh, cached = _identity_attributes(exporter, "sensemem.identity.faces")
-    assert fresh["sensemem.identity.cached"] is False
-    assert cached == {
-        "sensemem.span.kind": "stage",
-        "sensemem.identity.observations": 1,
-        "sensemem.identity.identities": 1,
-        "sensemem.identity.matched_existing": 0,
-        "sensemem.identity.created": 1,
-        "sensemem.identity.cached": True,
-    }
-
-
-def test_speaker_recognition_records_new_then_matched_identity_counts(tmp_path: Path) -> None:
-    provider, exporter = _identity_recorder()
-    with Memory(
-        tmp_path,
-        embedder=_FakeEmbedder(),
-        transcriber=_FakeSpeech(),
-        tracer=provider.get_tracer("test"),
-        # Deferred so recognition happens here and exactly one created-then-matched pair is
-        # emitted. With index_speech on, add recognizes and speech() re-reports the stored
-        # result with cached=True, so the same two yields arrive as four spans and this
-        # assertion cannot address the pair it is about.
-        settings=MemorySettings(index_speech=False),
-    ) as memory:
-        first = memory.add(Blob(b"first speech", "audio/wav", "first.wav"))
-        second = memory.add(Blob(b"second speech", "audio/wav", "second.wav"))
-        first_speaker = memory.perceive(first.id, kinds=frozenset({"speech"})).speech[0].speaker_id
-        second_speaker = (
-            memory.perceive(second.id, kinds=frozenset({"speech"})).speech[0].speaker_id
-        )
-    provider.shutdown()
-
-    assert first_speaker is not None and first_speaker == second_speaker
-    created, matched = _identity_attributes(exporter, "sensemem.identity.speakers")
-    assert created == {
-        "sensemem.span.kind": "stage",
-        "sensemem.identity.observations": 1,
-        "sensemem.identity.identities": 1,
-        "sensemem.identity.matched_existing": 0,
-        "sensemem.identity.created": 1,
-        "sensemem.identity.cached": False,
-    }
-    assert matched == {
-        "sensemem.span.kind": "stage",
-        "sensemem.identity.observations": 1,
-        "sensemem.identity.identities": 1,
-        "sensemem.identity.matched_existing": 1,
-        "sensemem.identity.created": 0,
-        "sensemem.identity.cached": False,
-    }
-
-
-def test_identity_instrumentation_leaves_recognition_results_unchanged(tmp_path: Path) -> None:
-    provider, _exporter = _identity_recorder()
-
-    def recognize(root: Path, tracer: Tracer | None) -> tuple[object, ...]:
-        with Memory(
-            root,
-            embedder=_FakeEmbedder(),
-            transcriber=_FakeSpeech(),
-            face_analyzer=_FakeFace(),
-            tracer=tracer,
-            # Compares against pre-instrumentation behavior, which bound on one asset.
-            settings=MemorySettings(),
-        ) as memory:
-            record = memory.add(Blob(b"one person speaking", "video/mp4", "person.mp4"))
-            faces = memory.perceive(record.id).faces
-            segments = memory.perceive(record.id, kinds=frozenset({"speech"})).speech
-            memory.register_identity(faces[0].identity_id, "Alice")
-            named = memory.perceive(record.id).faces
-            # Identity IDs are random per store, so compare everything else exactly and the
-            # linkage between the face and voice identity by equality instead of by value.
-            return (
-                tuple(
-                    (face.asset_id, face.bounding_box, face.identity_name, face.identity_score)
-                    for face in faces
-                ),
-                tuple(
-                    (
-                        segment.asset_id,
-                        segment.start_ms,
-                        segment.end_ms,
-                        segment.text,
-                        segment.speaker_name,
-                        segment.identity_score,
-                    )
-                    for segment in segments
-                ),
-                tuple(face.identity_name for face in named),
-                faces[0].identity_id == segments[0].speaker_id,
-            )
-
-    untraced = recognize(tmp_path / "untraced", None)
-    traced = recognize(tmp_path / "traced", provider.get_tracer("test"))
-    provider.shutdown()
-
-    assert traced == untraced
-    assert untraced[3] is False
-
-
-def test_answer_generation_receives_linked_face_and_voice_identity_evidence(
-    tmp_path: Path,
-) -> None:
-    models = _FakeModels()
-    with Memory(
-        tmp_path,
-        embedder=models,
-        answerer=models,
-        transcriber=_FakeSpeech(),
-        face_analyzer=_FakeFace(),
-        # Subject is the answer prompt's evidence, not the corroboration policy.
-        settings=MemorySettings(),
-    ) as memory:
-        record = memory.add(Blob(b"red person video", "video/mp4", "person.mp4"))
-        identity_id = _confirm_identity(memory, record.id)
-        memory.register_identity(identity_id, "Alice")
-
-        memory.ask("where is red?")
-
-    evidence = models.answer_calls[-1][1][0].content
-    assert "[face identities:" in evidence
-    assert "[speech identities:" in evidence
-    assert '"identity_name":"Alice"' in evidence
-    assert '"speaker_name":"Alice"' in evidence
-
-
-def test_opt_in_speech_indexing_makes_registered_names_retrievable(
-    tmp_path: Path,
-) -> None:
-    models = _FakeModels()
-    speech = _FakeSpeech()
-    with Memory(
-        tmp_path,
-        embedder=models,
-        answerer=models,
-        transcriber=speech,
-        settings=MemorySettings(index_speech=True),
-    ) as memory:
-        first = memory.add(Blob(b"first speech", "audio/wav", "first.wav"))
-        first_segments = memory.perceive(first.id, kinds=frozenset({"speech"})).speech
-        speaker_id = first_segments[0].speaker_id
-        assert speaker_id is not None
-        memory.register_identity(speaker_id, "Alice")
-        refreshed_first = memory.get(first.id)
-        assert '"speaker_name":"Alice"' in refreshed_first.content
-
-        second = memory.add(Blob(b"second speech", "audio/wav", "second.wav"))
-        memory.register_identity(speaker_id, "Alicia")
-        index = _FakeIndex.instances[-1]
-
-        assert len(speech.calls) == 2
-        assert '"speaker_name":"Alicia"' in memory.get(first.id).content
-        assert '"speaker_name":"Alicia"' in memory.get(second.id).content
-        assert '"speaker_name":"Alice"' in second.content
-        speech_documents = tuple(
-            document
-            for document in index.documents.values()
-            if document.embedding.memory_id in {first.id, second.id}
-        )
-        assert {document.embedding.object_part for document in speech_documents} == {0, 1, 2}
-        assert all(
-            "Alicia" in document.content and speaker_id not in document.content
-            for document in speech_documents
-        )
-        # Naming is now its own retrievable claim, and the retracted name is superseded rather
-        # than left standing beside the current one.
-        contents = {hit.content for hit in memory.search("Alicia").hits}
-        assert "Alicia is a recognized person." in contents
-        assert "Alice is a recognized person." not in contents
 
 
 def test_retrieval_projection_is_stable_across_opaque_speaker_ids(tmp_path: Path) -> None:
@@ -3533,7 +2437,7 @@ def test_retrieval_projection_is_stable_across_opaque_speaker_ids(tmp_path: Path
     # The projection is prose now, so assert the property rather than the encoding: an unnamed
     # speaker appears under a stable alias and the per-run identity id never reaches the document.
     assert "speaker_1" in indexed[0][0]
-    assert "identity_" not in indexed[0][0]
+    assert "ent_" not in indexed[0][0]
 
 
 def test_retrieval_projection_preserves_user_marker_text(tmp_path: Path) -> None:
@@ -3615,8 +2519,8 @@ def test_failed_speech_index_add_rolls_back_identity_state(tmp_path: Path) -> No
                     "memory_records",
                     "media_assets",
                     "speech_analyses",
-                    "identities",
-                    "identity_exemplars",
+                    "entities",
+                    "entity_exemplars",
                 )
             )
 
@@ -3635,14 +2539,14 @@ def test_failed_speech_index_add_restores_matched_identity(tmp_path: Path) -> No
         with closing(sqlite3.connect(tmp_path / "state.sqlite3")) as connection:
             before = (
                 connection.execute(
-                    "SELECT identity_id, name, created_at, updated_at FROM identities"
+                    "SELECT entity_id, label, created_at, updated_at FROM entities"
                 ).fetchall(),
                 connection.execute(
                     """
-                    SELECT identity_id, modality, position, model_id, space_id,
+                    SELECT entity_id, modality, position, model_id, space_id,
                            dimension, vector, created_at
-                    FROM identity_exemplars
-                    ORDER BY identity_id, modality, position
+                    FROM entity_exemplars
+                    ORDER BY entity_id, modality, position
                     """
                 ).fetchall(),
             )
@@ -3654,14 +2558,14 @@ def test_failed_speech_index_add_restores_matched_identity(tmp_path: Path) -> No
         with closing(sqlite3.connect(tmp_path / "state.sqlite3")) as connection:
             after = (
                 connection.execute(
-                    "SELECT identity_id, name, created_at, updated_at FROM identities"
+                    "SELECT entity_id, label, created_at, updated_at FROM entities"
                 ).fetchall(),
                 connection.execute(
                     """
-                    SELECT identity_id, modality, position, model_id, space_id,
+                    SELECT entity_id, modality, position, model_id, space_id,
                            dimension, vector, created_at
-                    FROM identity_exemplars
-                    ORDER BY identity_id, modality, position
+                    FROM entity_exemplars
+                    ORDER BY entity_id, modality, position
                     """
                 ).fetchall(),
             )
@@ -3671,162 +2575,6 @@ def test_failed_speech_index_add_restores_matched_identity(tmp_path: Path) -> No
 
     assert after == before
     assert analysis_count == 1
-
-
-def test_speaker_rename_refreshes_indexed_memory_after_reopen(tmp_path: Path) -> None:
-    with Memory(
-        tmp_path,
-        embedder=_FakeModels(),
-        transcriber=_FakeSpeech(),
-        settings=MemorySettings(index_speech=True),
-    ) as memory:
-        record = memory.add(Blob(b"speech", "audio/wav", "speech.wav"))
-        speaker_id = memory.perceive(record.id, kinds=frozenset({"speech"})).speech[0].speaker_id
-        assert speaker_id is not None
-        memory.register_identity(speaker_id, "Alice")
-
-    with Memory(
-        tmp_path,
-        embedder=_FakeModels(),
-        transcriber=_FakeSpeech(),
-    ) as reopened:
-        reopened.register_identity(speaker_id, "Alicia")
-        refreshed = reopened.get(record.id)
-
-        assert '"speaker_name":"Alicia"' in refreshed.content
-        assert '"speaker_name":"Alice"' not in refreshed.content
-        # Naming also asserts the name as its own retrievable claim, and the retracted "Alice"
-        # assertion is superseded rather than left beside it.
-        hits = {hit.id: hit.content for hit in reopened.search("Alicia").hits}
-        assert record.id in hits
-        assert sorted(set(hits.values()) - {refreshed.content}) == [
-            "Alicia is a recognized person."
-        ]
-
-
-def test_speaker_registration_rolls_back_when_refresh_embedding_fails(tmp_path: Path) -> None:
-    models = _FakeModels()
-    with Memory(
-        tmp_path,
-        embedder=models,
-        transcriber=_FakeSpeech(),
-        settings=MemorySettings(index_speech=True),
-    ) as memory:
-        record = memory.add(Blob(b"speech", "audio/wav", "speech.wav"))
-        speaker_id = memory.perceive(record.id, kinds=frozenset({"speech"})).speech[0].speaker_id
-        assert speaker_id is not None
-        models.fail_embedding = True
-
-        with pytest.raises(ModelError, match="embed memory input"):
-            memory.register_identity(speaker_id, "Alice")
-
-        assert (
-            memory.perceive(record.id, kinds=frozenset({"speech"})).speech[0].speaker_name is None
-        )
-        assert '"speaker_name":null' in memory.get(record.id).content
-
-
-def test_naming_commit_waits_for_the_speech_projection_embedding(tmp_path: Path) -> None:
-    """A successful assertion embed followed by a speech embed failure commits nothing."""
-
-    class FailSecondEmbedding(_FakeModels):
-        def __init__(self) -> None:
-            super().__init__()
-            self.armed = False
-            self.calls_after_arm = 0
-            self.attempted_batches: list[tuple[str, ...]] = []
-
-        def embed(
-            self,
-            inputs: Sequence[ModelInput],
-            task: EmbedTask = EmbedTask.DOCUMENT,
-        ) -> tuple[tuple[float, ...], ...]:
-            if self.armed:
-                self.calls_after_arm += 1
-                self.attempted_batches.append(tuple(value.text for value in inputs))
-                if self.calls_after_arm == 2:
-                    # Model preparation must happen after the candidate mutation rolls back.
-                    # A second writer would fail immediately if SQLite still held that write.
-                    with closing(sqlite3.connect(tmp_path / "state.sqlite3", timeout=0)) as probe:
-                        probe.execute("BEGIN IMMEDIATE")
-                        probe.rollback()
-                    raise RuntimeError("simulated projection embedding failure")
-            return super().embed(inputs, task)
-
-    models = FailSecondEmbedding()
-    with Memory(
-        tmp_path,
-        embedder=models,
-        transcriber=_FakeSpeech(),
-        settings=MemorySettings(index_speech=True),
-    ) as memory:
-        record = memory.add(Blob(b"speech", "audio/wav", "speech.wav"))
-        speaker_id = memory.perceive(record.id, kinds=frozenset({"speech"})).speech[0].speaker_id
-        assert speaker_id is not None
-        with closing(sqlite3.connect(tmp_path / "state.sqlite3")) as connection:
-            before = (
-                connection.execute(
-                    "SELECT name, relationship FROM identities WHERE identity_id = ?",
-                    (speaker_id,),
-                ).fetchone(),
-                connection.execute(
-                    "SELECT content FROM memory_records WHERE memory_id = ?", (record.id,)
-                ).fetchone(),
-                connection.execute(
-                    """
-                    SELECT embedding_id, object_part, model_id, space_id, task,
-                           dimension, normalized, vector, created_at
-                    FROM embeddings WHERE memory_id = ?
-                    ORDER BY object_part, embedding_id
-                    """,
-                    (record.id,),
-                ).fetchall(),
-                connection.execute("SELECT COUNT(*) FROM memory_semantics").fetchone(),
-                connection.execute("SELECT COUNT(*) FROM memory_operations").fetchone(),
-                connection.execute(
-                    "SELECT operation_id, embedding_id, action FROM search_index_queue ORDER BY 1"
-                ).fetchall(),
-            )
-        models.armed = True
-
-        with pytest.raises(ModelError, match="embed memory input"):
-            memory.register_identity(speaker_id, "Alice")
-
-        with closing(sqlite3.connect(tmp_path / "state.sqlite3")) as connection:
-            after = (
-                connection.execute(
-                    "SELECT name, relationship FROM identities WHERE identity_id = ?",
-                    (speaker_id,),
-                ).fetchone(),
-                connection.execute(
-                    "SELECT content FROM memory_records WHERE memory_id = ?", (record.id,)
-                ).fetchone(),
-                connection.execute(
-                    """
-                    SELECT embedding_id, object_part, model_id, space_id, task,
-                           dimension, normalized, vector, created_at
-                    FROM embeddings WHERE memory_id = ?
-                    ORDER BY object_part, embedding_id
-                    """,
-                    (record.id,),
-                ).fetchall(),
-                connection.execute("SELECT COUNT(*) FROM memory_semantics").fetchone(),
-                connection.execute("SELECT COUNT(*) FROM memory_operations").fetchone(),
-                connection.execute(
-                    "SELECT operation_id, embedding_id, action FROM search_index_queue ORDER BY 1"
-                ).fetchall(),
-            )
-
-        assert models.calls_after_arm == 2
-        assert "Alice is a recognized person." in models.attempted_batches[0]
-        assert any(
-            "Alice" in text and "spoken red wrench" in text for text in models.attempted_batches[1]
-        )
-        assert after == before
-        assert memory.identity(speaker_id) == IdentityProfile(identity_id=speaker_id)
-        assert (
-            memory.perceive(record.id, kinds=frozenset({"speech"})).speech[0].speaker_name is None
-        )
 
 
 def test_composite_memory_uses_max_over_aggregate_and_atomic_vectors(tmp_path: Path) -> None:
@@ -4678,68 +3426,6 @@ def test_index_fd_exhaustion_keeps_the_actionable_cause() -> None:
     assert failure.value.stage == "index"
 
 
-def test_formation_marker_commits_with_derived_sqlite_before_index_flush(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    # Flush in every drain so the failure surfaces in the write that enqueued the row.
-    monkeypatch.setattr(projection_module, "INDEX_FLUSH_OPERATIONS", 1)
-
-    class FlushFailingFormer:
-        formation_capabilities = frozenset({Modality.TEXT})
-        formation_model = "formation-test"
-        formation_space = "formation-test:atomic-v1"
-
-        def __init__(self) -> None:
-            self.calls = 0
-
-        def form(
-            self,
-            inputs: Sequence[FormationInput],
-        ) -> tuple[tuple[FormationProposal, ...], ...]:
-            self.calls += 1
-            _FakeIndex.instances[-1].fail_next_flush = True
-            return tuple(
-                (
-                    FormationProposal(
-                        kind=RecordKind.STATE,
-                        content="The lamp is on",
-                        subject="lamp",
-                        predicate="power",
-                        value="on",
-                        confidence=0.9,
-                    ),
-                )
-                for _value in inputs
-            )
-
-        def close(self) -> None:
-            pass
-
-    former = FlushFailingFormer()
-    occurred = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    context = ObservationContext(source_id="turn-1", valid_from=occurred)
-    with Memory(
-        tmp_path,
-        embedder=_FakeModels(),
-        former=former,
-        settings=MemorySettings(minimum_relevance=0),
-    ) as memory:
-        with pytest.raises(IndexUnavailableError):
-            memory.add("the lamp is on", occurred_at=occurred, context=context)
-
-        source = memory.add("the lamp is on", occurred_at=occurred, context=context)
-        states = [
-            hit
-            for hit in memory.search("lamp power", limit=10).hits
-            if hit.context is not None and hit.context.kind is RecordKind.STATE
-        ]
-
-        assert former.calls == 1
-        assert states and states[0].context is not None
-        assert states[0].context.evidence_ids == (source.id,)
-
-
 def test_delete_recreate_coalesces_outbox_and_stale_hits_are_filtered(tmp_path: Path) -> None:
     models = _FakeModels()
     with _memory(tmp_path, models) as memory:
@@ -4846,33 +3532,29 @@ def _table_counts(data_dir: Path) -> dict[str, int]:
 
 
 def test_delete_leaves_no_trace_of_the_record_in_any_table_or_blob(tmp_path: Path) -> None:
-    """Deletion completeness: what a deleted record contributed is gone, everywhere.
-
-    Blobs are content-addressed and shared, so one is removed only once no memory references
-    it. The audit log is the deliberate exception and is asserted separately.
-    """
+    """Deletion completeness: what a deleted record contributed is gone, everywhere."""
     audio = Blob(b"spoken audio bytes", "audio/wav", "voice.wav")
     image = Blob(b"portrait bytes", "image/png", "portrait.png")
+    models = _FakeModels()
 
     with Memory(
         tmp_path,
-        embedder=_FakeModels(),
+        embedder=models,
+        answerer=models,
         transcriber=_FakeSpeech(),
         face_analyzer=_FakeFace(),
-        settings=MemorySettings(index_speech=True),
+        settings=MemorySettings(index_speech=True, minimum_relevance=0),
     ) as memory:
         heard = memory.add(("red note one", audio))
         echoed = memory.add(("red note two", audio))
         seen = memory.add(("red portrait", image))
-        memory.perceive(heard.id, kinds=frozenset({"speech"}))
-        memory.perceive(seen.id)
+        memory.ask("red portrait")
         blobs = {path.name for path in (tmp_path / "assets").rglob("*") if path.is_file()}
         assert len(blobs) == 2
         populated = _table_counts(tmp_path)
-        assert populated["identity_exemplars"] > 0
+        assert populated["entity_exemplars"] > 0
         assert populated["speech_segments"] > 0
         assert populated["face_observations"] > 0
-        operations = populated["memory_operations"]
 
         # The shared blob outlives the first of the two memories holding it.
         assert memory.delete(heard.id) is True
@@ -4883,14 +3565,11 @@ def test_delete_leaves_no_trace_of_the_record_in_any_table_or_blob(tmp_path: Pat
         assert memory.delete(seen.id) is True
 
         assert [path for path in (tmp_path / "assets").rglob("*") if path.is_file()] == []
-        # memory_operations is audit history that outlives the records it names; every other
-        # table holds record content, derived vectors, or a biometric template built from it.
         remaining = _table_counts(tmp_path)
-        assert remaining["memory_operations"] == operations
         assert {
             name: count
             for name, count in remaining.items()
-            if count and name not in {"memory_operations", "sqlite_sequence", "store_metadata"}
+            if count and name not in {"sqlite_sequence", "store_metadata"}
         } == {}
 
 
@@ -5153,30 +3832,6 @@ def test_ask_stream_yields_one_delta_when_the_backend_does_not_stream(tmp_path: 
     assert deltas[0] == finals[0].answer
 
 
-def test_ask_stream_reinforces_before_it_hands_over_the_result(tmp_path: Path) -> None:
-    models = _CountingStreamer()
-    with _memory(tmp_path, models) as memory:
-        record = memory.add("the red toolbox is on the bench")
-
-        stream = memory.ask_stream("where is the red toolbox?")
-        next(stream)
-        mid = memory._store.records.read_memory(record.id)
-        assert mid is not None and mid.access_count == 0
-
-        result = next(chunk.result for chunk in stream if chunk.result is not None)
-        settled = memory._store.records.read_memory(record.id)
-
-        # Stopping on the terminal chunk is how a result is read, and a generator stays
-        # suspended wherever the caller stops. Nothing may still be open there, or every
-        # ordinary caller would pin an operation and hang close().
-        assert memory._lifecycle._active_operations == 0
-
-    # A caller holding the result holds a settled store, so reading access counts straight
-    # after the answer cannot race the reinforcement the answer caused.
-    assert [hit.id for hit in result.hits] == [record.id]
-    assert settled is not None and settled.access_count == 1
-
-
 def test_ask_stream_validates_before_it_is_iterated(tmp_path: Path) -> None:
     with _memory(tmp_path) as memory:
         memory.add("the red toolbox is on the bench")
@@ -5322,95 +3977,6 @@ def test_ask_returns_only_retrieved_hits_the_answerer_used(tmp_path: Path) -> No
 
     assert result.answer == "grounded"
     assert result.hits == (models.answer_calls[-1][1][0],)
-
-
-def test_answering_reinforces_only_the_evidence_the_model_cited(tmp_path: Path) -> None:
-    """Answering has to move access_count, or decay only ever measures age.
-
-    reinforce was reachable from the public operation and the CLI and from nowhere else, so an
-    agent driving SenseMem over MCP or REST left every memory at zero for ever: the
-    reinforcement factor was pinned at 1.0, and turning on
-    decay_half_life_days degraded memories purely by age with no usage signal to hold up the
-    ones that keep answering questions. The set reinforced is the answer's own citations, so a
-    candidate that was retrieved and then not used earns nothing.
-    """
-
-    class CitingModels(_FakeModels):
-        def answer(
-            self,
-            question: ModelInput,
-            hits: Sequence[SearchHit],
-            *,
-            answer_policy: AnswerPolicy = "strict",
-            exhaustive: bool = False,
-        ) -> AnswerResult:
-            super().answer(question, hits)
-            return AnswerResult(answer="grounded", hits=(hits[0],))
-
-    models = CitingModels()
-    with _memory(tmp_path, models) as memory:
-        memory.add_many(("red first", "red second"))
-        result = memory.ask("red", limit=2)
-        retrieved = models.answer_calls[-1][1]
-        assert len(retrieved) == 2
-        cited, ignored = retrieved[0].id, retrieved[1].id
-        assert [hit.id for hit in result.hits] == [cited]
-
-        # Bookkeeping must never cost an answer that has already been generated and paid for.
-        original = memory._store.records.reinforce_memories
-
-        def _refuse(memory_ids: Sequence[str], *, accessed_at: datetime) -> int:
-            raise StorageError("reinforcement unavailable")
-
-        memory._store.records.reinforce_memories = _refuse  # type: ignore[method-assign]
-        try:
-            assert memory.ask("red", limit=2).answer == "grounded"
-        finally:
-            memory._store.records.reinforce_memories = original  # type: ignore[method-assign]
-
-    with LocalStore(tmp_path) as store:
-        used = store.records.read_memory(cited)
-        unused = store.records.read_memory(ignored)
-        assert used is not None and unused is not None
-        # One count, not two: the second answer's reinforcement was the one that failed.
-        assert used.access_count == 1
-        assert unused.access_count == 0
-        assert used.last_accessed_at is not None
-        assert unused.last_accessed_at is None
-
-
-def test_reinforce_on_answer_false_keeps_answering_free_of_side_effects(tmp_path: Path) -> None:
-    """Measurement needs answering to leave the ranking alone.
-
-    Reinforcing during an evaluation makes one question's retrieval depend on which earlier
-    questions already answered, and under concurrency on the order their updates committed, so a
-    run stops being reproducible from its seed. The benchmark harness therefore composes stores
-    with this off, and the flag has to reach the write rather than only the constructor.
-    """
-
-    class CitingModels(_FakeModels):
-        def answer(
-            self,
-            question: ModelInput,
-            hits: Sequence[SearchHit],
-            *,
-            answer_policy: AnswerPolicy = "strict",
-            exhaustive: bool = False,
-        ) -> AnswerResult:
-            super().answer(question, hits)
-            return AnswerResult(answer="grounded", hits=(hits[0],))
-
-    with _memory(tmp_path, CitingModels(), reinforce_on_answer=False) as memory:
-        memory.add_many(("red first", "red second"))
-        result = memory.ask("red", limit=2)
-        assert result.answer == "grounded"
-        cited = result.hits[0].id
-
-    with LocalStore(tmp_path) as store:
-        untouched = store.records.read_memory(cited)
-        assert untouched is not None
-        assert untouched.access_count == 0
-        assert untouched.last_accessed_at is None
 
 
 def test_startup_removes_a_cas_file_without_sqlite_metadata(tmp_path: Path) -> None:
@@ -5622,39 +4188,6 @@ def test_speech_backend_analysis_is_indexed_by_default(tmp_path: Path) -> None:
     assert record.content != ""
 
 
-def test_indexed_speech_is_not_re_analyzed_when_speech_is_read_back(tmp_path: Path) -> None:
-    """index_speech moves the speech cost to add; it must not duplicate it.
-
-    speech() still reports one sensemem.identity.speakers span per asset so a recognizer's
-    yield stays observable, but the span carries cached=True and no model call or write follows
-    it. Without the cache the analysis would run twice for any caller that both writes and reads.
-    """
-    provider, exporter = _identity_recorder()
-    speech = _FakeSpeech()
-    with Memory(
-        tmp_path,
-        embedder=_FakeModels(),
-        transcriber=speech,
-        tracer=provider.get_tracer("test"),
-    ) as memory:
-        record = memory.add(Blob(b"kitchen recording", "video/mp4", "kitchen.mp4"))
-        calls_after_add = len(speech.calls)
-        settled = len(exporter.get_finished_spans())
-        memory.perceive(record.id, kinds=frozenset({"speech"}))
-        memory.perceive(record.id, kinds=frozenset({"speech"}))
-    provider.shutdown()
-
-    assert calls_after_add == 1
-    assert len(speech.calls) == 1, "reading speech back must not re-analyze the asset"
-    replayed = exporter.get_finished_spans()[settled:]
-    names = [span.name for span in replayed]
-    assert names.count("sensemem.model.transcription") == 0
-    assert names.count("sensemem.storage.write") == 0
-    identity = [span for span in replayed if span.name == "sensemem.identity.speakers"]
-    assert identity, "a cached read still reports the recognizer yield"
-    assert all((span.attributes or {})["sensemem.identity.cached"] for span in identity)
-
-
 def test_index_speech_opt_out_keeps_a_speech_backend_off_the_write_path(tmp_path: Path) -> None:
     """The opt-out is the contract that used to be the default, and it must stay reachable."""
     speech = _FakeSpeech()
@@ -5699,102 +4232,6 @@ def test_vlm_generation_transcribes_audio_once_and_keeps_video(tmp_path: Path) -
 
         memory.ask(question)
         assert len(models.transcribe_calls) == 1
-
-
-def test_vlm_generation_recognizes_complete_speaker_identity_in_parallel(
-    tmp_path: Path,
-) -> None:
-    query_started = Event()
-    identity_started = Event()
-
-    class ParallelModels(_FakeModels):
-        def embed(
-            self,
-            inputs: Sequence[ModelInput],
-            task: EmbedTask = EmbedTask.DOCUMENT,
-        ) -> tuple[tuple[float, ...], ...]:
-            if task is EmbedTask.QUERY:
-                query_started.set()
-                assert identity_started.wait(timeout=1)
-            return super().embed(inputs, task)
-
-    class IdentitySpeech(_FakeSpeech):
-        def __init__(self) -> None:
-            super().__init__()
-            self.expect_parallel = False
-
-        def analyze(self, assets: Sequence[AssetRef]) -> tuple[SpeechAnalysis, ...]:
-            if self.expect_parallel:
-                identity_started.set()
-                assert query_started.wait(timeout=1)
-            return super().analyze(assets)
-
-        def transcribe(self, _assets: Sequence[AssetRef]) -> tuple[str, ...]:
-            raise AssertionError("answer generation must retain complete speaker identity")
-
-    capabilities = _Capabilities(
-        embedding=ALL_INPUT_MODALITIES,
-        generation=frozenset({Modality.TEXT, Modality.VIDEO}),
-        transcription=frozenset({Modality.AUDIO, Modality.VIDEO}),
-    )
-    models = ParallelModels(capabilities=capabilities)
-    speech = IdentitySpeech()
-
-    # Deferred so recognition is still outstanding at ask time, which is what this test
-    # observes running in parallel with query embedding.
-    with _memory(tmp_path, models, transcriber=speech, index_speech=False) as memory:
-        record = memory.add(
-            (
-                "red recording",
-                Blob(b"stored audio", "audio/wav", "stored.wav"),
-                Blob(b"stored video", "video/mp4", "stored.mp4"),
-            )
-        )
-        enrolled = memory.perceive(record.id, kinds=frozenset({"speech"})).speech
-        speaker_id = enrolled[0].speaker_id
-        assert speaker_id is not None
-        assert {segment.speaker_id for segment in enrolled} == {speaker_id}
-        memory.register_identity(speaker_id, "Alice")
-
-        speech.expect_parallel = True
-        result = memory.ask(
-            ("red: who is speaking?", Blob(b"query audio", "audio/wav", "query.wav"))
-        )
-
-        routed_question, routed_hits = models.answer_calls[-1]
-        question_evidence = [
-            json.loads(line)
-            for line in routed_question.text.splitlines()
-            if line.startswith('{"asset_id":')
-        ]
-        hit_evidence = [
-            json.loads(line)
-            for line in routed_hits[0].content.splitlines()
-            if line.startswith('{"asset_id":')
-        ]
-        assert len(question_evidence) == 1
-        assert question_evidence[0]["segments"] == [
-            {
-                "start_ms": 0,
-                "end_ms": 900,
-                "text": "spoken red wrench",
-                "speaker_id": speaker_id,
-                "speaker_name": "Alice",
-                "identity_score": 1.0,
-            }
-        ]
-        assert len(hit_evidence) == 2
-        assert all(
-            evidence["segments"][0]["speaker_id"] == speaker_id
-            and evidence["segments"][0]["speaker_name"] == "Alice"
-            for evidence in hit_evidence
-        )
-        assert routed_question.modalities == {Modality.TEXT}
-        assert routed_hits[0].modality is Modality.VIDEO
-        assert {asset.modality for asset in routed_hits[0].assets} == {Modality.VIDEO}
-        assert "[speech identities:" not in result.hits[0].content
-        assert memory._store.media.read_asset(question_evidence[0]["asset_id"]) is None
-        assert len(speech.calls) == 2
 
 
 def test_invalid_long_transcript_is_not_persisted(tmp_path: Path) -> None:
@@ -6056,7 +4493,6 @@ async def test_async_memory_matches_sync_surface(tmp_path: Path) -> None:
         assert ((await memory.search("red async")).hits)[0].id == records[0].id
         assert (await memory.ask("what is red?")).hits
         assert (await memory.list(limit=1)).items
-        assert await memory.reinforce((records[0].id,)) == 1
         assert await memory.reindex() == 2
         await memory.optimize()
         assert await memory.delete(records[0].id) is True
@@ -6217,130 +4653,6 @@ async def test_async_add_stream_names_a_source_failure(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_omni_prefetch_coalesces_snapshots_and_confirms_the_final_query() -> None:
-    class SearchMemory:
-        def __init__(self) -> None:
-            self.calls: list[object] = []
-            self.active = 0
-            self.maximum_active = 0
-            self.started = asyncio.Event()
-            self.release = asyncio.Event()
-
-        async def search(self, query: object, **_options: object) -> SearchResult:
-            self.calls.append(query)
-            self.active += 1
-            self.maximum_active = max(self.maximum_active, self.active)
-            try:
-                if len(self.calls) == 1:
-                    self.started.set()
-                    await self.release.wait()
-                return SearchResult(hits=())
-            finally:
-                self.active -= 1
-
-    search_memory = SearchMemory()
-    prefetch = AsyncOmniPrefetch(cast(AsyncMemory, search_memory))
-    image = Blob(b"image", "image/png", "frame.png")
-    audio = Blob(b"audio", "audio/wav", "sound.wav")
-    partial: list[str | Blob] = ["red partial", image, audio]
-
-    prefetch.submit(partial)
-    partial[0] = "mutated after submit"
-    await search_memory.started.wait()
-    prefetch.submit(("red newer", image, audio))
-    search_memory.release.set()
-    result = await prefetch.finalize(("red final", image, audio))
-
-    assert result.hits == ()
-    assert search_memory.calls == [
-        ("red partial", image, audio),
-        ("red final", image, audio),
-    ]
-    assert search_memory.maximum_active == 1
-    assert prefetch.latest == result
-
-
-@pytest.mark.asyncio
-async def test_omni_prefetch_retries_a_failed_final_snapshot() -> None:
-    class SearchMemory:
-        def __init__(self) -> None:
-            self.calls = 0
-            self.failed = asyncio.Event()
-
-        async def search(self, _query: object, **_options: object) -> SearchResult:
-            self.calls += 1
-            if self.calls == 1:
-                self.failed.set()
-                raise ModelError("temporary search failure", reason="timeout")
-            return SearchResult(hits=())
-
-    search_memory = SearchMemory()
-    prefetch = AsyncOmniPrefetch(cast(AsyncMemory, search_memory))
-
-    prefetch.submit("red final")
-    await search_memory.failed.wait()
-    result = await prefetch.finalize("red final")
-
-    assert result.hits == ()
-    assert search_memory.calls == 2
-
-
-@pytest.mark.asyncio
-async def test_omni_prefetch_reuses_a_completed_snapshot() -> None:
-    class SearchMemory:
-        def __init__(self) -> None:
-            self.calls = 0
-            self.completed = asyncio.Event()
-
-        async def search(self, _query: object, **_options: object) -> SearchResult:
-            self.calls += 1
-            self.completed.set()
-            return SearchResult(hits=())
-
-    search_memory = SearchMemory()
-    prefetch = AsyncOmniPrefetch(cast(AsyncMemory, search_memory))
-    prefetch.submit("final")
-    await search_memory.completed.wait()
-    completed = prefetch.latest
-    assert completed is not None
-    assert await prefetch.finalize("final") is completed
-    assert search_memory.calls == 1
-
-
-@pytest.mark.asyncio
-async def test_omni_prefetch_does_not_return_an_old_success_after_final_failure() -> None:
-    class SearchMemory:
-        def __init__(self) -> None:
-            self.completed = asyncio.Event()
-
-        async def search(self, query: object, **_options: object) -> SearchResult:
-            if query == "final":
-                raise ModelError("final search failed")
-            self.completed.set()
-            return SearchResult(hits=())
-
-    search_memory = SearchMemory()
-    prefetch = AsyncOmniPrefetch(cast(AsyncMemory, search_memory))
-    prefetch.submit("partial")
-    await search_memory.completed.wait()
-    assert prefetch.latest is not None
-    with pytest.raises(ModelError, match="final search failed"):
-        await prefetch.finalize("final")
-
-
-@pytest.mark.asyncio
-async def test_omni_prefetch_rejects_mutable_path_snapshots(tmp_path: Path) -> None:
-    class SearchMemory:
-        async def search(self, _query: object, **_options: object) -> SearchResult:
-            raise AssertionError("search must not start")
-
-    prefetch = AsyncOmniPrefetch(cast(AsyncMemory, SearchMemory()))
-
-    with pytest.raises(ValidationError, match="use Blob or AssetRef"):
-        prefetch.submit(tmp_path / "frame.jpg")
-
-
-@pytest.mark.asyncio
 async def test_async_memory_composes_explicit_plugins(tmp_path: Path) -> None:
     models = _FakeModels()
     plugins = MemoryPlugins(embedder=models, answerer=models, transcriber=models)
@@ -6381,65 +4693,6 @@ async def test_async_memory_from_config_uses_the_same_composition(
     assert embedder.close_calls == 1
 
 
-def test_identity_matching_publishes_how_often_an_observation_joined_a_known_identity(
-    tmp_path: Path,
-) -> None:
-    provider = TracerProvider()
-    exporter = InMemorySpanExporter()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    with Memory(
-        tmp_path,
-        embedder=_FakeEmbedder(),
-        face_analyzer=_FakeFace(),
-        tracer=provider.get_tracer("test"),
-    ) as memory:
-        first = memory.add(Blob(b"a face", "image/png", "a.png"))
-        second = memory.add(Blob(b"the same face", "image/png", "b.png"))
-        memory.perceive(first.id)
-        memory.perceive(second.id)
-
-    recorded = [
-        span.attributes
-        for span in exporter.get_finished_spans()
-        if span.attributes is not None and IDENTITY_OBSERVATIONS in span.attributes
-    ]
-    # _FakeFace returns one embedding for every asset, so the first observation founds an
-    # identity and the second has to join it. A recognizer whose similarities separate nobody
-    # reports the same two observations with zero matches, which is the case this exists to
-    # make visible: analysis succeeds either way and only the match rate tells them apart.
-    assert [
-        (attributes[IDENTITY_OBSERVATIONS], attributes[IDENTITY_MATCHED]) for attributes in recorded
-    ] == [(1, 0), (1, 1)]
-
-
-def test_identity_matching_reports_a_detector_that_found_nothing(tmp_path: Path) -> None:
-    class _BlindFace(_FakeFace):
-        def analyze(self, assets: Sequence[AssetRef]) -> tuple[FaceAnalysis, ...]:
-            self.calls.append(tuple(assets))
-            return tuple(FaceAnalysis(()) for _ in assets)
-
-    provider = TracerProvider()
-    exporter = InMemorySpanExporter()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    with Memory(
-        tmp_path,
-        embedder=_FakeEmbedder(),
-        face_analyzer=_BlindFace(),
-        tracer=provider.get_tracer("test"),
-    ) as memory:
-        memory.perceive(memory.add(Blob(b"a face", "image/png", "a.png")).id)
-
-    # A detector tuned for posed photographs returns nothing on wide-angle footage. Recording
-    # the zero is the whole point: without it, an analyzer that ran and saw nobody is
-    # indistinguishable from an analyzer that was never configured.
-    recorded = [
-        span.attributes
-        for span in exporter.get_finished_spans()
-        if span.attributes is not None and IDENTITY_OBSERVATIONS in span.attributes
-    ]
-    assert [attributes[IDENTITY_OBSERVATIONS] for attributes in recorded] == [0]
-
-
 def test_capabilities_declares_what_a_composition_can_do(tmp_path: Path) -> None:
     """A caller and an agent must be able to ask, not infer, what this composition supports.
 
@@ -6460,49 +4713,12 @@ def test_capabilities_declares_what_a_composition_can_do(tmp_path: Path) -> None
         # Optional backends this composition did not supply read as absent rather than raising.
         assert declared.vision == frozenset()
         assert declared.vision_model is None
-        assert declared.formation == frozenset()
         assert declared.speaker_recognition is False
 
     speech = _FakeSpeech()
     with _memory(tmp_path / "speech", transcriber=speech) as memory:
         assert memory.capabilities.speaker_recognition is True
         assert memory.capabilities.transcription == speech.transcription_capabilities
-
-
-def test_forget_identity_erases_the_person_and_their_name_from_the_index(tmp_path: Path) -> None:
-    """ "Forget that" must remove the biometric template AND the name it was indexed under.
-
-    delete() reaches memories cleanly but never touched identities or identity_exemplars,
-    and no public verb removed them, so a household robot asked to forget someone kept their face
-    and voice vectors forever. Erasing only the rows is not enough either: the indexed document
-    carries the registered name, so the search projection would still answer to "Alice".
-
-    The family's memories survive. Forgetting a person is not forgetting the evening.
-    """
-    # index_speech on is what puts the speech section -- and therefore the registered name --
-    # into the indexed document, which is the leak this verb has to close.
-    with _memory(tmp_path, transcriber=_FakeSpeech()) as memory:
-        record = memory.add(Blob(b"first speech", "audio/wav", "first.wav"))
-        speaker_id = memory.perceive(record.id, kinds=frozenset({"speech"})).speech[0].speaker_id
-        assert speaker_id is not None
-        memory.register_identity(speaker_id, "Alice")
-        assert "Alice" in memory.get(record.id).content
-
-        erasure = memory.forget_identity(speaker_id)
-
-        assert erasure.identity_id == speaker_id
-        assert erasure.voice_exemplars >= 1
-        # The identity no longer resolves under any of its ids.
-        assert memory.identity(speaker_id) is None
-        # The memory and its media survive; only the person is gone from it.
-        surviving = memory.get(record.id)
-        assert surviving.id == record.id
-        assert surviving.assets
-        assert "Alice" not in surviving.content, "the indexed name must not survive the erasure"
-        # The transcript itself is evidence and stays.
-        assert "spoken red wrench" in surviving.content
-        with pytest.raises(IdentityNotFoundError):
-            memory.forget_identity(speaker_id)
 
 
 def test_ranking_does_not_hydrate_stored_embedding_vectors(tmp_path: Path) -> None:
@@ -6599,105 +4815,6 @@ class _ScriptedFace:
 
 def _one_hot(members: Sequence[str], member: str) -> tuple[float, ...]:
     return tuple(1.0 if other == member else 0.0 for other in members)
-
-
-def test_egocentric_capture_keeps_the_wearer_and_visible_listeners_separate(tmp_path: Path) -> None:
-    """Neither repeated co-occurrence nor incidental timing identifies the speaking face."""
-    script = {
-        "wearer-a-0.mp4": ("wearer", "a"),
-        "a-speaks-0.mp4": ("a", "a"),
-        "wearer-a-1.mp4": ("wearer", "a"),
-        "a-speaks-1.mp4": ("a", "a"),
-        "wearer-b-0.mp4": ("wearer", "b"),
-        "b-speaks-0.mp4": ("b", "b"),
-        "wearer-b-1.mp4": ("wearer", "b"),
-        "b-speaks-1.mp4": ("b", "b"),
-    }
-    voice_ids: dict[str, str] = {}
-    face_ids: dict[str, str] = {}
-
-    with Memory(
-        tmp_path,
-        embedder=_FakeEmbedder(),
-        transcriber=_ScriptedSpeech(script, ("wearer", "a", "b")),
-        face_analyzer=_ScriptedFace(script, ("a", "b")),
-    ) as memory:
-        for name, (speaker, seen) in script.items():
-            record = memory.add(Blob(name.encode() * 4, "video/mp4", name))
-            observed = memory.perceive(record.id).faces[0].identity_id
-            heard = memory.perceive(record.id, kinds=frozenset({"speech"})).speech[0].speaker_id
-            assert heard is not None
-            voice_ids.setdefault(speaker, heard)
-            face_ids.setdefault(seen, observed)
-        resolve = memory._store.identities.resolve_identity_id
-        voices = {person: resolve(value) for person, value in voice_ids.items()}
-        faces = {person: resolve(value) for person, value in face_ids.items()}
-
-    assert faces["b"] != voices["b"]
-    assert faces["a"] != voices["wearer"]
-    assert faces["b"] != faces["a"]
-    assert voices["a"] != faces["a"]
-    assert len(set(voices.values()) | set(faces.values())) == 5
-
-
-def test_scoped_survivor_count_returns_the_hits_the_discarded_hydration_did(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """count_memories stands in for a hydration whose only use was len().
-
-    The candidate loop widens on that number, so the arm below re-runs the same searches with
-    the discarded hydration restored and compares whole SearchHit values, not just IDs.
-    """
-    near = SpatialContext(frame_id="home-map", anchor=SpatialAnchor.SUBJECT, x=1, y=1)
-    wrong = SpatialContext(frame_id="wrong-map", anchor=SpatialAnchor.SUBJECT, x=1, y=1)
-    searches: tuple[tuple[str, int, RetrievalScope | None], ...] = (
-        ("scoped target", 1, RetrievalScope(near=near, radius_m=0.1)),
-        ("scoped target", 5, RetrievalScope(near=near, radius_m=0.1)),
-        ("distractor 7", 10, None),
-        ("scoped target", 3, RetrievalScope(place_id="home")),
-        ("scoped target", 3, RetrievalScope(valid_at=datetime(2020, 1, 1, tzinfo=timezone.utc))),
-    )
-
-    with _memory(tmp_path, _FakeModels()) as memory:
-        distractors = tuple(
-            memory.add(f"distractor {index}", context=ObservationContext(spatial=wrong))
-            for index in range(140)
-        )
-        target = memory.add(
-            "scoped target",
-            context=ObservationContext(spatial=near, place_id="home"),
-        )
-        index = _FakeIndex.instances[-1]
-        aggregate_ids = {
-            document.embedding.memory_id: document.embedding.embedding_id
-            for document in index.documents.values()
-            if document.embedding.object_part == 0
-        }
-        index.dense_hits_override = tuple(
-            IndexHit(id=aggregate_ids[record.id], relevance=0.99)
-            for record in (*distractors[:120], target, *distractors[120:])
-        )
-        index.lexical_hits_override = ()
-
-        counted = tuple(
-            memory.search(query, limit=limit, scope=scope).hits for query, limit, scope in searches
-        )
-        store = memory._store
-        monkeypatch.setattr(
-            store.records,
-            "count_memories",
-            lambda memory_ids, **scope: len(store.records.read_memories(memory_ids, **scope)),
-        )
-        hydrated = tuple(
-            memory.search(query, limit=limit, scope=scope).hits for query, limit, scope in searches
-        )
-
-    # Non-degenerate: the scoped searches find the one in-frame record among 140 distractors,
-    # and the unscoped one fills its window.
-    assert [hit.id for hit in counted[0]] == [target.id]
-    assert len(counted[2]) == 10
-    assert counted == hydrated
 
 
 def _stream_log(memory: Memory, index: _FakeIndex) -> list[tuple[str, tuple[str, ...]]]:
@@ -6945,346 +5062,6 @@ def test_add_stream_source_failure_leaves_the_committed_prefix_searchable(
     assert {hit.id for hit in recovered} == {record.id for record in prefix}
 
 
-def test_deleting_a_naming_assertion_takes_the_name_out_of_the_registry_and_the_index(
-    tmp_path: Path,
-) -> None:
-    """A naming assertion is an ordinary record, so an ordinary delete must not orphan a name."""
-    with Memory(
-        tmp_path,
-        embedder=_FakeEmbedder(),
-        transcriber=_FakeSpeech(),
-        face_analyzer=_FakeFace(),
-        settings=MemorySettings(index_speech=True, minimum_relevance=0),
-    ) as memory:
-        record = memory.add(Blob(b"one person video", "video/mp4", "person.mp4"))
-        identity_id = _confirm_identity(memory, record.id)
-        memory.register_identity(identity_id, "Li", relationship="neighbour")
-        assertion = next(
-            item.id
-            for item in memory.list().items
-            if item.context is not None and item.context.kind is RecordKind.ENTITY
-        )
-        assert '"speaker_name":"Li"' in memory.get(record.id).content
-
-        assert memory.delete(assertion) is True
-
-        profile = memory.identity(identity_id)
-        assert profile is not None
-        assert (profile.name, profile.confirmed) == (None, False)
-        assert '"speaker_name":"Li"' not in memory.get(record.id).content
-        assert "Li" not in {hit.content for hit in memory.search("Li").hits}
-
-
-class _SubjectFormer:
-    """Proposes a state with the source's spelling and a cited historical naming premise."""
-
-    formation_capabilities = frozenset({Modality.TEXT})
-    formation_model = "formation-test"
-    formation_space = "formation-test:atomic-v1"
-
-    def form(
-        self,
-        inputs: Sequence[FormationInput],
-    ) -> tuple[tuple[FormationProposal, ...], ...]:
-        return tuple(
-            (
-                FormationProposal(
-                    kind=RecordKind.STATE,
-                    content=f"{value.content.text} recorded",
-                    subject=value.content.text.split(" prefers ")[0],
-                    predicate="preferred_drink",
-                    value=value.content.text.split(" prefers ")[1],
-                    confidence=0.9,
-                    evidence_ids=(
-                        value.memory_id,
-                        *(
-                            record.id
-                            for record in value.history
-                            if record.context is not None
-                            and record.context.kind is RecordKind.ENTITY
-                            and (record.context.subject or "").strip().casefold()
-                            == value.content.text.split(" prefers ")[0].strip().casefold()
-                        ),
-                    ),
-                ),
-            )
-            if " prefers " in value.content.text
-            else ()
-            for value in inputs
-        )
-
-    def close(self) -> None:
-        pass
-
-
-def test_a_claim_about_a_named_person_binds_to_them_and_converges_on_one_lineage(
-    tmp_path: Path,
-) -> None:
-    """Section C: the kernel stamps the binding, and the binding is what makes one subject.
-
-    The two proposals spell the person differently on purpose. Only the binding can make them
-    one lineage, so a supersede works across turns that disagree about capitalization.
-    """
-    with Memory(
-        tmp_path,
-        embedder=_FakeEmbedder(),
-        transcriber=_FakeSpeech(),
-        face_analyzer=_FakeFace(),
-        former=_SubjectFormer(),
-        settings=MemorySettings(minimum_relevance=0),
-    ) as memory:
-        record = memory.add(Blob(b"one person video", "video/mp4", "person.mp4"))
-        identity_id = memory.perceive(record.id).faces[0].identity_id
-        memory.register_identity(identity_id, "Li")
-
-        memory.add("Li prefers tea")
-        memory.add("  LI  prefers coffee")
-
-        claims = [
-            item
-            for item in memory.list().items
-            if item.context is not None and item.context.kind is RecordKind.STATE
-        ]
-        contexts = [item.context for item in claims]
-        assert claims and all(context is not None for context in contexts)
-        assert {context.identity_id for context in contexts if context} == {identity_id}
-        assert len({context.lineage_id for context in contexts if context}) == 1
-        # A claim about somebody nobody has named stays unbound.
-        memory.add("Mei prefers water")
-        unbound = [
-            item.context
-            for item in memory.list().items
-            if item.context is not None
-            and item.context.kind is RecordKind.STATE
-            and item.context.subject == "Mei"
-        ]
-        assert unbound and unbound[0] is not None and unbound[0].identity_id is None
-
-
-def test_compiled_context_reports_a_person_who_is_present_but_unnamed(tmp_path: Path) -> None:
-    """Scenario step 2: a stranger in the room must not be silently missing from context."""
-    with Memory(
-        tmp_path,
-        embedder=_FakeEmbedder(),
-        transcriber=_FakeSpeech(),
-        face_analyzer=_FakeFace(),
-        settings=MemorySettings(minimum_relevance=0),
-    ) as memory:
-        record = memory.add(Blob(b"red stranger video", "video/mp4", "stranger.mp4"))
-        identity_id = memory.perceive(record.id).faces[0].identity_id
-        speaker_id = memory.perceive(record.id, kinds=frozenset({"speech"})).speech[0].speaker_id
-
-        budget = ContextBudget(max_chars=40_000)
-        bundle = memory.compile("red", budget=budget)
-
-        provisional = [entry for entry in bundle.actors if isinstance(entry, ProvisionalActor)]
-        assert {entry.identity_id for entry in provisional} == {identity_id, speaker_id}
-        assert all(entry.memory_ids == (record.id,) for entry in provisional)
-        # A provisional entry is not a hit and buys no item slot.
-        assert all(hit.id != identity_id for hit in bundle.hits)
-        assert f"[{identity_id}] unnamed person present (provisional identity" in bundle.render()
-
-        memory.register_identity(identity_id, "Li")
-        named = memory.compile("red", budget=budget)
-
-    assert [entry.identity_id for entry in named.actors if isinstance(entry, ProvisionalActor)] == [
-        speaker_id
-    ]
-
-
-def _merge_row(memory: Memory) -> MemoryOperationRecord:
-    rows = [row for row in memory.operations() if row.operation.intent is MemoryIntent.MERGE]
-    assert len(rows) == 1, rows
-    return rows[0]
-
-
-def _linking_memory(tmp_path: Path) -> Memory:
-    return Memory(
-        tmp_path,
-        embedder=_FakeEmbedder(),
-        transcriber=_FakeSpeech(),
-        face_analyzer=_FakeFace(),
-        settings=MemorySettings(index_speech=True),
-    )
-
-
-def test_a_cross_modal_merge_is_logged_and_rollback_re_splits_the_two_identities(
-    tmp_path: Path,
-) -> None:
-    """The kernel's own irreversible-looking bind is neither invisible nor irreversible.
-
-    Binding one voice to one face is a model embedding plus a corroboration count, committed as
-    a side effect of faces(). It has to reach the operation log like every other derived
-    state, or operations() cannot answer what fused two people and rollback() cannot undo
-    it.
-    """
-    with _linking_memory(tmp_path) as memory:
-        seed = memory.add(Blob(b"seed video", "video/mp4", "seed.mp4"))
-        face_id = memory.perceive(seed.id).faces[0].identity_id
-        voice_id = memory.perceive(seed.id, kinds=frozenset({"speech"})).speech[0].speaker_id
-        assert face_id != voice_id
-        with closing(sqlite3.connect(tmp_path / "state.sqlite3")) as connection:
-            pre_merge_created_at = dict(
-                connection.execute(
-                    "SELECT identity_id, created_at FROM identities WHERE identity_id IN (?, ?)",
-                    (face_id, voice_id),
-                ).fetchall()
-            )
-        assert set(pre_merge_created_at) == {face_id, voice_id}
-
-        record = memory.add(Blob(b"one person video", "video/mp4", "person.mp4"))
-        assert voice_id is not None
-        memory.apply(
-            MemoryOperation(
-                intent=MemoryIntent.MERGE,
-                identity=IdentityChange(identity_id=voice_id, moved_ids=(face_id,)),
-            )
-        )
-        survivor = memory.perceive(record.id).faces[0].identity_id
-        assert (
-            memory.perceive(record.id, kinds=frozenset({"speech"})).speech[0].speaker_id == survivor
-        )
-        memory.register_identity(survivor, "Li")
-
-        merged = _merge_row(memory)
-        change = merged.operation.identity
-        assert change is not None
-        assert change.identity_id == survivor
-        absorbed = change.moved_ids[0]
-        assert absorbed != survivor
-        # Lineage: which recognizer produced the templates, and which kernel rule bound them.
-        assert merged.model_id is None
-        assert merged.recipe == "sensemem-identity-host-binding-v1"
-        assert merged.trigger is MemoryTrigger.MANUAL
-        # Before the reversal the absorbed ID is an alias, so it resolves to the named person.
-        assert memory.identity(absorbed) == IdentityProfile(
-            identity_id=survivor, name="Li", confirmed=True
-        )
-
-        assert memory.rollback(merged.operation_id) is True
-
-        # Two identities again: the survivor keeps the voice and the name, and the restored
-        # face identity is its own nameless person with its own exemplars.
-        assert memory.identity(absorbed) == IdentityProfile(identity_id=absorbed)
-        assert memory.identity(survivor) == IdentityProfile(
-            identity_id=survivor, name="Li", confirmed=True
-        )
-        assert (
-            memory.perceive(record.id, kinds=frozenset({"speech"})).speech[0].speaker_id == survivor
-        )
-        assert (
-            memory.perceive(record.id, kinds=frozenset({"speech"})).speech[0].speaker_name == "Li"
-        )
-        assert _merge_row(memory).rolled_back_at is not None
-
-        # The restored identity's created_at is its own pre-merge value, not the moment the
-        # merge (or the rollback) happened: _merge_identities must not overwrite it with the
-        # merge time before _split_identity reads it back.
-        with closing(sqlite3.connect(tmp_path / "state.sqlite3")) as connection:
-            restored_created_at = connection.execute(
-                "SELECT created_at FROM identities WHERE identity_id = ?",
-                (absorbed,),
-            ).fetchone()[0]
-        assert restored_created_at == pre_merge_created_at[absorbed]
-
-        # Old observations cannot override the host's correction.
-        memory.perceive(seed.id)
-        assert memory.perceive(record.id).faces[0].identity_id == absorbed
-        standing = [
-            row
-            for row in memory.operations()
-            if row.operation.intent is MemoryIntent.MERGE and row.rolled_back_at is None
-        ]
-        assert standing == []
-        assert memory._store.identities.identity_link_plan(survivor, absorbed) is None
-
-
-def test_answer_recognition_never_implicitly_binds_face_and_voice(tmp_path: Path) -> None:
-    """Buffered and streamed answers recognize the evidence while identities remain separate."""
-    with Memory(
-        tmp_path,
-        embedder=_FakeEmbedder(),
-        answerer=_FakeModels(),
-        transcriber=_FakeSpeech(),
-        face_analyzer=_FakeFace(),
-    ) as memory:
-        record = memory.add(Blob(b"one person video", "video/mp4", "person.mp4"))
-        result = memory.ask("who is in the video?")
-        assert result.hits and result.hits[0].id == record.id
-        assert tuple(memory.ask_stream("who is in the video?"))[-1].result is not None
-        perceived = memory.perceive(record.id)
-        assert perceived.faces[0].identity_id != perceived.speech[0].speaker_id
-        assert memory.operations() == ()
-        assert "link_identities" not in inspect.signature(Memory.ask).parameters
-        assert "link_identities" not in inspect.signature(Memory.ask_stream).parameters
-
-
-def test_unlinking_a_merge_is_logged_as_a_split_and_rollback_re_links_it(tmp_path: Path) -> None:
-    """unlink_identity is the split half of "correct or split", so it logs like one."""
-    with _linking_memory(tmp_path) as memory:
-        record = memory.add(Blob(b"one person video", "video/mp4", "person.mp4"))
-        survivor = _confirm_identity(memory, record.id)
-        memory.register_identity(survivor, "Li")
-        absorbed = _merge_row(memory).operation.identity.moved_ids[0]  # type: ignore[union-attr]
-
-        assert memory.unlink_identity(absorbed) == absorbed
-
-        split = memory.operations()[0]
-        assert split.operation.intent is MemoryIntent.CORRECT
-        assert split.operation.identity == IdentityChange(
-            identity_id=survivor, moved_ids=(absorbed,)
-        )
-        assert split.operation.target_ids == ()
-        assert memory.identity(absorbed) == IdentityProfile(identity_id=absorbed)
-
-        assert memory.rollback(split.operation_id) is True
-
-        # Re-linked under the identity that survived, with its name intact.
-        assert memory.identity(absorbed) == IdentityProfile(
-            identity_id=survivor, name="Li", confirmed=True
-        )
-        # The merge below it stays standing, and is still the row that reverses the bind.
-        assert _merge_row(memory).rolled_back_at is None
-
-
-def test_erasing_a_person_leaves_an_irreversible_log_row_holding_no_content(
-    tmp_path: Path,
-) -> None:
-    """Physical forgetting of a person is auditable and deliberately not recoverable.
-
-    delete() leaves no row at all, cognitive forgetting leaves a reversible FORGET row over
-    memory IDs, and this leaves a FORGET row over an identity: the marker that separates the
-    two is which of the two the row names. It carries IDs only, so the log cannot be mined for
-    the name or the template the erasure destroyed.
-    """
-    with _linking_memory(tmp_path) as memory:
-        record = memory.add(Blob(b"one person video", "video/mp4", "person.mp4"))
-        survivor = _confirm_identity(memory, record.id)
-        memory.register_identity(survivor, "Li Hua")
-        absorbed = _merge_row(memory).operation.identity.moved_ids[0]  # type: ignore[union-attr]
-
-        erasure = memory.forget_identity(survivor)
-
-        erased = memory.operations()[0]
-        assert erased.operation.intent is MemoryIntent.FORGET
-        assert erased.operation.identity == IdentityChange(
-            identity_id=survivor, moved_ids=(absorbed,)
-        )
-        assert erased.operation.target_ids == ()
-        assert erasure.alias_ids == (absorbed,)
-        # IDs and nothing else: the assertion that carried the name is named, not quoted, and
-        # the record it names is gone.
-        assert len(erased.changed_ids) == 1
-        assert "Li" not in dump_operation(erased.operation)
-        with pytest.raises(MemoryNotFoundError):
-            memory.get(erased.changed_ids[0])
-
-        assert memory.rollback(erased.operation_id) is False
-        assert memory.operations()[0].rolled_back_at is None
-        assert memory.identity(survivor) is None
-        assert '"speaker_name":null' in memory.get(record.id).content
-
-
 def test_ask_hands_the_caller_chosen_answer_policy_to_the_answerer(tmp_path: Path) -> None:
     policies: list[str] = []
 
@@ -7401,7 +5178,7 @@ def test_the_planner_is_told_the_clock_and_what_the_corpus_holds(tmp_path: Path)
         assert (question, clock, attempted) == ("what happened?", reference, "")
         assert digest == (
             "2 records; 2024-09-01T00:00:00.000000Z to 2024-09-03T00:00:00.000000Z; "
-            "modalities text; 0 named identities"
+            "modalities text; 0 named entities"
         )
 
 
@@ -8510,38 +6287,6 @@ def test_a_read_that_filled_its_own_bound_is_reported_as_incomplete(tmp_path: Pa
 
     question, _grounded = models.answer_calls[-1]
     assert "some matching records were not read" in question.text
-
-
-def test_a_read_a_scope_shrank_below_its_bound_is_still_reported_as_truncated(
-    tmp_path: Path,
-) -> None:
-    """The bound is applied in SQL, the caller's scope after it, so rows alone cannot say.
-
-    Here the predicate filled its bound and the spatial scope then dropped every row it selected.
-    Deciding completeness from the rows would announce an empty evidence set as "every record
-    those reads matched", which is the strongest possible licence to state a total.
-    """
-    models = _FakeModels()
-    models.recall_plan = _plan("set", {"op": "match", "terms": ["wrench"], "max_rows": 2})
-    elsewhere = SpatialContext(
-        frame_id="workshop",
-        anchor=SpatialAnchor.OBSERVER,
-        x=0.0,
-        y=0.0,
-        z=0.0,
-    )
-    with _memory(tmp_path, models, recall_planning=True) as memory:
-        _dated_corpus(memory)
-
-        memory.ask(
-            "how many wrenches?",
-            scope=RetrievalScope(near=elsewhere, radius_m=1.0),
-        )
-
-    question, grounded = models.answer_calls[-1]
-    assert grounded == ()
-    assert "some matching records were not read" in question.text
-    assert "complete for their predicates" not in question.text
 
 
 def test_a_sequence_plan_grounds_the_records_around_what_it_found(tmp_path: Path) -> None:

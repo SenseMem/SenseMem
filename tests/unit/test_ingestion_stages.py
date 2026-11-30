@@ -9,7 +9,6 @@ from typing import cast
 
 import pytest
 from _feature_support import TinyEmbedder
-from fixtures.formation import HistoryFormer
 
 from sensemem import (
     Blob,
@@ -70,15 +69,13 @@ class RecordingEmbedder(TinyEmbedder):
 
 
 @pytest.mark.parametrize("route", ["add", "many", "stream", "capture", "capture_stream"])
-def test_every_write_route_processes_once_before_formation(tmp_path: Path, route: str) -> None:
+def test_every_write_route_processes_once_before_embedding(tmp_path: Path, route: str) -> None:
     stage = RecordingStage()
     embedder = RecordingEmbedder()
-    former = HistoryFormer()
     with Memory(
         tmp_path,
         embedder=embedder,
         ingestion_stages=(stage,),
-        former=former,
     ) as memory:
         records: tuple[MemoryRecord, ...]
         if route == "add":
@@ -105,10 +102,6 @@ def test_every_write_route_processes_once_before_formation(tmp_path: Path, route
             assert "Derived interpretation" in stored.content
             assert memory.add(stored.parts[0].value).id == record.id
         assert len(stage.inputs) == len(records)
-        assert len(former.inputs) == len(records)
-        assert all(
-            value.content.parts[-1].kind == "model_interpretation" for value in former.inputs
-        )
     assert stage.closed == 1
 
 

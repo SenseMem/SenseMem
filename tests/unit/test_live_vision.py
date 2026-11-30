@@ -18,7 +18,7 @@ from typing import Self, cast
 import pytest
 from _feature_support import TinyEmbedder
 from fastapi import WebSocket, WebSocketDisconnect
-from fixtures.live import Segmenter
+from fixtures.live import GenerationStub
 from fixtures.live import live_config as _config
 from PIL import Image
 from websockets.asyncio.client import ClientConnection
@@ -36,13 +36,13 @@ from sensemem import (
     AsyncMemory,
     Blob,
     ContentInput,
-    ContextBudget,
+    EventLevel,
     Memory,
     Modality,
     ModelError,
     ModelInput,
-    PrefetchResult,
     SearchHit,
+    SearchResult,
 )
 
 
@@ -127,32 +127,35 @@ class Reviewer:
 
 
 class Queries:
-    def __init__(self, result: PrefetchResult) -> None:
+    def __init__(self, result: SearchResult) -> None:
         self.result = result
         self.inputs: list[ContentInput] = []
         self.started: asyncio.Queue[ContentInput] = asyncio.Queue()
         self.release = asyncio.Event()
-        self.active = self.max_active = self.closed = 0
+        self.active = self.max_active = 0
         self.error: ModelError | None = None
 
-    def helper(self, memory: AsyncMemory, *, budget: ContextBudget) -> Query:
-        assert budget.max_media_items == 8
-        return Query(self)
 
+class _VisionMemory(AsyncMemory):
+    def __init__(self, memory: Memory, queries: Queries) -> None:
+        super().__init__(memory)
+        self.queries = queries
 
-class Query:
-    def __init__(self, owner: Queries) -> None:
-        self.owner = owner
-        self.snapshot: ContentInput = ""
-
-    def submit(self, query: ContentInput) -> int:
-        self.snapshot = query
-        return 1
-
-    async def finalize(self) -> PrefetchResult:
-        owner = self.owner
-        owner.inputs.append(self.snapshot)
-        owner.started.put_nowait(self.snapshot)
+    async def search_events(
+        self,
+        query: ContentInput,
+        *,
+        limit: int = 10,
+        level: EventLevel | None = None,
+        occurred_from: datetime | None = None,
+        occurred_until: datetime | None = None,
+        stream_id: str | None = None,
+        include_live: bool = True,
+    ) -> SearchResult:
+        _ = limit, level, occurred_from, occurred_until, stream_id, include_live
+        owner = self.queries
+        owner.inputs.append(query)
+        owner.started.put_nowait(query)
         owner.active += 1
         owner.max_active = max(owner.max_active, owner.active)
         try:
@@ -162,9 +165,6 @@ class Query:
             return owner.result
         finally:
             owner.active -= 1
-
-    async def close(self) -> None:
-        self.owner.closed += 1
 
 
 @dataclass
@@ -191,12 +191,11 @@ class Fixture:
 
 
 @pytest.fixture
-async def fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Fixture]:
-
-    async with AsyncMemory(Memory(tmp_path / "memory", embedder=TinyEmbedder())) as memory:
-        bundle = await memory.compile("fixture")
-        queries = Queries(PrefetchResult(hits=bundle.hits, bundle=bundle))
-        monkeypatch.setattr(vision, "AsyncOmniPrefetch", queries.helper)
+async def fixture(tmp_path: Path) -> AsyncIterator[Fixture]:
+    async with AsyncMemory(Memory(tmp_path / "memory", embedder=TinyEmbedder())) as base:
+        result = await base.search_events("fixture")
+        queries = Queries(result)
+        memory = _VisionMemory(base._memory, queries)
         recall = LiveRecall(memory)
         messages: asyncio.Queue[dict[str, object]] = asyncio.Queue()
         recall.sender = messages.put
@@ -497,7 +496,7 @@ async def test_voice_disconnect_returns_while_native_visual_work_drains(
     f = fixture
     runtime = LiveRuntime(
         _config(tmp_path / "unused"),
-        lambda _: (f.memory, Segmenter()),
+        lambda _: (f.memory, GenerationStub()),
         "wss://realtime.example.test/v1/realtime",
     )
     task = await _start(f)

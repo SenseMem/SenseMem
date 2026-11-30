@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -14,10 +13,8 @@ from sensemem import (
     MemorySettings,
     Modality,
     ModelInput,
-    ObservationContext,
     RetrievalMode,
     RetrievalRejection,
-    RetrievalScope,
 )
 
 
@@ -68,40 +65,6 @@ def test_lexical_ties_are_ambiguous_even_with_full_query_coverage(
     assert {candidate.rejected_by for candidate in single.trace.candidates} == {
         RetrievalRejection.AMBIGUITY
     }
-
-
-@pytest.mark.parametrize("reverse", (False, True))
-def test_validity_scope_preserves_current_and_historical_preferences(
-    tmp_path: Path, reverse: bool
-) -> None:
-    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
-    change = datetime(2026, 6, 1, tzinfo=timezone.utc)
-    now = datetime(2026, 7, 1, tzinfo=timezone.utc)
-    with Memory(tmp_path, embedder=_EqualEmbedder()) as memory:
-        documents = (
-            ("Alice prefers tea", ObservationContext(valid_from=start, valid_until=change)),
-            ("Alice prefers coffee", ObservationContext(valid_from=change)),
-        )
-        records = {
-            text: memory.add(text, context=context)
-            for text, context in (reversed(documents) if reverse else documents)
-        }
-        previous, current = (records[text] for text, _ in documents)
-        assert [
-            hit.id for hit in memory.search("Alice prefers", limit=1, reference_at=now).hits
-        ] == [current.id]
-        assert [
-            hit.id
-            for hit in memory.search(
-                "Alice prefers", limit=1, reference_at=now, scope=RetrievalScope(valid_at=now)
-            ).hits
-        ] == [current.id]
-        assert [
-            hit.id
-            for hit in memory.search(
-                "Alice prefers", limit=1, reference_at=now, scope=RetrievalScope(valid_at=start)
-            ).hits
-        ] == [previous.id]
 
 
 @pytest.mark.parametrize("reverse", (False, True))

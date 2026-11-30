@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import sqlite3
 import time
 from collections import Counter
@@ -22,28 +21,28 @@ import uvicorn
 from _feature_support import TinyEmbedder
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from fixtures.live import GenerationStub
 from starlette.websockets import WebSocketDisconnect
 
 import examples.live.app as live_app
+import examples.live.media as live_media
 from examples.live import app as demo
 from examples.live import prompts as demo_prompts
 from examples.live.app import DemoStaticFiles, LiveRuntime, create_app
 from sensemem import (
-    AsyncEventStream,
     AsyncMemory,
     EmbedTask,
-    EventObservation,
-    EventSegment,
-    EventSegmentationBackend,
+    LiveWindowSnapshot,
     Memory,
+    MemoryRecord,
     MemorySettings,
     MemorySpec,
     ModelError,
     ModelInput,
-    ObservationContext,
     Page,
     SenseMemError,
     StorageError,
+    StreamChunk,
 )
 from sensemem.configuration import OpenAIGenerationConfig
 
@@ -139,45 +138,11 @@ class ObservedMemory(AsyncMemory):
             self.finished.set()
         return count
 
-
-class Segmenter:
-    event_model = "demo-event-fixture"
-    event_recipe = "demo-event-fixture:v1"
-
-    def __init__(self, replies: Sequence[tuple[EventSegment, ...] | ModelError] = ()) -> None:
-        self.replies = iter(replies)
-        self.calls: list[tuple[tuple[EventObservation, ...], bool]] = []
-
-    def segment_events(
-        self,
-        observations: Sequence[EventObservation],
-        *,
-        end_of_stream: bool = False,
-    ) -> tuple[EventSegment, ...]:
-        self.calls.append((tuple(observations), end_of_stream))
-        reply = next(self.replies, ())
-        if isinstance(reply, ModelError):
-            raise reply
-        return reply
-
-
-class CompletingSegmenter(Segmenter):
-    def segment_events(
-        self,
-        observations: Sequence[EventObservation],
-        *,
-        end_of_stream: bool = False,
-    ) -> tuple[EventSegment, ...]:
-        self.calls.append((tuple(observations), end_of_stream))
-        return (
-            EventSegment(
-                len(observations),
-                "The camera recorded a complete activity."
-                if end_of_stream
-                else "The activity is still ongoing.",
-                complete=end_of_stream,
-            ),
-        )
+    async def flush_stream(self, stream_id: str) -> MemoryRecord | None:
+        record = await super().flush_stream(stream_id)
+        if record is not None:
+            self.finished.set()
+        return record
 
 
 def test_frontend_assets_revalidate_without_reusing_changed_modules(tmp_path: Path) -> None:
@@ -187,7 +152,7 @@ def test_frontend_assets_revalidate_without_reusing_changed_modules(tmp_path: Pa
             _config(tmp_path / "memory"),
             memory_factory=lambda config: (
                 AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())),
-                Segmenter(),
+                GenerationStub(),
             ),
         )
     ) as client:
@@ -216,9 +181,8 @@ def test_frontend_assets_revalidate_without_reusing_changed_modules(tmp_path: Pa
 def test_stream_capture_settle_recall_and_replay_share_one_owner(tmp_path: Path) -> None:
 
     opened: list[ObservedMemory] = []
-    segmenter = CompletingSegmenter()
 
-    def factory(config: MemorySpec) -> tuple[AsyncMemory, Segmenter]:
+    def factory(config: MemorySpec) -> tuple[AsyncMemory, GenerationStub]:
         memory = ObservedMemory(
             Memory(
                 config.data_dir,
@@ -227,7 +191,7 @@ def test_stream_capture_settle_recall_and_replay_share_one_owner(tmp_path: Path)
             )
         )
         opened.append(memory)
-        return memory, segmenter
+        return memory, GenerationStub()
 
     directory = tmp_path / "companion"
     recording = _recording(seconds=2)
@@ -260,15 +224,13 @@ def test_stream_capture_settle_recall_and_replay_share_one_owner(tmp_path: Path)
         assert found.status_code == 200
         assert [item["id"] for item in found.json()["hits"]] == [memory_id]
         assert type(found.json()["memory_revision"]) is int
-        assert "untrusted evidence" in found.json()["context"]
+        assert "Event on stream" in found.json()["context"]
         assert client.delete("/api/session").status_code == 204
         assert client.post("/api/session").status_code == 200
         assert len(opened) == 1
 
     with Memory(directory, embedder=TinyEmbedder()) as reopened:
-        segmentation = reopened.get(memory_id).metadata["event_segmentation"]
-        assert isinstance(segmentation, dict)
-        assert segmentation["model"] == segmenter.event_model
+        assert reopened.get(memory_id).event_level.value == "atomic"
         assert not reopened.pending_captures()
 
 
@@ -278,14 +240,14 @@ def test_s2s_configuration_exposes_native_audio_context_and_tool_contract(tmp_pa
             _config(tmp_path),
             memory_factory=lambda config: (
                 AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())),
-                Segmenter(),
+                GenerationStub(),
             ),
         )
     ) as client:
         config = client.get("/api/config").json()
         assert config["realtime_ready"] is True
         assert "frame_interval_ms" not in config
-        assert config["perception_ready"] is False
+        assert config["perception_ready"] is True
         assert "chunk_seconds" not in config and "clip_seconds" not in config
         session = config["session"]
         assert session == {
@@ -362,9 +324,9 @@ def test_local_speech_needs_no_modelbest_key_and_memory_credentials_remain_serve
     monkeypatch.delenv("MAP_API_KEY", raising=False)
     captured: list[MemorySpec] = []
 
-    def factory(config: MemorySpec) -> tuple[AsyncMemory, Segmenter]:
+    def factory(config: MemorySpec) -> tuple[AsyncMemory, GenerationStub]:
         captured.append(config)
-        return AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())), Segmenter()
+        return AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())), GenerationStub()
 
     config = MemorySpec.model_validate(
         {
@@ -403,7 +365,7 @@ def test_call_start_returns_only_source_and_revision_without_reading_a_history_s
             _config(tmp_path),
             memory_factory=lambda config: (
                 AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())),
-                Segmenter(),
+                GenerationStub(),
             ),
         )
     ) as client:
@@ -428,10 +390,10 @@ def test_demo_opens_memory_at_startup_and_rejects_invalid_capture(tmp_path: Path
 
     opened: list[AsyncMemory] = []
 
-    def factory(config: MemorySpec) -> tuple[AsyncMemory, Segmenter]:
+    def factory(config: MemorySpec) -> tuple[AsyncMemory, GenerationStub]:
         memory = AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder()))
         opened.append(memory)
-        return memory, Segmenter()
+        return memory, GenerationStub()
 
     with TestClient(create_app(_config(tmp_path), memory_factory=factory)) as client:
         assert len(opened) == 1
@@ -457,8 +419,8 @@ def test_demo_refuses_startup_with_an_unsupported_memory_schema(tmp_path: Path) 
         version = int(connection.execute("PRAGMA user_version").fetchone()[0])
         connection.execute(f"PRAGMA user_version = {version - 1}")
 
-    def factory(config: MemorySpec) -> tuple[AsyncMemory, Segmenter]:
-        return AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())), Segmenter()
+    def factory(config: MemorySpec) -> tuple[AsyncMemory, GenerationStub]:
+        return AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())), GenerationStub()
 
     with (
         pytest.raises(StorageError) as caught,
@@ -484,8 +446,8 @@ def test_entrypoint_bounds_connection_shutdown_before_draining_memory(
     config_path.write_text(_config(directory).model_dump_json(), encoding="utf-8")
     launched: list[tuple[str, int, bool, int]] = []
 
-    def factory(config: MemorySpec) -> tuple[AsyncMemory, Segmenter]:
-        return AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())), Segmenter()
+    def factory(config: MemorySpec) -> tuple[AsyncMemory, GenerationStub]:
+        return AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())), GenerationStub()
 
     def run(
         app: FastAPI,
@@ -509,20 +471,19 @@ def test_entrypoint_bounds_connection_shutdown_before_draining_memory(
 
 def test_empty_media_source_can_finish_without_a_model_call(tmp_path: Path) -> None:
 
-    segmenter = Segmenter()
     with TestClient(
         create_app(
             _config(tmp_path),
             memory_factory=lambda config: (
                 AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())),
-                segmenter,
+                GenerationStub(),
             ),
         )
     ) as client:
         assert client.post("/api/session").status_code == 200
         assert _upload(client, b"") == {"type": "accepted"}
         assert client.delete("/api/session").status_code == 204
-    assert segmenter.calls == []
+        assert client.get("/api/memories").json()["items"] == []
 
 
 def test_model_backlog_does_not_block_stream_acceptance_stop_or_reconnect(tmp_path: Path) -> None:
@@ -530,24 +491,26 @@ def test_model_backlog_does_not_block_stream_acceptance_stop_or_reconnect(tmp_pa
     entered, release = Event(), Event()
     opened: list[ObservedMemory] = []
 
-    class BlockingSegmenter(CompletingSegmenter):
-        def segment_events(
-            self,
-            observations: Sequence[EventObservation],
-            *,
-            end_of_stream: bool = False,
-        ) -> tuple[EventSegment, ...]:
-            if not self.calls:
+    class BlockingMemory(ObservedMemory):
+        def __init__(self, memory: Memory) -> None:
+            super().__init__(memory)
+            self.ingested = 0
+
+        async def ingest_chunk(
+            self, chunk: StreamChunk
+        ) -> tuple[LiveWindowSnapshot, MemoryRecord | None]:
+            self.ingested += 1
+            if self.ingested == 1:
                 entered.set()
-                assert release.wait(15), "test did not release the segmentation model"
-            return super().segment_events(observations, end_of_stream=end_of_stream)
+                assert await asyncio.to_thread(release.wait, 15), (
+                    "test did not release stream ingestion"
+                )
+            return await super().ingest_chunk(chunk)
 
-    segmenter = BlockingSegmenter()
-
-    def factory(config: MemorySpec) -> tuple[AsyncMemory, Segmenter]:
-        memory = ObservedMemory(Memory(config.data_dir, embedder=TinyEmbedder()))
+    def factory(config: MemorySpec) -> tuple[AsyncMemory, GenerationStub]:
+        memory = BlockingMemory(Memory(config.data_dir, embedder=TinyEmbedder()))
         opened.append(memory)
-        return memory, segmenter
+        return memory, GenerationStub()
 
     recording = _recording(seconds=30)
     with TestClient(create_app(_config(tmp_path), memory_factory=factory)) as client:
@@ -558,13 +521,6 @@ def test_model_backlog_does_not_block_stream_acceptance_stop_or_reconnect(tmp_pa
             assert time.monotonic() - started < 5
             assert entered.wait(2)
             assert not release.is_set()
-            manifests = list((tmp_path / "live-events").glob("*.json"))
-            assert len(manifests) == 1
-            saved = json.loads(manifests[0].read_text())
-            assert len(saved["pending"]) > 8
-            assert all(
-                blob["size_bytes"] > 0 for item in saved["pending"] for blob in item["media"]
-            )
             assert client.get("/api/memories").json()["processing"] is True
             started = time.monotonic()
             assert client.delete("/api/session").status_code == 204
@@ -583,8 +539,6 @@ def test_model_backlog_does_not_block_stream_acceptance_stop_or_reconnect(tmp_pa
             for asset in item["assets"]:
                 retained.extend(_packets(client.get(asset["url"]).content))
         assert Counter(retained) == Counter(_packets(recording))
-        assert max(len(observations) for observations, _eof in segmenter.calls) == 4
-        assert all(len(item["assets"]) <= 4 for item in items)
 
 
 async def test_shutdown_finishes_deferred_capture_work(tmp_path: Path) -> None:
@@ -593,7 +547,7 @@ async def test_shutdown_finishes_deferred_capture_work(tmp_path: Path) -> None:
         _config(tmp_path),
         lambda config: (
             AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())),
-            Segmenter(),
+            GenerationStub(),
         ),
         "ws://realtime.example.test/v1/realtime",
     )
@@ -618,7 +572,7 @@ def test_failed_processing_is_visible_without_provider_exception_bodies(tmp_path
     memory.capture("An observation waiting to become searchable.")
     observed = ObservedMemory(memory)
     with TestClient(
-        create_app(_config(tmp_path), memory_factory=lambda _config: (observed, Segmenter()))
+        create_app(_config(tmp_path), memory_factory=lambda _config: (observed, GenerationStub()))
     ) as client:
         # Startup schedules one attempt; starting a call would schedule another retry.
         assert observed.finished.wait(5)
@@ -637,21 +591,9 @@ def test_historical_checkpoints_are_untouched_while_new_calls_commit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
 
-    recording = _recording()
-    with TestClient(
-        create_app(
-            _config(tmp_path),
-            memory_factory=lambda config: (
-                AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())),
-                Segmenter(),
-            ),
-        )
-    ) as client:
-        assert client.post("/api/session").status_code == 200
-        assert _upload(client, recording) == {"type": "accepted"}
-        assert client.delete("/api/session").status_code == 204
     directory = tmp_path / "live-events"
-    assert len(list(directory.glob("*.json"))) == 1
+    directory.mkdir()
+    (directory / "old.json").write_text('{"streams": []}', encoding="utf-8")
     (directory / "invalid.json").write_bytes(b"not a checkpoint")
     historical = {path: path.read_bytes() for path in directory.rglob("*") if path.is_file()}
     read_bytes = Path.read_bytes
@@ -661,92 +603,48 @@ def test_historical_checkpoints_are_untouched_while_new_calls_commit(
         return read_bytes(path)
 
     monkeypatch.setattr(Path, "read_bytes", read_current_file)
-    segmenter: Segmenter = CompletingSegmenter()
     opened: list[ObservedMemory] = []
 
-    def reopen(config: MemorySpec) -> tuple[AsyncMemory, Segmenter]:
+    def reopen(config: MemorySpec) -> tuple[AsyncMemory, GenerationStub]:
         memory = ObservedMemory(Memory(config.data_dir, embedder=TinyEmbedder()))
         opened.append(memory)
-        return memory, segmenter
+        return memory, GenerationStub()
 
+    recording = _recording()
     with TestClient(create_app(_config(tmp_path), memory_factory=reopen)) as client:
         assert client.get("/api/memories").json()["items"] == []
-        assert segmenter.calls == []
         assert client.post("/api/session").status_code == 200
+        _wait_until(lambda: not client.get("/api/memories").json()["processing"])
         response = client.get("/api/memories").json()
         assert "recovery_failed" not in response
         assert response["processing"] is False
-        assert segmenter.calls == []
         assert _upload(client, recording) == {"type": "accepted"}
         assert opened[0].finished.wait(5)
         items = client.get("/api/memories").json()["items"]
         assert len(items) == 1
         asset = client.get(items[0]["assets"][0]["url"])
         assert Counter(_packets(asset.content)) == Counter(_packets(recording))
-        assert segmenter.calls[-1][1] is True
         assert client.delete("/api/session").status_code == 204
     assert {path: read_bytes(path) for path in historical} == historical
 
     saved = items[0]["id"]
-    segmenter = Segmenter()
     with TestClient(create_app(_config(tmp_path), memory_factory=reopen)) as client:
         assert [item["id"] for item in client.get("/api/memories").json()["items"]] == [saved]
         assert client.post("/api/session").status_code == 200
-        assert segmenter.calls == []
     assert {path: read_bytes(path) for path in historical} == historical
-
-
-def test_incomplete_event_is_retained_after_media_eof(tmp_path: Path) -> None:
-
-    segmenter = Segmenter()
-    with TestClient(
-        create_app(
-            _config(tmp_path),
-            memory_factory=lambda config: (
-                AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())),
-                segmenter,
-            ),
-        )
-    ) as client:
-        assert client.post("/api/session").status_code == 200
-        assert _upload(client, _recording()) == {"type": "accepted"}
-        _wait_until(lambda: not client.get("/api/memories").json()["processing"])
-        assert client.get("/api/memories").json()["items"] == []
-        assert segmenter.calls[-1][1] is True
-    checkpoint = json.loads(next((tmp_path / "live-events").glob("*.json")).read_text())
-    assert checkpoint["streams"][0]["chunks"]
 
 
 def test_native_capacity_failure_is_a_socket_error_and_not_an_acceptance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
 
-    def bounded_stream(
-        memory: AsyncMemory,
-        *,
-        segmenter: EventSegmentationBackend,
-        max_chunks: int,
-        capture: bool,
-        context: ObservationContext | None = None,
-        checkpoint_path: Path,
-    ) -> AsyncEventStream:
-        return AsyncEventStream(
-            memory,
-            segmenter=segmenter,
-            max_chunks=max_chunks,
-            capture=capture,
-            context=context,
-            checkpoint_path=checkpoint_path,
-            max_pending_bytes=1,
-        )
-
-    monkeypatch.setattr(live_app, "AsyncEventStream", bounded_stream)
+    monkeypatch.setattr(live_media, "MAX_BUFFER_BYTES", 1)
     with TestClient(
         live_app.create_app(
             _config(tmp_path),
             memory_factory=lambda config: (
                 AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())),
-                Segmenter(),
+                GenerationStub(),
             ),
         )
     ) as client:
