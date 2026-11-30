@@ -49,7 +49,7 @@ class ResolvedSettings:
 
 
 def resolve_settings(config: MemorySettings | None) -> ResolvedSettings:
-    """Convert validated `MemorySettings` into the units and recipes the kernel planes consume."""
+    """Convert validated MemorySettings into the units and recipes the kernel planes consume."""
     if config is None:
         config = MemorySettings()
     elif not isinstance(config, MemorySettings):

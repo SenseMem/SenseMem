@@ -67,7 +67,7 @@ class _RequestUsage:
 
 
 class VLLMReranker:
-    """Score via ``<base_url>/score`` and restore input-order scores.
+    """Score via <base_url>/score and restore input-order scores.
 
     Model loading, revision pinning, templates, context limits, and media preprocessing
     belong to the server. The owning Memory closes the HTTP client, including an injected one.

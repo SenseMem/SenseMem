@@ -36,19 +36,19 @@ from sensemem.benchmarks.eval_adapters import (
     MediaManifest,
 )
 from sensemem.benchmarks.eval_arms import (
-    _answers_through_ask,
-    _requests_answer_policy,
+    answers_through_ask,
+    requests_answer_policy,
 )
 from sensemem.benchmarks.eval_config import (
-    _CONFIG_FILE,
-    _PARTIAL_SAMPLES_FILE,
-    _RESULTS_FILE,
-    _SAMPLES_FILE,
+    CONFIG_FILE,
+    PARTIAL_SAMPLES_FILE,
+    RESULTS_FILE,
     RETRIEVAL_CANDIDATE_LIMIT,
-    _Arguments,
-    _generation_temperature,
-    _JudgeConfig,
-    _memory_config_payload,
+    SAMPLES_FILE,
+    Arguments,
+    JudgeConfig,
+    memory_config_payload,
+    resolve_generation_temperature,
 )
 from sensemem.benchmarks.eval_environment import (
     acceleration_runtime_metadata,
@@ -57,12 +57,12 @@ from sensemem.benchmarks.eval_environment import (
 )
 from sensemem.benchmarks.eval_judge import JUDGE_REQUEST_VERSION
 from sensemem.benchmarks.eval_metrics import (
-    _abstentions,
-    _answer_retrieval_candidate_limit,
-    _blind_baseline_rows,
-    _evidence_budget_chars,
-    _in_run_blind_rows,
-    _metrics,
+    abstentions,
+    answer_retrieval_candidate_limit,
+    blind_baseline_rows,
+    compute_task_metrics,
+    in_run_blind_rows,
+    resolve_evidence_budget_chars,
 )
 from sensemem.benchmarks.eval_results import (
     DEFAULT_ARM,
@@ -95,7 +95,7 @@ from sensemem.configuration import (
 from sensemem.models._openai_protocol import reasoning_model
 
 
-def _task_performance(
+def task_performance(
     telemetry: EvaluationTelemetry,
     tasks: Sequence[LoadedTask],
     samples: Sequence[SampleResult],
@@ -103,7 +103,7 @@ def _task_performance(
 ) -> dict[str, dict[str, Mapping[str, object]]]:
     """Read each (task, arm)'s aggregated spans.
 
-    `EvaluationTelemetry.result` is a non-destructive read, so a task that has just finished can
+    EvaluationTelemetry.result is a non-destructive read, so a task that has just finished can
     be summarised mid-run and summarised again in the final document. A mid-run read is missing
     the run-global standalone search replay, which by design runs only once every task has
     answered; the final read is the complete one.
@@ -124,7 +124,7 @@ def _task_performance(
     }
 
 
-def _with_grounding_loss(
+def with_grounding_loss(
     samples: Sequence[SampleResult],
     telemetry: EvaluationTelemetry,
 ) -> tuple[SampleResult, ...]:
@@ -148,7 +148,7 @@ def _with_grounding_loss(
     )
 
 
-def _incomplete_search_replay(rows: Sequence[Mapping[str, object]]) -> bool:
+def incomplete_search_replay(rows: Sequence[Mapping[str, object]]) -> bool:
     for row in rows:
         if row.get("arm") != DEFAULT_ARM:
             continue
@@ -159,8 +159,8 @@ def _incomplete_search_replay(rows: Sequence[Mapping[str, object]]) -> bool:
     return False
 
 
-def _task_rows(
-    arguments: _Arguments,
+def build_task_rows(
+    arguments: Arguments,
     tasks: Sequence[LoadedTask],
     samples: Sequence[SampleResult],
     batch_sizes: Mapping[str, int],
@@ -170,19 +170,19 @@ def _task_rows(
 ) -> list[dict[str, object]]:
     """Score one row per (task, arm).
 
-    Separate from `_results` so a task that has finished answering can be scored and printed on
+    Separate from _results so a task that has finished answering can be scored and printed on
     its own, with exactly the arithmetic the final document uses, while later tasks still run.
     """
-    # A blind arm run here is the same control as an external `--blind` document, measured on the
+    # A blind arm run here is the same control as an external --blind document, measured on the
     # same inputs, so it satisfies the blind control too. An explicitly supplied document still
     # wins: the caller named it.
     blind_rows = {
-        **_in_run_blind_rows(arguments, tasks, samples),
-        **_blind_baseline_rows(
+        **in_run_blind_rows(arguments, tasks, samples),
+        **blind_baseline_rows(
             arguments.blind_baseline, tasks, answer_policy=arguments.answer_policy
         ),
     }
-    product_candidate_limit = _answer_retrieval_candidate_limit(
+    product_candidate_limit = answer_retrieval_candidate_limit(
         arguments.recall_limit,
         memory_config,
     )
@@ -191,7 +191,7 @@ def _task_rows(
         selected = tuple(
             sample for sample in samples if sample.task == task.spec.name and sample.arm == arm
         )
-        metrics = _metrics(
+        metrics = compute_task_metrics(
             task,
             selected,
             arguments,
@@ -203,9 +203,7 @@ def _task_rows(
                 else RETRIEVAL_CANDIDATE_LIMIT
                 if (
                     arm == "random"
-                    and any(
-                        retrieval_gold_ids(task.spec.name, sample.metadata) for sample in selected
-                    )
+                    and any(retrieval_gold_ids(sample.metadata) for sample in selected)
                 )
                 else arguments.recall_limit
             ),
@@ -218,7 +216,7 @@ def _task_rows(
                 # byte-indistinguishable from every earlier run of the same task.
                 "answer_policy": (
                     task_answer_policy(task.spec.name, arguments.answer_policy)
-                    if _requests_answer_policy(arm, task.spec.name)
+                    if requests_answer_policy(arm, task.spec.name)
                     else None
                 ),
                 "benchmark": task.spec.benchmark,
@@ -257,10 +255,10 @@ def _task_rows(
     return task_rows
 
 
-def _results(
-    arguments: _Arguments,
+def build_results_document(
+    arguments: Arguments,
     config: ModelConfig,
-    judge_config: _JudgeConfig,
+    judge_config: JudgeConfig,
     tasks: Sequence[LoadedTask],
     samples: Sequence[SampleResult],
     duration_seconds: float,
@@ -273,7 +271,7 @@ def _results(
     operations_applied: int = 0,
 ) -> dict[str, object]:
     fallback_reference_at = arguments.fallback_reference_at
-    task_rows = _task_rows(
+    task_rows = build_task_rows(
         arguments,
         tasks,
         samples,
@@ -299,7 +297,7 @@ def _results(
                 or sample.retrieval_diagnostic_error is not None
                 for sample in samples
             )
-            or (arguments.search_replay and _incomplete_search_replay(task_rows))
+            or (arguments.search_replay and incomplete_search_replay(task_rows))
             else "completed"
         ),
         "duration_seconds": duration_seconds,
@@ -313,7 +311,7 @@ def _results(
         "resume": arguments.resume,
         "cached_response_count": sum(sample.cached for sample in samples),
         "cached_judge_count": sum(sample.judge_cached for sample in samples),
-        "abstentions": _abstentions(samples),
+        "abstentions": abstentions(samples),
         "blind": arguments.blind,
         "blind_baseline": (
             None if arguments.blind_baseline is None else str(arguments.blind_baseline)
@@ -342,8 +340,6 @@ def _results(
         "stream_answers": arguments.stream_answers,
         "recall_limit": arguments.recall_limit,
         "answer_policy_override": arguments.answer_policy,
-        # P5/P6: without this the configured consolidator was constructed, registered for close,
-        # and never called, and nothing in the report said so.
         "deliberation": {
             "enabled": arguments.deliberate,
             "operations_applied": operations_applied,
@@ -387,7 +383,7 @@ def _results(
 
 
 def _measurement_protocol(
-    arguments: _Arguments,
+    arguments: Arguments,
     samples: Sequence[SampleResult],
     *,
     embedding_warmup_count: int | None,
@@ -433,15 +429,15 @@ def _measurement_protocol(
 
 
 def _arm_provenance(
-    arguments: _Arguments,
+    arguments: Arguments,
     memory_config: MemorySpec | None = None,
 ) -> dict[str, object]:
     """Describe every arm precisely enough that a reader can attribute each number to one."""
-    answer_candidate_limit = _answer_retrieval_candidate_limit(
+    answer_candidate_limit = answer_retrieval_candidate_limit(
         arguments.recall_limit,
         memory_config,
     )
-    evidence_budget_chars = _evidence_budget_chars(memory_config)
+    evidence_budget_chars = resolve_evidence_budget_chars(memory_config)
     definitions: dict[str, object] = {
         DEFAULT_ARM: {
             "answers_from": (
@@ -516,7 +512,7 @@ def _arm_provenance(
                         "surface": "ask",
                         "evidence_budget_chars": evidence_budget_chars,
                     }
-                    if _answers_through_ask(name, task)
+                    if answers_through_ask(name, task)
                     else {
                         "surface": "compile",
                         "max_chars": arguments.compile_max_chars,
@@ -528,7 +524,7 @@ def _arm_provenance(
         definition["answer_policy"] = {
             task: (
                 task_answer_policy(task, arguments.answer_policy)
-                if _requests_answer_policy(name, task)
+                if requests_answer_policy(name, task)
                 else None
             )
             for task in sorted(arguments.tasks)
@@ -557,7 +553,7 @@ def _arm_provenance(
 
 
 def _model_result(
-    arguments: _Arguments,
+    arguments: Arguments,
     config: ModelConfig,
     memory_config: MemorySpec | None,
     *,
@@ -576,7 +572,7 @@ def _model_result(
         options = dict(
             item.split("=", 1) for item in arguments.gen_kwargs.split(",") if "=" in item
         )
-        generation_temperature = _generation_temperature(config.generation_model, options)
+        generation_temperature = resolve_generation_temperature(config.generation_model, options)
     result: dict[str, object] = {
         "adapter": DEFAULT_ARM,
         "embedding_model": None,
@@ -623,7 +619,7 @@ def _model_result(
             if speech["provider"] == "funasr"
             else speech["model"]
         ),
-        memory_config=_memory_config_payload(memory_config),
+        memory_config=memory_config_payload(memory_config),
     )
     return result
 
@@ -668,7 +664,7 @@ def _version(distribution: str) -> str:
         return "source"
 
 
-def _regressed(comparisons: Sequence[Mapping[str, object]], *, threshold: float) -> bool:
+def has_regression(comparisons: Sequence[Mapping[str, object]], *, threshold: float) -> bool:
     for comparison in comparisons:
         interval = comparison.get("confidence_interval_95")
         score_scale = cast(float, comparison["score_scale"])
@@ -687,7 +683,7 @@ _URL_USERINFO = re.compile(r"(?<=://)[^/@\s]+@")
 
 
 def write_artifacts(
-    arguments: _Arguments,
+    arguments: Arguments,
     samples: Sequence[SampleResult],
     results: Mapping[str, object],
     *,
@@ -699,20 +695,20 @@ def write_artifacts(
     results_bytes = encode_jsonl_bytes((document,))
     arguments.output_path.mkdir(mode=0o700, parents=True, exist_ok=True)
     files = [
-        (arguments.output_path / _SAMPLES_FILE, samples_bytes),
-        (arguments.output_path / _RESULTS_FILE, results_bytes),
+        (arguments.output_path / SAMPLES_FILE, samples_bytes),
+        (arguments.output_path / RESULTS_FILE, results_bytes),
     ]
     if config_bytes is not None:
-        files.append((arguments.output_path / _CONFIG_FILE, config_bytes))
+        files.append((arguments.output_path / CONFIG_FILE, config_bytes))
     replace_artifact_files(files)
     # The real samples file now holds everything the crash copy did.
-    (arguments.output_path / _PARTIAL_SAMPLES_FILE).unlink(missing_ok=True)
+    (arguments.output_path / PARTIAL_SAMPLES_FILE).unlink(missing_ok=True)
 
 
 def config_artifact(
-    arguments: _Arguments,
+    arguments: Arguments,
     config: ModelConfig,
-    judge_config: _JudgeConfig,
+    judge_config: JudgeConfig,
     memory_config: MemorySpec | None,
     download: DownloadSettings,
     server_metrics: ServerMetricsOverrides,
@@ -731,11 +727,11 @@ def config_artifact(
             },
         }
         if memory_config is None
-        else _memory_config_payload(memory_config)
+        else memory_config_payload(memory_config)
     )
     run = {
         item.name: getattr(arguments, item.name)
-        for item in fields(_Arguments)
+        for item in fields(Arguments)
         if item.name not in {"judge_model_args", "memory_config"}
     }
     document = {

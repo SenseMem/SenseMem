@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Literal, TypeAlias
 
+import uvicorn
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import (
@@ -41,9 +42,11 @@ from sensemem import (
     StorageError,
     ValidationError,
 )
+from sensemem.benchmarks import eval_backends
 from sensemem.benchmarks.artifact_io import encode_json_bytes, replace_artifact_files
-from sensemem.benchmarks.eval_config import _read_config_document
+from sensemem.benchmarks.eval_config import read_config_document
 from sensemem.benchmarks.isolation import DirectoryLock
+from sensemem.benchmarks.model_config import ModelConfig
 
 _Text = Annotated[str, StringConstraints(strict=True, min_length=1, pattern=r"\S")]
 
@@ -379,25 +382,19 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> int:
     if not 1 <= arguments.port <= 65535:
         parser.error("--port must be between 1 and 65535")
     try:
-        values = dict(_read_config_document(arguments.config.expanduser().resolve()))
+        values = dict(read_config_document(arguments.config.expanduser().resolve()))
         values.pop("benchmark", None)
         if values.get("embedding") is None:
             raise ValueError("benchmark config requires an explicit embedding section")
         config = MemorySpec.model_validate(values).model_copy(update={"generation": None})
     except ValueError as error:
         parser.error(str(error))
-    try:
-        import uvicorn
-    except ImportError:
-        parser.error("serving requires uvicorn and sensemem[benchmarks,server]")
-    from sensemem.benchmarks.eval_backends import _BackendPool
-    from sensemem.benchmarks.model_config import ModelConfig
 
     with ExitStack() as cleanup:
         root = arguments.data_root.expanduser().resolve()
         owner = DirectoryLock(root)
         cleanup.callback(owner.close)
-        pool = _BackendPool(ModelConfig(), memory_config=config)
+        pool = eval_backends.BackendPool(ModelConfig(), memory_config=config)
         cleanup.callback(pool.close)
         uvicorn.run(
             create_app(

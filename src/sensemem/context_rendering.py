@@ -392,9 +392,9 @@ def _render_projection_line(projection: ContextProjection, source: str) -> str:
 
 
 def render_hit_line(hit: SearchHit) -> str:
-    """Return the one line `render()` writes for this hit.
+    """Return the one line render() writes for this hit.
 
-    The compiler charges its length against `ContextBudget.max_chars`, so the price and the text
+    The compiler charges its length against ContextBudget.max_chars, so the price and the text
     come from the same function and cannot drift.
     """
     return _render_hit_line(hit, None)
@@ -518,7 +518,7 @@ def _id_list(memory_ids: Sequence[str], symbol_map: _SymbolMap | None = None) ->
 def _validity(hit: SearchHit) -> str:
     """Render a typed memory's world-validity bounds inline, so a stale fact reads as stale.
 
-    `RecordSemantics` refuses an end without a start, so the only open form is an open-ended one.
+    RecordSemantics refuses an end without a start, so the only open form is an open-ended one.
     """
     context = hit.context
     if context is None or context.valid_from is None:

@@ -19,8 +19,8 @@ from sensemem.control_values import RetentionPolicy
 from sensemem.exceptions import ValidationError
 from sensemem.types import IndexQuantization, RetrievalMode
 
-_MAX_FORMATION_HISTORY_ROWS = 128
-_MAX_RECALL_QUERIES = 32
+MAX_FORMATION_HISTORY_ROWS = 128
+MAX_RECALL_QUERIES = 32
 _MAX_EVIDENCE_EXPANSION_ROWS = 500
 _StrictBool = Annotated[bool, Field(strict=True)]
 _UnitInterval = Annotated[float, Field(strict=True, ge=0, le=1)]
@@ -39,7 +39,7 @@ class MemorySettings:
     independent_evidence: _StrictBool = False
     # Bounded causal context lets formation reuse existing claims; zero explicitly disables it.
     formation_history_max_rows: Annotated[
-        int, Field(strict=True, ge=0, le=_MAX_FORMATION_HISTORY_ROWS)
+        int, Field(strict=True, ge=0, le=MAX_FORMATION_HISTORY_ROWS)
     ] = 8
     formation_history_budget_chars: _PositiveInt = 6_000
     index_quantization: IndexQuantization = IndexQuantization.NONE
@@ -50,28 +50,28 @@ class MemorySettings:
     # everything. Reinforcement and retention affect ranking only, so SearchHit.score may be lower.
     minimum_relevance: _UnitInterval = 0.10
     ambiguity_margin: _UnitInterval = 0.01
-    # Supplemental character budget after the mandatory `limit` hits, with text-equivalent media
+    # Supplemental character budget after the mandatory limit hits, with text-equivalent media
     # charges. None disables the ranked tail; planning and linked expansion have separate controls.
     # This does not cap provider tokens or shrink the mandatory window. Larger budgets increase
     # answer cost; the default's text-corpus evaluation does not establish media-corpus quality.
     evidence_budget_chars: _PositiveInt | None = 24_000
-    # Whether `ask` plans bounded reads before answering. Off by default: it costs
+    # Whether ask plans bounded reads before answering. Off by default: it costs
     # one extra generation call per question, and it only pays where similarity has no way to
     # express the question -- a count, a list of "all", an adjacency, everything about a person.
-    # With it off, `ask` runs exactly the one search it always has.
+    # With it off, ask runs exactly the one search it always has.
     recall_planning: _StrictBool = False
     # Experimental query execution for similar steps, bounded across all rounds of one ask.
     # Default recall programs reuse the original question's ranking.
     recall_query_expansion: _StrictBool = False
     # One shared search budget across recall steps and abstention-triggered answer retries.
-    recall_max_queries: Annotated[int, Field(strict=True, ge=1, le=_MAX_RECALL_QUERIES)] = 6
+    recall_max_queries: Annotated[int, Field(strict=True, ge=1, le=MAX_RECALL_QUERIES)] = 6
     # Describe query images transiently for text retrieval, retaining their native image keys.
     query_vision: _StrictBool = False
     # How many characters of evidence a set, sequence or entity plan may add to the ranked
-    # window. A point question keeps `limit` (and `evidence_budget_chars`); a question that asks
+    # window. A point question keeps limit (and evidence_budget_chars); a question that asks
     # for every matching record needs more than a window of that width, and this is what bounds
     # what it adds. It never trims the window itself -- that is what the question would have been
-    # answered from with no plan at all. Only read when `recall_planning` is on.
+    # answered from with no plan at all. Only read when recall_planning is on.
     recall_set_budget_chars: _PositiveInt = 30_000
     # Additional matched rows when recall_planning is on. Rows beyond the cap are reported as
     # omitted, making the matched set incomplete. The mandatory ranked window is outside this cap.
@@ -83,10 +83,10 @@ class MemorySettings:
     # Expansion preserves the ranked window and drops nonselective edges. The capture edge scans
     # memory_semantics; the other edges are indexed.
     evidence_expansion: _StrictBool = False
-    # How many linked records one expansion may add, whatever `evidence_budget_chars` leaves room
-    # for. The same reasoning as `recall_set_max_rows`, at the smaller size a window extension
+    # How many linked records one expansion may add, whatever evidence_budget_chars leaves room
+    # for. The same reasoning as recall_set_max_rows, at the smaller size a window extension
     # wants rather than a set read: this is the tail of a window, not the answer's shape. Media
-    # rows among them stop earlier still, at twice the ask's own `limit` -- the same cap a recall
+    # rows among them stop earlier still, at twice the ask's own limit -- the same cap a recall
     # program's matched media rows hit, because a linked clip costs face and speech recognition
     # before the answer call and again on every replan, and a capture on a photo corpus is a whole
     # day of them.
@@ -104,17 +104,17 @@ class MemorySettings:
     speaker_similarity: _UnitInterval = 0.78
     # Minimum separation between the best two candidate identities.
     speaker_margin: _UnitInterval = 0.05
-    # Upstream SFace cosine threshold; max-over-N exemplar calibration remains necessary.
+    # SFace cosine threshold; max-over-N exemplar calibration remains necessary.
     face_similarity: _UnitInterval = 0.363
     face_margin: _UnitInterval = 0.05
     # The PRESSURE trigger's whole definition: how many active records this instance is meant to
-    # hold. `None` -- the default -- means the host has declared no budget, and no amount of
+    # hold. None -- the default -- means the host has declared no budget, and no amount of
     # growth is evidence that consolidating or forgetting anything is useful, so the trigger
     # derives nothing. A count rather than bytes on disk because that is the quantity the
     # deliberation acts on (records to consolidate or forget) and the one a host can reason about
     # without knowing how media is stored.
     memory_budget_records: _PositiveInt | None = None
-    # How far back `consolidation_candidates` looks for repeated recall failures. Two or more
+    # How far back consolidation_candidates looks for repeated recall failures. Two or more
     # near-equal queries that returned nothing inside this window are one QUERY_FAILURE
     # candidate; one failure is not a signal, and a failure from last month is not this week's
     # gap. One hour matches an interactive session.
@@ -122,8 +122,8 @@ class MemorySettings:
     # How many recall failures the store keeps at all. The table is a bounded signal buffer, not
     # a query log: the oldest rows falling out is the retention policy.
     query_failure_history: _PositiveInt = 512
-    # What `apply_retention()` is allowed to delete. Declarative configuration spells it as its
-    # own `retention` section rather than a field in here, because every other setting shapes
+    # What apply_retention() is allowed to delete. Declarative configuration spells it as its
+    # own retention section rather than a field in here, because every other setting shapes
     # what recall returns and can be changed back, and this one deletes. Empty by default: no
     # age is declared, so nothing ages out.
     retention: RetentionPolicy = field(default_factory=RetentionPolicy)
@@ -172,12 +172,12 @@ class MemorySettings:
             if value is not None:
                 positive_int(value, name)
         non_negative_int(self.formation_history_max_rows, "formation_history_max_rows")
-        if self.formation_history_max_rows > _MAX_FORMATION_HISTORY_ROWS:
+        if self.formation_history_max_rows > MAX_FORMATION_HISTORY_ROWS:
             raise ValidationError(
-                f"formation_history_max_rows must be between 0 and {_MAX_FORMATION_HISTORY_ROWS}"
+                f"formation_history_max_rows must be between 0 and {MAX_FORMATION_HISTORY_ROWS}"
             )
         for name, maximum in (
-            ("recall_max_queries", _MAX_RECALL_QUERIES),
+            ("recall_max_queries", MAX_RECALL_QUERIES),
             ("evidence_expansion_max_rows", _MAX_EVIDENCE_EXPANSION_ROWS),
         ):
             if getattr(self, name) > maximum:

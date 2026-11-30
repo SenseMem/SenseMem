@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Sequence
 from dataclasses import dataclass
+from typing import Protocol
 
 from sensemem._resources import _CoalescingWorker
 from sensemem._validation import positive_int
@@ -12,9 +13,13 @@ from sensemem.context_values import ContextSupplement
 from sensemem.exceptions import ValidationError
 
 
+class ContextSupplementProvider(Protocol):
+    def __call__(self, query: ContentInput, /) -> Awaitable[Sequence[ContextSupplement]]: ...
+
+
 @dataclass(frozen=True, slots=True)
 class ContextSourceResult:
-    """Temporary context tied to the input revision returned by ``submit``."""
+    """Temporary context tied to the input revision returned by submit."""
 
     revision: int
     supplements: tuple[ContextSupplement, ...]
@@ -35,7 +40,7 @@ class AsyncContextSource:
 
     def __init__(
         self,
-        provider: Callable[[ContentInput], Awaitable[Sequence[ContextSupplement]]],
+        provider: ContextSupplementProvider,
     ) -> None:
         if not callable(provider):
             raise ValidationError("context provider must be an async callable")

@@ -15,8 +15,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import BinaryIO
 
-from sensemem.infrastructure.local.store import StoredAsset, validate_asset_name
 from sensemem.infrastructure.local.store.rows import (
+    StoredAsset,
+    validate_asset_name,
     validated_mime_type,
     validated_modality,
     validated_sha256,
@@ -36,7 +37,7 @@ class AssetTooLargeError(AssetStoreError):
 
 
 class AssetStore:
-    """Materialize immutable media beneath ``data_dir/assets`` by SHA-256."""
+    """Materialize immutable media beneath data_dir/assets by SHA-256."""
 
     def __init__(
         self,

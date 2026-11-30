@@ -10,7 +10,7 @@ from pathlib import Path
 from sensemem.content import AssetRef, Blob, ContentInput, content_atoms
 from sensemem.exceptions import SenseMemError, StorageError, ValidationError
 from sensemem.infrastructure.local.assets import AssetStoreError, AssetTooLargeError
-from sensemem.infrastructure.local.store import StoredAsset
+from sensemem.infrastructure.local.store.rows import StoredAsset
 from sensemem.kernel.content import (
     PreparedContent,
     PreparedMemory,

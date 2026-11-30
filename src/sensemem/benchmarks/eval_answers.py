@@ -39,7 +39,7 @@ from sensemem._telemetry import (
 from sensemem.benchmarks._official import personamem_v3_prompts as pm3_prompts
 from sensemem.benchmarks._official import personamem_v3_tasks as pm3_tasks
 from sensemem.benchmarks.baseline_prompts import (
-    _COMPILE_SURFACE_SYSTEM_PROMPT,
+    COMPILE_SURFACE_SYSTEM_PROMPT,
 )
 from sensemem.benchmarks.eval_adapters import (
     EvalQuestion,
@@ -48,32 +48,32 @@ from sensemem.benchmarks.eval_adapters import (
 )
 from sensemem.benchmarks.eval_arms import (
     PRODUCT_ARM,
-    _answers_through_ask,
-    _Arm,
-    _requests_answer_policy,
+    Arm,
+    answers_through_ask,
+    requests_answer_policy,
 )
 from sensemem.benchmarks.eval_cache import CachedAnswer, ResponseCache
 from sensemem.benchmarks.eval_config import (
     RETRIEVAL_CANDIDATE_LIMIT,
     EvaluationOptions,
 )
-from sensemem.benchmarks.eval_inputs import _cache_task, _content, _memory_end
+from sensemem.benchmarks.eval_inputs import cache_task, memory_end, normalize_content
 from sensemem.benchmarks.eval_results import (
     DEFAULT_ARM,
     SDK_OPERATION_LIMIT,
     SDK_STREAM_LIMIT,
+    AnswerOutcome,
     EvidenceInterval,
     FailureDetail,
+    Retried,
     SampleResult,
-    _AnswerOutcome,
-    _failure_detail,
-    _Retried,
-    _retry_transient,
-    _systemic_embedding_stage_failure,
-    _SystemicEmbeddingFailure,
+    SystemicEmbeddingFailure,
     evidence_from_hit,
+    failure_detail,
     limited_source_evidence,
     model_operation,
+    retry_transient,
+    systemic_embedding_stage_failure,
 )
 from sensemem.benchmarks.eval_statistics import parse_choice
 from sensemem.benchmarks.eval_telemetry import (
@@ -111,7 +111,7 @@ def _declined(answer: str, question: EvalQuestion) -> bool:
 
 def _require_active_embedding_service(systemic_stop: asyncio.Event) -> None:
     if systemic_stop.is_set():
-        raise _SystemicEmbeddingFailure("systemic query embedding failure; queued question aborted")
+        raise SystemicEmbeddingFailure("systemic query embedding failure; queued question aborted")
 
 
 async def _guarded_answer(
@@ -122,22 +122,22 @@ async def _guarded_answer(
     instance_semaphore: asyncio.Semaphore,
     model_semaphore: asyncio.Semaphore,
     systemic_stop: asyncio.Event,
-    arm: _Arm,
+    arm: Arm,
     task_name: str,
     unit_id: str,
     options: EvaluationOptions,
     context: str,
     tracer: Tracer | None,
-    on_answer: Callable[[EvalQuestion, _AnswerOutcome], None] | None,
+    on_answer: Callable[[EvalQuestion, AnswerOutcome], None] | None,
     on_complete: Callable[[], None] | None,
-) -> _AnswerOutcome:
+) -> AnswerOutcome:
     identity = f"{task_name}/{unit_id}/{question.question_id}"
     sample_id = identity if arm.name == DEFAULT_ARM else f"{arm.name}:{identity}"
 
-    async def answer() -> _AnswerOutcome:
+    async def answer() -> AnswerOutcome:
         _require_active_embedding_service(systemic_stop)
 
-        async def request(current: EvalQuestion) -> _AnswerOutcome:
+        async def request(current: EvalQuestion) -> AnswerOutcome:
             return await _arm_answer(
                 memory,
                 current,
@@ -180,7 +180,7 @@ async def _guarded_answer(
         if arm.generates and on_answer is not None:
             on_answer(question, outcome)
         return outcome
-    except _SystemicEmbeddingFailure:
+    except SystemicEmbeddingFailure:
         systemic_stop.set()
         raise
     finally:
@@ -188,41 +188,41 @@ async def _guarded_answer(
             on_complete()
 
 
-async def _answer_many(  # noqa: C901 - shared sequences and admission use one request lifetime
+async def answer_many(  # noqa: C901 - shared sequences and admission use one request lifetime
     memory: AsyncMemory,
     questions: Sequence[EvalQuestion],
     *,
     options: EvaluationOptions,
     request_semaphore: asyncio.Semaphore | None = None,
-    on_answer: Callable[[EvalQuestion, _AnswerOutcome], None] | None = None,
+    on_answer: Callable[[EvalQuestion, AnswerOutcome], None] | None = None,
     on_complete: Callable[[], None] | None = None,
-    arm: _Arm = PRODUCT_ARM,
+    arm: Arm = PRODUCT_ARM,
     task_name: str = "",
     unit_id: str = "",
     context: str = "",
     tracer: Tracer | None = None,
     model_semaphore: asyncio.Semaphore | None = None,
-    cluster_answers: dict[tuple[str, str], _AnswerOutcome] | None = None,
-) -> tuple[_AnswerOutcome | BaseException, ...]:
+    cluster_answers: dict[tuple[str, str], AnswerOutcome] | None = None,
+) -> tuple[AnswerOutcome | BaseException, ...]:
     semaphore = request_semaphore or asyncio.Semaphore(options.request_concurrency)
     model_semaphore = model_semaphore or asyncio.Semaphore(SDK_OPERATION_LIMIT)
     # The SDK's documented limits are per physical instance, while the request semaphore is
     # shared across units. Queue excess callers here before they can occupy global slots or
     # become immediate admission errors. Each unit owns its store and runs its arms in order.
     instance_limit = SDK_OPERATION_LIMIT if arm.reads_memory else options.request_concurrency
-    if options.stream_answers and _answers_through_ask(arm, task_name):
+    if options.stream_answers and answers_through_ask(arm, task_name):
         instance_limit = SDK_STREAM_LIMIT
     instance_semaphore = asyncio.Semaphore(min(options.request_concurrency, instance_limit))
     systemic_stop = asyncio.Event()
     cluster_answers = {} if cluster_answers is None else cluster_answers
-    pending_clusters: dict[tuple[str, str], asyncio.Task[_AnswerOutcome]] = {}
+    pending_clusters: dict[tuple[str, str], asyncio.Task[AnswerOutcome]] = {}
 
-    async def answer(question: EvalQuestion) -> _AnswerOutcome:
+    async def answer(question: EvalQuestion) -> AnswerOutcome:
         cluster_id = question.metadata.get("cluster_id") if task_name == "personamem-v3" else None
         key = (arm.name, str(cluster_id))
         clustered = bool(cluster_id)
 
-        async def guarded() -> _AnswerOutcome:
+        async def guarded() -> AnswerOutcome:
             return await _guarded_answer(
                 memory,
                 question,
@@ -274,26 +274,26 @@ async def _answer_many(  # noqa: C901 - shared sequences and admission use one r
                 "the ranked retrieval list from the product answer was not observed"
             ),
         )
-        if isinstance(outcome, _AnswerOutcome)
-        # `Memory.compile` exposes no ranked list, so a product answer on a compile task has
-        # none to observe; only the `ask` and `random` paths owe one.
-        and (arm.name == "random" or _answers_through_ask(arm, task_name))
-        and retrieval_gold_ids(task_name, question.metadata)
+        if isinstance(outcome, AnswerOutcome)
+        # Memory.compile exposes no ranked list, so a product answer on a compile task has
+        # none to observe; only the ask and random paths owe one.
+        and (arm.name == "random" or answers_through_ask(arm, task_name))
+        and retrieval_gold_ids(question.metadata)
         and not outcome.ranked_source_ids_complete
         else outcome
         for question, outcome in zip(questions, answered, strict=True)
     )
     if not arm.generates and on_answer is not None:
         for question, outcome in zip(questions, diagnosed, strict=True):
-            if isinstance(outcome, _AnswerOutcome):
+            if isinstance(outcome, AnswerOutcome):
                 on_answer(question, outcome)
     return diagnosed
 
 
 async def _answer_personamem_cluster(
     question: EvalQuestion,
-    request: Callable[[EvalQuestion], Awaitable[_AnswerOutcome]],
-) -> _AnswerOutcome:
+    request: Callable[[EvalQuestion], Awaitable[AnswerOutcome]],
+) -> AnswerOutcome:
     """Thread all released turns once; labels and fatigue thresholds stay outside prompts."""
     turns = cast(tuple[pm3_prompts.ClusterTurn, ...], question.metadata["cluster_queries"])
     responses: list[pm3_prompts.ClusterResponse] = []
@@ -331,9 +331,9 @@ async def _answer_personamem_cluster(
 
 @contextmanager
 def _compile_span(tracer: Tracer | None, bundle: ContextBundle) -> Iterator[None]:
-    """Tag one compiled bundle's size so `eval_telemetry` can report it next to its latency.
+    """Tag one compiled bundle's size so eval_telemetry can report it next to its latency.
 
-    `compile()` itself carries no size attribute -- it is a benchmark-only measurement, so the
+    compile() itself carries no size attribute -- it is a benchmark-only measurement, so the
     harness tags it on a harness-owned span rather than asking product code to carry it.
     """
     if tracer is None:
@@ -352,7 +352,7 @@ def _compile_span(tracer: Tracer | None, bundle: ContextBundle) -> Iterator[None
                 + len(bundle.supplements)
             ),
             # Grounded parts, not memories carrying them, because that is the quantity
-            # `ContextBudget.max_media_items` bounds: an omni memory with a still and a clip is
+            # ContextBudget.max_media_items bounds: an omni memory with a still and a clip is
             # two parts against the budget and has to be two here, or a multi-asset bundle
             # reports as thrifty as a single-asset one.
             BENCHMARK_COMPILE_MEDIA_ITEMS: sum(len(hit.assets) for hit in bundle.hits),
@@ -415,7 +415,7 @@ async def _arm_answer(  # noqa: C901 - baseline and streamed product paths share
     memory: AsyncMemory,
     question: EvalQuestion,
     *,
-    arm: _Arm,
+    arm: Arm,
     task_name: str,
     options: EvaluationOptions,
     context: str,
@@ -425,9 +425,9 @@ async def _arm_answer(  # noqa: C901 - baseline and streamed product paths share
     tracer: Tracer | None = None,
     model_semaphore: asyncio.Semaphore | None = None,
     systemic_stop: asyncio.Event | None = None,
-) -> _AnswerOutcome:
+) -> AnswerOutcome:
     latency_started = time.perf_counter()
-    content = _content(question.content)
+    content = normalize_content(question.content)
     ranked: tuple[SearchHit, ...] = ()
     ranked_complete = False
     generation_evidence: tuple[EvidenceInterval, ...] | None = None
@@ -435,10 +435,10 @@ async def _arm_answer(  # noqa: C901 - baseline and streamed product paths share
     projection_evidence: tuple[EvidenceInterval, ...] = ()
     requested_policy = task_answer_policy(task_name, options.answer_policy)
 
-    async def attempt(operation: Callable[[], Awaitable[_Retried]]) -> _Retried:
+    async def attempt(operation: Callable[[], Awaitable[Retried]]) -> Retried:
         # Only the attempt that answered is timed: a retry's backoff is outage time, not latency.
-        async def timed() -> _Retried:
-            async def admitted() -> _Retried:
+        async def timed() -> Retried:
+            async def admitted() -> Retried:
                 nonlocal \
                     latency_started, \
                     ranked, \
@@ -456,7 +456,7 @@ async def _arm_answer(  # noqa: C901 - baseline and streamed product paths share
 
             return await model_operation(model_semaphore, admitted)
 
-        return await _retry_transient(timed)
+        return await retry_transient(timed)
 
     def observe_retrieval(value: object) -> None:
         nonlocal ranked, ranked_complete
@@ -477,7 +477,7 @@ async def _arm_answer(  # noqa: C901 - baseline and streamed product paths share
                         content,
                         limit=(
                             RETRIEVAL_CANDIDATE_LIMIT
-                            if retrieval_gold_ids(task_name, question.metadata)
+                            if retrieval_gold_ids(question.metadata)
                             else options.recall_limit
                         ),
                         reference_at=question.reference_at,
@@ -486,7 +486,7 @@ async def _arm_answer(  # noqa: C901 - baseline and streamed product paths share
             ).hits
             order = list(ranked)
             random.Random(f"{arm.seed}:{sample_id}").shuffle(order)
-            return _AnswerOutcome(
+            return AnswerOutcome(
                 "",
                 (time.perf_counter() - latency_started) * 1_000,
                 0.0,
@@ -495,11 +495,11 @@ async def _arm_answer(  # noqa: C901 - baseline and streamed product paths share
                 ranked_source_ids=_source_ids(order),
                 ranked_source_ids_complete=True,
             )
-        # The product arm answers through the surface the task calls for: `Memory.ask` for a
-        # question with an answer in memory, `Memory.compile` plus the host generator for a task
-        # that wants an assistant's response. `task_answer_surface` owns the mapping and its
+        # The product arm answers through the surface the task calls for: Memory.ask for a
+        # question with an answer in memory, Memory.compile plus the host generator for a task
+        # that wants an assistant's response. task_answer_surface owns the mapping and its
         # measurements.
-        compile_surface = arm.name == DEFAULT_ARM and not _answers_through_ask(arm, task_name)
+        compile_surface = arm.name == DEFAULT_ARM and not answers_through_ask(arm, task_name)
         if arm.name == "compile" or compile_surface:
             bundle = await attempt(
                 lambda: memory.compile(
@@ -532,7 +532,7 @@ async def _arm_answer(  # noqa: C901 - baseline and streamed product paths share
                         atom for atom in question.content if isinstance(atom, Path)
                     ),
                     evidence_hits=bundle.hits,
-                    system_prompt=_COMPILE_SURFACE_SYSTEM_PROMPT if compile_surface else None,
+                    system_prompt=COMPILE_SURFACE_SYSTEM_PROMPT if compile_surface else None,
                     answer_policy=requested_policy,
                 )
 
@@ -544,7 +544,7 @@ async def _arm_answer(  # noqa: C901 - baseline and streamed product paths share
             )
             prediction = generated.answer
             declined_here = generated.abstained or _declined(prediction, question)
-            return _AnswerOutcome(
+            return AnswerOutcome(
                 prediction,
                 (time.perf_counter() - latency_started) * 1_000,
                 0.0,
@@ -588,7 +588,7 @@ async def _arm_answer(  # noqa: C901 - baseline and streamed product paths share
             )
             generated = _answer_result(prediction, (), answer_policy=requested_policy)
             declined_here = generated.abstained or _declined(generated.answer, question)
-            return _AnswerOutcome(
+            return AnswerOutcome(
                 generated.answer,
                 (time.perf_counter() - latency_started) * 1_000,
                 0.0,
@@ -605,8 +605,8 @@ async def _arm_answer(  # noqa: C901 - baseline and streamed product paths share
             )
 
         # Protocol alignment, not a scorer change: one task's official evaluation gives no credit
-        # for "unknown", so the request asks for a committed answer there. `task_answer_policy`
-        # owns the mapping -- `{m3-bench-robot}` -- and its rationale.
+        # for "unknown", so the request asks for a committed answer there. task_answer_policy
+        # owns the mapping -- {m3-bench-robot} -- and its rationale.
         async def answered() -> AnswerResult:
             if not options.stream_answers:
                 return await memory.ask(
@@ -642,11 +642,11 @@ async def _arm_answer(  # noqa: C901 - baseline and streamed product paths share
         ):
             result = await attempt(answered)
     except Exception as error:
-        if _systemic_embedding_stage_failure(error):
-            raise _SystemicEmbeddingFailure(
+        if systemic_embedding_stage_failure(error):
+            raise SystemicEmbeddingFailure(
                 "systemic query embedding provider failure; answer matrix aborted"
             ) from error
-        return _AnswerOutcome(
+        return AnswerOutcome(
             "",
             (time.perf_counter() - latency_started) * 1_000,
             max((hit.score for hit in ranked), default=0.0),
@@ -663,7 +663,7 @@ async def _arm_answer(  # noqa: C901 - baseline and streamed product paths share
         )
     # Count task-worded refusals on every generating arm, alongside the reader's own signal.
     declined = _declined(result.answer, question)
-    return _AnswerOutcome(
+    return AnswerOutcome(
         result.answer,
         (time.perf_counter() - latency_started) * 1_000,
         max((hit.score for hit in result.hits), default=0.0),
@@ -694,7 +694,7 @@ def cached_results(
     task: LoadedTask,
     unit: EvalUnit,
     *,
-    arm: _Arm = PRODUCT_ARM,
+    arm: Arm = PRODUCT_ARM,
     predict_only: bool,
     log_samples: bool,
     answer_policy: AnswerPolicy | None = None,
@@ -703,9 +703,9 @@ def cached_results(
         return {}
     results = {}
     for question in unit.questions:
-        answer = cache.get(_cache_task(task, arm), unit.unit_id, question.question_id)
+        answer = cache.get(cache_task(task, arm), unit.unit_id, question.question_id)
         if answer is not None:
-            outcome = _AnswerOutcome(
+            outcome = AnswerOutcome(
                 answer.prediction,
                 0.0,
                 answer.confidence,
@@ -724,7 +724,7 @@ def cached_results(
                 projection_evidence=answer.projection_evidence,
                 projection_source_ids=tuple(item.memory_id for item in answer.projection_evidence),
             )
-            results[(arm.name, question.question_id)] = build_sample(
+            results[(arm.name, question.question_id)] = build_sample_result(
                 task,
                 unit,
                 question,
@@ -743,26 +743,26 @@ def cache_outcome(
     task: LoadedTask,
     unit: EvalUnit,
     question: EvalQuestion,
-    outcome: _AnswerOutcome | BaseException,
+    outcome: AnswerOutcome | BaseException,
     ingest_failures: int,
     *,
-    arm: _Arm = PRODUCT_ARM,
+    arm: Arm = PRODUCT_ARM,
 ) -> None:
     if (
         cache is None
         or ingest_failures
-        or not isinstance(outcome, _AnswerOutcome)
+        or not isinstance(outcome, AnswerOutcome)
         or not outcome.prediction.strip()
         or outcome.retrieval_diagnostic_error is not None
         or (
-            _answers_through_ask(arm, task.spec.name)
-            and retrieval_gold_ids(task.spec.name, question.metadata)
+            answers_through_ask(arm, task.spec.name)
+            and retrieval_gold_ids(question.metadata)
             and not outcome.ranked_source_ids_complete
         )
     ):
         return
     cache.put(
-        _cache_task(task, arm),
+        cache_task(task, arm),
         unit.unit_id,
         question.question_id,
         CachedAnswer(
@@ -788,17 +788,17 @@ def _candidate_count(unit: EvalUnit, question: EvalQuestion) -> int:
     return bisect_right(unit._source_ends, boundary)
 
 
-def build_sample(
+def build_sample_result(
     task: LoadedTask,
     unit: EvalUnit,
     question: EvalQuestion,
-    outcome: _AnswerOutcome | BaseException,
+    outcome: AnswerOutcome | BaseException,
     *,
     ingest_failures: int,
     ingest_failure_details: tuple[FailureDetail, ...] = (),
     predict_only: bool,
     log_samples: bool,
-    arm: _Arm = PRODUCT_ARM,
+    arm: Arm = PRODUCT_ARM,
     answer_policy: AnswerPolicy | None = None,
 ) -> SampleResult:
     memory_ids: tuple[str, ...]
@@ -823,7 +823,7 @@ def build_sample(
         )
         excerpt_source_ids, excerpt_evidence = (), ()
         projection_source_ids, projection_evidence = (), ()
-        error_detail = _failure_detail(outcome)
+        error_detail = failure_detail(outcome)
         error_code = error_detail.code
         abstained = False
         abstention_reason = None
@@ -840,11 +840,11 @@ def build_sample(
         cached = outcome.cached
         ranked_source_ids = outcome.ranked_source_ids
         ranked_source_ids_complete = outcome.ranked_source_ids_complete
-        error_detail = None if outcome.error is None else _failure_detail(outcome.error)
+        error_detail = None if outcome.error is None else failure_detail(outcome.error)
         retrieval_diagnostic_error = (
             None
             if outcome.retrieval_diagnostic_error is None
-            else _failure_detail(outcome.retrieval_diagnostic_error)
+            else failure_detail(outcome.retrieval_diagnostic_error)
         )
         error_code = None if error_detail is None else error_detail.code
         abstained = outcome.abstained
@@ -878,7 +878,7 @@ def build_sample(
             "compile_bundle_excerpts": float(len(outcome.excerpt_source_ids)),
             "compile_bundle_projections": float(len(outcome.projection_source_ids)),
         }
-    labelled_sources = set(retrieval_gold_ids(task.spec.name, question.metadata))
+    labelled_sources = set(retrieval_gold_ids(question.metadata))
     return SampleResult(
         task=task.spec.name,
         benchmark=task.spec.benchmark,
@@ -922,7 +922,7 @@ def build_sample(
         arm=arm.name,
         answer_policy=(
             task_answer_policy(task.spec.name, answer_policy)
-            if _requests_answer_policy(arm, task.spec.name)
+            if requests_answer_policy(arm, task.spec.name)
             else None
         ),
         retrieval_candidates=len(ranked_source_ids),
@@ -936,9 +936,7 @@ def build_sample(
                 item.source_id
                 for item in unit.memories
                 if item.source_id in labelled_sources
-                and (
-                    question.cutoff_seconds is None or _memory_end(item) <= question.cutoff_seconds
-                )
+                and (question.cutoff_seconds is None or memory_end(item) <= question.cutoff_seconds)
             )
         ),
         trace_id=None if isinstance(outcome, BaseException) else outcome.trace_id,
@@ -954,7 +952,7 @@ def _score(
     ranked_source_ids: Sequence[str],
     *,
     predict_only: bool,
-    arm: _Arm = PRODUCT_ARM,
+    arm: Arm = PRODUCT_ARM,
     retrieval_available: bool = True,
     answer_failed: bool = False,
 ) -> tuple[Mapping[str, float], float | None, float | None]:
@@ -987,7 +985,7 @@ def _score(
 
 
 def _arm_metrics(
-    metrics: Mapping[str, float], arm: _Arm, *, retrieval_available: bool
+    metrics: Mapping[str, float], arm: Arm, *, retrieval_available: bool
 ) -> dict[str, float]:
     diagnostic = ("retrieval_", "joint_")
     return {

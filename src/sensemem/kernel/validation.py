@@ -55,7 +55,7 @@ def optional_memory_type(value: object) -> MemoryCategory | None:
 def pushed_memory_types(
     requested: MemoryCategory | frozenset[MemoryCategory] | None,
 ) -> frozenset[MemoryCategory] | None:
-    """Return the type filter to push into the index, or `None` when it would filter nothing.
+    """Return the type filter to push into the index, or None when it would filter nothing.
 
     A request naming every type is the unfiltered request written out, and pushing it would buy
     one index route per type for a filter that removes nothing.
@@ -98,7 +98,7 @@ def memory_id_filter(memory_ids: Sequence[str] | None) -> tuple[str, ...] | None
 
 
 def validated_identity_name(value: object, label: str = "identity name") -> str:
-    """Validate an identity's name or, with `label="identity relationship"`, its relationship."""
+    """Validate an identity's name or, with label="identity relationship", its relationship."""
     name = validated_text(value, label)
     if len(name) > 255 or not name.isprintable():
         raise ValidationError(f"{label} must be at most 255 printable characters")

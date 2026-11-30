@@ -407,6 +407,7 @@ def _execute(  # noqa: C901 - evaluate the requested operation's dependency foot
         hit for label, hit in bound.visible.items() if label in proposal.scope.evidence_labels
     )
     if missing:
+        partial_label = "matching sources" if proposal.operation == "select_sources" else "result"
         return EvidenceOperationOutcome(
             "needs_evidence",
             None
@@ -414,7 +415,8 @@ def _execute(  # noqa: C901 - evaluate the requested operation's dependency foot
             or answer is None
             or set(missing)
             & {"identity_unknown", "conflicting_values", "unit_conflict", "target_ambiguous"}
-            else _partial_answer(proposal, answer),
+            else f"Supported {partial_label} in the supplied evidence: {answer}. "
+            "The requested full answer is unresolved.",
             hits,
             AbstentionReason.NO_EVIDENCE
             if not catalogue.hits
@@ -732,8 +734,3 @@ def _numeric_answer(  # noqa: C901 - operation-dependent numeric dependency eval
         else:
             text += " " + unit
     return text, list(dict.fromkeys(missing)), totals
-
-
-def _partial_answer(proposal: EvidenceOperation, answer: str) -> str:
-    label = "matching sources" if proposal.operation == "select_sources" else "result"
-    return f"Supported {label} in the supplied evidence: {answer}. The requested full answer is unresolved."

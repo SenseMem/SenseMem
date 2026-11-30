@@ -13,7 +13,7 @@ from sensemem.exceptions import ModelError, ValidationError
 from sensemem.models import _openai_media as media
 from sensemem.models import _openai_output as output
 from sensemem.models import _openai_telemetry as telemetry
-from sensemem.models._openai_protocol import OpenAIClient, _provider_reason, _require_capabilities
+from sensemem.models._openai_protocol import OpenAIClient, _provider_reason, require_capabilities
 from sensemem.models.base import ModelInput, _modalities
 from sensemem.prompts.agent import DEFAULT_AGENT_INSTRUCTIONS
 from sensemem.tools import ToolCall, ToolDefinition
@@ -68,7 +68,7 @@ class OpenAIAgent(OpenAIClient):
         tools: Sequence[ToolDefinition],
         history: Sequence[AgentTurn],
     ) -> AgentStep:
-        _require_capabilities("agent", input.modalities, self._capabilities)
+        require_capabilities("agent", input.modalities, self._capabilities)
         media._require_inline_size(input.assets)
         cache: dict[str, str] = {}
         content = [
@@ -163,15 +163,13 @@ class OpenAIAgent(OpenAIClient):
 
     @staticmethod
     def _response(response: ChatCompletion) -> AgentStep:
-        choice, message, finish_reason = output._single_choice(
+        finish_reason, content, tool_calls = output.single_choice(
             response,
             subject="agent",
             stage="agent",
             retryable=False,
             truncated_message="agent response was truncated",
         )
-        del choice
-        tool_calls = getattr(message, "tool_calls", None)
         try:
             if finish_reason == "tool_calls" and isinstance(tool_calls, list) and tool_calls:
                 calls = []
@@ -183,7 +181,6 @@ class OpenAIAgent(OpenAIClient):
                         raise ValueError("tool arguments must be an object")
                     calls.append(ToolCall(call.id, call.function.name, arguments))
                 return AgentStep(calls=tuple(calls))
-            content = getattr(message, "content", None)
             if (
                 finish_reason == "stop"
                 and not tool_calls
@@ -191,5 +188,7 @@ class OpenAIAgent(OpenAIClient):
             ):
                 return AgentStep(content=content)
         except (ValueError, RecursionError):
-            pass
+            raise ModelError(
+                "agent response was invalid", reason="response_invalid", stage="agent"
+            ) from None
         raise ModelError("agent response was invalid", reason="response_invalid", stage="agent")

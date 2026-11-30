@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Literal, Self, TypeVar, cast
+from typing import Annotated, Literal, Protocol, Self, TypeVar, cast
 
 from pydantic import (
     BaseModel,
@@ -30,7 +30,12 @@ from sensemem._validation import absolute_http_url, server_base_url
 from sensemem.candidate_sources import CandidateSource, DefaultCandidateSource
 from sensemem.context_selection import ContextSelector, DefaultContextSelector
 from sensemem.exceptions import ValidationError
-from sensemem.infrastructure.local.gazetteer import OfflineGazetteer
+from sensemem.infrastructure.local.gazetteer import (
+    DEFAULT_GAZETTEER_BUDGET_CHARS,
+    DEFAULT_GAZETTEER_LIMIT,
+    DEFAULT_GAZETTEER_RADIUS_M,
+    OfflineGazetteer,
+)
 from sensemem.infrastructure.local.source_metadata import GazetteerEnricher
 from sensemem.kernel.answer_evidence import EvidenceGeneration
 from sensemem.models._openai_protocol import (
@@ -70,6 +75,15 @@ from sensemem.settings import MemorySettings
 from sensemem.tools import RegisteredTool, ToolRegistry
 from sensemem.types import Modality
 
+MAX_IMAGE_PIXELS = 64_000_000
+DEFAULT_GENERATION_ANSWER_STYLE: Literal["default", "concise"] = "default"
+DEFAULT_GENERATION_ANSWER_FORMAT: Literal["text", "structured"] = "text"
+DEFAULT_IMAGE_SOURCE_PROSE: Literal["include", "context_when_supplied"] = "include"
+DEFAULT_SOURCE_METADATA_KEY = "source_id"
+DEFAULT_VIDEO_LIMIT = 8
+DEFAULT_MEDIA_MAX_TOKENS = 8192
+DEFAULT_VISION_VIDEO_FRAMES = 4
+
 _Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 _PositiveFloat = Annotated[float, Field(strict=True, gt=0)]
 _PositiveInt = Annotated[int, Field(strict=True, gt=0)]
@@ -77,8 +91,14 @@ _NonNegativeInt = Annotated[int, Field(strict=True, ge=0)]
 _Temperature = Annotated[float, Field(strict=True, ge=0, le=2)]
 _Seed = Annotated[int, Field(strict=True, ge=0, lt=2**63)]
 _UnitInterval = Annotated[float, Field(strict=True, ge=0, le=1)]
+_ImageMaxPixels = Annotated[int, Field(strict=True, ge=1, le=MAX_IMAGE_PIXELS)]
 _DISCRIMINATED_SLOTS = frozenset({"embedding", "reranking", "speech"})
-PluginFactory = Callable[[Mapping[str, object]], Closable]
+
+
+class PluginFactory(Protocol):
+    def __call__(self, options: Mapping[str, object], /) -> Closable: ...
+
+
 _ConfigT = TypeVar("_ConfigT", bound=BaseModel)
 _ProviderT = TypeVar("_ProviderT")
 _CapabilityT = TypeVar("_CapabilityT")
@@ -103,8 +123,8 @@ class _OpenAIConfig(_ConfigModel):
     base_url: _Text | None = None
     # Each OpenAI-compatible slot builds its own client, so each needs its own credential:
     # without this field a composition pointing embedding at a local server and generation at a
-    # hosted one could only ever present the single key `OPENAI_API_KEY` names. `SecretStr` keeps
-    # the value out of `model_dump`, `repr`, and therefore out of anything that serialises a
+    # hosted one could only ever present the single key OPENAI_API_KEY names. SecretStr keeps
+    # the value out of model_dump, repr, and therefore out of anything that serialises a
     # configuration. Leaving it unset falls back to the SDK's own environment lookup.
     api_key: SecretStr | None = None
     timeout: _PositiveFloat | None = None
@@ -126,14 +146,14 @@ class OpenAIEmbeddingConfig(_OpenAIConfig):
     space: _Text | None = None
     # An OpenAI-compatible server may host a multimodal embedding model. Declaring which
     # modalities it accepts is what lets routing send image, video, and audio memories to it
-    # instead of failing the write; `messages` is the request shape those servers read media
+    # instead of failing the write; messages is the request shape those servers read media
     # parts from. Both already existed on the backend and were unreachable from configuration.
-    # At least one: an empty set declares a model that can embed nothing, which builds a `Memory`
+    # At least one: an empty set declares a model that can embed nothing, which builds a Memory
     # whose every write fails with "does not support: text". Configuration rejects out-of-range
-    # values rather than deferring them to the first `add`.
+    # values rather than deferring them to the first add.
     modalities: Annotated[frozenset[Modality], Field(min_length=1)] = frozenset({Modality.TEXT})
     request_format: Literal["input", "messages"] = "input"
-    image_max_pixels: Annotated[int, Field(strict=True, ge=1, le=64_000_000)] | None = None
+    image_max_pixels: _ImageMaxPixels | None = None
 
 
 class SentenceTransformersEmbeddingConfig(_ConfigModel):
@@ -192,7 +212,7 @@ class VLLMRerankingConfig(_ConfigModel):
 
 
 class _OpenAICompletionConfig(_OpenAIConfig):
-    """Knobs `OpenAICompletion` reads for any chat-completion role."""
+    """Knobs OpenAICompletion reads for any chat-completion role."""
 
     model: _Text = DEFAULT_GENERATION_MODEL
     modalities: frozenset[Modality] = frozenset({Modality.TEXT})
@@ -210,30 +230,34 @@ class OfflineGazetteerConfig(_ConfigModel):
 
     index_path: Path
     index_sha256: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$", strict=True)]
-    radius_m: Annotated[float, Field(strict=True, gt=0, le=500)] = 500
-    limit: Annotated[int, Field(strict=True, ge=1, le=8)] = 8
-    budget_chars: _PositiveInt = 16_000
+    radius_m: Annotated[float, Field(strict=True, gt=0, le=DEFAULT_GAZETTEER_RADIUS_M)] = (
+        DEFAULT_GAZETTEER_RADIUS_M
+    )
+    limit: Annotated[int, Field(strict=True, ge=1, le=DEFAULT_GAZETTEER_LIMIT)] = (
+        DEFAULT_GAZETTEER_LIMIT
+    )
+    budget_chars: _PositiveInt = DEFAULT_GAZETTEER_BUDGET_CHARS
 
 
 class OpenAIGenerationConfig(_OpenAICompletionConfig):
     routes: tuple[OpenAIGenerationConfig, ...] = ()
     request_max_bytes: _PositiveInt | None = None
-    answer_style: Literal["default", "concise"] = "default"
-    answer_format: Literal["text", "structured"] = "text"
-    image_source_prose: Literal["include", "context_when_supplied"] = "include"
+    answer_style: Literal["default", "concise"] = DEFAULT_GENERATION_ANSWER_STYLE
+    answer_format: Literal["text", "structured"] = DEFAULT_GENERATION_ANSWER_FORMAT
+    image_source_prose: Literal["include", "context_when_supplied"] = DEFAULT_IMAGE_SOURCE_PROSE
     evidence_operation_tool: Annotated[bool, Field(strict=True)] = False
-    source_metadata_key: _Text = "source_id"
-    image_max_pixels: Annotated[int, Field(strict=True, ge=1, le=64_000_000)] | None = None
-    video_limit: _PositiveInt | None = 8
+    source_metadata_key: _Text = DEFAULT_SOURCE_METADATA_KEY
+    image_max_pixels: _ImageMaxPixels | None = None
+    video_limit: _PositiveInt | None = DEFAULT_VIDEO_LIMIT
     # Below this duration a video is answered as four ordered stills instead. The option already
-    # existed on `OpenAICompletion` and was unreachable from configuration, which left every caller
+    # existed on OpenAICompletion and was unreachable from configuration, which left every caller
     # that builds its models from a file -- the benchmark harness included -- unable to set the
-    # floor its endpoint needs. Answer-only, like `video_limit`, so it is not on the shared
+    # floor its endpoint needs. Answer-only, like video_limit, so it is not on the shared
     # completion base that formation also reads.
     min_video_seconds: _PositiveFloat | None = None
     media_policy: Literal["all", "on_demand"] = "all"
     media_max_items: Annotated[int, Field(strict=True, ge=1, le=8)] = 2
-    media_max_tokens: _PositiveInt = 8192
+    media_max_tokens: _PositiveInt = DEFAULT_MEDIA_MAX_TOKENS
     offline_gazetteer: OfflineGazetteerConfig | None = None
 
     @model_validator(mode="after")
@@ -247,21 +271,21 @@ class OpenAIFormationConfig(_OpenAICompletionConfig):
     """Chat-completion knobs for the adapter that proposes derived typed memories.
 
     Formation is a separate LLM round-trip on the write path and usually wants its own model,
-    token budget, and endpoint, so it is its own slot rather than a reuse of `generation`;
+    token budget, and endpoint, so it is its own slot rather than a reuse of generation;
     leaving the slot out keeps that round-trip off, which is the default. It reads the same
-    completion knobs as generation, inherited here. `video_limit` is answer-only;
-    `image_max_pixels` bounds native image transport without changing the observation.
-    `formation_model` and `formation_space` are derived from these values.
+    completion knobs as generation, inherited here. video_limit is answer-only;
+    image_max_pixels bounds native image transport without changing the observation.
+    formation_model and formation_space are derived from these values.
 
-    Two inherited fields matter more here than they do for answering. `modalities` becomes
-    `formation_capabilities`, which gates which observations reach the former at all: an
+    Two inherited fields matter more here than they do for answering. modalities becomes
+    formation_capabilities, which gates which observations reach the former at all: an
     observation whose modalities are not covered is skipped, silently and by design, so declare
     the media the endpoint really accepts or image and video sources will never form anything.
-    And formation returns JSON, so a `max_tokens` truncation is a hard error rather than a
+    And formation returns JSON, so a max_tokens truncation is a hard error rather than a
     partial parse.
     """
 
-    image_max_pixels: Annotated[int, Field(strict=True, ge=1, le=64_000_000)] | None = None
+    image_max_pixels: _ImageMaxPixels | None = None
 
 
 class OpenAIVisionConfig(_OpenAICompletionConfig):
@@ -274,22 +298,22 @@ class OpenAIVisionConfig(_OpenAICompletionConfig):
     embedded natively. Leaving the slot out keeps the write path exactly as cheap as it is today:
     no describer is constructed, and the derived-text branch returns its input unchanged.
 
-    Like `formation` this is its own slot and its own client rather than a reuse of `generation`,
+    Like formation this is its own slot and its own client rather than a reuse of generation,
     because captioning usually wants a smaller model than answering and because configuring an
-    answerer must never start spending on writes. `modalities` is the visual capability set and
-    accepts only `image` and `video`; an asset outside it is left undescribed. Video is described
+    answerer must never start spending on writes. modalities is the visual capability set and
+    accepts only image and video; an asset outside it is left undescribed. Video is described
     from four ordered stills decoded locally rather than by uploading the clip, so it costs
     four image parts per memory; that is why the default is image alone.
     """
 
     modalities: Annotated[frozenset[Modality], Field(min_length=1)] = frozenset({Modality.IMAGE})
-    video_frames: Annotated[int, Field(strict=True, ge=2, le=64)] = 4
-    image_max_pixels: Annotated[int, Field(strict=True, ge=1, le=64_000_000)] | None = None
+    video_frames: Annotated[int, Field(strict=True, ge=2, le=64)] = DEFAULT_VISION_VIDEO_FRAMES
+    image_max_pixels: _ImageMaxPixels | None = None
 
     @field_validator("modalities")
     @classmethod
     def _visual_modalities_only(cls, value: frozenset[Modality]) -> frozenset[Modality]:
-        # `Memory` rejects the same set at construction. Rejecting it here means a host that
+        # Memory rejects the same set at construction. Rejecting it here means a host that
         # validates a document before opening storage sees it too.
         if value - {Modality.IMAGE, Modality.VIDEO}:
             raise ValueError("must contain only image or video")
@@ -299,13 +323,13 @@ class OpenAIVisionConfig(_OpenAICompletionConfig):
 class OpenAIConsolidationConfig(_OpenAICompletionConfig):
     """Chat-completion knobs for the backend that proposes control-plane operations.
 
-    Declared like `formation` and off unless it is configured: consolidation is a paid reasoning
+    Declared like formation and off unless it is configured: consolidation is a paid reasoning
     call over a bounded evidence set, and a deployment that only wants recall should not start
-    making it. When these values match a `generation` or `formation` slot exactly, the composition
+    making it. When these values match a generation or formation slot exactly, the composition
     reuses that adapter instead of opening a second client against the same endpoint.
 
-    `modalities` matters here for the same reason it does for formation: it becomes
-    `generation_capabilities`, which decides which evidence media the adapter attaches to the
+    modalities matters here for the same reason it does for formation: it becomes
+    generation_capabilities, which decides which evidence media the adapter attaches to the
     request. A native image or audio memory with no derived description is otherwise opaque to
     the loop, which can then only propose forgetting it.
     """
@@ -375,15 +399,15 @@ class MemorySpec(_ConfigModel):
     embedding: ProviderOrFactory[EmbeddingProviderConfig]
     generation: ProviderOrFactory[OpenAIGenerationConfig] | None = None
     reranking: ProviderOrFactory[RerankingProviderConfig] | None = None
-    # Both reachable, but never implicit, and omitted by default. Configuring `generation` must
+    # Both reachable, but never implicit, and omitted by default. Configuring generation must
     # not enable either one: a former is an LLM call per observation and a describer an LLM call
     # per visual, both on the write path, and the only bundled adapters are cloud calls, which a
     # local-first deployment should opt into rather than discover. What each derives is also a
     # union with the raw sources rather than a replacement for them.
     formation: ProviderOrFactory[OpenAIFormationConfig] | None = None
     vision: ProviderOrFactory[OpenAIVisionConfig] | None = None
-    # The agentic memory control plane. Same rule as `formation`: reachable, never implicit. A
-    # deployment that never sets it keeps `consolidate()` unavailable and everything else
+    # The agentic memory control plane. Same rule as formation: reachable, never implicit. A
+    # deployment that never sets it keeps consolidate() unavailable and everything else
     # unchanged, which is what a host that only recalls should get.
     consolidation: ProviderOrFactory[OpenAIConsolidationConfig] | None = None
     speech: ProviderOrFactory[SpeechProviderConfig] | None = None
@@ -401,7 +425,7 @@ class MemorySpec(_ConfigModel):
 class MemoryComposition:
     """Constructed plugins and settings whose resources the caller owns.
 
-    Close the composition unless its plugins are transferred to a ``Memory`` instance.
+    Close the composition unless its plugins are transferred to a Memory instance.
     Building this value does not open local storage.
     """
 
@@ -422,7 +446,7 @@ def build_memory_composition(
     """Validate a specification and construct its plugins without opening storage.
 
     Provider construction may load models and allocate clients. The caller must close the
-    returned composition or transfer its plugins to a ``Memory`` instance.
+    returned composition or transfer its plugins to a Memory instance.
     """
     config = _validated_config(spec)
     completions: list[tuple[_OpenAICompletionConfig, Closable]] = []
@@ -826,14 +850,14 @@ def _build_native_generation(config: OpenAIGenerationConfig) -> GenerationBacken
 
 
 def _build_formation(config: OpenAIFormationConfig) -> FormationBackend:
-    # The bundled adapter reads the generation controls for `form`; `video_limit` is answer-only.
+    # The bundled adapter reads the generation controls for form; video_limit is answer-only.
     values = _completion_values(config)
     values.update(_non_default_controls(config, (("image_max_pixels", "image_max_pixels"),)))
     return recipes._owned_openai(OpenAICompletion, **values)
 
 
 def _build_vision(config: OpenAIVisionConfig) -> VisionDescriptionBackend:
-    # `describe` reads the same generation controls; its capability set is the visual one.
+    # describe reads the same generation controls; its capability set is the visual one.
     values = _completion_values(config)
     values.update(
         _non_default_controls(
@@ -854,7 +878,7 @@ def _build_consolidation(
 ) -> ConsolidationBackend:
     """Build the consolidation adapter, reusing an identical generation or formation client.
 
-    `OpenAICompletion` implements every reasoning protocol on one generation client, so a slot that
+    OpenAICompletion implements every reasoning protocol on one generation client, so a slot that
     declares exactly the same completion values wants that same object, not a second HTTP client
     and connection pool against the same endpoint.
     """

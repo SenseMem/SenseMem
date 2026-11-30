@@ -4,7 +4,6 @@ import hashlib
 import json
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from typing import cast
 
 from opentelemetry import trace
 
@@ -62,11 +61,21 @@ def enrich_metadata(
         if not isinstance(gps, Mapping):
             continue
         response = gazetteer.nearby(gps["latitude"], gps["longitude"])
-        candidates = cast(list[dict[str, object]], response["candidates"])
+        raw_candidates = response["candidates"]
+        candidates = (
+            [entry for entry in raw_candidates if isinstance(entry, dict)]
+            if isinstance(raw_candidates, list)
+            else []
+        )
         available += len(candidates)
         if not candidates:
             continue
-        sources = cast(list[Mapping[str, object]], response["sources"])
+        raw_sources = response["sources"]
+        sources = (
+            [entry for entry in raw_sources if isinstance(entry, Mapping)]
+            if isinstance(raw_sources, list)
+            else []
+        )
         enrichment = {
             "untrusted": True,
             "map_sources": [],
@@ -84,6 +93,13 @@ def enrich_metadata(
         chosen_payload: dict[str, object] | None = None
         cost = 0
         for candidate in candidates:
+            source_indices = sorted(
+                {
+                    source_index
+                    for value in [*chosen, candidate]
+                    if isinstance(source_index := value["source_index"], int)
+                }
+            )
             trial = {
                 **enrichment,
                 "map_sources": [
@@ -92,13 +108,15 @@ def enrich_metadata(
                         "url": sources[index]["url"],
                         "sha256": sources[index]["sha256"],
                         "snapshot_date": sources[index]["snapshot_date"],
-                        "osmosis_replication_timestamp": cast(
-                            Mapping[str, object], sources[index].get("header", {})
-                        ).get("osmosis_replication_timestamp"),
+                        "osmosis_replication_timestamp": (
+                            source_header.get("osmosis_replication_timestamp")
+                            if isinstance(
+                                source_header := sources[index].get("header", {}), Mapping
+                            )
+                            else None
+                        ),
                     }
-                    for index in sorted(
-                        {cast(int, value["source_index"]) for value in [*chosen, candidate]}
-                    )
+                    for index in source_indices
                 ],
                 "candidates": [*chosen, candidate],
             }

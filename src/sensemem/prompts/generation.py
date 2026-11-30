@@ -171,7 +171,7 @@ GROUNDED_SYSTEM_PROMPT = (
     "Do not guess, select an unsupported option, or replace this marker with an explanation. "
     + GROUNDED_EPILOGUE
 )
-# `best_effort` moves the abstention from the answer to a marker line above it: the caller still
+# best_effort moves the abstention from the answer to a marker line above it: the caller still
 # learns the evidence was thin, but gets a usable answer instead of a refusal. Declining and
 # guessing are both wrong for someone -- the caller owns which.
 BEST_EFFORT_SYSTEM_PROMPT = (
