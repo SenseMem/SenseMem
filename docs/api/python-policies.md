@@ -1,7 +1,7 @@
 # Computation plugins and processing stages
 
 Replace computation through public protocols while the kernel continues to own source identity,
-SQLite transactions, index recovery, evidence closure, consent, and final budget admission.
+SQLite transactions, index recovery, and final budget admission.
 Import every value below from `sensemem`.
 
 | Plugin | Constructor keyword | Result |
@@ -9,7 +9,6 @@ Import every value below from `sensemem`.
 | `QueryPolicy` | `query_policy` | A `QueryRepresentationPlan` selecting rewritten text, embedding inputs and lexical routes |
 | `CandidateSource` | `candidate_source` | A `CandidateBatch` containing index or local memory references |
 | `RankingPolicy` | `ranking_policy` | One `RankingScore` per supplied candidate |
-| `ContextSelector` | `context_selector` | An ordered subset of supplied context anchor IDs |
 | `IngestionStage` | `ingestion_stages` | A `StageResult` containing derived interpretation |
 
 The same keywords are available on `MemoryPlugins`; `AsyncMemory.from_plugins()` constructs
@@ -56,7 +55,7 @@ current candidate-window limit. Its `requires_embeddings` declaration is fixed a
 `DefaultCandidateSource` uses the read port for native dense and lexical discovery, including
 memory-type routes and preferred temporal ranges. The read port runs route batches with the
 runtime's bounded parallelism. A `CandidateQuery` may narrow type or occurrence bounds; the
-kernel fixes instance identity, embedding space, place and identity scope, and route depth.
+kernel fixes instance identity, embedding space, place and entity scope, and route depth.
 
 Return `CandidateBatch` with native `CandidateHit` values or external `MemoryCandidate` values
 referring to existing local memory IDs. Unknown, deleted, expired and out-of-scope records are
@@ -96,20 +95,18 @@ read requests raise `ValidationError`. Unexpected source failures use
 `RankingPolicy.rank(request: RankingRequest)` receives a query string, reference time,
 retrieval mode, and immutable `RankingCandidate` snapshots. Each candidate includes a public
 `RankingMemory`, dense relevance, lexical relevance and coverage, and history factors
-for reinforcement, temporal proximity, and retention. Candidates have already passed authoritative
+for temporal proximity and retention. Candidates have already passed authoritative
 SQLite hydration and request scope checks. Candidate asset references contain metadata with
 `path=None`; scoring does not open or validate files that final selection may discard. Media
 inference belongs in the leased `RerankingBackend` path. Original content is untrusted evidence.
-Snapshots also expose `updated_at`, `last_accessed_at`, and `access_count` so custom policies can
-compute their own history factors instead of depending on the default factors.
+Snapshots also expose `updated_at` so custom policies can compute their own recency factors.
 
 Return one `RankingScore(memory_id, score, relevance)` for every supplied candidate. Both numeric
 values must be finite and between zero and one. `score` proposes the final ranking score before
 observation confidence. `relevance` proposes query relevance before the kernel applies temporal
 proximity, observation confidence, the minimum-relevance threshold, and the ambiguity check.
 The optional `lexical_relevance` and `lexical_bonus` fields describe the policy's lexical
-contribution in retrieval traces. History factors in those traces describe the supplied inputs;
-a custom policy decides which factors affect its score.
+contribution in retrieval traces.
 
 Missing, repeated, or invented memory IDs fail with `ModelError(reason="response_invalid",
 stage="ranking")`. Execution failures use `model_failed` without exposing exception bodies.
@@ -140,49 +137,9 @@ custom = DenseRanking()
 ```
 
 The built-in `DefaultRankingPolicy` follows this same protocol and retains the existing bounded
-dense/lexical fusion, reinforcement, temporal proximity, and decay behavior. A custom scorer
+dense/lexical fusion, temporal proximity, and decay behavior. A custom scorer
 changes retrieval policy and requires task-specific evaluation before deployment. The same
-retrieval plane supplies `search()`, `ask()`, and `compile()`.
-
-## Context selection
-
-`ContextSelector.select(request: ContextSelectionRequest)` returns `ContextSelection`. Its
-`anchor_ids` are unique IDs in admission priority order and may be empty. `diversify=True` asks
-the compiler to spread successful admissions across sections before filling the remaining budget. The request supplies the goal,
-reference time, remaining budget, reserved characters, and `ContextCandidate` values describing
-the authorized hits, section costs, and complete required evidence. Selectors are deterministic
-computations over this request; inference belongs in a backend or processing stage.
-
-```python
-from sensemem import ContextSelection, ContextSelectionRequest
-
-
-class TaskSelection:
-    def select(self, request: ContextSelectionRequest) -> ContextSelection:
-        return ContextSelection(
-            tuple(
-                candidate.hit.id
-                for candidate in request.candidates
-                if candidate.hit.metadata.get("task") == request.goal
-            )
-        )
-
-    def close(self) -> None:
-        pass
-```
-
-The compiler maps IDs back to its own records and applies complete evidence closures, conflict
-dependencies, consent, and item, character, and media budgets. Unknown or duplicate IDs raise
-`ValidationError`. Deliberately excluded anchors remain distinguishable from budget omissions.
-Conflict detection retains the full authorized candidate set, even when a selector omits one
-side of a conflict. A selected anchor can therefore bring required evidence whose ID the selector
-did not separately select. Selection priority does not rewrite retrieval scores or their public
-display order.
-
-`DefaultContextSelector` retains rank-first selection and affordable section diversity. Selectors only choose priorities and diversity; a single compiler admission ledger owns
-full records, excerpts, projections, proofs and item, character and media accounting. Both
-the default and custom implementations use that admission. Optional evidence
-annotations can change costs, so the compiler may request selection again within one compilation.
+retrieval plane supplies `search()`, `search_events()`, `ask()`, and `operate()`.
 
 ## Ordered ingestion stages
 
@@ -210,23 +167,21 @@ class SceneTags:
 Stages run in declared order before built-in perception and embedding. Each sees preceding
 stage interpretations and leased source assets. The kernel appends nonempty results as labelled
 `model_interpretation` parts, preserving raw text, asset identity, metadata, and source IDs.
-These interpretations do not become transcripts, visual observations, identity claims, consent,
-or host instructions. A stage cannot by itself make an unsupported media input embeddable;
-source-backed media fallback still requires the matching transcription or vision backend.
+These interpretations do not become transcripts, visual observations, or host instructions. A stage
+cannot by itself make an unsupported media input embeddable; source-backed media fallback still
+requires the matching transcription or vision backend.
 
 `add()`, `add_many()`, and streamed additions share these stages. `capture()` commits the raw
 source without running them; `settle()` runs them before making it searchable. Duplicate adds
-reuse existing derivations. Results are cached within one operation so an internal identity
-retry does not repeat the same external computation. Failed computations leave additions
-uncommitted and deferred captures retryable.
+reuse existing derivations. Failed computations leave additions uncommitted and deferred captures
+retryable.
 
 The ordered name/space list is stored in SQLite metadata as `processing.ingestion_recipe`.
 Changing a nonempty store's stage composition, order, or recipe, including removing stages,
-requires replaying original sources into a fresh directory. The marker is required even for
-an empty stage list; a populated directory without it must also be replayed. This prevents silently mixing
-incompatible derived content under the same stable source IDs. Ranking and context selection
-are request-local, as are query policies and candidate sources; they can change after reopening
-without re-ingestion.
+requires creating a fresh directory. The marker is required even for
+an empty stage list. This prevents silently mixing incompatible derived content under the same
+stable source IDs. Ranking policies, query policies, and candidate sources are request-local; they
+can change after reopening without re-ingestion.
 
 ## Ownership
 

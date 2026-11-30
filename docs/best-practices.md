@@ -53,7 +53,7 @@ See the [included recordings](../examples/media/README.md) for source and licens
 | Recap a time period | “What happened during the afternoon setup?” | Use explicit occurrence bounds, collect relevant episodes, and present them in source-time order. A bounded search supports a recap of the retrieved events. |
 | Recall a routine | “What do I usually check before rehearsal?” | Look for recurring observations from independent occasions. Link the evidence behind a derived claim, or store a user-confirmed checklist as procedural memory. |
 | Understand the current scene | “What is on the workbench right now?” | Supply a fresh camera observation through the live demo. Expire the current observation when its source becomes stale and label any historical recall with its original time. |
-| Handle a change | “Where did I move the spare key after lunch?” | Capture the new placement with its own time. For a derived claim that was wrong, review the correction and original evidence through [memory management](memory-management.md#review-measure-and-undo). |
+| Handle a change | “Where did I move the spare key after lunch?” | Capture the new placement with its own time. Search with `occurred_from`/`occurred_until` or inspect the timeline chronologically with `browse_timeline()` and `zoom_in()`. |
 
 ## Verify cross-session recall
 
@@ -131,10 +131,11 @@ one live owner and compatible embedding settings.
    For continuous audio/video, use a checkpointed `AsyncEventStream` and keep media acceptance
    independent of event processing. A final processing pass can leave an unfinished event
    pending. See [automatic event segmentation](omni-streaming-and-interaction-memory.md#automatic-event-segmentation).
-2. **Choose the output your application needs.** Use `search()` to inspect ranked hits or apply
-   strict occurrence bounds, `compile()` for budgeted agent context, and `ask()` for grounded
-   answers with a configured generation backend. Handle empty search results and honor
-   `AnswerResult.abstained`. See the [Python memory operations](api/python-memory.md).
+2. **Choose the output your application needs.** Use `search()` or `search_events()` to inspect
+   ranked hits or apply strict occurrence bounds, `browse_timeline()` and `zoom_in()` for
+   progressive inspection of original clips, `operate()` for deterministic witnessed checks, and
+   `ask()` for grounded answers with a configured generation backend. Handle empty search results
+   and honor `AnswerResult.abstained`. See the [Python memory operations](api/python-memory.md).
 3. **Make evidence reviewable.** Show record IDs and source times beside claims. Use
    `read_asset()` with the hit's record ID and asset ID to replay the original. Label
    transcripts and event synopses as derived. Inspect the original segment for claims about

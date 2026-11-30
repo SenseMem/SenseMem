@@ -68,7 +68,7 @@ Do not delete SQLite rows or clear `search_index_queue` manually.
 
 A `SearchResult` with `hits=()` is a valid result. Candidates below `minimum_relevance` are rejected, and an unresolved top-two tie may be withheld when `limit=1`. `minimum_relevance` compares against `gate_relevance`, not the final `SearchHit.score`; use `search(..., explain=True)` to inspect both.
 
-Before changing thresholds, check whether a captured record is still unsettled via `pending_captures()`. An `awaiting="enrichment"` row has no vectors yet; call `settle()` (or `settle(memory_ids=...)` past the retry ceiling) and search again. A record with `forgotten_at` set is excluded by policy until its operation is rolled back.
+Before changing thresholds, check whether a captured record is still unsettled via `pending_captures()`. An unsettled row has no vectors yet; call `settle()` (or `settle(memory_ids=...)` past the retry ceiling) and search again.
 
 Then:
 
@@ -88,7 +88,7 @@ SQLite cannot recreate original media bytes. If `get()`, search hydration, or mo
 
 ### Backend is not configured
 
-Every `Memory` needs an embedder, and `ask()` needs an answerer. With `kinds=None`, `perceive()` uses configured speech and face backends and reports per-asset `coverage`; explicit `kinds` require the matching capability. See [configuration](configuration.md) and [memory operations](api/python-memory.md).
+Every `Memory` needs an embedder, and `ask()` needs an answerer. See [configuration](configuration.md) and [memory operations](api/python-memory.md).
 
 ### Optional dependency is missing
 
@@ -118,4 +118,4 @@ Separate Python, REST, and MCP processes cannot open the same `data_dir`. Wrap o
 
 `/healthz` reports liveness, not model or retrieval readiness. Compare operation, stage, and model spans in [observability](observability.md) to separate model latency from SQLite, index sync, and ranking. Check `sensemem.token_usage.complete` when token totals appear lower than expected; SenseMem never estimates missing provider usage.
 
-For face or speaker recognition, inspect `sensemem.identity.faces` and `sensemem.identity.speakers` spans (`observations`, `matched_existing`, `created`) to diagnose fragmentation, and calibrate thresholds per [identity thresholds](configuration/settings.md#identity-thresholds).
+Calibrate speaker and face matching thresholds per [entity matching thresholds](configuration/settings.md#entity-matching-thresholds).

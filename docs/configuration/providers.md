@@ -6,7 +6,7 @@ Configure endpoints, completion controls, generation routes, and media delivery 
 
 OpenAI slots accept `base_url`, `api_key`, `timeout`, and `max_retries`, each defaulting to `None` and delegating to the official OpenAI SDK defaults and environment lookup (`OPENAI_API_KEY`). Use an absolute HTTP(S) SDK base URL ending in `/v1`.
 
-`response_format` defaults to `json_schema` for structural calls (formation, consolidation, descriptions, diagnosis, and recall planning). Set `response_format: json_object` explicitly for compatible servers that do not support strict JSON Schema. Answers remain text unless `answer_format: structured` is set.
+`response_format` defaults to `json_schema` for structural calls (descriptions, diagnosis, and recall planning). Set `response_format: json_object` explicitly for compatible servers that do not support strict JSON Schema. Answers remain text unless `answer_format: structured` is set.
 
 Every chat request sends `store: false` by default (`generation_store` on direct adapters). Opt into provider application-state storage with `store: true`; see the provider's [data controls](https://developers.openai.com/api/docs/guides/your-data).
 
@@ -16,14 +16,14 @@ Every chat request sends `store: false` by default (`generation_store` on direct
 | --- | --- | --- |
 | `model` | `text-embedding-3-small` | Deployed model |
 | `dimension` | `1536` | Required response width |
-| `space` | `None` | Explicit identity override matching the actual recipe |
+| `space` | `None` | Explicit space override matching the actual recipe |
 | `modalities` | `[text]` | At least one atomic modality |
 | `request_format` | `input` | Embeddings array or chat-style `messages` (part of space identity) |
-| `image_max_pixels` | `None` | Optional resizing policy (part of embedding identity) |
+| `image_max_pixels` | `None` | Optional resizing policy (part of embedding space) |
 
 ## Completion fields
 
-OpenAI completion slots (`generation`, `formation`, `consolidation`, `vision`) share these defaults unless noted:
+OpenAI completion slots (`generation` and `vision`) share these defaults unless noted:
 
 | Field | Default |
 | --- | --- |
@@ -33,7 +33,7 @@ OpenAI completion slots (`generation`, `formation`, `consolidation`, `vision`) s
 | `response_format` | `json_schema` |
 | `store`, `stream` | `False` |
 | `extra_body` | `None` |
-| `image_max_pixels` | `None` (for `generation`, `formation`, and `vision`) |
+| `image_max_pixels` | `None` |
 
 `vision` adds `video_frames=4` (`2`–`64`). `generation` adds:
 
@@ -103,7 +103,7 @@ Provider technical-duration errors retry once without that modality's evidence m
 
 ### Image resizing
 
-`image_max_pixels` accepts `1`–`64,000,000`. Images exceeding the configured pixel budget or 20 MiB inline limit are EXIF-oriented, encoded as RGB JPEG (quality 85, 4:2:0), and proportionally resized until they fit within the 20 MiB per-item and 64 MiB aggregate inline limits. Original stored assets remain unchanged. `image_max_pixels` participates in embedding, vision, and formation recipe identities.
+`image_max_pixels` accepts `1`–`64,000,000`. Images exceeding the configured pixel budget or 20 MiB inline limit are EXIF-oriented, encoded as RGB JPEG (quality 85, 4:2:0), and proportionally resized until they fit within the 20 MiB per-item and 64 MiB aggregate inline limits. Original stored assets remain unchanged. `image_max_pixels` participates in embedding and vision recipe identities.
 
 ## Offline map context
 
@@ -136,4 +136,4 @@ generation:
 | Speech / OpenAI | None | `model=whisper-1`, `space=None`, plus connection fields |
 | Face / OpenCV | `detector_model`, `recognizer_model` | `score_threshold=0.9`, `nms_threshold=0.3`, `top_k=5000`, `frame_interval_ms=1000`, `max_video_frames=300` |
 
-Face thresholds accept `[0, 1]`. See [model setup](models.md) for loading and devices, and [identity thresholds](settings.md#identity-thresholds) for calibration.
+Face thresholds accept `[0, 1]`. See [model setup](models.md) for loading and devices, and [entity matching thresholds](settings.md#entity-matching-thresholds) for calibration.

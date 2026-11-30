@@ -4,13 +4,13 @@ Compose custom models, computation policies, ingestion stages, and typed tools a
 
 ## Kernel and plugin boundary
 
-Plugins supply inference, scoring, selection, or interpretation; the kernel retains memory identity, validation, SQLite and media-CAS durability, the index outbox, SQLite hydration, consent, evidence closure, and budget admission. Composition stays fixed for one `Memory` lifetime—changing a backend requires closing and reopening the instance.
+Plugins supply inference, scoring, or interpretation; the kernel retains memory identity, validation, SQLite and media-CAS durability, the index outbox, SQLite hydration, live-window buffering, tiered retention, and budget admission. Composition stays fixed for one `Memory` lifetime—changing a backend requires closing and reopening the instance.
 
-- **[Backend protocols](../api/python-backends.md):** integrate model inference into built-in memory slots (`embedder`, `answerer`, `transcriber`, `vision_describer`, `face_analyzer`, `former`, `consolidator`, `reranker`, `EventSegmentationBackend`). Compose multiple models cleanly with `GenerationRouter`, `EmbeddingRouter` (shared vector space and dimension), and `EvidenceGeneration` (media selection and source metadata enrichment).
-- **[Computation policies and stages](../api/python-policies.md):** replace `QueryPolicy`, `CandidateSource`, `RankingPolicy`, and `ContextSelector`, or append ordered `IngestionStage` interpretations before built-in perception and embedding. Built-in defaults implement the same public protocols.
+- **[Backend protocols](../api/python-backends.md):** integrate model inference into built-in memory slots (`embedder`, `answerer`, `transcriber`, `vision_describer`, `face_analyzer`, `reranker`, `EventSegmentationBackend`). Compose multiple models cleanly with `GenerationRouter`, `EmbeddingRouter` (shared vector space and dimension), and `EvidenceGeneration` (media selection and source metadata enrichment).
+- **[Computation policies and stages](../api/python-policies.md):** replace `QueryPolicy`, `CandidateSource`, and `RankingPolicy`, or append ordered `IngestionStage` interpretations before built-in perception and embedding. Built-in defaults implement the same public protocols.
 - **[Typed tools](../api/python-tools.md):** register arbitrary Pydantic-validated computations in `ToolRegistry` without adding a kernel slot, shared by fixed pipelines (`memory.call_tool`) and [optional agents](../api/python-agents.md).
 
-Any backend whose output is persisted (`embedding_space`, `transcription_space`, `face_space`, `formation_space`, `vision_space`, or `IngestionStage.space`) must change its declared space whenever its model, prompt, or preprocessing recipe changes so cached derivations never mix incompatible recipes. Request-local components (`RerankingBackend`, `QueryPolicy`, `CandidateSource`, `RankingPolicy`, `ContextSelector`) have no persisted space and can change on reopen without replay.
+Any backend whose output is persisted (`embedding_space`, `transcription_space`, `face_space`, `vision_space`, or `IngestionStage.space`) must change its declared space whenever its model, prompt, or preprocessing recipe changes so cached derivations never mix incompatible recipes. Request-local components (`RerankingBackend`, `QueryPolicy`, `CandidateSource`, `RankingPolicy`) have no persisted space and can change on reopen without replay.
 
 ## Define factories in the host
 
@@ -85,7 +85,7 @@ Install the optional extras required by the adapters your factories construct (s
 
 ## Construct backend slots through factories
 
-`MemorySpec` accepts either a bundled `provider` declaration or a `PluginConfig` (`factory` + `options`) in each backend field (`embedding`, `generation`, `speech`, `vision`, `face`, `formation`, `consolidation`, `reranking`, `query_policy`, `candidate_source`, `ranking_policy`, `context_selector`), plus `ingestion_stages` and `tools` lists:
+`MemorySpec` accepts either a bundled `provider` declaration or a `PluginConfig` (`factory` + `options`) in each backend field (`embedding`, `generation`, `speech`, `vision`, `face`, `reranking`, `query_policy`, `candidate_source`, `ranking_policy`), plus `ingestion_stages` and `tools` lists:
 
 ```python
 from sensemem import Memory, MemorySpec
@@ -149,8 +149,6 @@ Bundled factory names are reserved and cannot be overridden by the host. The cat
 | `sensemem.embedding.openai` | `embedder` |
 | `sensemem.embedding.sentence-transformers` | `embedder` |
 | `sensemem.generation.openai` | `answerer` |
-| `sensemem.formation.openai` | `former` |
-| `sensemem.consolidation.openai` | `consolidator` |
 | `sensemem.vision.openai` | `vision_describer` |
 | `sensemem.speech.openai` | `transcriber` |
 | `sensemem.speech.funasr` | `transcriber` |
@@ -161,12 +159,11 @@ Bundled factory names are reserved and cannot be overridden by the host. The cat
 | `sensemem.query.default` | `query_policy` |
 | `sensemem.candidates.default` | `candidate_source` |
 | `sensemem.ranking.default` | `ranking_policy` |
-| `sensemem.context.default` | `context_selector` |
 
-Model factories accept the corresponding bundled provider's options without a `provider` field; the four default computation factories accept no options:
+Model factories accept the corresponding bundled provider's options without a `provider` field; the three default computation factories accept no options:
 
 ```python
-from sensemem import DefaultRankingPolicy, Memory
+from sensemem import DefaultQueryPolicy, DefaultRankingPolicy, Memory
 
 with Memory.from_config(
     {
@@ -176,18 +173,19 @@ with Memory.from_config(
             "options": {"model": "google/embeddinggemma-2"},
         },
         "ranking_policy": {"factory": "application_ranking"},
-        "context_selector": {"factory": "sensemem.context.default"},
+        "query_policy": {"factory": "sensemem.query.default"},
     },
     factories={"application_ranking": lambda options: DefaultRankingPolicy()},
 ) as memory:
+    assert isinstance(DefaultQueryPolicy(), object)
     memory.add("The spare key is in the workshop")
 ```
 
-See [computation plugins](../api/python-policies.md) for the exact `QueryPolicy`, `CandidateSource`, `RankingPolicy`, `ContextSelector`, and `IngestionStage` contracts.
+See [computation plugins](../api/python-policies.md) for the exact `QueryPolicy`, `CandidateSource`, `RankingPolicy`, and `IngestionStage` contracts.
 
 ## Ordered ingestion stages
 
-An `IngestionStage` declares a nonempty `name`, a nonempty durable recipe `space`, and `process(ModelInput) -> StageResult`. Stages run in declared order before built-in perception and embedding, appending labelled `model_interpretation` parts without altering original text, assets, identity, or metadata:
+An `IngestionStage` declares a nonempty `name`, a nonempty durable recipe `space`, and `process(ModelInput) -> StageResult`. Stages run in declared order before built-in perception and embedding, appending labelled `model_interpretation` parts without altering original text, assets, record IDs, or metadata:
 
 ```python
 from sensemem import ModelInput, StageResult
@@ -204,7 +202,7 @@ class WorkshopStage:
         pass
 ```
 
-Register a factory returning this object and declare `"ingestion_stages": [{"factory": "application_workshop"}]` in `MemorySpec`, or pass `ingestion_stages=(WorkshopStage(),)` to `Memory` / `MemoryPlugins`. Stage names must be unique, stages must be thread-safe, and the ordered stage recipe is pinned in SQLite metadata for populated stores; changing stages requires replaying sources into a fresh directory.
+Register a factory returning this object and declare `"ingestion_stages": [{"factory": "application_workshop"}]` in `MemorySpec`, or pass `ingestion_stages=(WorkshopStage(),)` to `Memory` / `MemoryPlugins`. Stage names must be unique, stages must be thread-safe, and the ordered stage recipe is pinned in SQLite metadata for populated stores; changing stages requires creating a fresh directory.
 
 ## Validation and ownership
 

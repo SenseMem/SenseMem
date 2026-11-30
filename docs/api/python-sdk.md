@@ -1,6 +1,6 @@
 # Python SDK
 
-Store observations, retrieve evidence, build context, and manage memory through one SDK.
+Store observations, stream live chunks, compact hierarchical events, apply tiered retention, and recall evidence progressively through one SDK.
 Import public values from `sensemem`. Use `Memory` for synchronous calls and `AsyncMemory`
 for the same operations in an async application.
 
@@ -10,9 +10,8 @@ for the same operations in an async application.
 | --- | --- |
 | Construct, configure, or close an instance | [Construction](#construction), [lifecycle](#lifecycle-and-ownership) |
 | Supply text/media or per-item metadata | [Content contract](#content-contract) |
-| Write, capture, search, answer, compile, or delete | [Memory operations](python-memory.md) |
-| Recognize/name people, record consent, export, or retain | [Identity and data-subject operations](python-identity.md) |
-| Consolidate, correct, forget, audit, or roll back | [Control operations](python-control.md) |
+| Write, capture, search, browse, zoom, operate, or answer | [Memory operations](python-memory.md) |
+| Compact events, apply retention, or manage entities | [Memory operations](python-memory.md#streaming-events-and-retention) |
 | Await operations or consume live streams | [Async and streaming](python-streams.md) |
 | Look up returned fields, enums, or root exports | [Public values](python-values.md) |
 | Implement inference or select a bundled model | [Backend protocols](python-backends.md), [adapters](python-adapters.md) |
@@ -47,9 +46,11 @@ Memory(
     transcriber: SpeechBackend | TranscriptionBackend | None = None,
     vision_describer: VisionDescriptionBackend | None = None,
     face_analyzer: FaceBackend | None = None,
-    former: FormationBackend | None = None,
-    consolidator: ConsolidationBackend | None = None,
     reranker: RerankingBackend | None = None,
+    query_policy: QueryPolicy | None = None,
+    candidate_source: CandidateSource | None = None,
+    ranking_policy: RankingPolicy | None = None,
+    ingestion_stages: tuple[IngestionStage, ...] = (),
     tools: ToolRegistry | None = None,
     settings: MemorySettings | None = None,
     tracer: opentelemetry.trace.Tracer | None = None,
@@ -61,6 +62,7 @@ Memory.from_plugins(
     plugins: MemoryPlugins,
     settings: MemorySettings | None = None,
     tracer: Tracer | None = None,
+    close_plugins: bool = True,
 ) -> Memory
 
 Memory.from_config(
@@ -78,8 +80,9 @@ build_memory_composition(
 ```
 
 `embedder` is required. The other slots independently enable answering, speech/transcription,
-visual description, faces, formation, consolidation, or reranking. An omitted slot does not inherit
-another slot's capability. `MemorySettings` carries policies; `tracer` is a separate dependency.
+visual description, faces, reranking, custom computation policies, ingestion stages, or tools. An
+omitted slot does not inherit another slot's capability. `MemorySettings` carries policies;
+`tracer` is a separate dependency.
 
 `MemoryPlugins` is a value bundle with the same backend slots and optional tool registry.
 Construction validates protocols and declarations before storage opens. `Memory.from_config`
@@ -90,8 +93,8 @@ models and allocate clients; close the composition unless its plugins have been 
 an owner.
 
 See [runtime settings](../configuration/settings.md) for defaults and
-[backend contracts](python-backends.md) for custom implementations. Answer evidence budgets,
-closure, and reinforcement are defined with [ask](python-memory.md#answer-grounding).
+[backend contracts](python-backends.md) for custom implementations. Answer evidence budgets and
+grounding rules are defined with [ask](python-memory.md#answer-grounding).
 
 ## Lifecycle and ownership
 
@@ -133,7 +136,7 @@ digest, name, and local path. Metadata must be JSON-compatible with nonempty str
 Event timestamps are timezone-aware; end requires an earlier start. Roles are semantic/episodic/
 procedural. Stable IDs cover canonical ordered content, media, metadata, event bounds, role,
 and observation context. Repeating completed canonical input needs no new model call; pending
-capture or formation can still run.
+capture enrichment can still run.
 
 Per-item streams use:
 
@@ -147,6 +150,7 @@ StreamInput(
     context: ObservationContext | None = None,
     transcript: str | None = None,
     description: str | None = None,
+    interpretation: str | None = None,
 )
 ```
 
@@ -159,7 +163,6 @@ All stable exceptions derive from `SenseMemError`:
 | `SenseMemError` | `sensemem_error` | `None` |
 | `ValidationError` | `validation_error` | `input_invalid` |
 | `MemoryNotFoundError` | `memory_not_found` | `memory_not_found` |
-| `IdentityNotFoundError` | `identity_not_found` | `identity_not_found` |
 | `ModelError` | `model_error` | `None` |
 | `ModelOutputTruncatedError` | `model_output_truncated` | `output_truncated` |
 | `StorageError` | `storage_error` | `None` |
@@ -183,8 +186,8 @@ is separate. See [the shared error vocabulary](rest.md#codes-and-reasons).
 | Serialized metadata per memory | 262,144 UTF-8 bytes |
 | Local media asset | 512 MiB |
 | Search/answer/list limit | 1–100 |
-| Identity/speaker name | 255 printable characters |
-| Add-many inputs | 1024 |
+| Browse-timeline limit | 1–1,000 |
+| Add-many inputs | 1,024 |
 
 These are local ceilings; backend and REST/MCP limits may be narrower. One operation/process shares
 a 512 MiB materialization budget. Oversized input is invalid; contention is retryable capacity

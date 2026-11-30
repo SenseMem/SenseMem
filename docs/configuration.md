@@ -1,13 +1,13 @@
 # Configuration
 
-Choose your models without changing the memory API. Configure an embedding backend to enable storage and retrieval, then add answering, perception, formation, or maintenance independently. All construction paths validate the composition before opening the same embedded kernel.
+Choose your models without changing the memory API. Configure an embedding backend to enable storage and retrieval, then add answering, perception, reranking, or retention independently. All construction paths validate the composition before opening the same embedded kernel.
 
 ## 1. Install only the surfaces you use
 
 | Extra | Adds |
 | --- | --- |
-| `local` | Sentence Transformers embedding/text reranking and FunASR speech |
-| `openai` | OpenAI SDK 3.x, its httpx2 transport, and media handling |
+| `local` | Sentence Transformers embedding/text reranking, PyAV/Pillow media handling, and FunASR speech |
+| `openai` | OpenAI SDK 3.x, httpx2 transport, and PyAV/Pillow media handling |
 | `face` | Local OpenCV face analysis |
 | `gazetteer` | Lookup in a caller-supplied pinned map index |
 | `reranking` | Local Qwen3-VL vLLM classifier on Linux x86-64/CUDA |
@@ -69,7 +69,7 @@ For YAML, install a host parser and use `yaml.safe_load()`. The product SDK does
 
 ## 3. Add capabilities
 
-Each slot enables its own capability. Setting `generation` does not enable formation, vision, or consolidation.
+Each slot enables its own capability. Setting `generation` does not enable `vision`.
 
 | Need | Slot or policy | Guide |
 | --- | --- | --- |
@@ -78,10 +78,8 @@ Each slot enables its own capability. Setting `generation` does not enable forma
 | Transcribe and identify speech | `speech` | [FunASR](configuration/models.md#local-speech-with-funasr) |
 | Index visual captions/OCR | `vision` | [Visual descriptions](configuration/models.md#visual-descriptions) |
 | Analyze faces | `face` | [Provider fields](configuration/providers.md#local-provider-fields) |
-| Derive typed memory after writes | `formation` | [Automatic formation](configuration/lifecycle.md#automatic-memory-formation) |
-| Propose deliberate memory changes | `consolidation` | [Memory management](configuration/lifecycle.md#agentic-memory-management) |
-| Change retrieval, grounding, or identity thresholds | `settings` | [Runtime settings](configuration/settings.md) |
-| Declare explicit physical retention | `settings.retention` | [Retention](configuration/lifecycle.md#retention-policy) |
+| Change retrieval, grounding, streaming, or threshold policies | `settings` | [Runtime settings](configuration/settings.md) |
+| Declare tiered media retention and streaming bounds | `settings.retention` | [Streaming and retention](configuration/lifecycle.md) |
 
 For native media, declare the modalities the deployed endpoint accepts. Add matching speech or vision backends for caption/transcript routes. `memory.capabilities` describes the resolved composition; use the [quality gate](model-quality.md) to qualify it for your tasks.
 
@@ -114,12 +112,12 @@ with OpenAI(timeout=30.0, max_retries=3) as client:
         print(memory.ask("Where is the spare key?").answer)
 ```
 
-`Memory` closes each distinct adapter once. `OpenAICompletion` leaves caller-supplied clients open; the outer context owns that client. One completion adapter may fill several completion slots, such as `answerer`, `former`, and `consolidator`. Pass policy through `settings=MemorySettings(...)` and tracing through the separate `tracer=` argument.
+`Memory` closes each distinct adapter once. `OpenAICompletion` leaves caller-supplied clients open; the outer context owns that client. One completion adapter may fill both `answerer` and `vision_describer`. Pass policy through `settings=MemorySettings(...)` and tracing through the separate `tracer=` argument.
 
 `build_memory_composition()` returns a `MemoryComposition` for hosts needing to assemble before opening storage. Close it unless its plugins are transferred to a `Memory`. Exact constructors and custom inference protocols are in the [SDK](api/python-sdk.md) and [backend reference](api/python-backends.md).
 
 ## Before reopening a store
 
-One physical directory has one live owner. Embedding space/dimension, persisted transcription/face recipes, and evidence policy must match the store. Deliberate representation changes need replay into a fresh directory; query-time policies such as reranking can change on reopen.
+One physical directory has one live owner. Embedding space/dimension and persisted transcription/face recipes must match the store. Deliberate representation changes need a fresh directory; query-time policies such as reranking and `retrieval_mode` can change on reopen.
 
 Use immutable model revisions for reproducible deployments and validate model/prompt changes through the [quality gate](model-quality.md). See [representation changes](operations.md#changing-the-runtime-or-stored-representations) for the required action per change, and the [annotated evaluation template](examples/eval.example.yaml) for a complete YAML layout.

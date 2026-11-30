@@ -21,7 +21,7 @@ Before starting the owner, verify:
 
 - Python 3.11 through 3.14 and compatible 64-bit wheels exist for Zvec 0.8.1+ (within 0.8.x) and every selected backend on the target platform.
 - The data directory is on one local, durable filesystem supporting SQLite WAL, file locking, atomic rename, and durable writes.
-- Python links SQLite 3.35 or newer with the JSON1 extension (compiled in by default from 3.38, required by `consolidation_candidates`).
+- Python links SQLite 3.35 or newer with the JSON1 extension (compiled in by default from 3.38).
 - Only the service account can read the directory, model credentials, and backups.
 - Disk capacity covers SQLite, original media, the derived index, and temporary rebuild or compaction space; RAM, accelerator memory, and file-descriptor limits cover model inference and the memory-mapped index.
 - The embedding, transcription, face, and index recipes match any existing store.
@@ -114,7 +114,7 @@ Run the single-process owner so context managers close memory before the provide
 uv run python my_application.py
 ```
 
-`create_app()` does not own or close either resource. For an importable ASGI app, run the same cleanup in the host lifespan and run one worker. The adapter adds no authentication, authorization, TLS, rate limiting, quota, or access audit log: bind to a trusted interface or place it behind an authenticating gateway or middleware. Keep `/healthz` protected consistently; it reports liveness and declared capabilities, not model readiness. The app publishes fourteen always-on routes under `/v1`, or twenty-three with `identity_operations=True` and `embodied_operations=True`.
+`create_app()` does not own or close either resource. For an importable ASGI app, run the same cleanup in the host lifespan and run one worker. The adapter adds no authentication, authorization, TLS, rate limiting, quota, or access audit log: bind to a trusted interface or place it behind an authenticating gateway or middleware. Keep `/healthz` protected consistently; it reports liveness and declared capabilities, not model readiness. The app publishes 22 routes (including `/healthz` and 21 routes under `/v1`).
 
 Do not retry a timed-out request blindly: adds are content-idempotent, but SQLite commit can precede a transport timeout or index failure.
 
