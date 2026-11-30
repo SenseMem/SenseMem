@@ -147,19 +147,18 @@ class PendingCapture:
     """One record whose deferred work is not finished, and why it is still waiting.
 
     Memory.pending_captures returns these. awaiting is the stage the record is stopped at:
-    "enrichment" has no vectors and is invisible to search, while "formation" is already
-    embedded, indexed, and searchable and owes only the formation add holds a row for between
-    its commit and its model call. A memory ID that is absent from the result is not pending: it
-    is either settled or unknown, and get distinguishes the two. attempts and last_error are
-    the failure state a poisoned record accumulates, so an operator can see the reason without
-    opening SQLite.
+    "enrichment" has no vectors and is invisible to search, while "indexing" is already
+    embedded in SQLite and owes only search-index projection before queue completion. A memory ID
+    that is absent from the result is not pending: it is either settled or unknown, and get
+    distinguishes the two. attempts and last_error are the failure state a poisoned record
+    accumulates, so an operator can see the reason without opening SQLite.
     """
 
     memory_id: str
     enqueued_at: datetime
     attempts: int = 0
     last_error: str | None = None
-    awaiting: Literal["enrichment", "formation"] = "enrichment"
+    awaiting: Literal["enrichment", "indexing"] = "enrichment"
 
     @property
     def cursor(self) -> str:
@@ -170,8 +169,8 @@ class PendingCapture:
         if self.enqueued_at is None:
             raise ValidationError("enqueued_at must include a timezone")
         require_aware(self.enqueued_at, "enqueued_at")
-        if self.awaiting not in {"enrichment", "formation"}:
-            raise ValidationError("awaiting must be enrichment or formation")
+        if self.awaiting not in {"enrichment", "indexing"}:
+            raise ValidationError("awaiting must be enrichment or indexing")
         if isinstance(self.attempts, bool) or not isinstance(self.attempts, int):
             raise ValidationError("attempts must be an integer")
         if self.attempts < 0:

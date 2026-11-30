@@ -66,24 +66,6 @@ def unit_interval(value: object, name: str) -> float:
     return float(value)
 
 
-def bounded_optional(
-    value: object | None,
-    name: str,
-    minimum: float,
-    maximum: float,
-) -> float | None:
-    if value is None:
-        return None
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int | float)
-        or not math.isfinite(float(value))
-        or not minimum <= value <= maximum
-    ):
-        raise ValidationError(f"{name} must be between {minimum:g} and {maximum:g}")
-    return float(value)
-
-
 def positive_int(value: object, name: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValidationError(f"{name} must be a positive integer")

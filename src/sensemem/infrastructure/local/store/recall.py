@@ -27,7 +27,6 @@ from sensemem.infrastructure.local.store.rows import (
 from sensemem.recall import RECALL_MAX_ROWS, RECALL_MAX_TERM_CHARS
 
 RECALL_EVENT_TIME = "COALESCE(occurred_at, created_at)"
-RELATED_EDGES: tuple[str, ...] = ("stream", "place", "source", "entity")
 
 
 def _recall_terms(terms: Sequence[str]) -> tuple[str, ...]:

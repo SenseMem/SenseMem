@@ -61,8 +61,7 @@ transcription or speech backends receive audio and video; a face backend receive
 generation backend. Choose provider clients and retention policies appropriate for that data, and
 use HTTPS outside a trusted local network.
 
-Configured visual-description backends receive visual assets and available transcript context;
-formation receives committed observations; consolidation receives its bounded evidence window.
+Configured visual-description backends receive visual assets and available transcript context.
 `capture()` makes no model call, but a later `settle()` runs these configured stages. Local storage
 does not imply local inference: review every configured slot's endpoint.
 
@@ -85,8 +84,8 @@ deletion.
 
 `delete()` removes the live record, its dependent state, and orphaned media according to the
 [deletion contract](docs/api/python-memory.md#delete). Related text can remain in independently
-supported records and append-only operation payloads. Physical removal from live state does not
-securely erase SQLite free pages, WAL files, filesystem snapshots, or backups.
+supported records. Physical removal from live state does not securely erase SQLite free pages,
+WAL files, filesystem snapshots, or backups.
 
 Use encrypted storage and a documented backup-retention process when secure deletion matters.
 Stop the owning process before copying or restoring a directory.
@@ -108,15 +107,9 @@ memory payload, but still belong in operator-controlled telemetry rather than pu
 reports. Real-service quality evaluations should use synthetic fixtures and store aggregate
 outcomes instead of response bodies.
 
-Periodic deliberation never logs exception chains, including at DEBUG: a sanitized outer error
-can retain a provider response body as its cause. Chat-completion requests explicitly default to
-`store=false`; this controls provider application-state storage, separately from abuse-monitoring
-retention and account-level Zero Data Retention. See [configuration](docs/configuration/providers.md).
-
-Host-authorized response policies and their active support graph are protected from model
-formation and consolidation mutations inside SQLite's write transaction. Models cannot weaken
-that graph by reinforcement, correction, forgetting, or implicit lineage replacement. Explicit
-host administration, deletion and retention remain authoritative.
+Chat-completion requests explicitly default to `store=false`; this controls provider
+application-state storage, separately from abuse-monitoring retention and account-level Zero Data
+Retention. See [configuration](docs/configuration/providers.md).
 
 ## Deployment hardening
 

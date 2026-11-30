@@ -368,7 +368,6 @@ class MemoryRecords:
         memories: Iterable[StoredMemory],
         embeddings: Iterable[StoredEmbedding] = (),
         *,
-        formation_pending_at: datetime | None = None,
         speech_plans: Sequence[SpeechPlan] = (),
         replace_embeddings: bool = False,
     ) -> tuple[bool, ...]:
@@ -377,8 +376,6 @@ class MemoryRecords:
         )
         if not supplied_memories:
             return ()
-        if formation_pending_at is not None:
-            require_aware(formation_pending_at, "formation_pending_at")
         with self._connections.transaction() as connection:
             created_flags = []
             for memory in supplied_memories:
@@ -393,8 +390,6 @@ class MemoryRecords:
                         supplied_embedding_ids=supplied_by_memory[memory.memory_id],
                     )
                 )
-                if formation_pending_at is not None:
-                    enqueue_capture(connection, memory.memory_id, formation_pending_at)
             commit_speech_plans(connection, speech_plans)
             write_embeddings(connection, supplied_embeddings)
         return tuple(created_flags)

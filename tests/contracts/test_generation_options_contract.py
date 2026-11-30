@@ -29,7 +29,7 @@ def test_answer_style_defaults_to_the_existing_reader_and_is_answer_only() -> No
     )
     assert isinstance(configured.generation, OpenAIGenerationConfig)
     assert configured.generation.answer_style == "default"
-    for slot in ("vision", "formation", "consolidation"):
+    for slot in ("vision",):
         with pytest.raises(SchemaError):
             MemorySpec.model_validate(
                 {

@@ -81,10 +81,6 @@ class SearchHitResponse(MemoryResponse):
     is_live: bool = False
 
 
-class MemoryBatchResponse(_ResponseModel):
-    memories: tuple[MemoryResponse, ...]
-
-
 class SearchResponse(_ResponseModel):
     hits: tuple[SearchHitResponse, ...]
     trace: RetrievalTrace | None = None
@@ -103,20 +99,6 @@ class DeleteResponse(_ResponseModel):
 
 class SettleResponse(_ResponseModel):
     settled: int
-
-
-class PendingCaptureResponse(_ResponseModel):
-    memory_id: str
-    enqueued_at: AwareDatetime
-    attempts: int
-    last_error: str | None = None
-    awaiting: Literal["enrichment", "formation"]
-    cursor: str
-
-
-class PendingCapturesResponse(_ResponseModel):
-    items: tuple[PendingCaptureResponse, ...]
-    next_cursor: str | None = None
 
 
 class PageResponse(_ResponseModel):

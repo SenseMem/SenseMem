@@ -19,7 +19,6 @@ from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
     AsyncIterator,
-    Callable,
     Generator,
     Iterable,
     Iterator,
@@ -30,7 +29,6 @@ from contextlib import AbstractContextManager
 from datetime import datetime
 from pathlib import Path
 from threading import RLock
-from typing import TypeVar
 
 from opentelemetry import trace
 from opentelemetry.trace import Tracer
@@ -126,7 +124,6 @@ from sensemem.tools import ToolRegistry, ToolResult
 from sensemem.types import AnswerPolicy, EventLevel, MemoryCategory, ZoomResolution
 
 LOGGER = logging.getLogger(__name__)
-_T = TypeVar("_T")
 
 
 def _entity_state(entity: StoredEntity) -> EntityState:
@@ -316,7 +313,6 @@ class Memory:
         )
         embedding = Embedding(
             tracer=tracer,
-            storage=self._storage,
             backends=self._backends,
             settings=self._settings,
             hydrator=self._hydrator,
@@ -596,15 +592,6 @@ class Memory:
     ) -> Iterator[MemoryRecord]:
         """Add a lazy omni stream one durable, searchable observation at a time."""
         return self._ingestion.add_stream(contents, capture=capture)
-
-    def add_async_stream(
-        self,
-        contents: AsyncIterable[ContentInput | StreamInput],
-        *,
-        capture: bool = False,
-    ) -> AsyncIterator[MemoryRecord]:
-        """Add an async omni stream one durable, searchable observation at a time."""
-        return self._ingestion.add_async_stream(contents, capture=capture)
 
     def ingest_chunk(self, chunk: StreamChunk) -> tuple[LiveWindowSnapshot, MemoryRecord | None]:
         """Append one chunk to the live ring buffer and seal when stage-1 triggers."""
@@ -1120,9 +1107,6 @@ class AsyncMemory:
     def _max_asset_bytes(self) -> int:
         return self._memory._storage.assets.max_bytes
 
-    async def _run_in_worker(self, call: Callable[[], _T]) -> _T:
-        return await self._memory._execution.run_in_worker(call)
-
     async def _describe_image_if_configured(self, image: Blob) -> str | None:
         if self._memory._backends.vision_describer is None:
             return None
@@ -1131,16 +1115,6 @@ class AsyncMemory:
         )[0]
 
     async def add_stream(
-        self,
-        contents: AsyncIterable[ContentInput | StreamInput],
-        *,
-        capture: bool = False,
-    ) -> AsyncIterator[MemoryRecord]:
-        """Add an async omni stream one durable, searchable observation at a time."""
-        async for record in self._memory._ingestion.add_async_stream(contents, capture=capture):
-            yield record
-
-    async def add_async_stream(
         self,
         contents: AsyncIterable[ContentInput | StreamInput],
         *,

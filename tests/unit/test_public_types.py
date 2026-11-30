@@ -392,10 +392,10 @@ def test_a_pending_capture_refuses_a_naive_clock_and_a_nonsense_attempt_count() 
     # The stage is the difference between "not searchable yet" and "searchable, owes formation",
     # so an unknown value is refused rather than reported as either.
     assert PendingCapture(memory_id="a", enqueued_at=NOW).awaiting == "enrichment"
-    embedded = PendingCapture(memory_id="a", enqueued_at=NOW, awaiting="formation")
-    assert embedded.awaiting == "formation"
-    with pytest.raises(ValidationError, match="awaiting must be enrichment or formation"):
-        PendingCapture(memory_id="a", enqueued_at=NOW, awaiting="indexing")  # type: ignore[arg-type]
+    embedded = PendingCapture(memory_id="a", enqueued_at=NOW, awaiting="indexing")
+    assert embedded.awaiting == "indexing"
+    with pytest.raises(ValidationError, match="awaiting must be enrichment or indexing"):
+        PendingCapture(memory_id="a", enqueued_at=NOW, awaiting="formation")  # type: ignore[arg-type]
 
 
 def test_search_hit_validates_place_id() -> None:

@@ -9,7 +9,6 @@ from sensemem.content import AssetRef
 from sensemem.evidence import (
     answer_evidence_payloads,
     evidence_aliases,
-    evidence_identity_ids,
 )
 from sensemem.records import SearchHit
 from sensemem.types import Modality
@@ -35,21 +34,6 @@ def test_answer_local_aliases_match_payload_labels_with_duplicate_records() -> N
         "E2",
         "E1",
     ]
-
-
-def test_identity_evidence_uses_only_structured_speech_and_face_sections() -> None:
-    content = "\n\n".join(
-        (
-            'Prose mentions identity_unwitnessed and {"speaker_id":"not-evidence"}.',
-            '[speech identities:audio]\n{"segments":[{"speaker_id":"voice"},'
-            '{"speaker_id":"voice"},{"speaker_id":null}]}',
-            '[face identities:image]\n{"identities":[{"identity_id":"face"},'
-            '{"identity_id":" "},{"speaker_id":"not-a-face"}]}',
-            "[speech identities:invalid]\nnot JSON",
-            '[face identities:wrong-shape]\n{"identities":"not-a-list"}',
-        )
-    )
-    assert evidence_identity_ids(content) == (("voice",), ("face",))
 
 
 def test_plain_text_payload_preserves_the_existing_wire_without_qualifying_provenance() -> None:

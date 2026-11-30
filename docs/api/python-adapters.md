@@ -207,7 +207,7 @@ OpenAICompletion(
 )
 ```
 
-Each OpenAI adapter accepts one SDK client (`owns_client=False` by default so caller-supplied clients stay open on adapter close; `owns_client=True` transfers closure). `OpenAICompletion` also implements `EventSegmentationBackend` (`event_model`, `event_recipe`) for [`AsyncEventStream`](python-streams.md#asynceventstream).
+Each OpenAI adapter accepts one SDK client (`owns_client=False` by default so caller-supplied clients stay open on adapter close; `owns_client=True` transfers closure). `OpenAICompletion` also implements [`EventSegmentationBackend`](python-backends.md#eventsegmentationbackend) (`event_model`, `event_recipe`) for hierarchical event segmentation.
 
 | Direct control | Declarative counterpart |
 | --- | --- |

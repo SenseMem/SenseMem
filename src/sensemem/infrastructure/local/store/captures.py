@@ -91,9 +91,9 @@ class CaptureQueue:
         """Store one captured record's derived content and vectors while it stays queued.
 
         Returns false when this queue version was removed or refreshed, so an older settlement
-        cannot overwrite newer captured content. The queue row is removed once every deferred stage,
-        formation included, has succeeded; a retry after a later failure re-runs this write, which
-        is an idempotent upsert of the same derived content and vectors.
+        cannot overwrite newer captured content. The queue row is removed once every deferred
+        stage and index projection has succeeded; a retry after a later failure re-runs this
+        write, which is an idempotent upsert of the same derived content and vectors.
         """
         supplied_memories, supplied_embeddings, supplied_by_memory = prepare_write_batch(
             (memory,),
@@ -116,28 +116,6 @@ class CaptureQueue:
             write_embeddings(connection, supplied_embeddings)
         return True
 
-    def complete_captures(self, memory_ids: Sequence[str]) -> int:
-        """Remove captures from the queue after every deferred stage succeeded.
-
-        Retention also uses it, to abandon captures whose repeated failures have aged out: the
-        queue row is the promise to keep retrying, and that is all it drops.
-        """
-        selected = tuple(dict.fromkeys(memory_ids))
-        for memory_id in selected:
-            require_identifier(memory_id, "memory_id")
-        if not selected:
-            return 0
-        removed = 0
-        with self._connections.transaction() as connection:
-            for offset in range(0, len(selected), SQLITE_PARAMETER_BATCH):
-                batch = selected[offset : offset + SQLITE_PARAMETER_BATCH]
-                removed += connection.execute(
-                    f"DELETE FROM capture_queue WHERE memory_id IN "
-                    f"({', '.join('?' for _value in batch)})",
-                    batch,
-                ).rowcount
-        return removed
-
     def complete_settlements(
         self,
         captures: Mapping[str, datetime],
@@ -147,7 +125,7 @@ class CaptureQueue:
         """Complete only the queue versions the caller processed, returning their IDs.
 
         A blocking add uses its record's update time as an inclusive boundary: it may finish
-        an older formation debt, but must leave a later capture refresh queued.
+        an older pending settlement, but must leave a later capture refresh queued.
         """
         for memory_id, enqueued_at in captures.items():
             require_identifier(memory_id, "memory_id")
@@ -186,28 +164,6 @@ class CaptureQueue:
             ).rowcount
         return bool(updated)
 
-    def failed_capture_ids(
-        self,
-        *,
-        enqueued_before: datetime,
-        limit: int = 100,
-    ) -> tuple[str, ...]:
-        """Return aged failed captures, filtering before paging so fresh work cannot starve them."""
-        require_aware(enqueued_before, "enqueued_before")
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 10_000:
-            raise ValueError("limit must be between 1 and 10000")
-        with self._connections.connection() as connection:
-            rows = connection.execute(
-                """
-                SELECT memory_id FROM capture_queue
-                WHERE attempts > 0 AND enqueued_at < ?
-                ORDER BY enqueued_at, memory_id
-                LIMIT ?
-                """,
-                (datetime_text(enqueued_before), limit),
-            ).fetchall()
-        return tuple(row_text(row, "memory_id") for row in rows)
-
     def pending_captures(
         self,
         *,
@@ -221,8 +177,8 @@ class CaptureQueue:
         max_attempts excludes rows that already failed that many times. They stay queued and
         stay visible, so one poisoned record cannot block every record enqueued after it.
 
-        awaiting is read from the vectors themselves: a row whose part-0 embedding exists is
-        already searchable and owes formation only, which is the same test settlement applies
+        awaiting is read from the vectors themselves: a row whose part-0 embedding exists in
+        SQLite owes only search-index projection, which is the same test settlement applies
         before deciding whether to re-run the model stages.
         """
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
@@ -264,7 +220,7 @@ class CaptureQueue:
                         enqueued_at=parse_datetime(row_text(row, "enqueued_at")),
                         attempts=int(row["attempts"]),
                         last_error=row["last_error"],
-                        awaiting="formation" if row["embedded"] else "enrichment",
+                        awaiting="indexing" if row["embedded"] else "enrichment",
                     )
                     for row in connection.execute(
                         f"""

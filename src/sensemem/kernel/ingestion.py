@@ -372,9 +372,8 @@ class Ingestion(Traced):
     ) -> int:
         with (
             self._trace("sensemem.settle", kind="operation") as span,
-            self._lifecycle.operation(model_work=True) as lease,
+            self._lifecycle.operation(model_work=True),
         ):
-            assets = OperationAssets(lease)
             validate_limit(limit, maximum=100)
             if (
                 isinstance(max_attempts, bool)
@@ -397,7 +396,7 @@ class Ingestion(Traced):
                 return 0
             with translate_storage_errors("hydrate captured memories"):
                 rows = self._store.records.read_memories(tuple(row.memory_id for row in queued))
-            settled, failures = self._settle_stored(rows, operation=assets)
+            settled, failures = self._settle_stored(rows)
             span.set_attribute(CAPTURE_SETTLED, len(settled))
             span.set_attribute(CAPTURE_FAILED, len(failures))
             enqueued_at = {row.memory_id: row.enqueued_at for row in queued}
@@ -761,7 +760,6 @@ class Ingestion(Traced):
         # asked for has to be settled however many times it has already failed.
         _settled, failures = self._settle_stored(
             tuple(row for row in existing if row.memory_id in queued),
-            operation=operation,
         )
         if failures:
             raise failures[0]
@@ -781,7 +779,7 @@ class Ingestion(Traced):
                 self._settlement_claims.notify_all()
 
     def _settle_stored(
-        self, rows: Sequence[StoredMemory], *, operation: OperationAssets
+        self, rows: Sequence[StoredMemory]
     ) -> tuple[tuple[str, ...], tuple[SenseMemError, ...]]:
         if len(rows) > 1 and all(not row.assets for row in rows) and not self._processing.enabled:
             try:
@@ -929,10 +927,8 @@ class Ingestion(Traced):
         operation: OperationAssets,
     ) -> bool:
         """Settle one captured row, or report False if another writer settled it first."""
-        # An add() that crashed between its commit and formation leaves a queue row over a
-        # record that is already enriched, embedded, and indexed. Its vectors are final, so
-        # settling it owes formation only; re-running the model stages would buy the same
-        # vectors twice.
+        # A row whose part-0 embedding already committed in SQLite needs only search-index drain
+        # and queue completion; re-running the model stages would produce the same vectors twice.
         with translate_storage_errors("check a captured memory's vectors"):
             embedded = (
                 self._store.index.read_embedding(embedding_row_id(row.memory_id, 0)) is not None
@@ -981,8 +977,7 @@ class Ingestion(Traced):
         ):
             # The captured row already carries its assets and its observation context, so
             # this commit replaces only the derived text and adds the queued vectors. The
-            # queue row survives it: formation is still owed, and a former failure below must
-            # leave the record retryable rather than searchable but silently unformed.
+            # queue row survives until index drain succeeds, leaving the record retryable on failure.
             committed = self._store.captures.settle_capture(
                 enriched,
                 embeddings,

@@ -108,20 +108,17 @@ async def test_interleaved_streams_keep_independent_positions_and_commits(tmp_pa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value", [0, -1, True])
-async def test_stream_configuration_requires_positive_integer_buffer_limits(
-    tmp_path: Path, value: int
+@pytest.mark.parametrize("limit", [0, -1, 101, True])
+async def test_stream_configuration_validates_memory_limit_and_capture(
+    tmp_path: Path, limit: int
 ) -> None:
+    with pytest.raises(ValidationError, match="AsyncMemory"):
+        AsyncEventStream("not-memory")  # type: ignore[arg-type]
     async with AsyncMemory(Memory(tmp_path, embedder=TinyEmbedder())) as memory:
-        for name in ("streams", "chunks", "bytes", "pending_bytes"):
-            with pytest.raises(ValidationError, match="positive integer"):
-                AsyncEventStream(
-                    memory,
-                    max_streams=value if name == "streams" else 32,
-                    max_chunks=value if name == "chunks" else 32,
-                    max_buffer_bytes=value if name == "bytes" else 1024,
-                    max_pending_bytes=value if name == "pending_bytes" else 1024,
-                )
+        with pytest.raises(ValidationError, match="limit"):
+            AsyncEventStream(memory, limit=limit)
+        with pytest.raises(ValidationError, match="capture"):
+            AsyncEventStream(memory, capture=1)  # type: ignore[arg-type]
 
 
 @pytest.mark.asyncio

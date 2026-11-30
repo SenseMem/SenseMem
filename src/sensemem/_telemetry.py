@@ -65,17 +65,9 @@ RECALL_QUERY_GROUNDED = "sensemem.recall.query_grounded"
 RECALL_QUERY_SELECTED = "sensemem.recall.query_selected"
 RECALL_QUERY_BUDGET_DROPPED = "sensemem.recall.query_budget_dropped"
 RECALL_QUERY_OMITTED = "sensemem.recall.query_omitted"
-# Evidence expansion reports which structural edge linked the rows it added and which edge was
-# dropped for selecting too much of the corpus. Two expansions of the same size are different
-# claims about the store when one came from a capture and the other from a place.
-# rows is what the edges found; already_ranked is how many of those the ranking also proposed.
-# Filtering on the second was measured harmful -- the pool is deeper than the window, so a row the
-# ranking proposed is not a row the window will hold -- but the count still says whether a corpus's
-# captures track its ranking.
+# Evidence expansion reports which structural edge linked the rows it added.
 EXPANSION_ROWS = "sensemem.expansion.rows"
-EXPANSION_LINKED_ROWS = "sensemem.expansion.already_ranked"
 EXPANSION_EDGES = "sensemem.expansion.edges"
-EXPANSION_DROPPED_EDGES = "sensemem.expansion.dropped_edges"
 EMBEDDING_PARTS_ELIDED = "sensemem.embedding.elided_parts"
 EMBEDDING_VIDEO_SAMPLED = "sensemem.embedding.video_sampled_inputs"
 GROUNDING_MEDIA_ELIDED = "sensemem.grounding.media_elided_hits"
@@ -84,9 +76,6 @@ GROUNDING_RECORD_IDS = "sensemem.grounding.record_ids"
 GROUNDING_ASSET_IDS = "sensemem.grounding.asset_ids"
 GROUNDING_TEXT_BYTES = "sensemem.grounding.text_bytes"
 GROUNDING_MEDIA_FALLBACK = "sensemem.grounding.media_fallback"
-# Proposals the model adapter could not read, counted on the model span, and proposals the kernel
-# refused for how they were grounded, accumulated over a whole operation. They answer different
-# questions -- a backend returning garbage, against a backend grounding an opinion wrongly -- so
 VISION_BATCHES_FAILED = "sensemem.vision.failed_batches"
 IDENTITY_OBSERVATIONS = "sensemem.identity.observations"
 IDENTITY_MATCHED = "sensemem.identity.matched_existing"

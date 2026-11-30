@@ -47,11 +47,9 @@ Configure live-window and boundary bounds in `MemorySettings` (`live_max_chunks_
 
 ## Automatic event segmentation
 
-`AsyncEventStream` accepts independently decodable `EventChunk` values in time order (for example, codec groups beginning at video keyframes). The segmenter receives a bounded media window and returns complete events from its beginning; ongoing actions stay pending across pauses.
+`AsyncEventStream` accepts independently decodable `EventChunk` values in time order (for example, codec groups beginning at video keyframes) and routes them through `AsyncMemory.ingest_chunk()` and `AsyncMemory.flush_stream()`.
 
 ```python
-from pathlib import Path
-
 from sensemem import AsyncEventStream, Blob, EventChunk
 
 
@@ -64,24 +62,19 @@ async def video_chunks():
         )
 
 
-events = AsyncEventStream(
-    async_memory,
-    segmenter=segmenter,
-    checkpoint_path=Path("capture-checkpoint.json"),
-)
+events = AsyncEventStream(async_memory)
 async for commit in events.consume(video_chunks()):
     print(commit.record.id, commit.record.occurred_at, commit.record.occurred_end)
 ```
 
-`segmenter` is a caller-owned `EventSegmentationBackend`, such as `OpenAICompletion` configured for a media-capable endpoint. To pair synchronized camera and microphone streams, pass a two-element tuple of one audio `Blob` and one image/video `Blob` with a shared interval.
+To pair synchronized camera and microphone streams, pass a two-element tuple of one audio `Blob` and one image/video `Blob` with a shared interval.
 
-For continuous sources that must keep accepting media while a model is busy, separate durable acceptance from semantic processing:
+For sources that separate chunk queuing from boundary processing, call `append()` and `process()` explicitly:
 
 ```python
 async def receive_media(chunks):
     async for chunk in chunks:
         await events.append(chunk)
-        # Durable acceptance completes before model assessment.
 
 
 async def analyze_available(*, source_ended=False):
@@ -89,17 +82,9 @@ async def analyze_available(*, source_ended=False):
         print(commit.record.id)
 ```
 
-`append()` requires `checkpoint_path` and returns once original media and its pending reference are flushed. The host schedules one `process()` loop independently; `process()` coalesces arrived chunks within the active window and byte budgets, and `process(end_of_stream=True)` requests a final assessment without forcing unfinished activities to close. See the [live demo](live-demo.md#implementation) for a complete continuous adapter.
+`process()` ingests queued chunks into the live window and yields `StreamCommit` records for sealed atomic events; `process(end_of_stream=True)` flushes each seen stream's remaining open window. See the [live demo](live-demo.md#implementation) for a complete continuous adapter.
 
-Each confirmed event writes one or more `EPISODIC` records (splitting at `max_chunks`, 127 media parts, `max_buffer_bytes`, or a change in chunk context). Original content holds only captured media; the synopsis is stored separately as a `model_interpretation` part. Metadata under `event_segmentation` records `model`, `recipe`, shared `event_id`, `part_index`, `part_count`, the complete event interval, `summary`, and per-part chunk intervals, `asset_ids`, and `context`. Original media can be read via [`read_asset`](api/python-memory.md#read_asset) or [`zoom_in`](api/python-memory.md#zoom_in).
-
-Supply `EventChunk(..., context=ObservationContext(...))` or a `context` sampler callback to preserve per-chunk place and pose at arrival time. While an unfinished event fits within `max_chunks` and `max_buffer_bytes`, assessments retain all original chunks; longer events roll forward using an explicitly labelled `complete=False` continuation synopsis plus the last analyzed chunk as context while keeping all original chunks on disk for final storage.
-
-Bounds default to `max_streams=32`, `max_chunks=32` (minimum 2), `max_buffer_bytes=64 MiB` (active analysis window or storage part when checkpointed), and `max_pending_bytes=64 MiB` (durably staged input awaiting analysis). Each stream's chunks must have timezone-aware, contiguous, nonoverlapping intervals. `capture=True` defers write enrichment to `settle()` while segmentation still runs on the event stream. See [`AsyncEventStream`](api/python-streams.md#asynceventstream) and [`EventSegmentationBackend`](api/python-backends.md#eventsegmentationbackend).
-
-### Resume continuous capture
-
-With `checkpoint_path`, accepted chunks flush to a private manifest and content-addressed files in `<checkpoint_path>.media/` before inference. Reopen the same `data_dir` with the same `checkpoint_path`, segmenter recipe, `max_chunks`, and `max_buffer_bytes`, then call `process()` (or `consume()`). `events.positions` maps each `stream_id` to its last accepted end timestamp for resuming the source. Only one helper may own a checkpoint, and overlapping `process()`/`consume()` calls are rejected. Back up the manifest, `<checkpoint_path>.media/`, and `data_dir` together.
+Each sealed event writes an `EPISODIC` `ATOMIC` record retaining the original media assets. Original media can be read via [`read_asset`](api/python-memory.md#read_asset) or [`zoom_in`](api/python-memory.md#zoom_in). Live-window and boundary bounds come from `MemorySettings`, and `capture=True` skips automatic prefetch retrieval on `StreamCommit`. See [`AsyncEventStream`](api/python-streams.md#asynceventstream).
 
 ## Add completed observations
 

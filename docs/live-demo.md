@@ -64,7 +64,7 @@ Audio streams continuously as 24 kHz mono PCM16 via an AudioWorklet (`input_audi
 
 ### Continuous recording and dialogue archiving
 
-The browser `MediaRecorder` streams continuous MP4 bytes over `WebSocket /api/media`. The server remuxes independent fragmented MP4 codec groups and feeds them into `AsyncEventStream.append()` with a checkpoint under `--data-dir/live-events/`, while background `process()` runs semantic event segmentation (`max_chunks=4`, 64 MiB active and pending staging bounds) and background `settle()` indexes captured records. Upload and codec buffers are bounded at 8 MiB. Committed records persist across restarts; resuming unfinished checkpoints explicitly uses the [SDK recovery path](omni-streaming-and-interaction-memory.md#resume-continuous-capture).
+The browser `MediaRecorder` streams continuous MP4 bytes over `WebSocket /api/media`. The server remuxes independent fragmented MP4 codec groups and feeds them into `EventCapture`, which routes chunks through `AsyncMemory.ingest_chunk()` and `AsyncMemory.flush_stream()` while background `settle()` indexes captured records. Upload and codec buffers are bounded at 8 MiB, and committed records persist across restarts in `--data-dir`.
 
 Agent replies archive only the PCM prefix actually rendered by Web Audio via `POST /api/dialogue`, keeping assistant output, rendered audio status, and feedback receipts distinct from user observations.
 

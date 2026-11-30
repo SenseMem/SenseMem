@@ -5,13 +5,11 @@ from sensemem.infrastructure.local.store._schema import SCHEMA_VERSION
 from sensemem.infrastructure.local.store.errors import (
     LocalStoreCapacityError,
     LocalStoreClosedError,
-    ProtectedMemoryError,
     StaleOperationError,
     StoredDataError,
     UnsupportedSchemaError,
 )
 from sensemem.infrastructure.local.store.local_store import LocalStore
-from sensemem.infrastructure.local.store.recall import RELATED_EDGES
 from sensemem.infrastructure.local.store.rows import (
     IndexCandidate,
     IndexDocument,
@@ -29,7 +27,6 @@ from sensemem.infrastructure.local.store.rows import (
 )
 
 __all__ = [
-    "RELATED_EDGES",
     "SCHEMA_VERSION",
     "IndexCandidate",
     "IndexDocument",
@@ -37,7 +34,6 @@ __all__ = [
     "LocalStore",
     "LocalStoreCapacityError",
     "LocalStoreClosedError",
-    "ProtectedMemoryError",
     "RecallDigest",
     "RecallRead",
     "SpeechPlan",

@@ -18,12 +18,10 @@ const kindLabels = {
   observation: "共同经历", event: "事件", entity: "事物", state: "近况与偏好",
   relation: "关系", affect: "此刻的感受", trait: "长期特征", response_policy: "相处方式",
 };
-const intentLabels = { reinforce: "强化", consolidate: "整合", correct: "纠正", forget: "遗忘", identify: "识别" };
 let call;
 let saved = [];
 let memoriesLoaded = false;
 let latestRecallCards = [];
-let operations = [];
 let selectedTab = 0;
 let refreshTask = null;
 let captureNoticeShown = false;
@@ -35,9 +33,7 @@ const detailRequests = new Map();
 const presence = new Presence($("presence"), () => call?.getLevel() || 0);
 const recordList = document.createElement("div");
 recordList.className = "record-list";
-const operationList = document.createElement("div");
-operationList.className = "operation-list";
-$("memory-content").replaceChildren(recordList, operationList);
+$("memory-content").replaceChildren(recordList);
 
 function createElement(tag, className, text) {
   const node = document.createElement(tag);
@@ -129,7 +125,6 @@ function selectTab(index, focus = false) {
   recordList.querySelectorAll("video, audio").forEach((media) => media.pause());
   recordList.replaceChildren();
   renderMemories();
-  if (index === 3) void refreshOperations();
   if (focus) tabs[index].focus();
 }
 
@@ -202,102 +197,25 @@ function createOriginalContent(record) {
   return fragment;
 }
 
-async function submitMemoryChange(url, body, success) {
-  const result = await requestJson(url, {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}),
-  });
+async function deleteMemoryRecord(url) {
+  await requestJson(url, { method: "DELETE" });
   detailsCache.clear();
   if (refreshTask) await refreshTask;
   await refreshMemories();
-  if (selectedTab === 3) await refreshOperations();
-  for (const card of recordList.querySelectorAll(".memory-item[open]")) {
-    card.dataset.loaded = "";
-    void loadDetail(card);
-  }
-  if (success) showNotification(success, result.operation?.can_rollback ? { label: "撤销", run: () => rollbackOperation(result.operation.id) } : undefined);
-  return result;
-}
-
-async function rollbackOperation(operationId) {
-  try {
-    const result = await submitMemoryChange(`/api/operations/${encodeURIComponent(operationId)}/rollback`);
-    showNotification(result.restored ? "已撤销这次更改。" : "这次更改已无法撤销，请查看后续历史。");
-  } catch (error) { showNotification(error.message); }
-}
-
-function createOperationEntry(operation) {
-  const entry = createElement("div", "operation-entry");
-  const heading = createElement("div", "operation-heading");
-  heading.append(createElement("span", "", intentLabels[operation.intent] || "记忆更新"));
-  if (operation.rolled_back_at) heading.append(createElement("span", "operation-reverted", "已撤销"));
-  heading.append(createTimestampElement({ created_at: operation.applied_at }));
-  entry.append(heading);
-  if (operation.rationale) entry.append(createElement("p", "operation-rationale", operation.rationale));
-  if (operation.can_rollback) {
-    const undo = createElement("button", "quiet-button", "撤销这次更改");
-    undo.addEventListener("click", async () => { undo.disabled = true; await rollbackOperation(operation.id); undo.disabled = false; });
-    entry.append(undo);
-  }
-  return entry;
+  showNotification("记忆已删除。");
 }
 
 function createRecordActions(record) {
   const actions = createElement("div", "record-actions");
   const url = `/api/memories/${encodeURIComponent(record.id)}`;
-  if (record.can_correct) {
-    const correct = createElement("button", "quiet-button", "纠正理解");
-    const form = createElement("form", "correction-form");
-    form.hidden = true;
-    const label = createElement("label", "", "你希望它记住什么？");
-    const input = createElement("textarea", "");
-    input.name = "content";
-    input.required = true;
-    input.maxLength = 2000;
-    input.rows = 3;
-    input.placeholder = "补充正确的信息…";
-    label.append(input);
-    const row = createElement("div", "form-actions");
-    const submit = createElement("button", "small-primary", "保存纠正");
-    submit.type = "submit";
-    const cancel = createElement("button", "quiet-button", "取消");
-    cancel.type = "button";
-    cancel.addEventListener("click", () => { form.hidden = true; correct.focus(); });
-    row.append(submit, cancel);
-    form.append(label, createElement("p", "form-note", "原始经历与之前的理解都会保留。"), row);
-    correct.addEventListener("click", () => { form.hidden = !form.hidden; if (!form.hidden) input.focus(); });
-    form.addEventListener("submit", async (event) => {
-      event.preventDefault();
-      if (!input.value.trim()) return;
-      submit.disabled = cancel.disabled = true;
-      submit.textContent = "保存中…";
-      try {
-        await submitMemoryChange(`${url}/corrections`, { content: input.value.trim() }, "纠正已保存，新的理解正在形成。");
-        form.hidden = true;
-      } catch (error) { showNotification(error.message); }
-      finally { submit.disabled = cancel.disabled = false; submit.textContent = "保存纠正"; }
-    });
-    actions.append(correct, form);
-  }
-  if (record.can_confirm) {
-    const confirm = createElement("button", "quiet-button", "确认这条理解");
-    confirm.addEventListener("click", async () => {
-      confirm.disabled = true;
-      try { await submitMemoryChange(`${url}/confirmations`, {}, "确认已作为新的来源保存。"); }
-      catch (error) { showNotification(error.message); }
-      finally { confirm.disabled = false; }
-    });
-    actions.append(confirm);
-  }
-  if (!record.forgotten_at && !record.retired_at) {
-    const forget = createElement("button", "quiet-button forget-button", "暂时遗忘");
-    forget.addEventListener("click", async () => {
-      forget.disabled = true;
-      try { await submitMemoryChange(`${url}/forget`, {}, "已移出召回，原始记录与历史保留。"); }
-      catch (error) { showNotification(error.message); }
-      finally { forget.disabled = false; }
-    });
-    actions.append(forget);
-  }
+  const remove = createElement("button", "quiet-button forget-button", "删除记忆");
+  remove.addEventListener("click", async () => {
+    remove.disabled = true;
+    try { await deleteMemoryRecord(url); }
+    catch (error) { showNotification(error.message); }
+    finally { remove.disabled = false; }
+  });
+  actions.append(remove);
   return actions;
 }
 
@@ -327,24 +245,6 @@ function createMemoryDetail(detail) {
       sources.append(evidence);
     }
     fragment.append(sources);
-  }
-  const versions = detail.versions.filter((version) => version.id !== record.id);
-  if (versions.length) {
-    const history = createElement("section", "version-history");
-    history.append(createElement("h3", "detail-title", "理解的变化"));
-    for (const version of versions) {
-      const step = createElement("div", "version-step");
-      const status = recordState(version);
-      step.append(createTimestampElement(version), createElement("span", `record-status ${status.tone}`, status.label), createElement("p", "", recordDescription(version)));
-      history.append(step);
-    }
-    fragment.append(history);
-  }
-  if (detail.operations.length) {
-    const history = createElement("section", "detail-operations");
-    history.append(createElement("h3", "detail-title", "更改历史"));
-    detail.operations.forEach((operation) => history.append(createOperationEntry(operation)));
-    fragment.append(history);
   }
   fragment.append(createRecordActions(record));
   return fragment;
@@ -412,9 +312,8 @@ function renderMemories() {
   context.hidden = !copy;
   context.replaceChildren(createElement("span", "", copy));
   context.dataset.final = "false";
-  operationList.hidden = selectedTab !== 3;
   if (!records.length) {
-    recordList.replaceChildren(selectedTab === 3 && operations.length ? createElement("div") : renderEmptyMemories());
+    recordList.replaceChildren(renderEmptyMemories());
     return;
   }
   const retained = new Map([...recordList.querySelectorAll(":scope > .memory-item")].map((card) => [card.dataset.memoryId, card]));
@@ -424,28 +323,16 @@ function renderMemories() {
   records.forEach((record, index) => {
     const card = retained.get(record.id) || createMemoryCard(record);
     updateCard(card, record);
-    // Keep a playing original attached when background memory formation adds records.
+    // Keep a playing original attached when background memory settlement adds records.
     if (recordList.children[index] !== card) recordList.insertBefore(card, recordList.children[index] || null);
   });
-}
-
-async function refreshOperations() {
-  try {
-    operations = (await requestJson("/api/operations")).items;
-    operationList.replaceChildren();
-    if (operations.length) {
-      operationList.append(createElement("h3", "detail-title", "记忆更改"));
-      operations.forEach((operation) => operationList.append(createOperationEntry(operation)));
-    }
-    if (selectedTab === 3) renderMemories();
-  } catch (error) { showNotification("更改历史暂不可用，请稍后重试。"); }
 }
 
 function refreshMemories() {
   if (refreshTask) return refreshTask;
   refreshTask = (async () => {
     try {
-      const result = await requestJson("/api/memories?include_inactive=true");
+      const result = await requestJson("/api/memories");
       if (memoriesLoaded && hasNewlyFormedMemory(saved, result.items)) presence.pulseMemory();
       memoriesLoaded = true;
       saved = result.items;

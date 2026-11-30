@@ -162,12 +162,7 @@ class MemoryCapabilities:
 
     @property
     def operations(self) -> frozenset[str]:
-        """Optional operations this composition can serve, named by the backend each needs.
-
-        The mapping from an operation to its backend was prose in three reference pages, so a
-        caller had to know that ask needs generation and consolidate needs a consolidation
-        backend. It is derived, never declared: the backends above are the only source.
-        """
+        """Optional operations this composition can serve, derived from the backends above."""
         available = {
             "ask": bool(self.generation),
             "perceive": (self.speaker_recognition and bool(self.transcription)) or bool(self.face),
@@ -192,10 +187,8 @@ class MemoryCapabilities:
         sorted so the document is stable.
 
         served names the operations the publishing surface can actually route to, and
-        operations is intersected with it. The backends are declared the same way everywhere,
-        but the control plane is SDK-only by design, so a network surface that published the
-        whole derivation would tell an agent it has a consolidate it cannot find. The SDK and
-        sensemem doctor pass nothing and publish the derivation itself.
+        operations is intersected with it. The SDK and sensemem doctor pass nothing and publish
+        the full derivation.
         """
         values: dict[str, object] = {
             declared.name: (

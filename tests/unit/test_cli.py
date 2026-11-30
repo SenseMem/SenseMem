@@ -149,7 +149,6 @@ def _run(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, object, l
 # so a gap needs an entry here and a row in docs/api/cli.md rather than disappearing silently.
 # silence. Everything else must be a command.
 UNEXPOSED_OPERATIONS: dict[str, str] = {
-    "add_async_stream": "async iterator form of `add-stream`",
     "ask_stream": (
         "incremental delivery cannot survive one stable JSON document per invocation; `ask` "
         "returns the same answer"

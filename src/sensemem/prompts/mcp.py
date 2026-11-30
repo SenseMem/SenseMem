@@ -163,40 +163,15 @@ OPERATE_QUERY_DESCRIPTION = (
 )
 
 
-SEARCH_MEMORIES_DESCRIPTION = """Rank stored memories against a query and return the matching records.
-
-Call this to find out what is stored before answering from your own context, or to gather
-evidence you will read yourself; use `ask_memory` when you want SenseMem to write the
-answer. Returns at most `limit` hits, best first, and never invents one: empty `hits` means
-nothing cleared the relevance gate, and `explain=true` reports which stage discarded each
-candidate. Stores no memory and is safe to retry, though it may cache a transcript for
-media it had to transcribe."""
-
-
-SEARCH_MEMORIES_LIMIT_DESCRIPTION = (
-    "Maximum hits to return, 1 through 100. It caps the result; it cannot raise a candidate "
-    "above the relevance gate, so it never turns an empty result into a non-empty one."
-)
-
-
-SEARCH_MEMORIES_OCCURRED_FROM_DESCRIPTION = (
+SEARCH_EVENTS_OCCURRED_FROM_DESCRIPTION = (
     "Keep only memories whose event interval overlaps at or after this timezone-aware "
     "instant. Memories stored without `occurred_at` never match."
 )
 
 
-SEARCH_MEMORIES_OCCURRED_UNTIL_DESCRIPTION = (
+SEARCH_EVENTS_OCCURRED_UNTIL_DESCRIPTION = (
     "Exclusive upper bound of the same half-open overlap filter; with `occurred_from` it must"
     " be strictly later."
-)
-
-
-SEARCH_MEMORIES_EXPLAIN_DESCRIPTION = (
-    "Also return `trace`: every candidate considered, with its score components and, when it "
-    "did not become a hit, the `rejected_by` reason (`minimum_relevance`, `ambiguity`, "
-    "`memory_type`, `occurrence_range`, `missing_memory`, `stale_index`, or `limit`). Ask for"
-    " it when `hits` is empty or shorter than expected; `hits` itself is identical either "
-    "way."
 )
 
 

@@ -63,14 +63,13 @@ def test_spatial_orientation_normalizes_extreme_finite_values() -> None:
     assert tiny.orientation_xyzw == (1.0, 0.0, 0.0, 0.0)
 
 
-def test_a_symbolic_place_scopes_retrieval_and_needs_no_former(tmp_path: Path) -> None:
+def test_a_symbolic_place_scopes_retrieval_on_memory_records(tmp_path: Path) -> None:
     """ "In the kitchen" is the spatial question a household actually asks.
 
     The metric axis already existed -- pose, frame, quaternion, radius -- but a robot that cannot
     localise can still label a room, and a person never asks for a radius. This is the second,
-    symbolic axis, and it deliberately hangs off the memory record rather than the formed-semantics
-    row: that row only exists when a former is configured, so a place scope built on it would have
-    silently skipped the default composition entirely.
+    symbolic axis, stored directly on the memory record so default compositions support place
+    scoping out of the box.
     """
     with Memory(
         tmp_path, embedder=TinyEmbedder(), settings=MemorySettings(minimum_relevance=0)

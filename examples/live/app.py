@@ -379,7 +379,7 @@ class LiveRuntime:
                 capture.task.add_done_callback(lambda _task: self._capture_done(capture))
 
     async def _process_pending_memories(self, memory: AsyncMemory) -> None:
-        """Settle captures and run configured consolidation when the host schedules work."""
+        """Settle captures when the host schedules work."""
         while True:
             await self.work.wait()
             self.work.clear()
@@ -615,7 +615,6 @@ def create_app(  # noqa: C901 - one literal example route registry
             "perception_instructions": demo_prompts.PERCEPTION_RESPONSE_INSTRUCTIONS,
             "perception_ready": isinstance(runtime.generation, GenerationBackend),
             "realtime_ready": bool(runtime.realtime_url),
-            "formation_enabled": False,
             "maintenance_enabled": True,
         }
 

@@ -26,7 +26,7 @@ across directories. The fixed runtime bounds are:
 | Cached hydrated plain-text records | 1,024 per directory; at most 2,048 content and metadata characters each |
 | Materialized input text and media retained by active operations | 512 MiB per operation and per process |
 | Inputs in one SDK `add_many()` | 1,024 |
-| Captures awaiting enrichment or formation | 10,000 per directory |
+| Captures awaiting enrichment or indexing | 10,000 per directory |
 
 Admission is immediate: overload raises `StorageError(reason="capacity_exceeded",
 stage="admission")`, which is retryable. REST returns the shared 503 envelope with

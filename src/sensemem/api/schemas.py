@@ -37,15 +37,6 @@ class MemoryCreate(StrictModel):
     context: ObservationContext | None = None
 
 
-class MemoryBatchCreate(StrictModel):
-    contents: Annotated[list[Content], Field(min_length=1, max_length=100)]
-    occurred_at: list[AwareDatetime | None] | None = None
-    occurred_end: list[AwareDatetime | None] | None = None
-    metadata: list[dict[str, JsonValue] | None] | None = None
-    memory_type: MemoryCategory = MemoryCategory.SEMANTIC
-    context: list[ObservationContext | None] | None = None
-
-
 class QueryRequest(StrictModel):
     query: Content
     limit: Limit = 10

@@ -83,7 +83,6 @@ REST_TRANSPORT_ROUTES: frozenset[str] = frozenset()
 UNEXPOSED_OPERATIONS: dict[str, str] = {
     "add_many": "batch ingestion stays on the in-process SDK",
     "add_stream": "a lazy generator does not fit one finite request or response",
-    "add_async_stream": "an async generator does not fit one finite request or response",
     "pending_captures": "capture settlement queue inspection stays with the host process",
     "call_tool": "application-defined capabilities are granted by the host, outside fixed transports",
     "prepare_input": "a leased model-input context manager is an in-process lifecycle boundary",

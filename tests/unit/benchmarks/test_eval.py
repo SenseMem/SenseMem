@@ -808,10 +808,6 @@ def _namespace_arguments() -> eval_config_module.Arguments:
             ingest="add",
             ingest_concurrency=1,
             stream_answers=True,
-            deliberate=False,
-            compile_max_items=24,
-            compile_max_chars=16000,
-            compile_allow_partial_sources=False,
             fallback_reference_at=None,
             full_context_chars=24000,
         ),
@@ -1174,10 +1170,6 @@ def test_eval_config_reuses_the_declarative_memory_schema(
             ingest="add",
             ingest_concurrency=1,
             stream_answers=True,
-            deliberate=False,
-            compile_max_items=24,
-            compile_max_chars=16000,
-            compile_allow_partial_sources=False,
             fallback_reference_at=None,
         ),
     )
@@ -2919,7 +2911,6 @@ def test_ingest_digest_ignores_the_answer_model(tmp_path: Path) -> None:
             device=None,
             ingest="add",
             ingest_concurrency=1,
-            deliberate=False,
             benchmarks_root=tmp_path,
             media_manifest=None,
             media_overrides={},
@@ -3321,8 +3312,6 @@ async def test_run_arms_defers_replay_until_every_task_answer_finishes(
     arguments = cast(
         eval_config_module.Arguments,
         SimpleNamespace(
-            compile_max_items=24,
-            compile_max_chars=16_000,
             quiet=True,
             data_root=tmp_path / "stores",
             run_id="run",
@@ -3343,7 +3332,6 @@ async def test_run_arms_defers_replay_until_every_task_answer_finishes(
             benchmarks_root=tmp_path / "corpus",
             media_manifest=None,
             media_overrides={},
-            deliberate=False,
         ),
     )
     telemetry = EvaluationTelemetry()
@@ -5429,7 +5417,6 @@ def _streaming_arguments(output_path: Path, **overrides: object) -> eval_config_
         "blind": False,
         "blind_baseline": None,
         "bootstrap_samples": 32,
-        "deliberate": False,
         "ingest_concurrency": 1,
         "device": None,
         "media_manifest": None,
@@ -5715,8 +5702,6 @@ def test_run_arms_hands_every_task_to_the_completion_callback(tmp_path: Path) ->
     second, _ = _streaming_task("locomo-refined")
     arguments = _streaming_arguments(
         tmp_path / "output",
-        compile_max_chars=4096,
-        compile_max_items=8,
         data_root=tmp_path / "stores",
         full_context_chars=4096,
         ingest="add",

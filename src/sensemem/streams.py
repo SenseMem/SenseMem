@@ -16,7 +16,6 @@ from collections.abc import (
 )
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Protocol, TypeVar, runtime_checkable
 
 from sensemem._resources import _CoalescingWorker
@@ -28,7 +27,6 @@ from sensemem.kernel.content import declared_atom_modality
 from sensemem.kernel.temporal import resolved_reference_at
 from sensemem.kernel.validation import optional_memory_type, validate_limit
 from sensemem.memory import AsyncMemory, Memory
-from sensemem.models.base import EventSegmentationBackend
 from sensemem.records import LiveWindowSnapshot, MemoryRecord, SearchResult
 from sensemem.spatial import ObservationContext
 from sensemem.stream_values import (
@@ -476,28 +474,12 @@ class AsyncEventStream:
         self,
         memory: AsyncMemory,
         *,
-        segmenter: EventSegmentationBackend | None = None,
         limit: int = 10,
-        context: StreamContext = None,
-        reference_at: datetime | None = None,
-        max_streams: int = 32,
-        max_chunks: int = 32,
-        max_buffer_bytes: int = 64 * 1024 * 1024,
-        max_pending_bytes: int = 64 * 1024 * 1024,
         capture: bool = False,
-        checkpoint_path: Path | None = None,
     ) -> None:
         if not isinstance(memory, AsyncMemory):
             raise ValidationError("memory must be an AsyncMemory")
         validate_limit(limit, maximum=100)
-        if segmenter is not None and not isinstance(segmenter, EventSegmentationBackend):
-            raise ValidationError("segmenter must be an EventSegmentationBackend")
-        if checkpoint_path is not None and not isinstance(checkpoint_path, Path):
-            raise ValidationError("checkpoint_path must be a Path")
-        positive_int(max_streams, "max_streams")
-        positive_int(max_chunks, "max_chunks")
-        positive_int(max_buffer_bytes, "max_buffer_bytes")
-        positive_int(max_pending_bytes, "max_pending_bytes")
         self._memory = memory
         self._limit = limit
         self._capture = strict_bool(capture, "capture")

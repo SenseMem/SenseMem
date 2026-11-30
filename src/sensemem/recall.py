@@ -33,8 +33,6 @@ RECALL_MAX_TERM_CHARS = 200
 RecallShape = Literal["point", "set", "sequence", "entity", "composite"]
 RecallOp = Literal["similar", "match", "window", "neighbors", "entity"]
 
-_SHAPES: frozenset[str] = frozenset({"point", "set", "sequence", "entity", "composite"})
-_OPS: frozenset[str] = frozenset({"similar", "match", "window", "neighbors", "entity"})
 # Only similar is a ranking; the rest answer by predicate and can therefore be complete.
 _EXHAUSTIVE_OPS: frozenset[str] = frozenset({"match", "window", "neighbors", "entity"})
 # Every field any op accepts, and the fields each op actually honours. A field an op cannot

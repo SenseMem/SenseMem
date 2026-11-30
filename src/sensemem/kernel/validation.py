@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import unicodedata
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Protocol, get_args
 
 from sensemem._validation import decode_page_cursor, encode_page_cursor
 from sensemem.exceptions import ValidationError
 from sensemem.spatial import RetrievalScope
-from sensemem.types import AnswerPolicy, MemoryCategory, Modality
+from sensemem.types import AnswerPolicy, MemoryCategory
 
 MAX_TEXT_CHARACTERS = 65_536
 
@@ -30,10 +30,6 @@ def validated_text(value: object, name: str) -> str:
     if len(normalized) > MAX_TEXT_CHARACTERS:
         raise ValidationError(f"{name} must not exceed {MAX_TEXT_CHARACTERS} characters")
     return normalized
-
-
-def modality_names(modalities: Iterable[Modality]) -> str:
-    return ", ".join(sorted(modality.value for modality in modalities)) or "nothing"
 
 
 def validated_retrieval_scope(value: RetrievalScope | None) -> RetrievalScope | None:

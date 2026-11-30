@@ -296,7 +296,7 @@ def test_ingest_concurrency_defaults_yaml_override_and_cache_identity(tmp_path: 
     ) != eval_inputs_module.ingest_digest(_task(tmp_path), altered, None)
 
 
-@pytest.mark.parametrize("extra", [["--ingest", "capture"], ["--deliberate"]])
+@pytest.mark.parametrize("extra", [["--ingest", "capture"]])
 def test_parallel_ingest_rejects_stateful_modes(extra: list[str]) -> None:
     parser = eval_config.build_parser("eval")
     with pytest.raises(SystemExit) as caught:

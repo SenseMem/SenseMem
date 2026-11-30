@@ -35,7 +35,7 @@ def test_default_config_and_package_import_do_not_enable_or_load_geospatial_depe
         OpenAICompletion(generation_gazetteer=object())  # type: ignore[call-arg]
 
 
-@pytest.mark.parametrize("slot", ["embedding", "formation", "vision", "consolidation"])
+@pytest.mark.parametrize("slot", ["embedding", "vision"])
 def test_map_configuration_cannot_enable_write_time_world_knowledge(slot: str) -> None:
     with pytest.raises(PydanticValidationError):
         MemorySpec.model_validate(

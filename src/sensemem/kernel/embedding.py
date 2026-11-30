@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import replace
-from datetime import datetime, timezone
 
 from opentelemetry import trace
 from opentelemetry.trace import Tracer
@@ -18,10 +17,8 @@ from sensemem.kernel.content import (
     PreparedMemory,
     asset_content,
     contextual_text_keys,
-    embedding_row_id,
     prepared_modalities,
     text_content,
-    text_selector_map,
 )
 from sensemem.kernel.contracts import Backends
 from sensemem.kernel.derived import (
@@ -32,7 +29,6 @@ from sensemem.kernel.derived import (
     section_marker,
 )
 from sensemem.kernel.hydration import Hydrator
-from sensemem.kernel.runtime import Storage
 from sensemem.kernel.settings import ResolvedSettings
 from sensemem.kernel.speech import Speech
 from sensemem.kernel.tracing import Traced
@@ -83,14 +79,12 @@ class Embedding(Traced):
         self,
         *,
         tracer: Tracer,
-        storage: Storage,
         backends: Backends,
         settings: ResolvedSettings,
         hydrator: Hydrator,
         speech: Speech,
     ) -> None:
         super().__init__(tracer)
-        del storage
         self._backends = backends
         self._settings = settings
         self._hydrator = hydrator
@@ -292,55 +286,3 @@ class Embedding(Traced):
             memory,
             content=self.with_transcript_fallback(content, operation),
         )
-
-    def embed_refreshed_memories(
-        self,
-        memories: Sequence[tuple[StoredMemory, PreparedContent]],
-        operation: OperationAssets,
-    ) -> tuple[tuple[StoredMemory, ...], tuple[StoredEmbedding, ...]]:
-        """Apply transcript fallback and rebuild embeddings for repainted stored memories."""
-        prepared = tuple(
-            (memory, self.with_transcript_fallback(content, operation))
-            for memory, content in memories
-        )
-        parts = tuple(
-            (memory, content, object_part, model_input)
-            for memory, content in prepared
-            for object_part, model_input in enumerate(self.build_retrieval_inputs(content))
-        )
-        selector_maps = {
-            memory.memory_id: text_selector_map(
-                content,
-                raw_observation=(memory.event_level == "raw"),
-            )
-            for memory, content in prepared
-        }
-        vectors = self.embed(
-            tuple(model_input for _memory, _content, _part, model_input in parts),
-            task=EmbedTask.DOCUMENT,
-        )
-        now = datetime.now(timezone.utc)
-        updated = tuple(
-            replace(memory, content=content.text, parts=content.parts, updated_at=now)
-            for memory, content in prepared
-        )
-        embeddings = tuple(
-            StoredEmbedding(
-                embedding_id=embedding_row_id(memory.memory_id, object_part),
-                memory_id=memory.memory_id,
-                values=vector,
-                model_id=self._backends.embedding_model,
-                space_id=self._backends.space_id,
-                task=DOCUMENT_TASK,
-                created_at=now,
-                object_part=object_part,
-                normalized=True,
-                text_selectors=selector_maps[memory.memory_id].get(model_input, ()),
-            )
-            for (memory, _content, object_part, model_input), vector in zip(
-                parts,
-                vectors,
-                strict=True,
-            )
-        )
-        return updated, embeddings

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import math
 import os
 from collections.abc import Iterator, Sequence
@@ -124,26 +123,6 @@ class Lifecycle:
             future.result(timeout=timeout_seconds)
         except FutureTimeoutError as error:
             raise self._close_timeout() from error
-        except BaseException:
-            with self._lifecycle:
-                self._close_reported = True
-            raise
-        else:
-            with self._lifecycle:
-                self._close_reported = True
-
-    async def close_async(self, finish: _CloseCallback, *, timeout_seconds: float) -> None:
-        future = self._close_job(finish, timeout_seconds)
-        if future is None:
-            return
-        wrapped = asyncio.wrap_future(future)
-        wrapped.add_done_callback(lambda done: None if done.cancelled() else done.exception())
-        try:
-            await asyncio.wait_for(asyncio.shield(wrapped), timeout_seconds)
-        except asyncio.TimeoutError as error:
-            raise self._close_timeout() from error
-        except asyncio.CancelledError:
-            raise
         except BaseException:
             with self._lifecycle:
                 self._close_reported = True

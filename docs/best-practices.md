@@ -128,9 +128,8 @@ one live owner and compatible embedding settings.
 1. **Preserve source time and finality.** Record timezone-aware occurrence times and keep
    originals attached. Use `add()` for completed observations that must be searchable on
    return. Use `capture()` and host-scheduled `settle()` when durable acceptance comes first.
-   For continuous audio/video, use a checkpointed `AsyncEventStream` and keep media acceptance
-   independent of event processing. A final processing pass can leave an unfinished event
-   pending. See [automatic event segmentation](omni-streaming-and-interaction-memory.md#automatic-event-segmentation).
+   For continuous audio/video, use `AsyncEventStream` or `ingest_chunk()` / `flush_stream()` and keep media acceptance
+   independent of event processing. See [automatic event segmentation](omni-streaming-and-interaction-memory.md#automatic-event-segmentation).
 2. **Choose the output your application needs.** Use `search()` or `search_events()` to inspect
    ranked hits or apply strict occurrence bounds, `browse_timeline()` and `zoom_in()` for
    progressive inspection of original clips, `operate()` for deterministic witnessed checks, and

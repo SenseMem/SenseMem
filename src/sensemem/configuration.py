@@ -249,8 +249,7 @@ class OpenAIGenerationConfig(_OpenAICompletionConfig):
     # Below this duration a video is answered as four ordered stills instead. The option already
     # existed on OpenAICompletion and was unreachable from configuration, which left every caller
     # that builds its models from a file -- the benchmark harness included -- unable to set the
-    # floor its endpoint needs. Answer-only, like video_limit, so it is not on the shared
-    # completion base that formation also reads.
+    # floor its endpoint needs. Answer-only, like video_limit.
     min_video_seconds: _PositiveFloat | None = None
     media_policy: Literal["all", "on_demand"] = "all"
     media_max_items: Annotated[int, Field(strict=True, ge=1, le=8)] = 2
@@ -274,12 +273,11 @@ class OpenAIVisionConfig(_OpenAICompletionConfig):
     embedded natively. Leaving the slot out keeps the write path exactly as cheap as it is today:
     no describer is constructed, and the derived-text branch returns its input unchanged.
 
-    Like formation this is its own slot and its own client rather than a reuse of generation,
-    because captioning usually wants a smaller model than answering and because configuring an
-    answerer must never start spending on writes. modalities is the visual capability set and
-    accepts only image and video; an asset outside it is left undescribed. Video is described
-    from four ordered stills decoded locally rather than by uploading the clip, so it costs
-    four image parts per memory; that is why the default is image alone.
+    Separate from generation because captioning usually wants a smaller model than answering and
+    because configuring an answerer must never start spending on writes. modalities is the visual
+    capability set and accepts only image and video; an asset outside it is left undescribed.
+    Video is described from four ordered stills decoded locally rather than by uploading the clip,
+    so it costs four image parts per memory; that is why the default is image alone.
     """
 
     modalities: Annotated[frozenset[Modality], Field(min_length=1)] = frozenset({Modality.IMAGE})
@@ -399,8 +397,7 @@ def build_memory_composition(
     returned composition or transfer its plugins to a Memory instance.
     """
     config = _validated_config(spec)
-    completions: list[tuple[_OpenAICompletionConfig, Closable]] = []
-    catalog = _builtin_factories(completions=completions)
+    catalog = _builtin_factories()
     if factories:
         if factories.keys() & catalog.keys():
             raise ValidationError("application factories cannot replace bundled factories")
@@ -419,8 +416,6 @@ def build_memory_composition(
         answerer = _resolve_slot(
             _build_generation, config.generation, catalog, (GenerationBackend,), resources
         )
-        if isinstance(config.generation, OpenAIGenerationConfig) and answerer is not None:
-            completions.append((config.generation, answerer))
         transcriber = (
             None
             if config.speech is None
@@ -541,18 +536,13 @@ def _build_tools(
     return registry
 
 
-def _builtin_factories(
-    *,
-    completions: list[tuple[_OpenAICompletionConfig, Closable]],
-) -> dict[str, PluginFactory]:
+def _builtin_factories() -> dict[str, PluginFactory]:
     """Create an instance-local catalog; bundled factories follow the application contract."""
 
     def configured(
         schema: type[_ConfigT],
         build: Callable[[_ConfigT], Closable],
         provider: str | None = None,
-        *,
-        share_completion: bool = False,
     ) -> PluginFactory:
         def factory(options: Mapping[str, object]) -> Closable:
             values = dict(options) if provider is None else {"provider": provider, **options}
@@ -560,11 +550,7 @@ def _builtin_factories(
                 declared = schema.model_validate(values)
             except PydanticValidationError:
                 raise ValidationError("invalid bundled plugin options") from None
-            plugin = build(declared)
-            if share_completion:
-                assert isinstance(declared, _OpenAICompletionConfig)
-                completions.append((declared, plugin))
-            return plugin
+            return build(declared)
 
         return factory
 
@@ -574,7 +560,7 @@ def _builtin_factories(
             SentenceTransformersEmbeddingConfig, _build_embedding, "sentence-transformers"
         ),
         "sensemem.generation.openai": configured(
-            OpenAIGenerationConfig, _build_generation, "openai", share_completion=True
+            OpenAIGenerationConfig, _build_generation, "openai"
         ),
         "sensemem.vision.openai": configured(OpenAIVisionConfig, _build_vision, "openai"),
         "sensemem.speech.openai": configured(OpenAITranscriptionConfig, _build_speech, "openai"),

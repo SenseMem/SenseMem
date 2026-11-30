@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping, Sequence
 
 from sensemem.records import SearchHit
@@ -15,32 +14,6 @@ def evidence_aliases(hits: Sequence[SearchHit]) -> dict[str, str]:
         if hit.id not in aliases:
             aliases[hit.id] = f"E{len(aliases) + 1}"
     return aliases
-
-
-def evidence_identity_ids(content: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Return the speaker and face entity IDs one memory's stored evidence names."""
-    speakers: dict[str, None] = {}
-    faces: dict[str, None] = {}
-    for section in content.split("\n\n"):
-        marker, separator, body = section.partition("\n")
-        if not separator:
-            continue
-        if marker.startswith("[speech identities:"):
-            found, group, field = speakers, "segments", "speaker_id"
-        elif marker.startswith("[face identities:"):
-            found, group, field = faces, "identities", "identity_id"
-        else:
-            continue
-        try:
-            parsed = json.loads(body)
-        except (json.JSONDecodeError, RecursionError):
-            continue
-        items = parsed.get(group) if isinstance(parsed, dict) else None
-        for item in items if isinstance(items, list) else ():
-            value = item.get(field) if isinstance(item, dict) else None
-            if isinstance(value, str) and value.strip():
-                found[value] = None
-    return tuple(speakers), tuple(faces)
 
 
 def retain_source_complete_hits(

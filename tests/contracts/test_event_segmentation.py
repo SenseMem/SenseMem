@@ -33,9 +33,12 @@ def test_durable_event_stream_entry_points_have_explicit_async_contracts() -> No
     assert tuple(processing) == ("self", "end_of_stream")
     assert processing["end_of_stream"].kind is Parameter.KEYWORD_ONLY
     assert processing["end_of_stream"].default is False
-    pending_budget = signature(AsyncEventStream).parameters["max_pending_bytes"]
-    assert pending_budget.kind is Parameter.KEYWORD_ONLY
-    assert pending_budget.default == 64 * 1024 * 1024
+    stream_parameters = signature(AsyncEventStream).parameters
+    assert tuple(stream_parameters) == ("memory", "limit", "capture")
+    assert stream_parameters["limit"].kind is Parameter.KEYWORD_ONLY
+    assert stream_parameters["limit"].default == 10
+    assert stream_parameters["capture"].kind is Parameter.KEYWORD_ONLY
+    assert stream_parameters["capture"].default is False
 
 
 @pytest.mark.parametrize("content", [AUDIO, IMAGE, VIDEO, (AUDIO, IMAGE), (AUDIO, VIDEO)])

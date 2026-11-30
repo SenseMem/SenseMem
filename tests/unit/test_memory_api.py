@@ -2384,7 +2384,7 @@ def test_plugin_composition_stays_in_constructor_parity() -> None:
             key: value.replace(annotation=inspect.Parameter.empty)
             for key, value in asynchronous_parameters.items()
         }, name
-        if name not in {"add_stream", "ask_stream", "replay_sources"}:
+        if name not in {"add_stream", "ask_stream"}:
             assert (
                 inspect.signature(method).return_annotation
                 == inspect.signature(asynchronous).return_annotation
@@ -2850,7 +2850,6 @@ def test_add_many_deduplicates_one_model_and_store_batch(
         memories: Iterable[StoredMemory],
         embeddings: Iterable[StoredEmbedding] = (),
         *,
-        formation_pending_at: datetime | None = None,
         speech_plans: Sequence[SpeechPlan] = (),
         replace_embeddings: bool = False,
     ) -> tuple[bool, ...]:
@@ -2860,7 +2859,6 @@ def test_add_many_deduplicates_one_model_and_store_batch(
             store,
             batch,
             embeddings,
-            formation_pending_at=formation_pending_at,
             speech_plans=speech_plans,
             replace_embeddings=replace_embeddings,
         )
@@ -3170,7 +3168,6 @@ def test_concurrent_adds_share_one_index_apply(
         embeddings: Iterable[StoredEmbedding] = (),
         *,
         speech_plans: Sequence[SpeechPlan] = (),
-        formation_pending_at: datetime | None = None,
         replace_embeddings: bool = False,
     ) -> tuple[bool, ...]:
         result = original(
@@ -3178,7 +3175,6 @@ def test_concurrent_adds_share_one_index_apply(
             memories,
             embeddings,
             speech_plans=speech_plans,
-            formation_pending_at=formation_pending_at,
             replace_embeddings=replace_embeddings,
         )
         committed.wait(timeout=3)
@@ -3228,7 +3224,6 @@ def test_reindex_replays_an_add_committed_after_its_sqlite_scan(
         embeddings: Iterable[StoredEmbedding] = (),
         *,
         speech_plans: Sequence[SpeechPlan] = (),
-        formation_pending_at: datetime | None = None,
         replace_embeddings: bool = False,
     ) -> tuple[bool, ...]:
         result = original_write(
@@ -3236,7 +3231,6 @@ def test_reindex_replays_an_add_committed_after_its_sqlite_scan(
             memories,
             embeddings,
             speech_plans=speech_plans,
-            formation_pending_at=formation_pending_at,
             replace_embeddings=replace_embeddings,
         )
         add_committed.set()
@@ -4830,7 +4824,6 @@ def _stream_log(memory: Memory, index: _FakeIndex) -> list[tuple[str, tuple[str,
         memories: Iterable[StoredMemory],
         embeddings: Iterable[StoredEmbedding] = (),
         *,
-        formation_pending_at: datetime | None = None,
         speech_plans: Sequence[SpeechPlan] = (),
         replace_embeddings: bool = False,
     ) -> tuple[bool, ...]:
@@ -4838,7 +4831,6 @@ def _stream_log(memory: Memory, index: _FakeIndex) -> list[tuple[str, tuple[str,
         written: tuple[bool, ...] = write_memories(
             batch,
             embeddings,
-            formation_pending_at=formation_pending_at,
             speech_plans=speech_plans,
             replace_embeddings=replace_embeddings,
         )

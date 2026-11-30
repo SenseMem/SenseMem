@@ -25,11 +25,9 @@ from sensemem.types import Modality
 
 # Model span modules mapped onto the failure stage a caller sees.
 _MODEL_STAGES = {
-    "consolidation": "consolidate",
     "event_segmentation": "segment",
     "embedding": "embed",
     "face": "recognize",
-    "formation": "form",
     "generation": "generate",
     "reranking": "reranking",
     "transcription": "transcribe",

@@ -3,7 +3,6 @@
 import json
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import replace
-from datetime import datetime
 from pathlib import Path
 from typing import cast
 
@@ -192,7 +191,6 @@ def test_identity_retry_reuses_stage_proposals(
         memories: Iterable[StoredMemory],
         embeddings: Iterable[StoredEmbedding] = (),
         *,
-        formation_pending_at: datetime | None = None,
         speech_plans: Sequence[SpeechPlan] = (),
         replace_embeddings: bool = False,
     ) -> tuple[bool, ...]:
@@ -204,7 +202,6 @@ def test_identity_retry_reuses_stage_proposals(
             self,
             memories,
             embeddings,
-            formation_pending_at=formation_pending_at,
             speech_plans=speech_plans,
             replace_embeddings=replace_embeddings,
         )

@@ -244,11 +244,11 @@ def _register_recall_tools(
         ] = None,
         occurred_from: Annotated[
             AwareDatetime | None,
-            Field(description=prompts.SEARCH_MEMORIES_OCCURRED_FROM_DESCRIPTION),
+            Field(description=prompts.SEARCH_EVENTS_OCCURRED_FROM_DESCRIPTION),
         ] = None,
         occurred_until: Annotated[
             AwareDatetime | None,
-            Field(description=prompts.SEARCH_MEMORIES_OCCURRED_UNTIL_DESCRIPTION),
+            Field(description=prompts.SEARCH_EVENTS_OCCURRED_UNTIL_DESCRIPTION),
         ] = None,
         stream_id: Annotated[
             Identifier | None, Field(description=prompts.STREAM_ID_DESCRIPTION)

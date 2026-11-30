@@ -27,16 +27,6 @@ from sensemem.infrastructure.local.store.rows import (
 
 MAX_EXEMPLARS_PER_ENTITY = 20
 
-ENTITY_MEMORIES_SQL = """
-SELECT DISTINCT ma.memory_id
-FROM memory_assets AS ma
-WHERE ma.asset_id IN (
-    SELECT asset_id FROM face_observations WHERE entity_id = ?
-    UNION
-    SELECT asset_id FROM speech_segments WHERE entity_id = ?
-)
-"""
-
 
 def entity_projections(
     connection: sqlite3.Connection,

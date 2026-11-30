@@ -112,7 +112,7 @@ def _metadata(connection: sqlite3.Connection) -> dict[str, object]:
             raise ValueError("unsupported index schema")
     sources = metadata["sources"]
     if "source" in metadata or not isinstance(sources, list) or not sources:
-        raise ValueError("at least one source is required without a legacy single source")
+        raise ValueError("at least one source is required")
     for source in sources:
         _validate_source(source)
     if (

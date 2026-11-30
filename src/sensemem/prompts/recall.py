@@ -46,9 +46,6 @@ CHRONOLOGICAL_EVIDENCE_NOTE = (
     "insertion order when event times tie. This orders only the evidence shown; "
     "it does not establish a complete event history or answer set."
 )
-NO_DISTINCT_READ = (
-    "Goal-directed planning supplied no distinct read; default ranked evidence is retained."
-)
 
 
 def semantic_query_capability(max_queries: int) -> str:
@@ -66,14 +63,6 @@ def semantic_query_budget(
     return None if budget is None else budget[1]
 
 
-def withheld_evidence_note(count: int) -> str:
-    return (
-        f"{count} assertions were withheld because their complete source evidence "
-        "was unavailable or did not fit the evidence budget. "
-        "The supplied evidence is not a complete answer set."
-    )
-
-
 def query_media_note(count: int) -> str:
     return (
         f"{count} supplemental records from exact query-media sources and their "
@@ -89,10 +78,6 @@ def semantic_evidence_note(count: int, *, included: bool) -> str:
         else f"{count} further records from bounded semantic queries follow the original evidence. "
     )
     return position + "They are not a complete set: do not state a total over them."
-
-
-def unsupported_read(index: int, operation: str) -> str:
-    return f"Goal-directed recall step {index + 1} ({operation}) returned no supporting evidence."
 
 
 def corpus_digest(
@@ -124,15 +109,6 @@ def with_recall_note(question: str, note: str | None) -> str:
 
 def append_note(note: str | None, addition: str) -> str:
     return f"{note} {addition}" if note else addition
-
-
-def update_recall_coverage(
-    note: str, result: RecallResult, *, previous_omitted: int, omitted: int
-) -> str:
-    """Update the read's coverage while preserving later evidence annotations."""
-    return note.replace(
-        recall_note(result, omitted=previous_omitted), recall_note(result, omitted=omitted), 1
-    )
 
 
 def with_reference_time(question: str, reference_at: datetime) -> str:

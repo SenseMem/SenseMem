@@ -5,7 +5,7 @@ import base64
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
-from sensemem.api.content import InputPart, content_input, decode_content, decode_input_part
+from sensemem.api.content import InputPart, content_input, decode_input_part
 from sensemem.api.schemas import MemoryCreate
 from sensemem.content import Blob
 from sensemem.exceptions import ValidationError as ContentValidationError
@@ -98,18 +98,9 @@ def test_blob_errors_keep_their_conversion_boundary(part: dict[str, str], messag
         content_input(request.content)
 
 
-def test_decode_content_and_input_part_share_transport_validation() -> None:
-    assert decode_content("hello") == "hello"
-    assert decode_content(
-        [
-            {"type": "input_text", "text": "note"},
-            {"type": "input_image", "image_url": "data:image/png;base64,cG5n"},
-        ]
-    ) == ("note", Blob(b"png", "image/png"))
+def test_decode_input_part_shares_transport_validation() -> None:
     assert decode_input_part(
         {"type": "input_file", "file_data": "d2F2", "media_type": "audio/wav"}
     ) == Blob(b"wav", "audio/wav")
-    with pytest.raises(ContentValidationError):
-        decode_content([])
     with pytest.raises(ContentValidationError):
         decode_input_part({"type": "input_image", "image_url": "https://example.com/a.png"})

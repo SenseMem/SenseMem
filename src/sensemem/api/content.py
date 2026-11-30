@@ -66,12 +66,6 @@ Source = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, m
 # The numeric bounds the request and tool models share. strict=True keeps a float out of an
 # integer field, which JSON would otherwise round into a silently different request.
 Limit = Annotated[int, Field(strict=True, ge=1, le=100)]
-Chars = Annotated[int, Field(strict=True, ge=1, le=MAX_TEXT_CHARACTERS)]
-Confidence = Annotated[float, Field(ge=0.0, le=1.0)]
-Seconds = Annotated[float, Field(gt=0.0)]
-Milliseconds = Annotated[int, Field(strict=True, ge=1)]
-# Zero is a real budget here -- a text-only bundle -- so this floor is not one.
-MediaItems = Annotated[int, Field(strict=True, ge=0)]
 
 
 class StrictModel(BaseModel):
@@ -169,7 +163,6 @@ InputPart: TypeAlias = Annotated[
 ]
 Parts = Annotated[tuple[InputPart, ...], Field(min_length=1, max_length=MAX_CONTENT_PARTS)]
 Content: TypeAlias = Text | Parts
-_CONTENT_ADAPTER: TypeAdapter[Content] = TypeAdapter(Content)
 _INPUT_PART_ADAPTER: TypeAdapter[InputPart] = TypeAdapter(InputPart)
 
 
@@ -187,15 +180,6 @@ def decode_input_part(value: object) -> str | Blob | AssetRef:
     except PydanticValidationError as error:
         raise ValidationError(error.errors()[0]["msg"]) from None
     return _part_atom(part)
-
-
-def decode_content(value: object) -> ContentInput:
-    """Validate and decode a JSON string or part list using the shared transport contract."""
-    try:
-        validated = _CONTENT_ADAPTER.validate_python(value)
-    except PydanticValidationError as error:
-        raise ValidationError(error.errors()[0]["msg"]) from None
-    return content_input(validated)
 
 
 def _part_atom(part: InputPart) -> str | Blob | AssetRef:

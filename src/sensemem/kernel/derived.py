@@ -323,14 +323,6 @@ def _speaker_alias(speaker_id: object, aliases: dict[str, str]) -> str | None:
     return speaker_id if isinstance(speaker_id, str) else None
 
 
-def speaker_labels(segments: Sequence[SpeakerSegment]) -> dict[str, str]:
-    """Map each per-run identity ID to the stable speaker_N label the projection prints."""
-    labels: dict[str, str] = {}
-    for segment in segments:
-        _speaker_alias(segment.speaker_id, labels)
-    return labels
-
-
 def face_identity_text(
     text: str,
     assets: Sequence[StoredAsset],
@@ -372,15 +364,6 @@ def face_identity_text(
             + json.dumps(evidence, ensure_ascii=False, separators=(",", ":"))
         )
     return "\n\n".join(sections)
-
-
-def has_indexed_speech(memory: StoredMemory) -> bool:
-    """Report whether stored content carries a speech projection that names its speakers."""
-    return any(
-        has_asset_section(memory.content, asset.asset_id, "speech identities")
-        for asset in memory.assets
-        if asset.modality in {"audio", "video"}
-    )
 
 
 def without_speech_identities(text: str, asset_ids: Sequence[str]) -> str:

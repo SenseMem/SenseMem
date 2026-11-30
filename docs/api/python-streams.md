@@ -43,16 +43,8 @@ Cancelling an awaiter does not interrupt already-running synchronous work; capac
 AsyncEventStream(
     memory: AsyncMemory,
     *,
-    segmenter: EventSegmentationBackend,
     limit: int = 10,
-    context: StreamContext = None,
-    reference_at: datetime | None = None,
-    max_streams: int = 32,
-    max_chunks: int = 32,
-    max_buffer_bytes: int = 64 * 1024 * 1024,
-    max_pending_bytes: int = 64 * 1024 * 1024,
     capture: bool = False,
-    checkpoint_path: Path | None = None,
 ) -> None
 
 positions: dict[str, datetime]
@@ -64,13 +56,11 @@ AsyncEventStream.consume(chunks: AsyncIterable[EventChunk]) -> AsyncIterator[Str
 
 `EventChunk(content, occurred_at, occurred_end, stream_id="default", context=None)` holds one media `Blob` or a synchronized audio + image/video pair with timezone-aware, contiguous, nonoverlapping intervals per stream.
 
-- `append()` requires `checkpoint_path` and flushes original media and its pending reference before returning, without waiting for model work. Concurrent appends serialize while one `process()` assesses earlier input.
-- `process()` coalesces pending chunks within `max_chunks` and `max_buffer_bytes` and yields `StreamCommit` records for confirmed events. Call `process(end_of_stream=True)` after final input arrives to request a final assessment without forcing unfinished activities to close.
-- `consume()` combines source pulling and processing (with or without a checkpoint).
+- `append()` stages a chunk in memory and records its end timestamp in `positions`.
+- `process()` feeds queued chunks into `AsyncMemory.ingest_chunk()` and yields `StreamCommit` records when a boundary seals; pass `end_of_stream=True` to flush open stream state via `AsyncMemory.flush_stream()`.
+- `consume()` streams chunks through `append()` and `process()`, then flushes at end of stream.
 
-Each confirmed event writes one or more `EPISODIC` records (splitting at `max_chunks`, 127 media parts, `max_buffer_bytes`, or chunk-context changes) sharing `event_segmentation.event_id`, storing original media in content and the unverified synopsis in `interpretation`/metadata. Unfinished suffixes exceeding the active window roll forward via a labelled `complete=False` continuation plus the last analyzed original chunk while keeping all originals on disk.
-
-With `checkpoint_path`, accepted media and validated progress persist in the manifest and `<checkpoint_path>.media/` directory across process restarts. Checkpoint manifests require an explicit integer `"version": 5` (missing, non-integer, or unsupported versions raise `ValidationError`). Reopen with the same `data_dir`, segmenter recipe, `max_chunks`, and `max_buffer_bytes`, and inspect `positions` for per-stream resumption timestamps. Only one helper may own a checkpoint, and overlapping `process()`/`consume()` calls are rejected. `capture=True` defers write enrichment to `settle()` while event segmentation still runs. Cancellation drains any active model call or started commit cleanly. See [automatic event segmentation](../omni-streaming-and-interaction-memory.md#automatic-event-segmentation).
+When `capture=True`, emitted `StreamCommit` values skip automatic prefetch (`pending_settlement=True`, `prefetch=None`, `retrieval_error=None`). See [automatic event segmentation](../omni-streaming-and-interaction-memory.md#automatic-event-segmentation).
 
 ## Async capture streams
 
