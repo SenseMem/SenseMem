@@ -3,7 +3,14 @@
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from sensemem._validation import nonempty_text, positive_int, require_interval
+from sensemem._validation import (
+    non_negative_finite,
+    non_negative_int,
+    nonempty_text,
+    positive_int,
+    require_interval,
+    strict_bool,
+)
 from sensemem.content import Blob
 from sensemem.exceptions import ValidationError
 from sensemem.spatial import ObservationContext
@@ -69,3 +76,33 @@ class EventSegment:
         if not isinstance(self.complete, bool):
             raise ValidationError("event complete must be a boolean")
         object.__setattr__(self, "summary", summary)
+
+
+@dataclass(frozen=True, slots=True)
+class BoundaryDecision:
+    """Stage-1 boundary decision for an open stream event."""
+
+    should_seal: bool
+    score: float
+    reason: str
+
+    def __post_init__(self) -> None:
+        strict_bool(self.should_seal, "should_seal")
+        object.__setattr__(self, "score", non_negative_finite(self.score, "score"))
+        object.__setattr__(self, "reason", nonempty_text(self.reason, "reason"))
+
+
+@dataclass(frozen=True, slots=True)
+class CompactionReport:
+    """Counts produced by one idempotent offline event-compaction pass."""
+
+    episodes_created: int = 0
+    days_created: int = 0
+    atomic_compacted: int = 0
+    episodes_compacted: int = 0
+
+    def __post_init__(self) -> None:
+        non_negative_int(self.episodes_created, "episodes_created")
+        non_negative_int(self.days_created, "days_created")
+        non_negative_int(self.atomic_compacted, "atomic_compacted")
+        non_negative_int(self.episodes_compacted, "episodes_compacted")
