@@ -1,19 +1,16 @@
-"""Shared bounded recall: planning, authoritative reads, and linked evidence expansion."""
+"""Progressive agentic recall and bounded recall planning over live and persisted events."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
-from time import perf_counter
+from pathlib import Path
 
 from opentelemetry.trace import Tracer
 
 from sensemem._telemetry import (
-    EXPANSION_DROPPED_EDGES,
-    EXPANSION_EDGES,
-    EXPANSION_LINKED_ROWS,
-    EXPANSION_ROWS,
     RECALL_COMPLETE,
     RECALL_EXHAUSTIVE_ROWS,
     RECALL_FALLBACK,
@@ -23,29 +20,36 @@ from sensemem._telemetry import (
     RECALL_SHAPE,
     mark_model_requests,
 )
-from sensemem.context_values import ContextBudget, ContextUnknown, ContextUnknownKind
-from sensemem.exceptions import ModelError
+from sensemem.content import AssetRef, Blob, ContentInput, content_atoms
+from sensemem.evidence_ops import EvidenceOperationOutcome, operate_over_hits
+from sensemem.exceptions import MemoryNotFoundError, ModelError, ValidationError
+from sensemem.infrastructure.local.media_codec import extract_zoom_media
 from sensemem.infrastructure.local.store._codec import datetime_text
 from sensemem.infrastructure.local.store.local_store import LocalStore
-from sensemem.infrastructure.local.store.rows import RecallRead
+from sensemem.infrastructure.local.store.rows import RecallRead, StoredAsset, StoredMemory
 from sensemem.kernel import grounding
-from sensemem.kernel.content import PreparedContent
+from sensemem.kernel.content import PreparedContent, decode_metadata
 from sensemem.kernel.contracts import generation_model_name
 from sensemem.kernel.derived import OperationAssets
 from sensemem.kernel.hydration import Hydrator
+from sensemem.kernel.live_window import LiveWindow
 from sensemem.kernel.retrieval import RERANK_CANDIDATES, Retrieval
+from sensemem.kernel.runtime import Storage, translate_storage_errors
 from sensemem.kernel.settings import ResolvedSettings
 from sensemem.kernel.temporal import (
+    occurrence_overlaps,
     rows_time_span,
+    search_occurrence_range,
 )
 from sensemem.kernel.tracing import Traced
 from sensemem.kernel.validation import (
     pushed_memory_types,
+    strict_bool,
+    validate_limit,
+    validated_identifier,
+    validated_memory_ids,
 )
-from sensemem.models.base import (
-    RecallPlanningBackend,
-)
-from sensemem.prompts import context as context_prompts
+from sensemem.models.base import RecallPlanningBackend
 from sensemem.prompts import recall as recall_prompts
 from sensemem.recall import (
     RecallProgram,
@@ -55,19 +59,23 @@ from sensemem.recall import (
     fallback_recall_program,
     parse_recall_program,
 )
-from sensemem.records import SearchHit
+from sensemem.records import (
+    LiveWindowSnapshot,
+    SearchHit,
+    SearchResult,
+    TimelineEntry,
+    ZoomResult,
+)
 from sensemem.spatial import RetrievalScope
-from sensemem.types import MemoryCategory, Modality
+from sensemem.types import EventLevel, MemoryCategory, Modality, RetentionTier, ZoomResolution
 
 
 @dataclass(frozen=True, slots=True)
 class RecallRequest:
-    """Immutable inputs shared by bounded answering and context-compilation reads."""
+    """Immutable inputs shared by bounded answering reads."""
 
     prepared: PreparedContent
     assets: OperationAssets
-    # The original limit-sized window stays the grounding floor. Semantic expansion can replace
-    # its supplemental ranked tail without comparing scores from different queries.
     ranked: tuple[SearchHit, ...]
     ranked_depth: int
     limit: int
@@ -78,12 +86,7 @@ class RecallRequest:
 
 
 class RecallReads:
-    """Run a recall plan's reads against one store, inside the caller's open operation.
-
-    The exhaustive ops read SQLite through the store's own primitives and are hydrated the way
-    every other hit is. They carry no relevance score, because they earned none: they are in the
-    evidence set because they match the question's predicate, not because they ranked.
-    """
+    """Run a recall plan's reads against one store, inside the caller's open operation."""
 
     def __init__(
         self,
@@ -119,8 +122,6 @@ class RecallReads:
                 self._unavailable.add(query)
                 return RecallRows(self._cache.get(query, ())[:k], k)
             self.queries += 1
-            # Query strings are untrusted model output, interpreted only as text. A rewrite
-            # cannot replace the original media, reference clock, temporal intent or scope.
             prepared = (
                 self._context.prepared
                 if query == self._context.prepared.text.strip()
@@ -141,8 +142,6 @@ class RecallReads:
                     capture_trace=False,
                 ).hits
             except ModelError:
-                # An optional expansion failure must not cost the evidence already earned.
-                # Cache the failure too: repeated steps and replans do not retry a paid call.
                 self.failures += 1
                 self._unavailable.add(query)
                 rows = self._cache.get(query, ())
@@ -156,11 +155,7 @@ class RecallReads:
         return RecallRows(rows, len(rows))
 
     def semantic_routes(self) -> tuple[tuple[SearchHit, ...], ...]:
-        """Retain successful reads across rounds, in discovery order at requested depth.
-
-        A later query may depend on an earlier read's bridge fact. Keep both routes eligible
-        for the same bounded packing pass even when the later plan names only the new query.
-        """
+        """Retain successful reads across rounds, in discovery order at requested depth."""
         return tuple(self._cache[query][:depth] for query, depth in self._semantic_depths.items())
 
     def mark_unread(self, program: RecallResult) -> RecallResult:
@@ -201,12 +196,7 @@ class RecallReads:
                 modality=None if modality is None else modality.value,
                 memory_type=self._memory_type(memory_type),
                 max_rows=max_rows,
-                valid_at=scope.valid_at,
-                known_at=scope.known_at,
-                near=scope.near,
-                radius_m=scope.radius_m,
                 place_id=scope.place_id,
-                identity_id=scope.identity_id,
                 entity_id=entity_id,
             )
         )
@@ -228,12 +218,7 @@ class RecallReads:
                 modality=None if modality is None else modality.value,
                 memory_type=self._memory_type(memory_type),
                 max_rows=max_rows,
-                valid_at=scope.valid_at,
-                known_at=scope.known_at,
-                near=scope.near,
-                radius_m=scope.radius_m,
                 place_id=scope.place_id,
-                identity_id=scope.identity_id,
             )
         )
 
@@ -252,60 +237,29 @@ class RecallReads:
                 before=before,
                 after=after,
                 max_rows=max_rows,
-                valid_at=scope.valid_at,
-                known_at=scope.known_at,
-                near=scope.near,
-                radius_m=scope.radius_m,
                 place_id=scope.place_id,
-                identity_id=scope.identity_id,
             )
         )
 
     def entity(self, name: str, *, max_rows: int) -> RecallRows:
-        """Read what is known about one person, by identity when the name resolves to one.
-
-        A name no identity carries is not an error: the store may hold the person only as words
-        in other people's memories, so the read degrades to matching the name as text.
-        """
-        identity_id = self._store.recall.identity_id_for_name(
-            name,
-            identity_id=None if self._context.scope is None else self._context.scope.identity_id,
+        """Read what is known about a labeled entity, degrading to text match when unlabeled."""
+        entity_id = next(
+            (
+                entity.entity_id
+                for entity in self._store.entities.list_entities(limit=1_000)
+                if entity.label == name
+            ),
+            None,
         )
         return self.match(
-            () if identity_id is not None else (name,),
+            () if entity_id is not None else (name,),
             any_of=True,
             occurred_from=None,
             occurred_until=None,
             modality=None,
             memory_type=None,
             max_rows=max_rows,
-            entity_id=identity_id,
-        )
-
-    def related(
-        self,
-        memory_ids: Sequence[str],
-        *,
-        ceiling: int,
-        max_rows: int,
-    ) -> grounding.EvidenceExpansion:
-        """Read what the grounded evidence is structurally linked to, under the caller's scope."""
-        scope = self._context.scope or RetrievalScope()
-        read = self._store.recall.related_memories(
-            tuple(memory_ids),
-            ceiling=ceiling,
-            max_rows=max_rows,
-            valid_at=scope.valid_at,
-            known_at=scope.known_at,
-            near=scope.near,
-            radius_m=scope.radius_m,
-            place_id=scope.place_id,
-            identity_id=scope.identity_id,
-        )
-        return grounding.EvidenceExpansion(
-            hits=self._hits(read).rows,
-            edges=read.edges,
-            dropped=read.dropped,
+            entity_id=entity_id,
         )
 
     def time_span(self, rows: Sequence[SearchHit]) -> tuple[datetime, datetime] | None:
@@ -325,11 +279,6 @@ class RecallReads:
         return None if chosen is None else chosen.value
 
     def _hits(self, read: RecallRead) -> RecallRows:
-        """Hydrate one primitive's rows, keeping the count its predicate selected.
-
-        Metric scope and the caller's memory type may reduce the selected rows. Keep the
-        selection count so filtering cannot hide that SQL's bound truncated the read.
-        """
         return RecallRows(
             tuple(
                 self._hydrator.search_hit(memory, 0.0)
@@ -342,7 +291,7 @@ class RecallReads:
 
 
 class Recall(Traced):
-    """Plan and execute reads for answering and compilation without generating answers."""
+    """Plan and execute bounded reads for answering without generating answers."""
 
     def __init__(
         self,
@@ -370,124 +319,10 @@ class Recall(Traced):
             max_queries=self._settings.recall_max_queries,
         )
 
-    def for_context(
-        self,
-        prepared: PreparedContent,
-        ranked: tuple[SearchHit, ...],
-        *,
-        candidate_limit: int,
-        budget: ContextBudget,
-        reference_at: datetime,
-        temporal_range: tuple[datetime, datetime] | None,
-        scope: RetrievalScope | None,
-        assets: OperationAssets,
-        started_at: float,
-    ) -> tuple[tuple[SearchHit, ...], tuple[ContextUnknown, ...]]:
-        """Run the configured bounded recall program without generating an answer.
-
-        The compiler retains ownership of final source closure, consent, filters, and budgets.
-        Planned rows precede the original ranking. The compiler uses that order for selection;
-        no original hit occupies a mandatory budget slot or receives a cross-query score.
-        """
-        if not self._settings.recall_planning:
-            return ranked, ()
-        if self._planner is None:
-            return ranked, (
-                ContextUnknown(
-                    kind=ContextUnknownKind.STAGE_SKIPPED,
-                    detail=context_prompts.RECALL_PLANNER_UNAVAILABLE,
-                ),
-            )
-        if (
-            budget.max_latency_ms is not None
-            and (perf_counter() - started_at) * 1_000 >= budget.max_latency_ms
-        ):
-            return ranked, (
-                ContextUnknown(
-                    kind=ContextUnknownKind.STAGE_SKIPPED,
-                    detail=context_prompts.RECALL_DEADLINE,
-                ),
-            )
-        # The planner is an optional protocol implemented by the configured generation backend;
-        # this operation uses its planning method only, never answer() or stream_answer().
-        context = RecallRequest(
-            prepared=prepared,
-            assets=assets,
-            ranked=ranked,
-            ranked_depth=candidate_limit,
-            limit=min(100, budget.max_items),
-            reference=reference_at,
-            temporal_range=temporal_range,
-            scope=scope,
-            memory_type=(
-                next(iter(budget.memory_types))
-                if budget.memory_types and len(budget.memory_types) == 1
-                else None
-            ),
-        )
-        reads = self.reads(context)
-        program = self.execute(context, reads, attempted="")
-        assert program is not None
-        if program.plan == fallback_recall_program(prepared.text, k=context.limit):
-            return ranked, (
-                ContextUnknown(
-                    kind=ContextUnknownKind.STAGE_SKIPPED,
-                    detail=recall_prompts.NO_DISTINCT_READ,
-                ),
-            )
-        unknowns = [
-            ContextUnknown(
-                kind=ContextUnknownKind.EVIDENCE_UNAVAILABLE,
-                detail=recall_prompts.unsupported_read(index, step.op),
-            )
-            for index, step in enumerate(program.executed)
-            if step.rows == 0
-        ]
-        offered = {
-            hit.id: hit
-            for hit in (
-                *program.exhaustive,
-                *grounding.semantic_hits(reads.semantic_routes(), set(), context.limit),
-            )
-        }
-        if self._settings.evidence_expansion:
-            for hit in self.expand(tuple(offered.values()) or ranked[:1], context).hits:
-                offered.setdefault(hit.id, hit)
-        supplemental, _added = grounding.pack_grounding(
-            (),
-            tuple(offered.values()),
-            (),
-            self._settings.recall_set_budget,
-            media_limit=budget.max_media_items
-            if budget.max_media_items is not None
-            else budget.max_items,
-            max_added=self._settings.recall_set_max_rows,
-        )
-        if (
-            not program.complete
-            or reads.failures
-            or reads.limited
-            or len(supplemental) < len(offered)
-        ):
-            unknowns.append(
-                ContextUnknown(
-                    kind=ContextUnknownKind.CANDIDATES_EXHAUSTED,
-                    detail=context_prompts.RECALL_READS_INCOMPLETE,
-                )
-            )
-        candidates = {hit.id: hit for hit in (*supplemental, *ranked)}
-        return tuple(candidates.values()), tuple(unknowns)
-
     def execute(
         self, context: RecallRequest, reads: RecallReads, *, attempted: str
     ) -> RecallResult | None:
-        """Plan and run this question's reads, or None when planning is off.
-
-        Inside its own stage: the sensemem.retrieve leg closes on the ranked hits, and the
-        planning call and the exhaustive reads happen after it -- a model call and a set of table
-        scans that a trace without this span attributes to nothing, leaving the operation's own
-        duration as the only evidence they ran at all.
-        """
+        """Plan and run this question's reads, or None when planning is off."""
         if not self._settings.recall_planning:
             return None
         with self._trace("sensemem.recall", kind="stage") as span:
@@ -502,9 +337,6 @@ class Recall(Traced):
                 plan,
                 reads,
                 limit=k,
-                # The digest the planner was already handed, recomputed only after a commit, so
-                # the selectivity of every step is decided against one cached read per question
-                # rather than a count per step.
                 active_records=self._store.recall.recall_digest().records,
             )
             program = reads.mark_unread(program)
@@ -516,9 +348,6 @@ class Recall(Traced):
                     RECALL_COMPLETE: program.complete,
                     RECALL_NON_SELECTIVE_STEPS: program.non_selective_steps,
                     RECALL_REPLAN: bool(attempted),
-                    # Every way planning can fail resolves to this same plan, so equality with it
-                    # is the only signal that says the planner did not decide this question --
-                    # which is what a result claiming the feature ran has to be read against.
                     RECALL_FALLBACK: plan == fallback_recall_program(question, k=k),
                 }
             )
@@ -527,53 +356,9 @@ class Recall(Traced):
     def expand(
         self, hits: Sequence[SearchHit], context: RecallRequest
     ) -> grounding.EvidenceExpansion:
-        """Read the records this evidence is structurally linked to, at no model cost.
-
-        Every linked row is offered, including one the ranking also found. Discarding those was
-        tried, on the theory that a wider budget reaches them anyway, and it removed the whole
-        benefit: with no character budget the candidate pool is min(100, limit * 3) while the
-        window it grounds is limit, so a gold row at rank 20 is in the pool and will never be in
-        the window. Gating on pool membership dropped exactly those rows -- complete support fell
-        to the narrow window's own 0.7949 on ATM-Bench and the paired comparison went to 117 ties
-        -- and kept the rows past rank 36, which are the ones that do not matter.
-
-        What the measurement left is a simpler reading of this feature. Expansion does not reach
-        evidence the ranking cannot; it reaches further down the same ranking by a different
-        selector, and it is worth enabling where that selector is cheaper than cosine depth. The
-        rows a wider window would have contained anyway are removed by grounding.pack_grounding's own
-        dedup, which is the only place that can know what the window will hold.
-        """
-        if not hits:
-            return grounding.EvidenceExpansion(hits=(), edges={}, dropped=())
-        with self._trace("sensemem.expand", kind="stage") as span:
-            expansion = RecallReads(
-                self._store,
-                self._hydrator,
-                context,
-                max_queries=self._settings.recall_max_queries,
-            ).related(
-                tuple(hit.id for hit in hits),
-                ceiling=grounding.expansion_ceiling(
-                    context.limit,
-                    self._store.recall.recall_digest().records,
-                ),
-                max_rows=self._settings.evidence_expansion_max_rows,
-            )
-            reachable = {hit.id for hit in context.ranked}
-            span.set_attributes(
-                {
-                    EXPANSION_ROWS: len(expansion.hits),
-                    # How many of the linked rows the ranking also proposed. Kept as a signal
-                    # rather than a filter: gating on it was measured harmful, and the number is
-                    # still what says whether a corpus's captures track its ranking.
-                    EXPANSION_LINKED_ROWS: sum(1 for hit in expansion.hits if hit.id in reachable),
-                    EXPANSION_EDGES: tuple(
-                        f"{edge}:{count}" for edge, count in expansion.edges.items() if count
-                    ),
-                    EXPANSION_DROPPED_EDGES: expansion.dropped,
-                }
-            )
-            return expansion
+        """Compatibility hook for answering when expansion is disabled in v2."""
+        del hits, context
+        return grounding.EvidenceExpansion(hits=(), edges={}, dropped=())
 
     def plan(
         self,
@@ -583,13 +368,7 @@ class Recall(Traced):
         k: int,
         attempted: str = "",
     ) -> RecallProgram:
-        """Ask the answerer how to read for this question, or keep today's single search.
-
-        Every way this can go wrong lands on the same fallback -- a backend that cannot plan, a
-        planner that fails, an empty completion, a plan the kernel will not run -- so the cost
-        of a bad planner is one model call, never a different answer. Model output is data: it
-        reaches parse_recall_program, which decides what SenseMem does.
-        """
+        """Ask the answerer how to read for this question, or keep today's single search."""
         planner = self._planner
         if planner is None or not question.strip():
             return fallback_recall_program(question, k=k)
@@ -611,9 +390,6 @@ class Recall(Traced):
                     attempted=attempted,
                 )
             except ModelError:
-                # Planning is not answering. A provider that refused this call has said nothing
-                # about whether it can answer, and the fallback plan is the one ask has always
-                # run, so the question continues instead of failing on a hint.
                 return fallback_recall_program(question, k=k)
         if payload is None:
             return fallback_recall_program(question, k=k)
@@ -629,8 +405,450 @@ class Recall(Traced):
             earliest=None if digest.earliest is None else datetime_text(digest.earliest),
             latest=None if digest.latest is None else datetime_text(digest.latest),
             modalities=digest.modalities,
-            named_identities=digest.named_identities,
+            named_entities=digest.named_entities,
             max_queries=(
                 self._settings.recall_max_queries if self._settings.recall_query_expansion else None
             ),
         )
+
+
+def _optional_event_level(level: EventLevel | None) -> EventLevel | None:
+    if level is not None and not isinstance(level, EventLevel):
+        raise ValidationError("level must be an EventLevel value")
+    return level
+
+
+def _optional_stream_id(stream_id: str | None) -> str | None:
+    return None if stream_id is None else validated_identifier(stream_id, "stream_id")
+
+
+def _timeline_entry(memory: StoredMemory) -> TimelineEntry:
+    thumbnail = next(
+        (asset.asset_id for asset in memory.assets if asset.modality == "image"),
+        None,
+    )
+    return TimelineEntry(
+        id=memory.memory_id,
+        level=EventLevel(memory.event_level),
+        stream_id=memory.stream_id,
+        occurred_at=memory.occurred_at or memory.created_at,
+        occurred_end=memory.occurred_end,
+        summary=memory.content,
+        thumbnail_asset_id=thumbnail,
+        retention_tier=RetentionTier(memory.retention_tier),
+        source_event_ids=memory.source_event_ids,
+        is_live=False,
+    )
+
+
+def _query_text(query: ContentInput) -> str:
+    atoms = content_atoms(query, name="query")
+    return " ".join(atom.strip() for atom in atoms if isinstance(atom, str) and atom.strip())
+
+
+def _validate_zoom_args(
+    event_id: str,
+    start_ms: int | None,
+    end_ms: int | None,
+    resolution: ZoomResolution,
+    fps: float,
+    max_frames: int,
+) -> str:
+    normalized_id = validated_identifier(event_id, "event_id")
+    if not isinstance(resolution, ZoomResolution):
+        raise ValidationError("zoom resolution is invalid")
+    for bound, name in ((start_ms, "start_ms"), (end_ms, "end_ms")):
+        if bound is not None and (
+            isinstance(bound, bool) or not isinstance(bound, int) or bound < 0
+        ):
+            raise ValidationError(f"{name} must be a non-negative integer")
+    if start_ms is not None and end_ms is not None and end_ms <= start_ms:
+        raise ValidationError("end_ms must be greater than start_ms")
+    if (
+        isinstance(fps, bool)
+        or not isinstance(fps, (int, float))
+        or not math.isfinite(fps)
+        or fps <= 0
+    ):
+        raise ValidationError("fps must be a positive finite number")
+    if isinstance(max_frames, bool) or not isinstance(max_frames, int) or max_frames < 1:
+        raise ValidationError("max_frames must be a positive integer")
+    return normalized_id
+
+
+def _matching_zoom_assets(
+    assets: Sequence[StoredAsset], resolution: ZoomResolution
+) -> tuple[StoredAsset, ...]:
+    if resolution is ZoomResolution.AUDIO:
+        audio = tuple(asset for asset in assets if asset.modality == "audio")
+        return audio or tuple(asset for asset in assets if asset.modality == "video")
+    video = tuple(asset for asset in assets if asset.modality == "video")
+    if video or resolution is ZoomResolution.HIGH_FPS_FRAMES:
+        return video
+    return tuple(asset for asset in assets if asset.modality == "audio")
+
+
+def _relative_slice_bounds(
+    asset: StoredAsset, start_ms: int | None, end_ms: int | None
+) -> tuple[bool, int | None, int | None]:
+    if asset.start_ms is None and asset.end_ms is None:
+        return True, start_ms, end_ms
+    seg_start = asset.start_ms or 0
+    seg_end = asset.end_ms
+    if end_ms is not None and end_ms <= seg_start:
+        return False, None, None
+    if start_ms is not None and seg_end is not None and start_ms >= seg_end:
+        return False, None, None
+    rel_start = None if start_ms is None else max(0, start_ms - seg_start)
+    if end_ms is None:
+        rel_end = None
+    elif seg_end is None:
+        rel_end = end_ms - seg_start
+    else:
+        rel_end = min(end_ms, seg_end) - seg_start
+    return True, rel_start, rel_end
+
+
+class ProgressiveRecall(Traced):
+    """SenseMem 2.0 progressive agentic recall primitives over live and persisted events."""
+
+    def __init__(
+        self,
+        tracer: Tracer,
+        storage: Storage,
+        hydrator: Hydrator,
+        live_window: LiveWindow,
+        retrieval: Retrieval,
+    ) -> None:
+        super().__init__(tracer)
+        self._storage = storage
+        self._store = storage.store
+        self._assets = storage.assets
+        self._write_lock = storage.write_lock
+        self._hydrator = hydrator
+        self._live_window = live_window
+        self._retrieval = retrieval
+
+    def browse_timeline(
+        self,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        level: EventLevel | None = None,
+        stream_id: str | None = None,
+        include_live: bool = True,
+        limit: int = 50,
+    ) -> tuple[TimelineEntry, ...]:
+        """List coarse timeline entries across persisted events and optional live snapshots."""
+        validate_limit(limit, maximum=1_000)
+        include_live = strict_bool(include_live, "include_live")
+        start, end = search_occurrence_range(start, end)
+        level = _optional_event_level(level)
+        stream_id = _optional_stream_id(stream_id)
+        with self._trace("sensemem.browse_timeline", kind="operation"):
+            with translate_storage_errors("browse timeline"):
+                persisted = self._store.records.list_timeline(
+                    start=start,
+                    end=end,
+                    event_level=None if level is None else level.value,
+                    stream_id=stream_id,
+                    limit=limit,
+                )
+            by_id: dict[str, TimelineEntry] = {
+                memory.memory_id: _timeline_entry(memory) for memory in persisted
+            }
+            if include_live:
+                for entry in self._live_window.browse_live(
+                    start=start, end=end, stream_id=stream_id
+                ):
+                    if level is None or entry.level is level:
+                        by_id.setdefault(entry.id, entry)
+            ordered = sorted(
+                by_id.values(),
+                key=lambda entry: (entry.occurred_at, entry.is_live, entry.id),
+            )
+            return tuple(ordered[:limit])
+
+    def search_events(
+        self,
+        query: ContentInput,
+        *,
+        limit: int = 10,
+        level: EventLevel | None = None,
+        occurred_from: datetime | None = None,
+        occurred_until: datetime | None = None,
+        stream_id: str | None = None,
+        include_live: bool = True,
+    ) -> SearchResult:
+        """Search closed storage and the live ring buffer, deduplicating and ranking by score."""
+        validate_limit(limit, maximum=100)
+        include_live = strict_bool(include_live, "include_live")
+        level = _optional_event_level(level)
+        stream_id = _optional_stream_id(stream_id)
+        occurred_from, occurred_until = search_occurrence_range(occurred_from, occurred_until)
+        with self._trace("sensemem.search_events", kind="operation"):
+            fetch_limit = limit if level is None and stream_id is None else 100
+            closed = self._retrieval.search(
+                query,
+                limit=fetch_limit,
+                occurred_from=occurred_from,
+                occurred_until=occurred_until,
+            )
+            by_id = self._filtered_closed_hits(closed.hits, level=level, stream_id=stream_id)
+            if include_live and (text := _query_text(query)):
+                self._merge_live_hits(
+                    by_id,
+                    text,
+                    level=level,
+                    occurred_from=occurred_from,
+                    occurred_until=occurred_until,
+                    stream_id=stream_id,
+                    limit=limit,
+                )
+            ranked = sorted(by_id.values(), key=lambda hit: (-hit.score, hit.id))
+            return SearchResult(hits=tuple(ranked[:limit]), trace=closed.trace)
+
+    def live_window(self, stream_id: str | None = None) -> tuple[LiveWindowSnapshot, ...]:
+        """Inspect active open-event snapshots in the non-blocking live ring buffer."""
+        stream_id = _optional_stream_id(stream_id)
+        with self._trace("sensemem.live_window", kind="operation"):
+            return self._live_window.snapshot(stream_id=stream_id)
+
+    def zoom_in(
+        self,
+        event_id: str,
+        *,
+        start_ms: int | None = None,
+        end_ms: int | None = None,
+        resolution: ZoomResolution = ZoomResolution.CLIP,
+        fps: float = 2.0,
+        max_frames: int = 16,
+    ) -> ZoomResult:
+        """Fetch high-resolution media slices or tier-degraded fallbacks for one event."""
+        normalized_id = _validate_zoom_args(event_id, start_ms, end_ms, resolution, fps, max_frames)
+        with self._trace("sensemem.zoom_in", kind="operation"):
+            live = self._live_window.zoom_live(
+                normalized_id,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                resolution=resolution,
+                fps=fps,
+                max_frames=max_frames,
+            )
+            if live is not None:
+                return live
+            with self._write_lock, translate_storage_errors("zoom into memory"):
+                memory = self._store.records.read_memory(normalized_id)
+            if memory is None:
+                raise MemoryNotFoundError(f"memory does not exist: {normalized_id}")
+            return self._zoom_stored_memory(
+                memory,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                resolution=resolution,
+                fps=fps,
+                max_frames=max_frames,
+            )
+
+    def operate(
+        self,
+        operation: str | Mapping[str, object],
+        *,
+        evidence_ids: Sequence[str] | None = None,
+        query: str = "",
+    ) -> EvidenceOperationOutcome:
+        """Hydrate evidence_ids or search by query and run one deterministic evidence operation."""
+        if not isinstance(operation, (str, Mapping)):
+            raise ValidationError("operation must be a JSON string or mapping")
+        if not isinstance(query, str):
+            raise ValidationError("query must be text")
+        with self._trace("sensemem.operate", kind="operation"):
+            hits = self._operate_hits(evidence_ids=evidence_ids, query=query)
+            return operate_over_hits(operation, hits, question=query)
+
+    def _filtered_closed_hits(
+        self,
+        hits: Sequence[SearchHit],
+        *,
+        level: EventLevel | None,
+        stream_id: str | None,
+    ) -> dict[str, SearchHit]:
+        by_id: dict[str, SearchHit] = {}
+        for hit in hits:
+            if (level is None or hit.event_level is level) and (
+                stream_id is None or hit.stream_id == stream_id
+            ):
+                by_id[hit.id] = hit
+        return by_id
+
+    def _merge_live_hits(
+        self,
+        by_id: dict[str, SearchHit],
+        query_text: str,
+        *,
+        level: EventLevel | None,
+        occurred_from: datetime | None,
+        occurred_until: datetime | None,
+        stream_id: str | None,
+        limit: int,
+    ) -> None:
+        for hit in self._live_window.search_live(
+            query_text, None, stream_id=stream_id, limit=limit
+        ):
+            if level is not None and hit.event_level is not level:
+                continue
+            if not occurrence_overlaps(
+                hit.occurred_at, hit.occurred_end, occurred_from, occurred_until
+            ):
+                continue
+            existing = by_id.get(hit.id)
+            if existing is None or hit.score > existing.score:
+                by_id[hit.id] = hit
+
+    def _zoom_stored_memory(
+        self,
+        memory: StoredMemory,
+        *,
+        start_ms: int | None,
+        end_ms: int | None,
+        resolution: ZoomResolution,
+        fps: float,
+        max_frames: int,
+    ) -> ZoomResult:
+        tier = RetentionTier(memory.retention_tier)
+        metadata = decode_metadata(memory.metadata_json)
+        transcript = memory.content or "\n".join(
+            asset.transcript for asset in memory.assets if asset.transcript
+        )
+        if tier is RetentionTier.COLD or not memory.assets:
+            return ZoomResult(
+                event_id=memory.memory_id,
+                resolution=resolution,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                retention_tier=tier,
+                degraded=True,
+                assets=(),
+                transcript=transcript,
+                metadata=metadata,
+            )
+        if tier is RetentionTier.WARM and resolution is ZoomResolution.CLIP:
+            return self._warm_clip_fallback(
+                memory, tier, start_ms, end_ms, resolution, transcript, metadata
+            )
+        playable = _matching_zoom_assets(memory.assets, resolution)
+        if playable:
+            blobs = self._slice_zoom_assets(
+                playable,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                resolution=resolution,
+                fps=fps,
+                max_frames=max_frames,
+            )
+            return ZoomResult(
+                event_id=memory.memory_id,
+                resolution=resolution,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                retention_tier=tier,
+                degraded=False,
+                assets=blobs,
+                transcript=transcript,
+                metadata=metadata,
+            )
+        fallback_refs = (
+            ()
+            if resolution is ZoomResolution.AUDIO
+            else tuple(
+                self._hydrator.asset_ref(asset)
+                for asset in memory.assets
+                if asset.modality == "image"
+            )
+        )
+        return ZoomResult(
+            event_id=memory.memory_id,
+            resolution=resolution,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            retention_tier=tier,
+            degraded=True,
+            assets=fallback_refs,
+            transcript=transcript,
+            metadata=metadata,
+        )
+
+    def _warm_clip_fallback(
+        self,
+        memory: StoredMemory,
+        tier: RetentionTier,
+        start_ms: int | None,
+        end_ms: int | None,
+        resolution: ZoomResolution,
+        transcript: str,
+        metadata: Mapping[str, object],
+    ) -> ZoomResult:
+        warm_refs: tuple[AssetRef, ...] = tuple(
+            self._hydrator.asset_ref(asset)
+            for asset in memory.assets
+            if asset.modality in {"image", "audio"}
+        )
+        if not warm_refs:
+            warm_refs = tuple(self._hydrator.asset_ref(asset) for asset in memory.assets)
+        return ZoomResult(
+            event_id=memory.memory_id,
+            resolution=resolution,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            retention_tier=tier,
+            degraded=True,
+            assets=warm_refs,
+            transcript=transcript,
+            metadata=metadata,
+        )
+
+    def _slice_zoom_assets(
+        self,
+        assets: Sequence[StoredAsset],
+        *,
+        start_ms: int | None,
+        end_ms: int | None,
+        resolution: ZoomResolution,
+        fps: float,
+        max_frames: int,
+    ) -> tuple[Blob, ...]:
+        resolved: list[tuple[Path, int | None, int | None]] = []
+        with self._write_lock, translate_storage_errors("resolve zoom media"):
+            for asset in assets:
+                overlaps, rel_start, rel_end = _relative_slice_bounds(asset, start_ms, end_ms)
+                if overlaps:
+                    resolved.append((self._assets.resolve(asset), rel_start, rel_end))
+        blobs: list[Blob] = []
+        for path, rel_start, rel_end in resolved:
+            blobs.extend(
+                extract_zoom_media(
+                    path,
+                    start_ms=rel_start,
+                    end_ms=rel_end,
+                    resolution=resolution,
+                    fps=fps,
+                    max_frames=max_frames,
+                )
+            )
+            if resolution is ZoomResolution.HIGH_FPS_FRAMES and len(blobs) >= max_frames:
+                return tuple(blobs[:max_frames])
+        return tuple(blobs)
+
+    def _operate_hits(
+        self, *, evidence_ids: Sequence[str] | None, query: str
+    ) -> tuple[SearchHit, ...]:
+        if evidence_ids is not None:
+            ids = validated_memory_ids(evidence_ids, deduplicate=True)
+            if not ids:
+                return ()
+            with self._write_lock, translate_storage_errors("hydrate evidence for operation"):
+                memories = self._store.records.read_memories(ids, active_only=True)
+            return tuple(self._hydrator.search_hit(memory, 1.0) for memory in memories)
+        if query.strip():
+            return self.search_events(query).hits
+        return ()

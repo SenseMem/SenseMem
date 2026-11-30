@@ -101,7 +101,7 @@ def corpus_digest(
     earliest: str | None,
     latest: str | None,
     modalities: Sequence[str],
-    named_identities: int,
+    named_entities: int,
     max_queries: int | None = None,
 ) -> str:
     if not records:
@@ -113,7 +113,7 @@ def corpus_digest(
         digest = (
             f"{records} records; {span}; "
             f"modalities {', '.join(modalities)}; "
-            f"{named_identities} named identities"
+            f"{named_entities} named entities"
         )
     return digest if max_queries is None else digest + semantic_query_capability(max_queries)
 
