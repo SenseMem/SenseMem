@@ -9,7 +9,7 @@ import stat
 import tempfile
 import threading
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
@@ -166,7 +166,13 @@ class AssetStore:
 
     def list_ids(self) -> tuple[str, ...]:
         """List strictly laid-out regular CAS objects without following links."""
-        found = []
+        return tuple(sorted(name for name, _size in self._iter_objects()))
+
+    def total_bytes(self) -> int:
+        """Return total physical bytes occupied by regular CAS objects under assets/."""
+        return sum(size for _name, size in self._iter_objects())
+
+    def _iter_objects(self) -> Iterator[tuple[str, int]]:
         try:
             for bucket in self.assets_dir.iterdir():
                 info = bucket.lstat()
@@ -183,12 +189,11 @@ class AssetStore:
                         or not path.name.startswith(bucket.name)
                     ):
                         raise AssetStoreError("asset store contains an invalid object")
-                    found.append(path.name)
+                    yield path.name, info.st_size
         except AssetStoreError:
             raise
         except OSError as error:
             raise AssetStoreError("failed to scan the asset store") from error
-        return tuple(sorted(found))
 
     def delete_id(self, asset_id: str) -> None:
         """Idempotently remove one validated CAS ID without SQLite metadata."""

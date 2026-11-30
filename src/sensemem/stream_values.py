@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -18,9 +19,8 @@ from sensemem._validation import (
     strict_bool,
 )
 from sensemem.content import AssetRef, Blob, ContentInput, _stream_content
-from sensemem.context_bundle import ContextBundle
 from sensemem.exceptions import ValidationError
-from sensemem.records import MemoryRecord, SearchHit
+from sensemem.records import MemoryRecord, SearchResult
 from sensemem.spatial import ObservationContext
 from sensemem.types import MemoryCategory
 
@@ -258,37 +258,6 @@ class StreamEvent:
 
 
 @dataclass(frozen=True, slots=True)
-class PrefetchResult:
-    """The newest completed speculative search for one streaming turn."""
-
-    hits: tuple[SearchHit, ...]
-    bundle: ContextBundle | None = None
-
-    def __post_init__(self) -> None:
-        hits = tuple(self.hits)
-        if any(not isinstance(hit, SearchHit) for hit in hits):
-            raise ValidationError("prefetch hits are invalid")
-        if self.bundle is not None and (
-            not isinstance(self.bundle, ContextBundle) or self.bundle.hits != hits
-        ):
-            raise ValidationError("prefetch bundle must contain the returned hits")
-        object.__setattr__(self, "hits", hits)
-
-
-@dataclass(frozen=True, slots=True)
-class PrefetchUpdate:
-    """A completed speculative result tied to the revision returned by submit."""
-
-    revision: int
-    result: PrefetchResult
-
-    def __post_init__(self) -> None:
-        positive_int(self.revision, "prefetch revision")
-        if not isinstance(self.result, PrefetchResult):
-            raise ValidationError("prefetch update result is invalid")
-
-
-@dataclass(frozen=True, slots=True)
 class StreamCommit:
     """One durable final observation, with retrieval skipped when awaiting settlement.
 
@@ -298,7 +267,7 @@ class StreamCommit:
     """
 
     record: MemoryRecord
-    prefetch: PrefetchResult | None
+    prefetch: SearchResult | None = None
     retrieval_error: str | None = None
     stream_id: str = "default"
     pending_settlement: bool = False
@@ -307,7 +276,7 @@ class StreamCommit:
         if not isinstance(self.record, MemoryRecord):
             raise ValidationError("stream commit values are invalid")
         strict_bool(self.pending_settlement, "stream commit pending_settlement")
-        if self.prefetch is not None and not isinstance(self.prefetch, PrefetchResult):
+        if self.prefetch is not None and not isinstance(self.prefetch, SearchResult):
             raise ValidationError("stream prefetch result is invalid")
         error = optional_text(self.retrieval_error, "stream retrieval_error")
         if (self.prefetch is not None and error is not None) or (
@@ -316,3 +285,55 @@ class StreamCommit:
             raise ValidationError("stream commit requires either prefetch or retrieval_error")
         object.__setattr__(self, "retrieval_error", error)
         object.__setattr__(self, "stream_id", nonempty_text(self.stream_id, "stream_id"))
+
+
+def _validate_chunk_media(media: object) -> tuple[Blob | Path, ...]:
+    if isinstance(media, (str, bytes, Blob, Path)) or not isinstance(media, Sequence):
+        raise ValidationError("stream chunk media must be a sequence of Blob or Path values")
+    items = tuple(media)
+    if any(not isinstance(item, (Blob, Path)) for item in items):
+        raise ValidationError("stream chunk media must contain Blob or Path values")
+    return items
+
+
+def _validate_chunk_embedding(embedding: object) -> tuple[float, ...]:
+    if isinstance(embedding, (str, bytes)) or not isinstance(embedding, Sequence):
+        raise ValidationError("stream chunk embedding must be a sequence of finite numbers")
+    values = tuple(embedding)
+    if not values or any(
+        isinstance(item, bool)
+        or not isinstance(item, int | float)
+        or not math.isfinite(float(item))
+        for item in values
+    ):
+        raise ValidationError(
+            "stream chunk embedding must be a non-empty sequence of finite numbers"
+        )
+    return tuple(float(item) for item in values)
+
+
+@dataclass(frozen=True, slots=True)
+class StreamChunk:
+    """One zero-blocking streaming observation chunk for the live window and boundary engine."""
+
+    stream_id: str
+    occurred_at: datetime
+    occurred_end: datetime
+    text: str = ""
+    media: tuple[Blob | Path, ...] = ()
+    metadata: Mapping[str, object] = field(default_factory=dict, hash=False)
+    embedding: tuple[float, ...] | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "stream_id", nonempty_text(self.stream_id, "stream_id"))
+        if self.occurred_at is None or self.occurred_end is None:
+            raise ValidationError("stream chunk requires both occurred_at and occurred_end")
+        require_interval(self.occurred_at, self.occurred_end)
+        if not isinstance(self.text, str):
+            raise ValidationError("stream chunk text must be text")
+        object.__setattr__(self, "media", _validate_chunk_media(self.media))
+        if not isinstance(self.metadata, Mapping):
+            raise ValidationError("stream chunk metadata must be a mapping")
+        object.__setattr__(self, "metadata", dict(self.metadata))
+        if self.embedding is not None:
+            object.__setattr__(self, "embedding", _validate_chunk_embedding(self.embedding))
