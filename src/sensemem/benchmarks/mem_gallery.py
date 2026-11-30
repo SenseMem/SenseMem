@@ -17,7 +17,6 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validato
 from sensemem.benchmarks._contracts import ContractModel, Identifier, NonEmptyString
 
 MemGalleryPoint = Literal["FR", "MR", "TR", "VR", "TTL", "VS", "CD", "KR", "AR"]
-_POINTS: frozenset[str] = frozenset(("FR", "MR", "TR", "VR", "TTL", "VS", "CD", "KR", "AR"))
 _QA_KEY = "human-annotated QAs"
 
 
@@ -109,7 +108,7 @@ class _RawSession(BaseModel):
 class _RawQuestion(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    point: str
+    point: MemGalleryPoint
     question: str
     answer: str
     session_id: list[str] = Field(min_length=1)
@@ -215,11 +214,9 @@ def _round(raw: _RawRound) -> MemGalleryRound:
 
 
 def _question(raw: _RawQuestion, topic: str, index: int) -> MemGalleryQuestion:
-    if raw.point not in _POINTS:
-        raise ValueError(f"unknown Mem-Gallery point: {raw.point}")
     return MemGalleryQuestion(
         question_id=f"{topic}:{index}",
-        point=raw.point,  # type: ignore[arg-type]
+        point=raw.point,
         question=raw.question,
         reference_answer=raw.answer,
         session_ids=tuple(raw.session_id),

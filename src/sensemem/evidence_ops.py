@@ -274,21 +274,27 @@ def _token(value: str, text: str) -> bool:
 
 
 def _number(
-    fact: OperationValue, catalogue: EvidenceCatalogue, visible: Mapping[str, SearchHit]
+    fact: OperationValue,
+    text: str,
+    visible: Mapping[str, SearchHit],
 ) -> tuple[Decimal, tuple[str, str, int]]:
-    text = _anchor_text(fact.anchor, catalogue, visible)
     if fact.label not in text:
         raise _invalid("operation value label is absent from its anchor")
     # The original neighbours prevent a shortened quote from removing a sign or decimal digit.
-    whole = text
-    if fact.anchor.quote is not None:
-        whole = visible[fact.anchor.evidence_label].content
     unit = "" if fact.unit is None else fact.unit
     spans = number_spans(fact.value, text, unit)
     if len(spans) != 1:
         raise _invalid("operation requires one complete numeric literal")
-    offset = 0 if fact.anchor.quote is None else whole.index(text)
     begin, end = spans[0]
+    if fact.anchor.quote is not None:
+        whole = visible[fact.anchor.evidence_label].content
+        offset = whole.index(text)
+        location = (fact.anchor.evidence_label, "", offset + begin)
+    else:
+        assert fact.anchor.attachment is not None
+        whole = text
+        offset = 0
+        location = (fact.anchor.attachment, text, begin)
     if (offset + begin, offset + end) not in number_spans(fact.value, whole, unit):
         raise _invalid("operation value omits part of its source number")
     if fact.extent == "quantity":
@@ -303,11 +309,6 @@ def _number(
         value = Decimal(fact.value.replace(",", ""))
     if (fact.extent == "part") != (fact.part_key is not None):
         raise _invalid("operation part identity does not match its numeric extent")
-    location = (
-        (fact.anchor.evidence_label, "", offset + begin)
-        if fact.anchor.quote is not None
-        else (fact.anchor.attachment or "", text, begin)
-    )
     return value, location
 
 
@@ -427,8 +428,7 @@ def _execute(  # noqa: C901 - evaluate the requested operation's dependency foot
             tuple(dict.fromkeys(missing)),
             "model_assessed",
         )
-    if answer is None:
-        raise _invalid("operation did not produce a supported answer")
+    assert answer is not None
     return EvidenceOperationOutcome("executed", answer, hits, None, (), "model_assessed")
 
 
@@ -517,10 +517,9 @@ def _bind(  # noqa: C901 - validate one model-owned envelope once before typed e
             raise _invalid("operation value is not bound to its member source")
         if fact.role != ("quantity" if fact.extent == "quantity" else proposal.measure):
             raise _invalid("operation value uses a different requested measure")
-        numbers[fact.id], locations[fact.id] = _number(fact, catalogue, visible)
-        if fact.part_key is not None and not _token(
-            fact.part_key, _anchor_text(fact.anchor, catalogue, visible)
-        ):
+        anchor_text = _anchor_text(fact.anchor, catalogue, visible)
+        numbers[fact.id], locations[fact.id] = _number(fact, anchor_text, visible)
+        if fact.part_key is not None and not _token(fact.part_key, anchor_text):
             raise _invalid("operation partition key is not supported by its source")
     for contribution in proposal.contributions:
         if contribution.member_id not in members or set(contribution.value_ids) - facts.keys():

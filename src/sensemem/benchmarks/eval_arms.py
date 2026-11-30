@@ -7,16 +7,8 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal, cast
-
-try:
-    import openai
-    from openai import AsyncOpenAI
-    from openai.types.chat import ChatCompletion
-except ImportError:
-    openai = None  # type: ignore[assignment]
-    AsyncOpenAI = None  # type: ignore[assignment,misc]
-    ChatCompletion = None  # type: ignore[assignment,misc]
+from types import ModuleType
+from typing import TYPE_CHECKING, Literal, cast
 
 from opentelemetry import trace
 from opentelemetry.trace import Tracer
@@ -57,6 +49,17 @@ from sensemem.models._openai_telemetry import (
     _record_openai_provenance,
     _record_usage_batch,
 )
+
+if TYPE_CHECKING:
+    from openai.types.chat import ChatCompletion
+
+_OPENAI: ModuleType | None
+try:
+    import openai as _openai_module
+except ImportError:
+    _OPENAI = None
+else:
+    _OPENAI = _openai_module
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,7 +103,7 @@ class BaselineGenerator:
         generation: MemorySpec | None = None,
         tracer: Tracer | None = None,
     ) -> None:
-        if openai is None:
+        if _OPENAI is None:
             raise RuntimeError("baseline arms require sensemem[openai]")
         self._tracer = trace.get_tracer("sensemem.benchmarks.eval") if tracer is None else tracer
         options = dict(item.split("=", 1) for item in gen_kwargs.split(",") if "=" in item)
@@ -136,7 +139,7 @@ class BaselineGenerator:
                 self._max_tokens = stanza.max_tokens
         self._extra_body = extra_body or None
         self._temperature = resolve_generation_temperature(self._model, options, self._extra_body)
-        self._client = openai.AsyncOpenAI(
+        self._client = _OPENAI.AsyncOpenAI(
             api_key=config.generation_api_key,
             base_url=config.generation_base_url,
             timeout=config.timeout_seconds,
@@ -274,7 +277,7 @@ class BaselineGenerator:
         )
         if isinstance(prepared, AbstentionReason):
             raise RuntimeError("native-media preparation rejected a benchmark context")
-        request, grounded, _prepared_modalities = prepared
+        request, grounded, prepared_modalities = prepared
         messages = cast(list[dict[str, object]], request["messages"])
         native_content = messages[-1]["content"]
         if isinstance(native_content, str):
@@ -290,19 +293,12 @@ class BaselineGenerator:
             {"role": "system", "content": system},
             {"role": "user", "content": content},
         ]
-        modalities = {Modality.TEXT}
-        kind_to_modality = {
-            "image_url": Modality.IMAGE,
-            "video_url": Modality.VIDEO,
-            "input_audio": Modality.AUDIO,
-        }
-        if not isinstance(content, str):
-            modalities.update(
-                kind_to_modality[kind]
-                for part in content
-                if isinstance((kind := part.get("type")), str) and kind in kind_to_modality
-            )
-        return request, frozenset(modalities)
+        modalities = (
+            frozenset({Modality.TEXT})
+            if isinstance(native_content, str)
+            else prepared_modalities | {Modality.TEXT}
+        )
+        return request, modalities
 
     @classmethod
     def _bound_native_content(

@@ -45,7 +45,7 @@ class AssetStore:
         *,
         max_bytes: int = _DEFAULT_MAX_BYTES,
     ) -> None:
-        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        if max_bytes <= 0:
             raise ValueError("max_bytes must be a positive integer")
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.assets_dir = self.data_dir / "assets"
@@ -190,8 +190,6 @@ class AssetStore:
                     ):
                         raise AssetStoreError("asset store contains an invalid object")
                     yield path.name, info.st_size
-        except AssetStoreError:
-            raise
         except OSError as error:
             raise AssetStoreError("failed to scan the asset store") from error
 
@@ -233,8 +231,6 @@ class AssetStore:
                 created_at=created_at,
                 lease=lease,
             )
-        except AssetStoreError:
-            raise
         except OSError as error:
             raise AssetStoreError("failed to materialize local media") from error
 
@@ -319,7 +315,7 @@ def _read_chunks(stream: BinaryIO) -> Iterable[bytes]:
 
 def _validate_media(modality: str, mime_type: str) -> None:
     validated_modality(modality, asset=True)
-    if not isinstance(mime_type, str) or mime_type != mime_type.strip().casefold():
+    if mime_type != mime_type.strip().casefold():
         raise ValueError("mime_type must be canonical and match asset modality")
     validated_mime_type(mime_type, modality)
 

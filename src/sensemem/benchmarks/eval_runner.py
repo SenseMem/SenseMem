@@ -9,6 +9,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from contextlib import AsyncExitStack
 from functools import partial
 from pathlib import Path
 
@@ -309,8 +310,8 @@ async def _measure_standalone_searches(  # noqa: C901 - setup failures need per-
         if not questions:
             return
         async with store_semaphore:
-            opened = False
             try:
+                stack = AsyncExitStack()
                 with benchmark_span(
                     selected_tracer,
                     _BENCHMARK_SEARCH_REPLAY_SETUP_SPAN,
@@ -321,28 +322,27 @@ async def _measure_standalone_searches(  # noqa: C901 - setup failures need per-
                         SPAN_KIND: "benchmark",
                     },
                 ):
-                    async with memory_factory(path) as memory:
-                        opened = True
-                        instance_semaphore = asyncio.Semaphore(SDK_OPERATION_LIMIT)
-                        await asyncio.gather(
-                            *(
-                                measure_one(memory, question, sample, instance_semaphore)
-                                for question, sample in questions
-                            )
-                        )
+                    memory = await stack.enter_async_context(memory_factory(path))
             except Exception:
-                if not opened:
-                    # Store-open time is setup rather than caller latency. Still emit one
-                    # zero-work error attempt per planned question so missing measurements cannot
-                    # masquerade as a complete successful distribution.
-                    for _question, sample in questions:
-                        with benchmark_span(
-                            selected_tracer,
-                            BENCHMARK_DIAGNOSTIC_SPAN,
-                            attributes=span_attributes(sample),
-                        ) as span:
-                            span.set_status(StatusCode.ERROR)
+                # Store-open time is setup rather than caller latency. Still emit one
+                # zero-work error attempt per planned question so missing measurements cannot
+                # masquerade as a complete successful distribution.
+                for _question, sample in questions:
+                    with benchmark_span(
+                        selected_tracer,
+                        BENCHMARK_DIAGNOSTIC_SPAN,
+                        attributes=span_attributes(sample),
+                    ) as span:
+                        span.set_status(StatusCode.ERROR)
                 return
+            async with stack:
+                instance_semaphore = asyncio.Semaphore(SDK_OPERATION_LIMIT)
+                await asyncio.gather(
+                    *(
+                        measure_one(memory, question, sample, instance_semaphore)
+                        for question, sample in questions
+                    )
+                )
 
     await asyncio.gather(*(measure_unit(index, unit) for index, unit in enumerate(task.units)))
 
@@ -506,9 +506,7 @@ async def _run_unit(  # noqa: C901 - causal ingest and store-readiness share one
                     raise SystemicEmbeddingFailure(
                         "systemic query embedding failure; remaining questions aborted"
                     )
-    except BaseException as error:
-        if not isinstance(error, Exception):
-            raise
+    except Exception as error:
         if len(results) == len(ordered) and not isinstance(error, SystemicEmbeddingFailure):
             raise
         for arm, question in ordered:

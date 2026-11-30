@@ -320,15 +320,14 @@ def main(  # noqa: C901 - offline gates and evaluation share one CLI entry point
     comparisons = build_comparisons(arguments, loaded, samples)
     if comparisons:
         results["comparisons"] = comparisons
-    performance_rows = (
-        []
-        if not arguments.performance_budgets
-        else performance_comparisons(
+    performance_rows = []
+    if arguments.performance_budgets:
+        assert arguments.compare is not None
+        performance_rows = performance_comparisons(
             results,
-            load_result(cast(Path, arguments.compare)),
+            load_result(arguments.compare),
             arguments.performance_budgets,
         )
-    )
     if performance_rows:
         results["performance_comparisons"] = performance_rows
     write_artifacts(

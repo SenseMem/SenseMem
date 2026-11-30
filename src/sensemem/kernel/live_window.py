@@ -18,13 +18,6 @@ from uuid import uuid4
 
 import numpy as np
 
-from sensemem._validation import (
-    non_negative_int,
-    nonempty_text,
-    positive_finite,
-    positive_int,
-    require_aware,
-)
 from sensemem.content import Blob
 from sensemem.exceptions import ValidationError
 from sensemem.infrastructure.local import media_codec
@@ -72,17 +65,15 @@ class LiveWindow:
         max_bytes_per_stream: int = 64 * 1024 * 1024,
         max_streams: int = 16,
     ) -> None:
-        self._max_chunks_per_stream = positive_int(max_chunks_per_stream, "max_chunks_per_stream")
-        self._max_bytes_per_stream = positive_int(max_bytes_per_stream, "max_bytes_per_stream")
-        self._max_streams = positive_int(max_streams, "max_streams")
+        self._max_chunks_per_stream = max_chunks_per_stream
+        self._max_bytes_per_stream = max_bytes_per_stream
+        self._max_streams = max_streams
         self._lock = RLock()
         self._streams: dict[str, _StreamBuffer] = {}
         self._touch_counter = 0
 
     def append(self, chunk: StreamChunk) -> LiveWindowSnapshot:
         """Append one chunk to its stream ring buffer without blocking on any model."""
-        if not isinstance(chunk, StreamChunk):
-            raise ValidationError("chunk must be a StreamChunk")
         size_bytes = _chunk_size_bytes(chunk)
         with self._lock:
             self._touch_counter += 1
@@ -103,34 +94,30 @@ class LiveWindow:
 
     def snapshot(self, stream_id: str | None = None) -> tuple[LiveWindowSnapshot, ...]:
         """Return live window snapshots for one stream or all active streams."""
-        target = None if stream_id is None else nonempty_text(stream_id, "stream_id")
         with self._lock:
-            if target is not None:
-                state = self._streams.get(target)
+            if stream_id is not None:
+                state = self._streams.get(stream_id)
                 return (_build_snapshot(state),) if state is not None and state.chunks else ()
             return tuple(_build_snapshot(state) for state in self._streams.values() if state.chunks)
 
     def accumulated_bytes(self, stream_id: str) -> int:
         """Return current buffered byte footprint for one stream."""
-        target = nonempty_text(stream_id, "stream_id")
         with self._lock:
-            state = self._streams.get(target)
+            state = self._streams.get(stream_id)
             return 0 if state is None else state.total_bytes
 
     def open_event_chunks(self, stream_id: str) -> tuple[str, tuple[StreamChunk, ...]] | None:
         """Return the current open_event_id and buffered chunks for one stream, if non-empty."""
-        target = nonempty_text(stream_id, "stream_id")
         with self._lock:
-            state = self._streams.get(target)
+            state = self._streams.get(stream_id)
             if state is None or not state.chunks:
                 return None
             return state.open_event_id, tuple(state.chunks)
 
     def seal_open_event(self, stream_id: str) -> tuple[str, tuple[StreamChunk, ...]] | None:
         """Atomically drain the active open window and advance to a new open_event_id."""
-        target = nonempty_text(stream_id, "stream_id")
         with self._lock:
-            state = self._streams.get(target)
+            state = self._streams.get(stream_id)
             if state is None or not state.chunks:
                 return None
             sealed_id = state.open_event_id
@@ -138,7 +125,7 @@ class LiveWindow:
             state.chunks.clear()
             state.chunk_bytes.clear()
             state.total_bytes = 0
-            state.open_event_id = _new_event_id(target)
+            state.open_event_id = _new_event_id(stream_id)
             return sealed_id, drained
 
     def search_live(
@@ -150,15 +137,11 @@ class LiveWindow:
         limit: int = 5,
     ) -> tuple[SearchHit, ...]:
         """Score active open events in memory by cosine similarity and token overlap."""
-        if not isinstance(query_text, str):
-            raise ValidationError("query_text must be text")
-        target = None if stream_id is None else nonempty_text(stream_id, "stream_id")
-        max_hits = positive_int(limit, "limit")
         query_tokens = _tokenize(query_text)
         query_unit = None if query_vector is None else _normalize_vector(query_vector)
         if not query_tokens and query_unit is None:
             return ()
-        candidates = self._snapshot_candidates(target)
+        candidates = self._snapshot_candidates(stream_id)
         hits = [
             hit
             for open_id, sid, chunks in candidates
@@ -172,7 +155,7 @@ class LiveWindow:
                 item.stream_id or "",
             )
         )
-        return tuple(hits[:max_hits])
+        return tuple(hits[:limit])
 
     def browse_live(
         self,
@@ -182,13 +165,8 @@ class LiveWindow:
         stream_id: str | None = None,
     ) -> tuple[TimelineEntry, ...]:
         """Return active open events as live TimelineEntry values."""
-        require_aware(start, "start")
-        require_aware(end, "end")
-        if start is not None and end is not None and end <= start:
-            raise ValidationError("end must be later than start")
-        target = None if stream_id is None else nonempty_text(stream_id, "stream_id")
         entries: list[TimelineEntry] = []
-        for open_id, sid, chunks in self._snapshot_candidates(target):
+        for open_id, sid, chunks in self._snapshot_candidates(stream_id):
             started_at, updated_at = _window_bounds(chunks)
             if start is not None and updated_at < start:
                 continue
@@ -223,18 +201,7 @@ class LiveWindow:
         max_frames: int = 16,
     ) -> ZoomResult | None:
         """Serve high-fidelity media/transcript slices from an active open event."""
-        target_id = nonempty_text(event_id, "event_id")
-        if not isinstance(resolution, ZoomResolution):
-            raise ValidationError("zoom resolution is invalid")
-        if start_ms is not None:
-            non_negative_int(start_ms, "start_ms")
-        if end_ms is not None:
-            non_negative_int(end_ms, "end_ms")
-        if start_ms is not None and end_ms is not None and end_ms <= start_ms:
-            raise ValidationError("end_ms must be greater than start_ms")
-        sample_fps = positive_finite(fps, "fps")
-        frame_limit = positive_int(max_frames, "max_frames")
-        located = self._locate_open_event(target_id)
+        located = self._locate_open_event(event_id)
         if located is None:
             return None
         stream_id, chunks = located
@@ -247,11 +214,11 @@ class LiveWindow:
             start_ms=start_ms,
             end_ms=end_ms,
             resolution=resolution,
-            fps=sample_fps,
-            max_frames=frame_limit,
+            fps=fps,
+            max_frames=max_frames,
         )
         return ZoomResult(
-            event_id=target_id,
+            event_id=event_id,
             resolution=resolution,
             start_ms=start_ms,
             end_ms=end_ms,
@@ -356,7 +323,7 @@ def _tail_text(chunks: Sequence[StreamChunk], *, max_chars: int) -> str:
 def _build_snapshot(state: _StreamBuffer) -> LiveWindowSnapshot:
     chunks = tuple(state.chunks)
     started_at, updated_at = _window_bounds(chunks)
-    duration_ms = max(0, round((updated_at - started_at).total_seconds() * 1000.0))
+    duration_ms = round((updated_at - started_at).total_seconds() * 1000.0)
     return LiveWindowSnapshot(
         stream_id=state.stream_id,
         open_event_id=state.open_event_id,
@@ -433,7 +400,7 @@ def _score_open_event(
     return SearchHit(
         id=open_event_id,
         content=content,
-        score=min(1.0, max(0.0, score)),
+        score=score,
         created_at=started_at,
         occurred_at=started_at,
         occurred_end=updated_at,
@@ -538,7 +505,7 @@ def _extract_media_item(
     if media_type.startswith("image/"):
         return _extract_image_item(item, media_type=media_type, resolution=resolution)
     path = _materialize_temp_if_blob(item, tmp_root=tmp_root, tag=tag)
-    if path is None or not path.is_file():
+    if not path.is_file():
         return (), True
     if media_type.startswith("audio/") and resolution is ZoomResolution.HIGH_FPS_FRAMES:
         return (), True
@@ -575,7 +542,7 @@ def _extract_image_item(
     return (Blob(data=data, media_type=media_type, name=item.name),), False
 
 
-def _materialize_temp_if_blob(item: Blob | Path, *, tmp_root: Path, tag: str) -> Path | None:
+def _materialize_temp_if_blob(item: Blob | Path, *, tmp_root: Path, tag: str) -> Path:
     if isinstance(item, Path):
         return item
     suffix = _MIME_EXTENSION.get(item.media_type, ".bin")

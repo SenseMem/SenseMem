@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Sequence
 from contextlib import suppress
-from datetime import datetime
 from importlib.metadata import version
 from time import monotonic, perf_counter_ns
 from typing import TYPE_CHECKING, Annotated
@@ -717,8 +716,7 @@ def _add_retention_and_entity_routes(
                 warm_ttl_seconds=request.warm_ttl_seconds,
             )
         )
-        now: datetime | None = request.now
-        return RetentionResponse.model_validate(memory.apply_retention(policy, now=now))
+        return RetentionResponse.model_validate(memory.apply_retention(policy, now=request.now))
 
     @router.put(
         "/entities/{entity_id}",

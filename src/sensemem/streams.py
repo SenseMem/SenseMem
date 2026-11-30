@@ -102,8 +102,6 @@ def _safe_sync_prefetch(
         )
     except SenseMemError as error:
         return None, error.code
-    except Exception:
-        return None, "retrieval_failed"
     return result, None
 
 
@@ -127,8 +125,6 @@ async def _safe_async_prefetch(
         )
     except SenseMemError as error:
         return None, error.code
-    except Exception:
-        return None, "retrieval_failed"
     return result, None
 
 
@@ -151,11 +147,9 @@ def ingest_live_stream(
     validate_limit(prefetch_limit, maximum=100)
     seen_streams: list[str] = []
     for chunk in chunks:
-        if not isinstance(chunk, StreamChunk):
-            raise ValidationError("chunks must contain StreamChunk values")
+        snapshot, sealed = memory.ingest_chunk(chunk)
         if chunk.stream_id not in seen_streams:
             seen_streams.append(chunk.stream_id)
-        snapshot, sealed = memory.ingest_chunk(chunk)
         if sealed is None:
             continue
         query = chunk.text.strip() or snapshot.summary or None
@@ -219,11 +213,9 @@ async def ingest_live_async_stream(
     validate_limit(prefetch_limit, maximum=100)
     seen_streams: list[str] = []
     async for chunk in chunks:
-        if not isinstance(chunk, StreamChunk):
-            raise ValidationError("chunks must contain StreamChunk values")
+        snapshot, sealed = await memory.ingest_chunk(chunk)
         if chunk.stream_id not in seen_streams:
             seen_streams.append(chunk.stream_id)
-        snapshot, sealed = await memory.ingest_chunk(chunk)
         if sealed is None:
             continue
         query = chunk.text.strip() or snapshot.summary or None
@@ -346,8 +338,8 @@ class AsyncCaptureStream:
             raise ValidationError("capture must be a boolean")
         self._memory = memory
         self._limit = limit
-        self._memory_type = optional_memory_type(memory_type)
-        self._reference_at = resolved_reference_at(reference_at)
+        optional_memory_type(memory_type)
+        resolved_reference_at(reference_at)
         self._max_streams = positive_int(max_streams, "max_streams")
         self._capture = capture
 
@@ -390,12 +382,12 @@ class AsyncCaptureStream:
         assert event.item is not None
         prefetch = self._prefetch_for(prefetches, stream_id)
         item = event.item
-        retrieval_error: Exception | None = None
+        retrieval_error: SenseMemError | None = None
         retrieval: SearchResult | None = None
         if not self._capture:
             try:
                 retrieval = await prefetch.finalize(self._final_query(item))
-            except Exception as error:
+            except SenseMemError as error:
                 retrieval_error = error
                 await prefetch.close()
         prefetches.pop(stream_id, None)
@@ -406,11 +398,7 @@ class AsyncCaptureStream:
             return StreamCommit(
                 record=record,
                 prefetch=None,
-                retrieval_error=(
-                    retrieval_error.code
-                    if isinstance(retrieval_error, SenseMemError)
-                    else "retrieval_failed"
-                ),
+                retrieval_error=retrieval_error.code,
                 stream_id=stream_id,
                 pending_settlement=self._capture,
             )
@@ -575,15 +563,6 @@ class AsyncAudioStream:
         max_streams: int = 32,
         capture: bool = False,
     ) -> None:
-        if not isinstance(memory, AsyncMemory):
-            raise ValidationError("memory must be an AsyncMemory")
-        self._max_streams = positive_int(max_streams, "max_streams")
-        self._written_type = optional_memory_type(memory_type) or MemoryCategory.SEMANTIC
-        self._context = _stream_context(context)
-        capabilities = memory.capabilities.embedding
-        self._native_audio = Modality.AUDIO in capabilities
-        self._native_text = Modality.TEXT in capabilities
-        self._max_pcm_bytes = memory._max_asset_bytes - 44
         self._capture = AsyncCaptureStream(
             memory,
             limit=limit,
@@ -592,6 +571,13 @@ class AsyncAudioStream:
             max_streams=max_streams,
             capture=capture,
         )
+        self._max_streams = self._capture._max_streams
+        self._written_type = memory_type or MemoryCategory.SEMANTIC
+        self._context = _stream_context(context)
+        capabilities = memory.capabilities.embedding
+        self._native_audio = Modality.AUDIO in capabilities
+        self._native_text = Modality.TEXT in capabilities
+        self._max_pcm_bytes = memory._max_asset_bytes - 44
 
     async def consume(
         self,
@@ -747,15 +733,6 @@ class AsyncVisionStream:
         max_streams: int = 32,
         capture: bool = False,
     ) -> None:
-        if not isinstance(memory, AsyncMemory):
-            raise ValidationError("memory must be an AsyncMemory")
-        self._memory = memory
-        self._max_streams = positive_int(max_streams, "max_streams")
-        self._written_type = optional_memory_type(memory_type) or MemoryCategory.SEMANTIC
-        self._context = _stream_context(context)
-        capabilities = memory.capabilities.embedding
-        self._native_image = Modality.IMAGE in capabilities
-        self._native_text = Modality.TEXT in capabilities
         self._capture = AsyncCaptureStream(
             memory,
             limit=limit,
@@ -764,6 +741,13 @@ class AsyncVisionStream:
             max_streams=max_streams,
             capture=capture,
         )
+        self._memory = memory
+        self._max_streams = self._capture._max_streams
+        self._written_type = memory_type or MemoryCategory.SEMANTIC
+        self._context = _stream_context(context)
+        capabilities = memory.capabilities.embedding
+        self._native_image = Modality.IMAGE in capabilities
+        self._native_text = Modality.TEXT in capabilities
         self._capture_mode = capture
 
     async def consume(

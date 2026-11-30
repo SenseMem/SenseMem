@@ -45,8 +45,7 @@ def batched_ids(
     size = SQLITE_PARAMETER_BATCH if batch_size is None else batch_size
     for offset in range(0, len(values), size):
         batch = values[offset : offset + size]
-        if batch:
-            yield batch, ", ".join("?" for _item in batch)
+        yield batch, ", ".join("?" for _item in batch)
 
 
 def prepare_write_batch(
@@ -137,8 +136,7 @@ def _memory_from_row(
         raise StoredDataError("stored memory is invalid") from error
 
 
-def asset_from_row(row: sqlite3.Row) -> StoredAsset:
-    keys = row.keys()
+def asset_from_row(row: sqlite3.Row, *, include_span: bool = False) -> StoredAsset:
     try:
         return StoredAsset(
             asset_id=row_text(row, "asset_id"),
@@ -147,26 +145,14 @@ def asset_from_row(row: sqlite3.Row) -> StoredAsset:
             size_bytes=int(row["size_bytes"]),
             sha256=row_text(row, "sha256"),
             relative_path=row_text(row, "relative_path"),
-            name=None if row["name"] is None else row_text(row, "name"),
-            transcript=(None if row["transcript"] is None else row_text(row, "transcript")),
-            retention_tier=(row_text(row, "retention_tier") if "retention_tier" in keys else "hot"),
-            duration_ms=(
-                None
-                if "duration_ms" not in keys or row["duration_ms"] is None
-                else int(row["duration_ms"])
-            ),
-            keyframe_index_json=(
-                None
-                if "keyframe_index_json" not in keys
-                else optional_row_text(row, "keyframe_index_json")
-            ),
-            parent_asset_id=(
-                None if "parent_asset_id" not in keys else optional_row_text(row, "parent_asset_id")
-            ),
-            start_ms=(
-                None if "start_ms" not in keys or row["start_ms"] is None else int(row["start_ms"])
-            ),
-            end_ms=(None if "end_ms" not in keys or row["end_ms"] is None else int(row["end_ms"])),
+            name=optional_row_text(row, "name"),
+            transcript=optional_row_text(row, "transcript"),
+            retention_tier=row_text(row, "retention_tier"),
+            duration_ms=None if row["duration_ms"] is None else int(row["duration_ms"]),
+            keyframe_index_json=optional_row_text(row, "keyframe_index_json"),
+            parent_asset_id=optional_row_text(row, "parent_asset_id"),
+            start_ms=None if not include_span or row["start_ms"] is None else int(row["start_ms"]),
+            end_ms=None if not include_span or row["end_ms"] is None else int(row["end_ms"]),
             created_at=parse_datetime(row_text(row, "created_at")),
         )
     except ValueError as error:
@@ -176,9 +162,7 @@ def asset_from_row(row: sqlite3.Row) -> StoredAsset:
 def embedding_from_row(row: sqlite3.Row) -> StoredEmbedding:
     try:
         dimension = int(row["dimension"])
-        vector = row["vector"]
-        if not isinstance(vector, bytes):
-            raise StoredDataError("stored embedding vector is not a BLOB")
+        vector = row_blob(row, "vector")
         return StoredEmbedding(
             embedding_id=row_text(row, "embedding_id"),
             memory_id=row_text(row, "memory_id"),

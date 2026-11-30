@@ -155,9 +155,7 @@ class EventObservation:
     def __post_init__(self) -> None:
         if not isinstance(self.content, ModelInput):
             raise ValidationError("event observation content must be a ModelInput")
-        if not isinstance(self.occurred_at, datetime) or not isinstance(
-            self.occurred_end, datetime
-        ):
+        if self.occurred_at is None or self.occurred_end is None:
             raise ValidationError("event observation requires occurred_at and occurred_end")
         require_interval(self.occurred_at, self.occurred_end)
 

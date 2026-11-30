@@ -40,9 +40,7 @@ class EventChunk:
         ):
             raise ValidationError("event chunk must contain one or two media Blobs")
         modalities = tuple(blob.media_type.split("/", 1)[0] for blob in media)
-        if any(value not in {"image", "audio", "video"} for value in modalities) or (
-            len(media) == 2 and ("audio" not in modalities or len(set(modalities)) != 2)
-        ):
+        if len(media) == 2 and ("audio" not in modalities or len(set(modalities)) != 2):
             raise ValidationError(
                 "event chunk must contain audio, visual media, or a paired capture"
             )

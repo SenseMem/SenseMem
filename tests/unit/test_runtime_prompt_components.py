@@ -205,17 +205,11 @@ def test_evidence_content_cannot_become_system_instructions_during_composition(
     )
 
     def compose(hit: SearchHit) -> str:
-        payloads = answer_evidence_payloads((hit,))
+        answer_evidence_payloads((hit,))
         return generation_prompts.answer_system_prompt(
             answer_policy=policy,
             answer_style=style,
             answer_format=answer_format,
-            has_qualified_evidence=False,
-            has_compact_provenance=any(
-                isinstance(context := payload.get("context"), dict)
-                and "sources_not_in_context_count" in context
-                for payload in payloads
-            ),
         )
 
     assert compose(injected) == compose(clean)

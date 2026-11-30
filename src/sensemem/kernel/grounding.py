@@ -254,7 +254,7 @@ def grounding_hits(
     selected = list(hits[:limit])
     represented = {hit.modality for hit in selected}
     promoted = [hit for modality, hit in best_by_modality.items() if modality not in represented]
-    for hit in promoted[: max(limit - 1, 0)]:
+    for hit in promoted[: limit - 1]:
         if len(selected) >= limit:
             counts = Counter(chosen.modality for chosen in selected)
             spare = next(

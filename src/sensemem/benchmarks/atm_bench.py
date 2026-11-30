@@ -99,7 +99,7 @@ class _RawQuestion(BaseModel):
     id: str
     question: str
     answer: str
-    qtype: str
+    qtype: AtmQuestionType
     evidence_ids: list[str] = Field(min_length=1)
     niah_evidence_ids: list[str] = Field(default_factory=list)
 
@@ -239,16 +239,10 @@ def _question(raw: _RawQuestion) -> AtmBenchQuestion:
         question_id=raw.id,
         question=raw.question,
         reference_answer=raw.answer,
-        qtype=_question_type(raw.qtype),
+        qtype=raw.qtype,
         evidence_ids=tuple(raw.evidence_ids),
         niah_evidence_ids=tuple(raw.niah_evidence_ids),
     )
-
-
-def _question_type(value: str) -> AtmQuestionType:
-    if value not in {"number", "list_recall", "open_end"}:
-        raise ValueError(f"unknown ATM-Bench question type: {value}")
-    return value  # type: ignore[return-value]
 
 
 def _email(raw: _RawEmail) -> AtmEmail:

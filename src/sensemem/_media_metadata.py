@@ -62,11 +62,11 @@ def image_capture_metadata(
                 exif = image.getexif()
                 gps = exif.get_ifd(34853) if 34853 in exif else {}
                 details = exif.get_ifd(34665) if 34665 in exif else {}
-                return _capture_fields(exif, details, gps)
     except Exception:
         # EXIF is untrusted and parsers reject many malformed offsets, types and rationals.
         # Integrity failures are checked by the caller outside this optional parsing boundary.
         return {}
+    return _capture_fields(exif, details, gps)
 
 
 def _capture_fields(

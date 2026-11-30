@@ -99,7 +99,7 @@ class _ModelUsage:
     reported_requests: int = 0
     total_tokens: int | None = None
     component_tokens: dict[str, int | None] = field(default_factory=dict)
-    component_complete: dict[str, bool | None] = field(default_factory=dict)
+    component_complete: dict[str, bool] = field(default_factory=dict)
     input_by_modality: Mapping[str, int] = field(default_factory=dict)
     output_by_modality: Mapping[str, int] = field(default_factory=dict)
     audio_seconds: float | None = None
@@ -138,7 +138,7 @@ class _OperationUsage:
                     self.component_tokens[name] += count
                     self.component_seen.add(name)
                 if usage.expected_requests:
-                    self.component_complete[name] &= usage.component_complete.get(name) is True
+                    self.component_complete[name] &= usage.component_complete.get(name, False)
             self.total_tokens += usage.total_tokens or 0
             self.total_complete &= usage.reported_requests == 0 or usage.total_tokens is not None
             _sum_modalities(self.input_by_modality, usage.input_by_modality)
@@ -403,7 +403,7 @@ def record_model_usage(
         "cached_input": cached_input_tokens_complete,
         "reasoning_output": reasoning_output_tokens_complete,
     }
-    resolved_complete: dict[str, bool | None] = {
+    resolved_complete: dict[str, bool] = {
         name: (
             explicit
             if (explicit := explicit_complete[name]) is not None
@@ -434,9 +434,7 @@ def record_model_usage(
         and (reported_requests == 0 or total_tokens is not None),
     )
     for name, token_attr, complete_attr in _TOKEN_COMPONENTS:
-        complete = resolved_complete[name]
-        assert complete is not None
-        span.set_attribute(complete_attr, complete)
+        span.set_attribute(complete_attr, resolved_complete[name])
         value = component_values[name]
         if value is not None:
             span.set_attribute(token_attr, value)

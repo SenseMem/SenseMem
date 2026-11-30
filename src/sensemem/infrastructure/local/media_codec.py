@@ -13,9 +13,8 @@ from typing import TYPE_CHECKING, TypeVar, cast
 
 import numpy as np
 
-from sensemem._validation import non_negative_int, positive_finite, positive_int
+from sensemem._validation import positive_int
 from sensemem.content import Blob
-from sensemem.exceptions import ValidationError
 from sensemem.types import ZoomResolution
 
 if TYPE_CHECKING:
@@ -42,9 +41,6 @@ class MediaProbe:
     has_video: bool
     has_audio: bool
 
-    def __post_init__(self) -> None:
-        non_negative_int(self.duration_ms, "duration_ms")
-
 
 @dataclass(frozen=True, slots=True)
 class GopSegment:
@@ -56,20 +52,12 @@ class GopSegment:
     keyframe_count: int
     media_type: str = "video/mp4"
 
-    def __post_init__(self) -> None:
-        non_negative_int(self.start_ms, "start_ms")
-        non_negative_int(self.end_ms, "end_ms")
-        if self.end_ms < self.start_ms:
-            raise ValidationError("segment end_ms must be >= start_ms")
-        non_negative_int(self.keyframe_count, "keyframe_count")
-
 
 def inspect_media_keyframes(path: Path) -> MediaProbe:
     """Inspect container streams, total duration, and video keyframe timestamps."""
     import av
 
-    source_path = Path(path)
-    with av.open(str(source_path), "r") as container:
+    with av.open(str(path), "r") as container:
         has_video = bool(container.streams.video)
         has_audio = bool(container.streams.audio)
         keyframes: list[int] = []
@@ -140,28 +128,17 @@ def extract_zoom_media(
     max_frames: int = 16,
 ) -> tuple[Blob, ...]:
     """Extract clip, 16kHz mono WAV audio, or high-FPS JPEG frames for a time slice."""
-    if not isinstance(resolution, ZoomResolution):
-        raise ValidationError("zoom resolution is invalid")
-    if start_ms is not None:
-        non_negative_int(start_ms, "start_ms")
-    if end_ms is not None:
-        non_negative_int(end_ms, "end_ms")
-    if start_ms is not None and end_ms is not None and end_ms <= start_ms:
-        raise ValidationError("end_ms must be greater than start_ms")
-    sample_fps = positive_finite(fps, "fps")
-    frame_limit = positive_int(max_frames, "max_frames")
-    source_path = Path(path)
     if resolution is ZoomResolution.CLIP:
-        return _extract_clip_mp4(source_path, start_ms=start_ms, end_ms=end_ms)
+        return _extract_clip_mp4(path, start_ms=start_ms, end_ms=end_ms)
     if resolution is ZoomResolution.AUDIO:
-        audio_blob = _extract_audio_wav_slice(source_path, start_ms=start_ms, end_ms=end_ms)
+        audio_blob = _extract_audio_wav_slice(path, start_ms=start_ms, end_ms=end_ms)
         return () if audio_blob is None else (audio_blob,)
     return _extract_high_fps_frames(
-        source_path,
+        path,
         start_ms=start_ms,
         end_ms=end_ms,
-        fps=sample_fps,
-        max_frames=frame_limit,
+        fps=fps,
+        max_frames=max_frames,
     )
 
 
@@ -170,8 +147,7 @@ def extract_sparse_keyframes(path: Path, *, max_frames: int = 4) -> tuple[Blob, 
     import av
 
     frame_limit = positive_int(max_frames, "max_frames")
-    source_path = Path(path)
-    with av.open(str(source_path), "r") as container:
+    with av.open(str(path), "r") as container:
         if not container.streams.video:
             return ()
         video_stream = container.streams.video[0]
@@ -183,25 +159,23 @@ def extract_sparse_keyframes(path: Path, *, max_frames: int = 4) -> tuple[Blob, 
     if keyframe_count == 0:
         return ()
     frames = _decode_sampled_frames(
-        source_path,
+        path,
         max_frames=frame_limit,
         keyframes_only=keyframe_count >= frame_limit,
     )
     return tuple(
-        _encode_jpeg_blob(image, name=f"{source_path.stem}_kf_{idx}.jpg")
+        _encode_jpeg_blob(image, name=f"{path.stem}_kf_{idx}.jpg")
         for idx, image in enumerate(frames)
     )
 
 
 def extract_audio_wav(path: Path) -> Blob | None:
     """Extract the full audio track as 16kHz mono PCM WAV, or None if no audio exists."""
-    return _extract_audio_wav_slice(Path(path), start_ms=None, end_ms=None)
+    return _extract_audio_wav_slice(path, start_ms=None, end_ms=None)
 
 
 def _open_source_arg(source: Path | bytes) -> str | BytesIO:
-    if isinstance(source, (bytes, bytearray, memoryview)):
-        return BytesIO(bytes(source))
-    return str(Path(source))
+    return BytesIO(source) if isinstance(source, bytes) else str(source)
 
 
 def _scan_keyframes(container: InputContainer, stream: VideoStream) -> tuple[list[int], int]:
@@ -671,10 +645,7 @@ def _extract_audio_wav_slice(
             target.mux(packet)
         for packet in out_stream.encode(None):
             target.mux(packet)
-    data = encoded.getvalue()
-    if not data:
-        return None
-    return Blob(data=data, media_type="audio/wav", name=f"{path.stem}.wav")
+    return Blob(data=encoded.getvalue(), media_type="audio/wav", name=f"{path.stem}.wav")
 
 
 def _decode_mono_16k_s16(

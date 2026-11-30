@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import binascii
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
@@ -81,7 +80,7 @@ class RecallInput(BaseModel):
             raise ValidationError("recall image must be an encoded JPEG or PNG")
         try:
             data = base64.b64decode(encoded, validate=True)
-        except (binascii.Error, ValueError):
+        except ValueError:
             raise ValidationError("recall image encoding is invalid") from None
         if not data or len(data) > 256 * 1024:
             raise ValidationError("recall image exceeds the demo size limit")

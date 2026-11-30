@@ -12,24 +12,8 @@ from collections.abc import (
     Sequence,
 )
 from dataclasses import replace
-from typing import Literal, TypedDict, cast
-
-try:
-    import openai
-    from httpx2 import TransportError
-    from openai import APIError, APIStatusError, AsyncOpenAI
-    from openai.types.chat import ChatCompletion, ChatCompletionMessageParam
-    from openai.types.responses import Response, ResponseTextConfigParam
-except ImportError:
-    openai = None  # type: ignore[assignment]
-    TransportError = None  # type: ignore[assignment,misc]
-    APIError = None  # type: ignore[assignment,misc]
-    APIStatusError = None  # type: ignore[assignment,misc]
-    AsyncOpenAI = None  # type: ignore[assignment,misc]
-    ChatCompletion = None  # type: ignore[assignment,misc]
-    ChatCompletionMessageParam = None  # type: ignore[misc]
-    Response = None  # type: ignore[assignment,misc]
-    ResponseTextConfigParam = None  # type: ignore[assignment,misc]
+from types import ModuleType
+from typing import TYPE_CHECKING, Literal, TypedDict
 
 from opentelemetry import trace
 from opentelemetry.trace import Tracer
@@ -88,6 +72,27 @@ from sensemem.models._openai_telemetry import (
     _record_openai_provenance,
     _record_usage_batch,
 )
+
+if TYPE_CHECKING:
+    from openai import AsyncOpenAI
+    from openai.types.chat import ChatCompletion, ChatCompletionMessageParam
+    from openai.types.responses import Response, ResponseTextConfigParam
+
+_HTTPX2: ModuleType | None
+try:
+    import httpx2 as _httpx2_module
+except ImportError:
+    _HTTPX2 = None
+else:
+    _HTTPX2 = _httpx2_module
+
+_OPENAI: ModuleType | None
+try:
+    import openai as _openai_module
+except ImportError:
+    _OPENAI = None
+else:
+    _OPENAI = _openai_module
 
 JUDGE_REQUEST_VERSION = "sensemem_judge_request_v2"
 
@@ -202,9 +207,9 @@ async def apply_judges(  # noqa: C901 - shared-cluster planning retains per-samp
         return tuple(samples)
     if not arguments.quiet:
         announce(f"judging {len(planned)} answers with {config.model}")
-    if openai is None:
+    if _OPENAI is None:
         raise RuntimeError("official LLM scorers require sensemem[openai]")
-    client = openai.AsyncOpenAI(
+    client = _OPENAI.AsyncOpenAI(
         api_key=config.api_key,
         base_url=config.base_url,
         timeout=config.timeout_seconds,
@@ -415,9 +420,9 @@ async def _judge_call(  # noqa: C901 - retry and provider fallback belong in one
     config: JudgeConfig,
     read_cache: bool = True,
 ) -> tuple[Mapping[str, float], str, bool]:
-    if APIError is None or TransportError is None:
+    if _OPENAI is None or _HTTPX2 is None:
         raise RuntimeError("official LLM scorers require sensemem[openai]")
-    request_errors = (APIError, TransportError)
+    request_errors = (_OPENAI.APIError, _HTTPX2.TransportError)
     cache_task, key = _judge_cache_coordinates(
         messages,
         plan=plan,
@@ -462,14 +467,14 @@ async def _judge_call(  # noqa: C901 - retry and provider fallback belong in one
     usages = []
     attempted = 0
 
-    async def call() -> ChatCompletion | Response:
+    async def call() -> tuple[str | None, ChatCompletion | Response]:
         nonlocal attempted
         async with semaphore:
             attempted += 1
             mark_model_requests(attempted)
             try:
                 if use_responses_api:
-                    return await client.responses.create(
+                    res: Response = await client.responses.create(
                         model=config.model,
                         store=False,
                         input="\n".join(message.content for message in messages),
@@ -477,15 +482,21 @@ async def _judge_call(  # noqa: C901 - retry and provider fallback belong in one
                         reasoning={"effort": "minimal"},
                         text=_atm_judge_text_format(),
                     )
+                    return str(res.output_text or "").strip(), res
                 completion: ChatCompletion = await client.chat.completions.create(**request)
-                return completion
+                choice_text = (
+                    str(completion.choices[0].message.content or "").strip()
+                    if completion.choices
+                    else None
+                )
+                return choice_text, completion
             except request_errors as error:
                 raise _JudgeRequestError(error) from error
 
     try:
         while True:
             try:
-                response = await retry_transient(call)
+                raw_text, response = await retry_transient(call)
                 break
             except _JudgeRequestError as failure:
                 # MOSAIC's no-thinking and temperature controls are binding protocol settings.
@@ -498,13 +509,9 @@ async def _judge_call(  # noqa: C901 - retry and provider fallback belong in one
                     request.pop("extra_body")
                     continue
                 raise
-        if use_responses_api:
-            text = str(cast("Response", response).output_text or "").strip()
-        else:
-            completion = cast("ChatCompletion", response)
-            if not completion.choices:
-                raise _JudgeRequestError(ValueError("judge response has no completion choices"))
-            text = str(completion.choices[0].message.content or "").strip()
+        if raw_text is None:
+            raise _JudgeRequestError(ValueError("judge response has no completion choices"))
+        text = raw_text
         _record_openai_provenance(response)
         usages.append(
             _model_usage(
@@ -609,7 +616,7 @@ def _unsupported_extra_body(error: BaseException) -> bool:
 
 
 def _unsupported_temperature(error: BaseException) -> bool:
-    if APIStatusError is None or not isinstance(error, APIStatusError):
+    if _OPENAI is None or not isinstance(error, _OPENAI.APIStatusError):
         return False
     if error.status_code not in (400, 422):
         return False

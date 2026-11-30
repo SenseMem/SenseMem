@@ -72,7 +72,7 @@ def decode_description(value: str) -> VisualDescription:
     """Deserialize a cached visual description, rejecting malformed payloads."""
     try:
         return _VISUAL_DESCRIPTION.validate_json(value, strict=True)
-    except (SchemaError, ValidationError) as error:
+    except SchemaError as error:
         raise ModelError(
             "cached visual description is invalid", reason="response_invalid"
         ) from error

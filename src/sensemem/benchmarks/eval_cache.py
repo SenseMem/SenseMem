@@ -10,6 +10,18 @@ import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Annotated
+
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
+    model_validator,
+)
 
 from sensemem.benchmarks.eval_results import EvidenceInterval
 
@@ -141,9 +153,8 @@ def _open(path: Path, ddl: str, *, check_same_thread: bool = True) -> sqlite3.Co
     return connection
 
 
-def _answer(payload: str) -> CachedAnswer:
-    value = json.loads(payload)
-    if not isinstance(value, dict) or set(value) != {
+_ANSWER_FIELDS = frozenset(
+    {
         "prediction",
         "confidence",
         "memory_ids",
@@ -156,123 +167,86 @@ def _answer(payload: str) -> CachedAnswer:
         "answer_span_id",
         "excerpt_evidence",
         "projection_evidence",
-    }:
+    }
+)
+
+
+class _EvidencePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    memory_id: StrictStr
+    source_id: StrictStr | None
+    start_seconds: StrictInt | StrictFloat | None
+    end_seconds: StrictInt | StrictFloat | None
+
+    def interval(self) -> EvidenceInterval:
+        return EvidenceInterval(
+            self.memory_id,
+            self.source_id,
+            None if self.start_seconds is None else float(self.start_seconds),
+            None if self.end_seconds is None else float(self.end_seconds),
+        )
+
+
+class _CachedAnswerPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    prediction: StrictStr
+    confidence: Annotated[StrictInt | StrictFloat, Field(ge=0, le=1)]
+    memory_ids: tuple[StrictStr, ...]
+    evidence: tuple[_EvidencePayload, ...]
+    abstained: StrictBool
+    abstention_reason: StrictStr | None
+    ranked_source_ids: tuple[StrictStr, ...] | None
+    generation_evidence: tuple[_EvidencePayload, ...] | None
+    trace_id: StrictStr | None
+    answer_span_id: StrictStr | None
+    excerpt_evidence: tuple[_EvidencePayload, ...]
+    projection_evidence: tuple[_EvidencePayload, ...]
+
+    @model_validator(mode="after")
+    def validate_fields(self) -> _CachedAnswerPayload:
+        if self.abstained != (self.abstention_reason is not None):
+            raise ValueError("response cache abstention fields are inconsistent")
+        _trace_identifier(self.trace_id, 32)
+        _trace_identifier(self.answer_span_id, 16)
+        return self
+
+
+def _answer(payload: str) -> CachedAnswer:
+    value = json.loads(payload)
+    if not isinstance(value, dict) or value.keys() != _ANSWER_FIELDS:
         raise ValueError("response cache payload must use the current answer fields")
-    (
-        prediction,
-        confidence,
-        memory_ids,
-        evidence,
-        abstained,
-        abstention_reason,
-        ranked_source_ids,
-    ) = (
-        value["prediction"],
-        value["confidence"],
-        value["memory_ids"],
-        value["evidence"],
-        value["abstained"],
-        value["abstention_reason"],
-        value["ranked_source_ids"],
-    )
-    if (
-        not isinstance(prediction, str)
-        or isinstance(confidence, bool)
-        or not isinstance(confidence, int | float)
-        or not 0 <= float(confidence) <= 1
-        or not isinstance(memory_ids, list)
-        or any(not isinstance(item, str) for item in memory_ids)
-        or not isinstance(evidence, list)
-        or not isinstance(abstained, bool)
-        or (abstention_reason is not None and not isinstance(abstention_reason, str))
-        or abstained != (abstention_reason is not None)
-        or (
-            ranked_source_ids is not None
-            and (
-                not isinstance(ranked_source_ids, list)
-                or any(not isinstance(item, str) for item in ranked_source_ids)
-            )
-        )
-    ):
-        raise ValueError("response cache payload is invalid")
-    try:
-        intervals = tuple(_evidence(item) for item in evidence)
-        generation = value["generation_evidence"]
-        if generation is not None and not isinstance(generation, list):
-            raise ValueError("invalid generation evidence")
-        generation_intervals = (
-            None if generation is None else tuple(_evidence(item) for item in generation)
-        )
-        excerpts = value["excerpt_evidence"]
-        if not isinstance(excerpts, list):
-            raise ValueError("invalid excerpt evidence")
-        excerpt_intervals = tuple(_evidence(item) for item in excerpts)
-        projections = value["projection_evidence"]
-        if not isinstance(projections, list):
-            raise ValueError("invalid projection evidence")
-        projection_intervals = tuple(_evidence(item) for item in projections)
-        trace_id = _trace_identifier(value["trace_id"], 32)
-        answer_span_id = _trace_identifier(value["answer_span_id"], 16)
-    except (TypeError, ValueError):
-        raise ValueError("response cache payload is invalid") from None
+    parsed = _CachedAnswerPayload.model_validate(value)
     return CachedAnswer(
-        prediction,
-        float(confidence),
-        tuple(memory_ids),
-        intervals,
-        abstained,
-        abstention_reason,
-        None if ranked_source_ids is None else tuple(ranked_source_ids),
-        generation_intervals,
-        trace_id,
-        answer_span_id,
-        excerpt_intervals,
-        projection_intervals,
+        parsed.prediction,
+        float(parsed.confidence),
+        parsed.memory_ids,
+        tuple(item.interval() for item in parsed.evidence),
+        parsed.abstained,
+        parsed.abstention_reason,
+        parsed.ranked_source_ids,
+        (
+            None
+            if parsed.generation_evidence is None
+            else tuple(item.interval() for item in parsed.generation_evidence)
+        ),
+        parsed.trace_id,
+        parsed.answer_span_id,
+        tuple(item.interval() for item in parsed.excerpt_evidence),
+        tuple(item.interval() for item in parsed.projection_evidence),
     )
 
 
-def _trace_identifier(value: object, length: int) -> str | None:
+def _trace_identifier(value: str | None, length: int) -> None:
     if value is None:
-        return None
+        return
     if (
-        not isinstance(value, str)
-        or len(value) != length
+        len(value) != length
         or any(character not in "0123456789abcdef" for character in value)
         or int(value, 16) == 0
     ):
         raise ValueError("invalid trace identifier")
-    return value
-
-
-def _evidence(value: object) -> EvidenceInterval:
-    if not isinstance(value, dict) or set(value) != {
-        "memory_id",
-        "source_id",
-        "start_seconds",
-        "end_seconds",
-    }:
-        raise ValueError("invalid evidence interval")
-    memory_id = value["memory_id"]
-    source_id = value["source_id"]
-    start = value["start_seconds"]
-    end = value["end_seconds"]
-    if (
-        not isinstance(memory_id, str)
-        or (source_id is not None and not isinstance(source_id, str))
-        or not _optional_number(start)
-        or not _optional_number(end)
-    ):
-        raise ValueError("invalid evidence interval")
-    return EvidenceInterval(
-        memory_id,
-        source_id,
-        None if start is None else float(start),
-        None if end is None else float(end),
-    )
-
-
-def _optional_number(value: object) -> bool:
-    return value is None or (not isinstance(value, bool) and isinstance(value, int | float))
 
 
 class DescriptionCache:

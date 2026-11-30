@@ -8,7 +8,6 @@ only wrap it in their own request and tool models.
 from __future__ import annotations
 
 import base64
-import binascii
 from dataclasses import dataclass
 from functools import cached_property
 from typing import Annotated, Literal, TypeAlias
@@ -196,7 +195,7 @@ def decode_base64(value: str) -> bytes:
         raise ValueError(f"inline media must not exceed {MAX_INLINE_MEDIA_BYTES} bytes")
     try:
         data = base64.b64decode(value, validate=True)
-    except (binascii.Error, ValueError) as error:
+    except ValueError as error:
         raise ValueError("file_data must be valid base64") from error
     if len(data) > MAX_INLINE_MEDIA_BYTES:
         raise ValueError(f"inline media must not exceed {MAX_INLINE_MEDIA_BYTES} bytes")

@@ -152,9 +152,9 @@ def incomplete_search_replay(rows: Sequence[Mapping[str, object]]) -> bool:
     for row in rows:
         if row.get("arm") != DEFAULT_ARM:
             continue
-        performance = row.get("performance")
-        search = performance.get("search_e2e") if isinstance(performance, Mapping) else None
-        if isinstance(search, Mapping) and search.get("complete") is False:
+        performance = cast("Mapping[str, Mapping[str, object]]", row.get("performance") or {})
+        search = performance.get("search_e2e")
+        if search is not None and search.get("complete") is False:
             return True
     return False
 
@@ -433,7 +433,7 @@ def _arm_provenance(
         memory_config,
     )
     evidence_budget_chars = resolve_evidence_budget_chars(memory_config)
-    definitions: dict[str, object] = {
+    definitions: dict[str, dict[str, object]] = {
         DEFAULT_ARM: {
             "answers_from": (
                 "retrieved memories through Memory.ask, or the generator over Memory.search "
@@ -495,7 +495,7 @@ def _arm_provenance(
         },
     }
     for name in arguments.arms:
-        definition = cast(dict[str, object], definitions[name])
+        definition = definitions[name]
         if name == DEFAULT_ARM:
             definition["budget_chars"] = evidence_budget_chars
             definition["budget_scope"] = "ask evidence selection; excludes prompt and media"
@@ -551,20 +551,22 @@ def _model_result(
     *,
     embedding_warmup_count: int | None = None,
 ) -> dict[str, object]:
-    generation_seed = None if reasoning_model(config.generation_model) else arguments.seed
     if memory_config is not None:
-        generation = memory_config.generation
-        generation_seed = (
-            generation.seed if isinstance(generation, OpenAIGenerationConfig) else None
+        generation = (
+            memory_config.generation
+            if isinstance(memory_config.generation, OpenAIGenerationConfig)
+            else None
         )
-        generation_temperature = (
-            generation.temperature if isinstance(generation, OpenAIGenerationConfig) else None
-        )
+        generation_seed = None if generation is None else generation.seed
+        generation_temperature = None if generation is None else generation.temperature
+        generation_answer_style = "default" if generation is None else generation.answer_style
     else:
+        generation_seed = None if reasoning_model(config.generation_model) else arguments.seed
         options = dict(
             item.split("=", 1) for item in arguments.gen_kwargs.split(",") if "=" in item
         )
         generation_temperature = resolve_generation_temperature(config.generation_model, options)
+        generation_answer_style = "default"
     result: dict[str, object] = {
         "adapter": DEFAULT_ARM,
         "embedding_model": None,
@@ -583,12 +585,7 @@ def _model_result(
         ),
         "generation_seed": generation_seed,
         "generation_temperature": generation_temperature,
-        "generation_answer_style": (
-            memory_config.generation.answer_style
-            if memory_config is not None
-            and isinstance(memory_config.generation, OpenAIGenerationConfig)
-            else "default"
-        ),
+        "generation_answer_style": generation_answer_style,
         "generation_kwargs": arguments.gen_kwargs,
         "generation_min_video_seconds": config.generation_min_video_seconds,
         "transcription_model": None,

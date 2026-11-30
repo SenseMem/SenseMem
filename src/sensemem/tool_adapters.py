@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import base64
-import math
 from collections.abc import Mapping, Sequence
-from typing import Annotated, Literal
+from typing import Annotated, Literal, cast
 
 from pydantic import (
     AwareDatetime,
@@ -38,20 +37,8 @@ class _Arguments(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-def _to_json_value(value: object) -> JsonValue:
-    if value is None or isinstance(value, (str, bool, int)):
-        return value
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, Mapping):
-        return {str(key): _to_json_value(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_to_json_value(item) for item in value]
-    return str(value)
-
-
 def _to_json_metadata(metadata: Mapping[str, object]) -> dict[str, JsonValue]:
-    return {str(key): _to_json_value(value) for key, value in metadata.items()}
+    return cast("dict[str, JsonValue]", dict(metadata))
 
 
 class _BrowseTimeline(_Arguments):

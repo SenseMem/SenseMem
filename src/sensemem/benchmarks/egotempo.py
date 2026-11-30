@@ -68,7 +68,7 @@ def _question(raw: _RawQuestion) -> EgoTempoQuestion:
         source_video_id, start_text, end_text = raw.clip_id.rsplit("_", 2)
         start_seconds = float(start_text)
         end_seconds = float(end_text)
-    except (ValueError, TypeError) as error:
+    except ValueError as error:
         raise ValueError(f"invalid EgoTempo clip_id: {raw.clip_id}") from error
     if not source_video_id or not math.isfinite(start_seconds) or not math.isfinite(end_seconds):
         raise ValueError(f"invalid EgoTempo clip_id: {raw.clip_id}")

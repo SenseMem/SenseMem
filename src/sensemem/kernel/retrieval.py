@@ -687,10 +687,10 @@ class Retrieval(Traced):
 
     def _candidate_pool(
         self,
-        vectors: Sequence[Sequence[float]],
+        vectors: tuple[tuple[float, ...], ...],
         *,
         query_text: str,
-        lexical_queries: Sequence[str],
+        lexical_queries: tuple[str, ...],
         limit: int,
         memory_types: frozenset[MemoryCategory] | None,
         temporal_range: tuple[datetime, datetime] | None,
@@ -935,10 +935,10 @@ class Retrieval(Traced):
 
     def _index_candidates(
         self,
-        vectors: Sequence[Sequence[float]],
+        vectors: tuple[tuple[float, ...], ...],
         *,
         query_text: str = "",
-        lexical_queries: Sequence[str],
+        lexical_queries: tuple[str, ...],
         limit: int,
         memory_types: frozenset[MemoryCategory] | None,
         occurred_from: datetime | None = None,
@@ -950,8 +950,8 @@ class Retrieval(Traced):
     ) -> IndexCandidates:
         request = CandidateRequest(
             query_text=query_text,
-            vectors=tuple(tuple(vector) for vector in vectors),
-            lexical_queries=tuple(lexical_queries),
+            vectors=vectors,
+            lexical_queries=lexical_queries,
             limit=limit,
             max_routes=max(
                 # Independent sources may split or stage routes without copying the default

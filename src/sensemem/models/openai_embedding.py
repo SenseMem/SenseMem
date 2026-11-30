@@ -11,7 +11,7 @@ if TYPE_CHECKING:
 from sensemem._telemetry import (
     mark_model_requests,
 )
-from sensemem._validation import nonempty_text
+from sensemem._validation import nonempty_text, positive_int
 from sensemem.exceptions import ModelError, ValidationError
 from sensemem.models import _openai_media as media
 from sensemem.models import _openai_output as output
@@ -55,12 +55,7 @@ class OpenAIEmbedder(OpenAIClient):
             raise ValidationError("image_max_pixels must be between 1 and 64000000")
         self._image_max_pixels = image_max_pixels
         embedding_model = nonempty_text(embedding_model, "embedding_model")
-        if (
-            isinstance(embedding_dimension, bool)
-            or not isinstance(embedding_dimension, int)
-            or embedding_dimension <= 0
-        ):
-            raise ValidationError("embedding_dimension must be a positive integer")
+        embedding_dimension = positive_int(embedding_dimension, "embedding_dimension")
         embedding_request_format = protocol.embedding_format(embedding_request_format)
         self._embedding_model = embedding_model
         self._embedding_dimension = embedding_dimension
@@ -118,7 +113,6 @@ class OpenAIEmbedder(OpenAIClient):
         if any(not isinstance(value, ModelInput) for value in batch):
             raise ValidationError("inputs must be a sequence of ModelInput values")
         if not batch:
-            mark_model_requests(0, token_usage_expected=0)
             return ()
         for value in batch:
             protocol.require_capabilities(
@@ -191,58 +185,62 @@ class OpenAIEmbedder(OpenAIClient):
         sampled_assets: frozenset[str] = frozenset(),
         image_parts: Mapping[str, tuple[dict[str, object], ...]] | None = None,
     ) -> object:
-        try:
-            samples = (
-                requests.embedding_samples(
-                    batch,
-                    sample_video=sample_video,
-                    sampled=sampled,
-                    sampled_assets=sampled_assets,
-                    image_parts=image_parts,
-                )
-                if any(value.assets for value in batch)
-                else []
+        samples = (
+            requests.embedding_samples(
+                batch,
+                sample_video=sample_video,
+                sampled=sampled,
+                sampled_assets=sampled_assets,
+                image_parts=image_parts,
             )
-            media.require_inline_media_parts(
-                tuple(
-                    part
-                    for sample in samples
-                    for part in cast(list[dict[str, object]], sample[0]["content"])
-                )
+            if any(value.assets for value in batch)
+            else []
+        )
+        media.require_inline_media_parts(
+            tuple(
+                part
+                for sample in samples
+                for part in cast(list[dict[str, object]], sample[0]["content"])
             )
-            if self._embedding_request_format == "messages":
-                from openai.types.create_embedding_response import CreateEmbeddingResponse
+        )
+        if self._embedding_request_format == "messages":
+            from openai.types.create_embedding_response import CreateEmbeddingResponse
 
-                if not samples:
-                    samples = requests.embedding_samples(batch)
-                body: dict[str, object] = {
-                    "messages": samples[0] if len(samples) == 1 else samples,
-                    "model": self.embedding_model,
-                    # The declared dimension validates output; chat servers may reject it as
-                    # an unsupported Matryoshka truncation request.
-                    "encoding_format": "float",
-                }
-                if self._embeddinggemma2:
-                    # Its chat template emits content only; the tokenizer must add BOS/EOS.
-                    body["add_special_tokens"] = True
+            if not samples:
+                samples = requests.embedding_samples(batch)
+            body: dict[str, object] = {
+                "messages": samples[0] if len(samples) == 1 else samples,
+                "model": self.embedding_model,
+                # The declared dimension validates output; chat servers may reject it as
+                # an unsupported Matryoshka truncation request.
+                "encoding_format": "float",
+            }
+            if self._embeddinggemma2:
+                # Its chat template emits content only; the tokenizer must add BOS/EOS.
+                body["add_special_tokens"] = True
+            try:
                 return client.post(
                     "/embeddings",
                     cast_to=CreateEmbeddingResponse,
                     body=body,
                 )
-            create_embedding = cast(Callable[..., object], client.embeddings.create)
+            except Exception as error:
+                raise ModelError(
+                    "embedding request failed",
+                    reason=protocol._provider_reason(error),
+                    stage="embed",
+                ) from error
+        create_embedding = cast(Callable[..., object], client.embeddings.create)
+        embedding_input = (
+            [value.text for value in batch] if all(not value.assets for value in batch) else samples
+        )
+        try:
             return create_embedding(
-                input=(
-                    [value.text for value in batch]
-                    if all(not value.assets for value in batch)
-                    else samples
-                ),
+                input=embedding_input,
                 model=self.embedding_model,
                 dimensions=self.embedding_dimension,
                 encoding_format="float",
             )
-        except ModelError:
-            raise
         except Exception as error:
             raise ModelError(
                 "embedding request failed",

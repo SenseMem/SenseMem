@@ -14,15 +14,6 @@ from typing import cast
 import numpy as np
 from numpy.typing import NDArray
 
-from sensemem._validation import (
-    non_negative_int,
-    nonempty_text,
-    positive_finite,
-    positive_int,
-    require_aware,
-    strict_bool,
-    unit_interval,
-)
 from sensemem.content import Blob
 from sensemem.events import BoundaryDecision
 from sensemem.exceptions import ValidationError
@@ -36,7 +27,7 @@ _MIN_VISUAL_NORM = 1e-8
 
 @dataclass(slots=True)
 class _StreamState:
-    open_started_at: datetime | None = None
+    open_started_at: datetime
     last_visual_vec: NDArray[np.float32] | None = None
     last_audio_rms: float | None = None
     embedding_centroid: NDArray[np.float32] | None = None
@@ -57,23 +48,20 @@ class FastBoundaryDetector:
         embedding_threshold: float = 0.35,
         silence_rms_threshold: float = 0.01,
     ) -> None:
-        self._min_event_seconds = positive_finite(min_event_seconds, "min_event_seconds")
-        self._max_event_seconds = positive_finite(max_event_seconds, "max_event_seconds")
-        if self._max_event_seconds < self._min_event_seconds:
-            raise ValidationError("max_event_seconds must be >= min_event_seconds")
-        self._max_event_bytes = positive_int(max_event_bytes, "max_event_bytes")
-        self._visual_threshold = unit_interval(visual_threshold, "visual_threshold")
-        self._audio_jump_threshold = unit_interval(audio_jump_threshold, "audio_jump_threshold")
-        self._embedding_threshold = unit_interval(embedding_threshold, "embedding_threshold")
-        self._silence_rms_threshold = unit_interval(silence_rms_threshold, "silence_rms_threshold")
+        self._min_event_seconds = min_event_seconds
+        self._max_event_seconds = max_event_seconds
+        self._max_event_bytes = max_event_bytes
+        self._visual_threshold = visual_threshold
+        self._audio_jump_threshold = audio_jump_threshold
+        self._embedding_threshold = embedding_threshold
+        self._silence_rms_threshold = silence_rms_threshold
         self._lock = RLock()
         self._streams: dict[str, _StreamState] = {}
 
     def reset(self, stream_id: str) -> None:
         """Clear accumulated stage-1 fingerprint state for ``stream_id``."""
-        normalized = nonempty_text(stream_id, "stream_id")
         with self._lock:
-            self._streams.pop(normalized, None)
+            self._streams.pop(stream_id, None)
 
     def observe(
         self,
@@ -85,20 +73,11 @@ class FastBoundaryDetector:
         force: bool = False,
     ) -> BoundaryDecision:
         """Evaluate whether ``chunk`` should seal the currently open event for ``stream_id``."""
-        normalized_stream = nonempty_text(stream_id, "stream_id")
-        require_aware(open_started_at, "open_started_at")
-        total_bytes = non_negative_int(accumulated_bytes, "accumulated_bytes")
-        strict_bool(force, "force")
-
         with self._lock:
-            state = self._streams.get(normalized_stream)
-            if state is None or (
-                state.open_started_at is not None and state.open_started_at != open_started_at
-            ):
+            state = self._streams.get(stream_id)
+            if state is None or state.open_started_at != open_started_at:
                 state = _StreamState(open_started_at=open_started_at)
-                self._streams[normalized_stream] = state
-            elif state.open_started_at is None:
-                state.open_started_at = open_started_at
+                self._streams[stream_id] = state
 
             visual_delta = self._update_visual_delta(state, chunk)
             audio_jump = self._update_audio_jump(state, chunk)
@@ -107,7 +86,7 @@ class FastBoundaryDetector:
         elapsed_seconds = max(0.0, (chunk.occurred_end - open_started_at).total_seconds())
         return self._decide(
             elapsed_seconds=elapsed_seconds,
-            total_bytes=total_bytes,
+            total_bytes=accumulated_bytes,
             force=force,
             visual_delta=visual_delta,
             audio_jump=audio_jump,
@@ -329,8 +308,6 @@ def _samples_rms(frames: bytes, sample_width: int) -> float | None:
 
 
 def _l2_normalize_embedding(vec: NDArray[np.float32]) -> NDArray[np.float32] | None:
-    if vec.ndim != 1 or vec.size == 0 or not np.all(np.isfinite(vec)):
-        return None
     norm = float(np.linalg.norm(vec))
     if norm <= _MIN_VISUAL_NORM:
         return None

@@ -21,7 +21,6 @@ from sensemem.infrastructure.local.store._codec import (
 from sensemem.infrastructure.local.store._connections import Connections
 from sensemem.infrastructure.local.store.rows import (
     StoredEntity,
-    canonical_object_json,
     require_identifier,
 )
 
@@ -105,13 +104,12 @@ def match_or_create_entity(
                 best_id = entity_id
             elif score > second_score:
                 second_score = score
-        matched = (
+        if (
             best_id is not None
             and math.isfinite(best_score)
             and best_score >= minimum_similarity
             and (second_score < 0.0 or (best_score - second_score) >= minimum_margin)
-        )
-        if matched and best_id is not None:
+        ):
             assigned_id = best_id
             score_out: float | None = max(0.0, min(1.0, best_score))
         else:
@@ -193,7 +191,13 @@ class EntityStore:
         state_json = (
             "{}"
             if state is None
-            else canonical_object_json(json.dumps(dict(state), ensure_ascii=False, allow_nan=False))
+            else json.dumps(
+                dict(state),
+                ensure_ascii=False,
+                allow_nan=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
         )
         now = datetime_text(datetime.now(timezone.utc))
         with self._connections.transaction() as connection:
@@ -216,8 +220,12 @@ class EntityStore:
                 else:
                     prior = json.loads(row_text(existing, "state_json"))
                     prior.update(dict(state))
-                    merged_state_json = canonical_object_json(
-                        json.dumps(prior, ensure_ascii=False, allow_nan=False)
+                    merged_state_json = json.dumps(
+                        prior,
+                        ensure_ascii=False,
+                        allow_nan=False,
+                        sort_keys=True,
+                        separators=(",", ":"),
                     )
                 connection.execute(
                     """

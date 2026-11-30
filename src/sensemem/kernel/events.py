@@ -31,7 +31,7 @@ from sensemem.kernel.lifecycle import Lifecycle, OperationLease
 from sensemem.kernel.live_window import LiveWindow
 from sensemem.kernel.materialization import Materializer
 from sensemem.kernel.projection import Projection
-from sensemem.kernel.runtime import Index, Storage, translate_storage_errors
+from sensemem.kernel.runtime import Storage, translate_storage_errors
 from sensemem.kernel.settings import ResolvedSettings
 from sensemem.kernel.tracing import Traced
 from sensemem.kernel.validation import MAX_TEXT_CHARACTERS
@@ -39,6 +39,7 @@ from sensemem.models.base import (
     EmbedTask,
     EventObservation,
     EventSegmentationBackend,
+    GenerationBackend,
     ModelInput,
 )
 from sensemem.prompts import events as event_prompts
@@ -64,10 +65,9 @@ class EventEngine(Traced):
         hydrator: Hydrator,
         materializer: Materializer,
         live_window: LiveWindow,
-        detector: FastBoundaryDetector | None = None,
+        detector: FastBoundaryDetector,
+        projection: Projection,
         segmenter: EventSegmentationBackend | None = None,
-        projection: Projection | None = None,
-        index: Index | None = None,
     ) -> None:
         super().__init__(tracer)
         self._storage = storage
@@ -77,30 +77,9 @@ class EventEngine(Traced):
         self._hydrator = hydrator
         self._materializer = materializer
         self._live_window = live_window
-        self._detector = (
-            detector
-            if detector is not None
-            else FastBoundaryDetector(
-                min_event_seconds=settings.boundary_min_event_seconds,
-                max_event_seconds=settings.boundary_max_event_seconds,
-                max_event_bytes=settings.boundary_max_event_bytes,
-            )
-        )
+        self._detector = detector
         self._segmenter = segmenter
-        self._projection = (
-            projection
-            if projection is not None
-            else (
-                Projection(
-                    tracer=tracer,
-                    storage=storage,
-                    index=index,
-                    lifecycle=lifecycle,
-                )
-                if index is not None
-                else None
-            )
-        )
+        self._projection = projection
 
     def ingest_chunk(self, chunk: StreamChunk) -> tuple[LiveWindowSnapshot, MemoryRecord | None]:
         """Append ``chunk`` to the live window immediately and seal if stage-1 triggers."""
@@ -108,12 +87,7 @@ class EventEngine(Traced):
         if not isinstance(chunk, StreamChunk):
             raise ValidationError("chunk must be a StreamChunk")
         snapshot = self._live_window.append(chunk)
-        open_state = self._live_window.open_event_chunks(chunk.stream_id)
-        accumulated_bytes = (
-            sum(_chunk_bytes(item) for item in open_state[1])
-            if open_state is not None
-            else _chunk_bytes(chunk)
-        )
+        accumulated_bytes = self._live_window.accumulated_bytes(chunk.stream_id)
         decision = self._detector.observe(
             chunk.stream_id,
             chunk,
@@ -135,16 +109,12 @@ class EventEngine(Traced):
 
     def _seal_stream(self, stream_id: str) -> MemoryRecord | None:
         """Atomically drain and persist open chunks for ``stream_id`` as an atomic event."""
-        self._lifecycle.require_open()
-        normalized = nonempty_text(stream_id, "stream_id")
-        sealed = self._live_window.seal_open_event(normalized)
-        self._detector.reset(normalized)
+        sealed = self._live_window.seal_open_event(stream_id)
+        self._detector.reset(stream_id)
         if sealed is None:
             return None
         open_event_id, chunks = sealed
-        if not chunks:
-            return None
-        return self._persist_atomic_event(open_event_id, normalized, chunks)
+        return self._persist_atomic_event(open_event_id, stream_id, chunks)
 
     def compact_events(
         self,
@@ -171,7 +141,7 @@ class EventEngine(Traced):
             days_created, episodes_compacted = self._compact_episodes_to_days(
                 stream_id=normalized_stream,
             )
-            if (episodes_created or days_created) and self._projection is not None:
+            if episodes_created or days_created:
                 with self._storage.write_lock:
                     self._projection.drain(force=True)
             return CompactionReport(
@@ -209,7 +179,7 @@ class EventEngine(Traced):
                 *(ContentPart("asset", asset.sha256) for asset in assets),
             )
             now = datetime.now(timezone.utc)
-            memory_id = trimmed_text(open_event_id, "open_event_id")
+            memory_id = open_event_id
             stored_memory = StoredMemory(
                 memory_id=memory_id,
                 content=summary,
@@ -235,9 +205,8 @@ class EventEngine(Traced):
             with translate_storage_errors("write sealed atomic event"):
                 self._storage.store.records.write_memories((stored_memory,), embeddings)
             lease.persisted.update(asset.asset_id for asset in assets)
-            if self._projection is not None:
-                with self._storage.write_lock:
-                    self._projection.drain(force=True)
+            with self._storage.write_lock:
+                self._projection.drain(force=True)
             with translate_storage_errors("hydrate sealed atomic event"):
                 authoritative = self._storage.store.records.read_memory(memory_id)
             if authoritative is None:
@@ -262,8 +231,6 @@ class EventEngine(Traced):
                 text_items.append(clean_text)
             for start in range(0, len(chunk.media), _MEDIA_BATCH_LIMIT):
                 batch = chunk.media[start : start + _MEDIA_BATCH_LIMIT]
-                if not batch:
-                    continue
                 prepared = self._materializer.materialize_content(batch, lease)
                 for asset in prepared.assets:
                     assets_by_id.setdefault(asset.asset_id, asset)
@@ -283,17 +250,18 @@ class EventEngine(Traced):
         metadata: dict[str, object],
     ) -> str:
         if self._segmenter is not None:
-            segmented = self._segmenter_summary(chunks, assets)
+            segmented = self._segmenter_summary(self._segmenter, chunks, assets)
             if segmented is not None:
                 return _clamp_summary(segmented)
         if (
-            self._backends.answerer is not None
+            (answerer := self._backends.answerer) is not None
             and Modality.TEXT in self._backends.generation_capabilities
             and (
                 text_items or _has_supported_assets(assets, self._backends.generation_capabilities)
             )
         ):
             generated = self._answerer_atomic_summary(
+                answerer,
                 stream_id=stream_id,
                 chunks=chunks,
                 assets=assets,
@@ -317,11 +285,10 @@ class EventEngine(Traced):
 
     def _segmenter_summary(
         self,
+        segmenter: EventSegmentationBackend,
         chunks: Sequence[StreamChunk],
         assets: tuple[StoredAsset, ...],
     ) -> str | None:
-        if self._segmenter is None:
-            return None
         asset_by_digest = {asset.sha256: self._hydrator.asset_ref(asset) for asset in assets}
         observations: list[EventObservation] = []
         for chunk in chunks:
@@ -342,15 +309,13 @@ class EventEngine(Traced):
             with self._model_trace(
                 "event_segmentation",
                 "event.segment",
-                model=self._segmenter.event_model,
+                model=segmenter.event_model,
                 batch_size=len(observations),
                 modalities=(m for obs in observations for m in obs.content.modalities),
             ):
                 mark_model_requests(1)
-                segments = self._segmenter.segment_events(tuple(observations), end_of_stream=True)
-        except SenseMemError:
-            return None
-        except Exception:
+                segments = segmenter.segment_events(tuple(observations), end_of_stream=True)
+        except ModelError:
             return None
         joined = "\n".join(
             segment.summary.strip() for segment in segments if segment.summary.strip()
@@ -359,6 +324,7 @@ class EventEngine(Traced):
 
     def _answerer_atomic_summary(
         self,
+        answerer: GenerationBackend,
         *,
         stream_id: str,
         chunks: Sequence[StreamChunk],
@@ -367,9 +333,6 @@ class EventEngine(Traced):
         occurred_at: datetime,
         occurred_end: datetime,
     ) -> str | None:
-        answerer = self._backends.answerer
-        if answerer is None:
-            return None
         supported_assets = tuple(
             self._hydrator.asset_ref(asset)
             for asset in assets
@@ -397,11 +360,15 @@ class EventEngine(Traced):
             occurred_end=occurred_end,
             chunk_count=len(chunks),
         )
-        return self._generate_summary(prompt, (hit,))
+        return self._generate_summary(answerer, prompt, (hit,))
 
-    def _generate_summary(self, prompt: str, hits: Sequence[SearchHit]) -> str | None:
-        answerer = self._backends.answerer
-        if answerer is None or Modality.TEXT not in self._backends.generation_capabilities:
+    def _generate_summary(
+        self,
+        answerer: GenerationBackend,
+        prompt: str,
+        hits: Sequence[SearchHit],
+    ) -> str | None:
+        if Modality.TEXT not in self._backends.generation_capabilities:
             return None
         try:
             mark_model_requests(1)
@@ -411,9 +378,7 @@ class EventEngine(Traced):
                 answer_policy="best_effort",
                 exhaustive=False,
             )
-        except SenseMemError:
-            return None
-        except Exception:
+        except ModelError:
             return None
         if result.abstained or not result.answer.strip():
             return None
@@ -493,8 +458,6 @@ class EventEngine(Traced):
         )
 
     def _embed_inputs(self, inputs: Sequence[ModelInput]) -> tuple[tuple[float, ...], ...]:
-        if not inputs:
-            return ()
         with self._model_trace(
             "embedding",
             "embeddings",
@@ -656,7 +619,7 @@ class EventEngine(Traced):
         occurred_at: datetime,
         occurred_end: datetime,
     ) -> str:
-        if self._backends.answerer is not None:
+        if (answerer := self._backends.answerer) is not None:
             hits = tuple(_text_search_hit(item) for item in group)
             prompt = event_prompts.episode_summary_prompt(
                 stream_id=stream_id,
@@ -664,7 +627,7 @@ class EventEngine(Traced):
                 occurred_end=occurred_end,
                 atomic_count=len(group),
             )
-            generated = self._generate_summary(prompt, hits)
+            generated = self._generate_summary(answerer, prompt, hits)
             if generated is not None:
                 return _clamp_summary(generated)
         lines = [f"[{_effective_start(item).isoformat()}] {item.content.strip()}" for item in group]
@@ -677,14 +640,14 @@ class EventEngine(Traced):
         utc_day: date,
     ) -> str:
         day_label = utc_day.isoformat()
-        if self._backends.answerer is not None:
+        if (answerer := self._backends.answerer) is not None:
             hits = tuple(_text_search_hit(item) for item in group)
             prompt = event_prompts.day_summary_prompt(
                 stream_id=stream_id,
                 utc_date=day_label,
                 episode_count=len(group),
             )
-            generated = self._generate_summary(prompt, hits)
+            generated = self._generate_summary(answerer, prompt, hits)
             if generated is not None:
                 return _clamp_summary(generated)
         lines = [f"{day_label} ({stream_id or 'default'}):"]
@@ -692,19 +655,6 @@ class EventEngine(Traced):
             f"- [{_effective_start(item).isoformat()}] {item.content.strip()}" for item in group
         )
         return _clamp_summary("\n".join(lines))
-
-
-def _chunk_bytes(chunk: StreamChunk) -> int:
-    total = len(chunk.text.encode("utf-8"))
-    for item in chunk.media:
-        if isinstance(item, Blob):
-            total += len(item.data)
-        elif isinstance(item, Path):
-            try:
-                total += item.stat().st_size
-            except OSError:
-                continue
-    return total
 
 
 def _resolve_chunk_refs(
@@ -766,7 +716,7 @@ def _fallback_atomic_summary(
 ) -> str:
     if text_items:
         return "\n".join(_dedupe_consecutive(text_items))
-    duration_s = max(0.0, (occurred_end - occurred_at).total_seconds())
+    duration_s = (occurred_end - occurred_at).total_seconds()
     counts = Counter(asset.modality for asset in assets)
     modality_desc = (
         ", ".join(f"{counts[kind]} {kind}" for kind in sorted(counts)) if counts else "no media"
@@ -783,8 +733,6 @@ def _fallback_atomic_summary(
 
 def _clamp_summary(text: str) -> str:
     cleaned = text.strip()
-    if not cleaned:
-        return "Event summary unavailable."
     if len(cleaned) <= MAX_TEXT_CHARACTERS:
         return cleaned
     return cleaned[:MAX_TEXT_CHARACTERS].rstrip()

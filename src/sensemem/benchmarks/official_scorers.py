@@ -1306,7 +1306,7 @@ def _locomo_tokens(value: str) -> list[str]:
 
 
 def _locomo_prediction(value: str) -> str:
-    cleaned = str(value or "").strip()
+    cleaned = value.strip()
     boxed = _last_boxed_value(cleaned)
     if boxed is not None:
         return boxed
@@ -1373,7 +1373,7 @@ def _porter() -> _Stemmer:
 
 def _mem_gallery_normalize(value: str) -> str:
     # a93959e1e978/evaluation.py uses regex, whose word boundaries include combining marks.
-    normalized = str(value).lower()
+    normalized = value.lower()
     normalized = regex.sub(r"(?<=\d)\.(?=\d)", "DOTPLACEHOLDER", normalized)
     normalized = normalized.replace("_", "UNDERSCOREPLACEHOLDER")
     normalized = regex.sub(r"\b(a|an|the|and)\b", " ", normalized)
@@ -1496,7 +1496,7 @@ def _json_object(value: str) -> Mapping[str, object]:
 def _atm_judge_accuracy(value: str) -> float:
     try:
         payload = _json_object(value)
-    except (ValueError, json.JSONDecodeError):
+    except ValueError:
         payload = {}
     if "accuracy" in payload:
         # run_llm_judge converts the verdict before summarize_atm coerces scores.
@@ -1514,15 +1514,15 @@ def _gallery_judge_score(value: str) -> float:
     try:
         payload = _json_object(value)
         raw_score = payload.get("score")
-        if isinstance(raw_score, bool):
-            raise ValueError
-        return float(cast(str | int | float, raw_score))
-    except (TypeError, ValueError, json.JSONDecodeError):
-        for pattern in (
-            r'"score"\s*:\s*([0-9.]+)',
-            r"score\s*:\s*([0-9.]+)",
-        ):
-            match = re.search(pattern, value, re.IGNORECASE)
-            if match is not None:
-                return float(match.group(1))
+        if isinstance(raw_score, str | int | float) and not isinstance(raw_score, bool):
+            return float(raw_score)
+    except ValueError:
+        pass
+    for pattern in (
+        r'"score"\s*:\s*([0-9.]+)',
+        r"score\s*:\s*([0-9.]+)",
+    ):
+        match = re.search(pattern, value, re.IGNORECASE)
+        if match is not None:
+            return float(match.group(1))
     raise ValueError("Mem-Gallery judge did not return a numeric score")

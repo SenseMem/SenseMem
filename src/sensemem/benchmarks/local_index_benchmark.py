@@ -327,7 +327,7 @@ def _require_empty_directory(path: Path) -> None:
 
 def _validate_shape(*, rows: int, dimension: int, queries: int, k: int) -> None:
     for name, value in (("rows", rows), ("dimension", dimension), ("queries", queries), ("k", k)):
-        if isinstance(value, bool) or value <= 0:
+        if value <= 0:
             raise ValueError(f"{name} must be a positive integer")
     if k > rows:
         raise ValueError("k must not exceed rows")

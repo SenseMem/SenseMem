@@ -35,7 +35,7 @@ class ScoredValue:
     def __post_init__(self) -> None:
         if not self.sample_id.strip() or not self.cluster_id.strip():
             raise ValueError("sample and cluster IDs must be non-empty")
-        if isinstance(self.value, bool) or not isinstance(self.value, int | float):
+        if isinstance(self.value, bool):
             raise ValueError("sample scores must be numeric")
         if not math.isfinite(self.value):
             raise ValueError("sample scores must be finite")

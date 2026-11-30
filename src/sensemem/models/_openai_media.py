@@ -61,14 +61,23 @@ def transcription_file(
 ) -> Generator[tuple[str, object, str] | None, None, None]:
     """Yield one asset's multipart file part, or None when a video holds no audio stream."""
     if modality is not Modality.VIDEO:
-        with path.open("rb") as stream:
+        try:
+            stream = path.open("rb")
+        except OSError as error:
+            raise ModelError(
+                "local media asset is unavailable",
+                reason="asset_unavailable",
+                subject=asset.id,
+                stage="transcribe",
+            ) from error
+        with stream:
             yield (asset.name or path.name, stream, media_type)
         return
-    track = _demuxed_audio(path)
+    track = _demuxed_audio(asset.id, path)
     yield None if track is None else (f"{Path(asset.name or path.name).stem}.wav", track, _WAV_TYPE)
 
 
-def _demuxed_audio(path: Path) -> BytesIO | None:
+def _demuxed_audio(asset_id: str, path: Path) -> BytesIO | None:
     """Return a video's complete audio track as 16 kHz mono WAV, or None when it has none.
 
     /v1/audio/transcriptions accepts flac, mp3, mp4, mpeg, mpga, m4a, ogg, wav and webm, while
@@ -90,26 +99,34 @@ def _demuxed_audio(path: Path) -> BytesIO | None:
             stage="transcribe",
         ) from error
     encoded = BytesIO()
-    with av.open(str(path)) as container:
-        if not container.streams.audio:
-            return None
-        # 16 kHz mono s16 is the input an ASR model consumes, so this normalizes to the
-        # endpoint's own rate rather than discarding detail it would keep, and pcm_s16le is a
-        # built-in FFmpeg codec rather than an optional library, so it is present in every PyAV
-        # build. Both flushes below are what carry the tail of the track.
-        # ponytail: PCM costs 32 kB/s, so one request holds roughly 13 minutes before the
-        # provider's file-size limit rejects it. Move to libopus in Ogg (~2 hours per request)
-        # once a single video longer than that is measured on this route.
-        resampler = av.AudioResampler(format="s16", layout="mono", rate=_ASR_SAMPLE_RATE)
-        with av.open(encoded, "w", format="wav") as target:
-            stream = target.add_stream("pcm_s16le", rate=_ASR_SAMPLE_RATE, layout="mono")
-            source = container.decode(container.streams.audio[0])
-            for frame in chain(source, (None,)):
-                for chunk in resampler.resample(frame):
-                    for packet in stream.encode(chunk):
-                        target.mux(packet)
-            for packet in stream.encode(None):
-                target.mux(packet)
+    try:
+        with av.open(str(path)) as container:
+            if not container.streams.audio:
+                return None
+            # 16 kHz mono s16 is the input an ASR model consumes, so this normalizes to the
+            # endpoint's own rate rather than discarding detail it would keep, and pcm_s16le is a
+            # built-in FFmpeg codec rather than an optional library, so it is present in every PyAV
+            # build. Both flushes below are what carry the tail of the track.
+            # ponytail: PCM costs 32 kB/s, so one request holds roughly 13 minutes before the
+            # provider's file-size limit rejects it. Move to libopus in Ogg (~2 hours per request)
+            # once a single video longer than that is measured on this route.
+            resampler = av.AudioResampler(format="s16", layout="mono", rate=_ASR_SAMPLE_RATE)
+            with av.open(encoded, "w", format="wav") as target:
+                stream = target.add_stream("pcm_s16le", rate=_ASR_SAMPLE_RATE, layout="mono")
+                source = container.decode(container.streams.audio[0])
+                for frame in chain(source, (None,)):
+                    for chunk in resampler.resample(frame):
+                        for packet in stream.encode(chunk):
+                            target.mux(packet)
+                for packet in stream.encode(None):
+                    target.mux(packet)
+    except (av.FFmpegError, OSError, ValueError) as error:
+        raise ModelError(
+            "cannot demux video audio for transcription",
+            reason="asset_unavailable",
+            subject=asset_id,
+            stage="transcribe",
+        ) from error
     encoded.seek(0)
     return encoded
 
@@ -304,8 +321,9 @@ def _bounded_image_url(
     max_encoded_bytes: int = _MAX_INLINE_MODEL_ITEM_BYTES,
 ) -> str | None:
     """Inspect headers before decoding, and transform only when a source needs transport bounds."""
-    _require_asset_integrity((asset,))
-    _modality, _media_type, path = resolved_asset(asset)
+    ((_, actual_size),) = _require_asset_integrity((asset,))
+    assert asset.path is not None
+    path = asset.path
     try:
         from PIL import Image, ImageOps
     except ImportError as error:
@@ -327,7 +345,7 @@ def _bounded_image_url(
                     )
                 if (
                     pixels <= max_pixels
-                    and _inline_item_size(asset, cast(int, asset.size_bytes)) <= max_encoded_bytes
+                    and _inline_item_size(asset, actual_size) <= max_encoded_bytes
                 ):
                     return None
                 image = (
@@ -533,14 +551,7 @@ def _oversized_video_parts(
     frames = _video_frame_urls(asset, count=16)
     if frames is None:
         return None
-    parts: tuple[dict[str, object], ...] = tuple(
-        {"type": "image_url", "image_url": {"url": frame}} for frame in frames
-    )
-    try:
-        require_inline_media_parts(parts)
-    except ModelError:
-        return None
-    return parts
+    return tuple({"type": "image_url", "image_url": {"url": frame}} for frame in frames)
 
 
 def _omitted_grounding_media(
@@ -652,8 +663,8 @@ def _qwen_video_url(asset: AssetRef) -> str:  # noqa: C901 - keep packet ownersh
     """
     import av
 
-    _modality, media_type, _path = resolved_asset(asset)
-    original = asset_data(asset)
+    _modality, media_type, path = resolved_asset(asset)
+    original = asset_data(asset, path=path)
     try:
         with av.open(BytesIO(base64.b64decode(original)), "r") as source:
             if not any(stream.codec_context.name == "opus" for stream in source.streams.audio):
@@ -743,8 +754,8 @@ def _video_frame_urls(  # noqa: C901 - bounded ordered sampling in one decode pa
         import av
     except ImportError:
         return None
+    _modality, _media_type, path = resolved_asset(asset)
     try:
-        _modality, _media_type, path = resolved_asset(asset)
         with av.open(str(path)) as container:
             if not container.streams.video:
                 return None

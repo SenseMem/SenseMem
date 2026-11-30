@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import binascii
 import io
 import wave
 from typing import Annotated, Literal, Self
@@ -47,7 +46,7 @@ class DialoguePlayback(BaseModel):
     def decode_pcm(self) -> Self:
         try:
             self._pcm = base64.b64decode(self.pcm_s16le, validate=True)
-        except (binascii.Error, ValueError):
+        except ValueError:
             raise ValueError("playback PCM must be valid base64") from None
         if len(self._pcm) != self.rendered_samples * 2:
             raise ValueError(
@@ -79,7 +78,6 @@ class PerceptionSource(BaseModel):
     def ordered(self) -> Self:
         if (
             self.occurred_end < self.occurred_at
-            or any(value < 1 for value in self.frame_sequences)
             or tuple(sorted(set(self.frame_sequences))) != self.frame_sequences
         ):
             raise ValueError("perception provenance must retain ordered frames and times")

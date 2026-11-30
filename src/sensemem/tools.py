@@ -7,7 +7,7 @@ import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from threading import RLock
+from threading import Lock
 from types import MappingProxyType
 from typing import Generic, Literal, Protocol, TypeVar, runtime_checkable
 
@@ -345,7 +345,7 @@ class ToolRegistry:
     def __init__(self, tools: Sequence[RegisteredTool] = ()) -> None:
         self._tools: dict[str, RegisteredTool] = {}
         self._state = _ToolState()
-        self._lock = RLock()
+        self._lock = Lock()
         for tool in tools:
             self.register(tool)
 
@@ -407,11 +407,13 @@ class ToolRegistry:
                 error=ToolError("invalid_output", "Tool output did not match its call."),
             )
         if result.error is not None:
-            return ToolResult(
-                call_id,
-                name,
-                error=ToolError(result.error.code, _ERROR_MESSAGES[result.error.code]),
-            )
+            message = _ERROR_MESSAGES[result.error.code]
+            if result.error.message != message:
+                return ToolResult(
+                    call_id,
+                    name,
+                    error=ToolError(result.error.code, message),
+                )
         return result
 
     def resources(self) -> tuple[Closable, ...]:

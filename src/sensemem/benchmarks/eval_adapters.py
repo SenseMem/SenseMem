@@ -413,9 +413,11 @@ class MediaResolver:
     def _media_index(self) -> dict[str, list[Path]]:
         if self._index is not None:
             return self._index
+        root = self.root
+        assert root is not None
         index: dict[str, list[Path]] = {}
         for path in self._media_files():
-            relative = path.relative_to(cast(Path, self.root)).with_suffix("").as_posix().casefold()
+            relative = path.relative_to(root).with_suffix("").as_posix().casefold()
             keys = {relative, path.stem.casefold()}
             if path.stem.isdigit():
                 keys.add(str(int(path.stem)))
@@ -440,13 +442,13 @@ class MediaResolver:
         files = self._media_files()
         if not candidates:
             return files
+        root = self.root
+        assert root is not None
         keys = {Path(value).stem.casefold() for value in candidates}
         return tuple(
             path
             for path in files
-            if keys.intersection(
-                part.casefold() for part in path.relative_to(cast(Path, self.root)).parts
-            )
+            if keys.intersection(part.casefold() for part in path.relative_to(root).parts)
         )
 
 

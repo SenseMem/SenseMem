@@ -11,6 +11,7 @@ from sensemem import (
     EventChunk,
     MemoryRecord,
     SearchResult,
+    SenseMemError,
     StreamChunk,
     StreamCommit,
     ValidationError,
@@ -38,7 +39,7 @@ class EventCapture:
         self.pending: deque[StreamChunk] = deque()
         self.closed = False
         self.processing = False
-        self.failure: Exception | None = None
+        self.failure: SenseMemError | None = None
         self.task: asyncio.Task[None] | None = None
 
     async def _consume(self) -> None:
@@ -51,7 +52,7 @@ class EventCapture:
                 self.state_changed()
             try:
                 await self._drain_pending(ending=ending)
-            except Exception as error:
+            except SenseMemError as error:
                 self.failure = error
                 return
             else:

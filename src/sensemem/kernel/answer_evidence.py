@@ -120,10 +120,12 @@ class EvidenceGeneration:
             return question, tuple(hits)
         question_ids = {asset.id for asset in question.assets}
         available = {
-            asset.id: asset
+            asset.id: (asset, asset.modality)
             for hit in hits
             for asset in hit.assets
-            if asset.modality in self.generation_capabilities and asset.id not in question_ids
+            if asset.modality is not None
+            and asset.modality in self.generation_capabilities
+            and asset.id not in question_ids
         }
         indexed = tuple(available.values())[:64]
         selected: tuple[int, ...] = ()
@@ -135,14 +137,14 @@ class EvidenceGeneration:
                 "available_media": [
                     {
                         "media_index": index,
-                        "modality": asset.modality.value if asset.modality else None,
+                        "modality": modality.value,
                         "evidence_indices": [
                             position
                             for position, hit in enumerate(hits)
                             if any(item.id == asset.id for item in hit.assets)
                         ],
                     }
-                    for index, asset in enumerate(indexed)
+                    for index, (asset, modality) in enumerate(indexed)
                 ],
                 "max_items": self._media_max_items,
             }
@@ -163,7 +165,7 @@ class EvidenceGeneration:
                 or len(set(selected)) != len(selected)
             ):
                 selected = ()
-        chosen = {indexed[index].id for index in selected} | question_ids
+        chosen = {indexed[index][0].id for index in selected} | question_ids
         routed = []
         for hit in hits:
             retained = tuple(asset for asset in hit.assets if asset.id in chosen)

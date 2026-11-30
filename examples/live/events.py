@@ -56,7 +56,7 @@ def open_event_memory(config: MemorySpec) -> tuple[AsyncMemory, GenerationBacken
         composition = build_memory_composition(config)
         cleanup.callback(composition.close)
         generation = composition.plugins.answerer
-        if not isinstance(generation, GenerationBackend):
+        if generation is None:
             raise ValidationError("the live example requires a generation backend")
         required = frozenset({Modality.TEXT, Modality.IMAGE, Modality.AUDIO, Modality.VIDEO})
         if not required <= generation.generation_capabilities:

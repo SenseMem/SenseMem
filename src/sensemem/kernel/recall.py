@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -20,6 +19,7 @@ from sensemem._telemetry import (
     RECALL_SHAPE,
     mark_model_requests,
 )
+from sensemem._validation import non_negative_int, positive_finite, positive_int
 from sensemem.content import AssetRef, Blob, ContentInput, content_atoms
 from sensemem.evidence_ops import EvidenceOperationOutcome, operate_over_hits
 from sensemem.exceptions import MemoryNotFoundError, ModelError, ValidationError
@@ -185,7 +185,7 @@ class RecallReads:
         max_rows: int,
         entity_id: str | None = None,
     ) -> RecallRows:
-        scope = self._context.scope or RetrievalScope()
+        place_id = None if self._context.scope is None else self._context.scope.place_id
         return self._hits(
             self._store.recall.match_memories(
                 tuple(terms),
@@ -195,7 +195,7 @@ class RecallReads:
                 modality=None if modality is None else modality.value,
                 memory_type=self._memory_type(memory_type),
                 max_rows=max_rows,
-                place_id=scope.place_id,
+                place_id=place_id,
                 entity_id=entity_id,
             )
         )
@@ -209,7 +209,7 @@ class RecallReads:
         memory_type: MemoryCategory | None,
         max_rows: int,
     ) -> RecallRows:
-        scope = self._context.scope or RetrievalScope()
+        place_id = None if self._context.scope is None else self._context.scope.place_id
         return self._hits(
             self._store.recall.memories_in_window(
                 occurred_from=occurred_from,
@@ -217,7 +217,7 @@ class RecallReads:
                 modality=None if modality is None else modality.value,
                 memory_type=self._memory_type(memory_type),
                 max_rows=max_rows,
-                place_id=scope.place_id,
+                place_id=place_id,
             )
         )
 
@@ -229,14 +229,14 @@ class RecallReads:
         after: int,
         max_rows: int,
     ) -> RecallRows:
-        scope = self._context.scope or RetrievalScope()
+        place_id = None if self._context.scope is None else self._context.scope.place_id
         return self._hits(
             self._store.recall.neighbor_memories(
                 tuple(memory_ids),
                 before=before,
                 after=after,
                 max_rows=max_rows,
-                place_id=scope.place_id,
+                place_id=place_id,
             )
         )
 
@@ -449,22 +449,14 @@ def _validate_zoom_args(
     normalized_id = validated_identifier(event_id, "event_id")
     if not isinstance(resolution, ZoomResolution):
         raise ValidationError("zoom resolution is invalid")
-    for bound, name in ((start_ms, "start_ms"), (end_ms, "end_ms")):
-        if bound is not None and (
-            isinstance(bound, bool) or not isinstance(bound, int) or bound < 0
-        ):
-            raise ValidationError(f"{name} must be a non-negative integer")
+    if start_ms is not None:
+        non_negative_int(start_ms, "start_ms")
+    if end_ms is not None:
+        non_negative_int(end_ms, "end_ms")
     if start_ms is not None and end_ms is not None and end_ms <= start_ms:
         raise ValidationError("end_ms must be greater than start_ms")
-    if (
-        isinstance(fps, bool)
-        or not isinstance(fps, (int, float))
-        or not math.isfinite(fps)
-        or fps <= 0
-    ):
-        raise ValidationError("fps must be a positive finite number")
-    if isinstance(max_frames, bool) or not isinstance(max_frames, int) or max_frames < 1:
-        raise ValidationError("max_frames must be a positive integer")
+    positive_finite(fps, "fps")
+    positive_int(max_frames, "max_frames")
     return normalized_id
 
 
@@ -513,7 +505,6 @@ class ProgressiveRecall(Traced):
         retrieval: Retrieval,
     ) -> None:
         super().__init__(tracer)
-        self._storage = storage
         self._store = storage.store
         self._assets = storage.assets
         self._write_lock = storage.write_lock

@@ -128,22 +128,18 @@ def asset_url_part(
     asset: AssetRef,
     cache: dict[str, str],
 ) -> dict[str, object]:
-    modality, _media_type, _path = resolved_asset(asset)
+    modality, media_type, path = resolved_asset(asset)
     kind = f"{modality.value}_url"
     url = cache.get(asset.id)
     if url is None:
-        url = asset_url(asset)
+        url = f"data:{media_type};base64,{asset_data(asset, path=path)}"
         cache[asset.id] = url
     return {"type": kind, kind: {"url": url}}
 
 
-def asset_url(asset: AssetRef) -> str:
-    _modality, media_type, _path = resolved_asset(asset)
-    return f"data:{media_type};base64,{asset_data(asset)}"
-
-
-def asset_data(asset: AssetRef) -> str:
-    _modality, _media_type, path = resolved_asset(asset)
+def asset_data(asset: AssetRef, *, path: Path | None = None) -> str:
+    if path is None:
+        _modality, _media_type, path = resolved_asset(asset)
     try:
         data = path.resolve(strict=True).read_bytes()
     except OSError:
@@ -163,10 +159,11 @@ def asset_data(asset: AssetRef) -> str:
 
 def resolved_asset(asset: AssetRef) -> tuple[Modality, str, Path]:
     if (
-        not asset.is_resolved
-        or asset.modality is None
+        asset.modality is None
         or asset.media_type is None
         or asset.path is None
+        or asset.size_bytes is None
+        or asset.sha256 is None
     ):
         raise ValidationError("asset reference must be resolved before model use")
     return asset.modality, asset.media_type, asset.path

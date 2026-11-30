@@ -34,7 +34,12 @@ from sensemem.kernel.runtime import Storage, translate_storage_errors
 from sensemem.kernel.settings import ResolvedSettings
 from sensemem.kernel.tracing import Traced, record_identity_yield
 from sensemem.kernel.validation import MAX_TEXT_CHARACTERS
-from sensemem.models.base import ModelInput, VisionAnalysisBackend
+from sensemem.models.base import (
+    FaceBackend,
+    ModelInput,
+    VisionAnalysisBackend,
+    VisionDescriptionBackend,
+)
 from sensemem.perception import (
     FaceAnalysis,
     VisualDescription,
@@ -109,7 +114,7 @@ class Vision(Traced):
         if not pending:
             # No request is made, so the vision span and its token counters never open: a run that
             # re-ingests a described corpus reports zero vision cost because it paid none.
-            return dict(cached)
+            return cached
         try:
             descriptions = self._described_batch(pending, operation)
         except ModelError as error:
@@ -130,7 +135,7 @@ class Vision(Traced):
             )
             # Native media or an existing transcript still supplies a usable representation.
             # Leave failed captions uncached so later ingestion can try again.
-            return dict(cached)
+            return cached
         fresh = dict(zip((asset.asset_id for asset in pending), descriptions, strict=True))
         operation.descriptions.update(fresh)
         return {**cached, **fresh}
@@ -143,7 +148,8 @@ class Vision(Traced):
         required: frozenset[str] = frozenset(),
     ) -> tuple[str, ...]:
         """Describe transient query anchors; preserve errors needed for modality conversion."""
-        if self._backends.vision_describer is None:
+        backend = self._backends.vision_describer
+        if backend is None:
             return ()
         images = tuple(
             {
@@ -160,7 +166,8 @@ class Vision(Traced):
             descriptions: tuple[VisualDescription | ModelError, ...]
             try:
                 descriptions = self._vision_descriptions(
-                    tuple(self._hydrator.model_input(asset_content(asset)) for asset in pending)
+                    backend,
+                    tuple(self._hydrator.model_input(asset_content(asset)) for asset in pending),
                 )
             except ModelError as error:
                 LOGGER.warning(
@@ -227,6 +234,8 @@ class Vision(Traced):
         operation: OperationAssets,
     ) -> tuple[VisualDescription, ...]:
         """Describe one batch; the adapter owns its request retry budget."""
+        backend = self._backends.vision_describer
+        assert backend is not None
         inputs = tuple(
             self._hydrator.model_input(
                 replace(
@@ -249,7 +258,7 @@ class Vision(Traced):
             )
             for asset in pending
         )
-        return self._vision_descriptions(inputs)
+        return self._vision_descriptions(backend, inputs)
 
     def persist_descriptions(self, operation: OperationAssets) -> None:
         """Cache captions derived in this operation, once their assets are stored.
@@ -290,7 +299,8 @@ class Vision(Traced):
         cached when the memory carrying the frame is written -- the row's foreign key is the
         asset, which does not exist until then.
         """
-        if self._backends.vision_describer is None:
+        backend = self._backends.vision_describer
+        if backend is None:
             raise ModelError(
                 "vision description backend is not configured",
                 reason="backend_not_configured",
@@ -319,20 +329,20 @@ class Vision(Traced):
             )
             if pending:
                 fresh = self._vision_descriptions(
-                    tuple(self._hydrator.model_input(prepared[index]) for _id, index in pending)
+                    backend,
+                    tuple(self._hydrator.model_input(prepared[index]) for _id, index in pending),
                 )
                 described.update(
                     zip((asset_id for asset_id, _index in pending), fresh, strict=True)
                 )
             return tuple(described[asset_id].content for asset_id in asset_ids)
 
-    def _vision_descriptions(self, inputs: Sequence[ModelInput]) -> tuple[VisualDescription, ...]:
+    def _vision_descriptions(
+        self,
+        backend: VisionDescriptionBackend,
+        inputs: Sequence[ModelInput],
+    ) -> tuple[VisualDescription, ...]:
         """Validate one adapter call and account for its final failure."""
-        if self._backends.vision_describer is None:
-            raise ModelError(
-                "vision description backend is not configured",
-                reason="backend_not_configured",
-            )
         inputs = tuple(inputs)
         # Media only: an input's text is the context this write derived for the visual, and a
         # describer's capability set is narrowed to image and video at construction, so counting
@@ -362,7 +372,6 @@ class Vision(Traced):
             # used is counted as a failed batch too, and so that the count lands on a span the
             # evaluation telemetry aggregates -- it reads counters only from model spans.
             try:
-                backend = self._backends.vision_describer
                 if isinstance(backend, VisionAnalysisBackend):
                     return validated_descriptions(backend.describe_analysis(inputs), inputs)
                 raw = backend.describe(inputs)
@@ -380,7 +389,8 @@ class Vision(Traced):
         assets: Sequence[StoredAsset],
         operation: OperationAssets,
     ) -> None:
-        if self._backends.face_analyzer is None:
+        analyzer = self._backends.face_analyzer
+        if analyzer is None:
             raise ModelError("no face backend is configured", reason="backend_not_configured")
         face_assets = tuple(
             {
@@ -406,7 +416,8 @@ class Vision(Traced):
                     operation.face_observations[asset.asset_id] = observations
         if missing:
             analyses = self._analyze_faces(
-                tuple(self._hydrator.asset_ref(asset) for asset in missing)
+                analyzer,
+                tuple(self._hydrator.asset_ref(asset) for asset in missing),
             )
             with (
                 self._trace("sensemem.storage.write", kind="stage"),
@@ -443,10 +454,9 @@ class Vision(Traced):
 
     def _analyze_faces(
         self,
+        analyzer: FaceBackend,
         assets: Sequence[AssetRef],
     ) -> tuple[FaceAnalysis, ...]:
-        if self._backends.face_analyzer is None:
-            raise ModelError("no face backend is configured", reason="backend_not_configured")
         with self._model_trace(
             "face",
             "face_recognition",
@@ -455,7 +465,7 @@ class Vision(Traced):
             modalities=(asset.modality for asset in assets if asset.modality is not None),
         ):
             try:
-                analyses = self._backends.face_analyzer.analyze(assets)
+                analyses = analyzer.analyze(assets)
             except SenseMemError:
                 raise
             except Exception as error:

@@ -101,7 +101,11 @@ class Speech(Traced):
 
     def prepare_index(self, assets: Sequence[StoredAsset], operation: OperationAssets) -> None:
         """Infer and preview identities without publishing changes before embedding succeeds."""
+        transcriber = self._backends.transcriber
         selected = self.answer_speech_assets(assets)
+        if not isinstance(transcriber, SpeechBackend) or not selected:
+            operation.speech_plans.clear()
+            return
         missing = []
         for asset in selected:
             cached = self._store.media.read_speech(
@@ -116,7 +120,8 @@ class Speech(Traced):
         )
         if pending:
             analyses = self._analyze_speech(
-                tuple(self._hydrator.asset_ref(asset) for asset in pending)
+                transcriber,
+                tuple(self._hydrator.asset_ref(asset) for asset in pending),
             )
             operation.speech_updates.update(
                 (asset.asset_id, analysis)
@@ -124,9 +129,7 @@ class Speech(Traced):
             )
         plans = self._store.media.plan_speech(
             tuple((asset, operation.speech_updates[asset.asset_id]) for asset in missing),
-            model_id=self._backends.transcriber.transcription_model
-            if self._backends.transcriber is not None
-            else "none",
+            model_id=transcriber.transcription_model,
             space_id=self._backends.transcription_space,
             minimum_similarity=self._settings.speaker_similarity,
             minimum_margin=self._settings.speaker_margin,
@@ -150,7 +153,8 @@ class Speech(Traced):
         assets: Sequence[StoredAsset],
         operation: OperationAssets,
     ) -> None:
-        if not isinstance(self._backends.transcriber, SpeechBackend):
+        transcriber = self._backends.transcriber
+        if not isinstance(transcriber, SpeechBackend):
             raise ModelError(
                 "configured transcription backend cannot analyze speakers",
                 reason="backend_not_configured",
@@ -179,7 +183,8 @@ class Speech(Traced):
                     operation.speech_segments[asset.asset_id] = segments
         if missing:
             analyses = self._analyze_speech(
-                tuple(self._hydrator.asset_ref(asset) for asset in missing)
+                transcriber,
+                tuple(self._hydrator.asset_ref(asset) for asset in missing),
             )
             with (
                 self._trace("sensemem.storage.write", kind="stage"),
@@ -192,7 +197,7 @@ class Speech(Traced):
                     segments = self._store.media.write_speech(
                         asset.asset_id,
                         analysis,
-                        model_id=self._backends.transcriber.transcription_model,
+                        model_id=transcriber.transcription_model,
                         space_id=self._backends.transcription_space,
                         minimum_similarity=self._settings.speaker_similarity,
                         minimum_margin=self._settings.speaker_margin,
@@ -277,7 +282,8 @@ class Speech(Traced):
                         mark_model_requests(1)
                         generated = transcriber.transcribe(refs)
                 else:
-                    analyses = self._analyze_speech(refs)
+                    assert isinstance(transcriber, SpeechBackend)
+                    analyses = self._analyze_speech(transcriber, refs)
                     generated = tuple(
                         "\n".join(turn.text for turn in analysis.turns) for analysis in analyses
                     )
@@ -334,23 +340,19 @@ class Speech(Traced):
 
     def _analyze_speech(
         self,
+        transcriber: SpeechBackend,
         assets: Sequence[AssetRef],
     ) -> tuple[SpeechAnalysis, ...]:
-        if not isinstance(self._backends.transcriber, SpeechBackend):
-            raise ModelError(
-                "configured transcription backend cannot analyze speakers",
-                reason="backend_not_configured",
-            )
         with self._model_trace(
             "transcription",
             "transcription",
-            model=self._backends.transcriber.transcription_model,
+            model=transcriber.transcription_model,
             batch_size=len(assets),
             modalities=(asset.modality for asset in assets if asset.modality is not None),
         ):
             mark_model_requests(1)
             try:
-                analyses = self._backends.transcriber.analyze(assets)
+                analyses = transcriber.analyze(assets)
             except SenseMemError:
                 raise
             except Exception as error:

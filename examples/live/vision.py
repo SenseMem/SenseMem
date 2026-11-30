@@ -4,14 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import binascii
 import io
 import json
 import math
 import wave
 from array import array
 from collections import deque
-from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Literal, cast
 from uuid import uuid4
@@ -63,7 +61,7 @@ class VisionFrame(BaseModel):
             raise ValidationError("perception requires an encoded JPEG")
         try:
             data = base64.b64decode(self.image[len(prefix) :], validate=True)
-        except (binascii.Error, ValueError):
+        except ValueError:
             raise ValidationError("invalid perception frame encoding") from None
         return PerceptionFrame(
             sequence=self.sequence,
@@ -175,7 +173,7 @@ class LiveVision:
         self.audio.append(data)
         self.audio_bytes += len(data)
         self.audio_samples += len(data) // 2
-        while self.audio_bytes > 64_000 and self.audio:
+        while self.audio_bytes > 64_000:
             self.audio_bytes -= len(self.audio.popleft())
         samples = array("h", data)
         energy = math.sqrt(sum(value * value for value in samples) / len(samples)) / 32768
@@ -394,8 +392,7 @@ class LiveVision:
         self.latest = None
         self.audio.clear()
         if self.task is not None:
-            with suppress(SenseMemError):
-                await self.task
+            await self.task
         await self.perception.close()
         if self.memory_capture is not None:
             await self.memory_capture.close()

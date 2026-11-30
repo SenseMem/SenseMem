@@ -7,8 +7,10 @@ from typing import Annotated
 
 from pydantic import (
     AwareDatetime,
+    ConfigDict,
     Field,
     JsonValue,
+    PrivateAttr,
     model_validator,
 )
 
@@ -74,9 +76,11 @@ class SettleRequest(StrictModel):
 
 
 class StreamMediaInput(StrictModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
     data_base64: str
     media_type: MediaType
     name: Filename | None = None
+    _data: bytes = PrivateAttr(default=b"")
 
     @model_validator(mode="after")
     def validate_media(self) -> StreamMediaInput:
@@ -86,11 +90,11 @@ class StreamMediaInput(StrictModel):
             "audio",
         }:
             raise ValueError("media_type must be a concrete image, video, or audio type")
-        decode_base64(self.data_base64)
+        self._data = decode_base64(self.data_base64)
         return self
 
     def blob(self) -> Blob:
-        return Blob(decode_base64(self.data_base64), self.media_type, self.name)
+        return Blob(self._data, self.media_type, self.name)
 
 
 class StreamChunkRequest(StrictModel):

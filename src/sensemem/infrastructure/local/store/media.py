@@ -19,7 +19,7 @@ from sensemem.infrastructure.local.store.entities import (
     delete_unobserved_entities,
     match_or_create_entity,
 )
-from sensemem.infrastructure.local.store.errors import StaleOperationError
+from sensemem.infrastructure.local.store.errors import StaleOperationError, StoredDataError
 from sensemem.infrastructure.local.store.index import queue_asset_entity_projection
 from sensemem.infrastructure.local.store.rows import (
     RETENTION_TIERS,
@@ -71,8 +71,13 @@ def write_asset(connection: sqlite3.Connection, asset: StoredAsset) -> None:
     if row is None:
         raise RuntimeError("asset upsert did not produce a row")
     stored = asset_from_row(row)
-    immutable = ("modality", "mime_type", "size_bytes", "sha256", "relative_path")
-    if any(getattr(stored, field) != getattr(asset, field) for field in immutable):
+    if (
+        stored.modality,
+        stored.mime_type,
+        stored.size_bytes,
+        stored.sha256,
+        stored.relative_path,
+    ) != (asset.modality, asset.mime_type, asset.size_bytes, asset.sha256, asset.relative_path):
         raise ValueError(f"asset {asset.asset_id!r} conflicts with stored metadata")
     name = stored.name if stored.name is not None else asset.name
     transcript = asset.transcript if asset.transcript is not None else stored.transcript
@@ -222,8 +227,8 @@ def _write_speech(
         modality="voice",
         model_id=model_id,
         space_id=space_id,
-        minimum_similarity=float(minimum_similarity),
-        minimum_margin=float(minimum_margin),
+        minimum_similarity=minimum_similarity,
+        minimum_margin=minimum_margin,
         now=now,
         planned_entity_ids=planned_entity_ids,
     )
@@ -328,10 +333,8 @@ class MediaAnalyses:
         supplied = tuple(values)
         if len({asset_id for asset_id, _text in supplied}) != len(supplied):
             raise ValueError("asset transcript IDs must be unique")
-        for asset_id, text in supplied:
+        for asset_id, _text in supplied:
             validated_sha256(asset_id)
-            if not isinstance(text, str):
-                raise ValueError("asset transcript must be text")
         if not supplied:
             return 0
         with self._connections.transaction() as connection:
@@ -379,7 +382,7 @@ class MediaAnalyses:
         require_identifier(space_id, "vision space_id")
         for asset_id, description in descriptions.items():
             validated_sha256(asset_id)
-            if not isinstance(description, str) or not description.strip():
+            if not description.strip():
                 raise ValueError("visual description must not be blank")
         if not descriptions:
             return 0
@@ -551,8 +554,8 @@ class MediaAnalyses:
                 modality="face",
                 model_id=model_id,
                 space_id=space_id,
-                minimum_similarity=float(minimum_similarity),
-                minimum_margin=float(minimum_margin),
+                minimum_similarity=minimum_similarity,
+                minimum_margin=minimum_margin,
                 now=now,
             )
             connection.execute("DELETE FROM face_analyses WHERE asset_id = ?", (asset_id,))
@@ -613,8 +616,9 @@ class MediaAnalyses:
             ).fetchall()
         for row in rows:
             tier = row_text(row, "retention_tier")
-            if tier in totals:
-                totals[tier] = int(row["total"])
+            if tier not in totals:
+                raise StoredDataError(f"stored retention_tier {tier!r} is invalid")
+            totals[tier] = int(row["total"])
         return totals
 
     def list_assets_by_tier(

@@ -74,20 +74,9 @@ _MEDIA_TYPES = {
 }
 
 
-def _content_part_kind(
-    kind: str,
-) -> Literal["text", "asset", "audio_transcript", "visual_description", "model_interpretation"]:
-    if kind == "text":
-        return "text"
-    if kind == "asset":
-        return "asset"
-    if kind == "audio_transcript":
-        return "audio_transcript"
-    if kind == "visual_description":
-        return "visual_description"
-    if kind == "model_interpretation":
-        return "model_interpretation"
-    raise ValidationError(f"unsupported content part kind: {kind}")
+ContentPartKind = Literal[
+    "text", "asset", "audio_transcript", "visual_description", "model_interpretation"
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,16 +84,14 @@ class PreparedContent:
     text: str
     assets: tuple[StoredAsset, ...]
     modality: Modality
-    canonical_parts: tuple[tuple[str, str], ...]
+    canonical_parts: tuple[tuple[ContentPartKind, str], ...]
     audio_transcript: bool = False
     visual_description: bool = False
 
     @property
     def parts(self) -> tuple[ContentPart, ...]:
         return tuple(
-            ContentPart(kind=_content_part_kind(kind), value=value)
-            for kind, value in self.canonical_parts
-            if value
+            ContentPart(kind=kind, value=value) for kind, value in self.canonical_parts if value
         )
 
 
@@ -308,18 +295,13 @@ def contextual_text_key_descriptors(text: str) -> tuple[_TextKeyDescriptor, ...]
 
 def text_selector_map(
     content: PreparedContent,
-    *,
-    raw_observation: bool,
 ) -> dict[ModelInput, tuple[StoredTextSelector, ...]]:
     """Return selectors only when a new raw key is an exact projection of stored text."""
     if (
-        not raw_observation
+        not content.text
         or content.modality is not Modality.TEXT
         or content.assets
-        or content.audio_transcript
-        or content.visual_description
         or content.canonical_parts != (("text", content.text),)
-        or not content.text
     ):
         return {}
     parent_digest = hashlib.sha256(content.text.encode("utf-8")).hexdigest()
@@ -378,9 +360,18 @@ def is_derived_only_text(prepared: PreparedContent) -> bool:
     )
 
 
+def validated_metadata(metadata: Mapping[str, object]) -> dict[str, object]:
+    """Validate metadata keys, JSON serializability, and UTF-8 byte budget."""
+    return _validate_metadata(metadata)[0]
+
+
 def encode_metadata(metadata: Mapping[str, object] | None) -> str:
     if metadata is None:
         return "{}"
+    return _validate_metadata(metadata)[1]
+
+
+def _validate_metadata(metadata: Mapping[str, object]) -> tuple[dict[str, object], str]:
     if not isinstance(metadata, Mapping):
         raise ValidationError("metadata must be a mapping")
     copied = dict(metadata)
@@ -398,13 +389,13 @@ def encode_metadata(metadata: Mapping[str, object] | None) -> str:
         raise ValidationError("metadata must contain JSON-compatible values") from None
     if len(serialized.encode("utf-8")) > _MAX_METADATA_BYTES:
         raise ValidationError(f"metadata must not exceed {_MAX_METADATA_BYTES} UTF-8 bytes")
-    return serialized
+    return copied, serialized
 
 
-def decode_metadata(value: str) -> Mapping[str, object]:
+def decode_metadata(value: str) -> dict[str, object]:
     decoded = json.loads(value)
     assert isinstance(decoded, dict)
-    return {str(key): entry for key, entry in decoded.items()}
+    return decoded
 
 
 def embedding_row_id(memory_id: str, object_part: int) -> str:

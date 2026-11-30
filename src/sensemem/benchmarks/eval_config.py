@@ -1010,7 +1010,7 @@ def require_output(path: Path, *, overwrite: bool, resume: bool = False) -> None
 
 def _fallback_reference_at(value: str) -> datetime:
     try:
-        parsed = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+        parsed = datetime.fromisoformat(value)
     except ValueError:
         raise argparse.ArgumentTypeError(
             "--fallback-reference-at must be a timezone-aware ISO 8601 datetime"
@@ -1033,9 +1033,7 @@ def _limit_value(value: str) -> int | float:
         raise argparse.ArgumentTypeError(
             "limit must be `all`, -1, a positive fraction, or a count"
         ) from error
-    if not math.isfinite(parsed) or parsed == 0 or parsed < -1:
-        raise argparse.ArgumentTypeError("limit must be -1, a positive fraction, or a count")
-    if parsed < 0 and parsed != -1:
+    if not math.isfinite(parsed) or parsed == 0 or (parsed < 0 and parsed != -1):
         raise argparse.ArgumentTypeError("limit must be -1, a positive fraction, or a count")
     return int(parsed) if parsed == -1 or parsed.is_integer() else parsed
 
@@ -1051,14 +1049,15 @@ def _seed_values(value: str) -> tuple[int, int, int, int]:
             "seed must be one, three, or four comma-separated integers"
         )
     try:
-        seeds = tuple(int(field) for field in fields)
+        first, second, third, fourth = (int(field) for field in fields)
     except ValueError as error:
         raise argparse.ArgumentTypeError(
             "SenseMem eval requires numeric deterministic seeds"
         ) from error
+    seeds = (first, second, third, fourth)
     if any(seed < 0 or seed >= 2**63 for seed in seeds):
         raise argparse.ArgumentTypeError("seed values must be between 0 and 2^63 - 1")
-    return cast(tuple[int, int, int, int], seeds)
+    return seeds
 
 
 def _generation_kwargs(  # noqa: C901 - ordered trust-boundary validation is linear

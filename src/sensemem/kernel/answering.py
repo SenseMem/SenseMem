@@ -596,11 +596,7 @@ class Answering(Traced):
         self, context: AnswerContext, reads: RecallReads
     ) -> tuple[SearchHit, ...]:
         """Follow exact original query assets only from already scoped, hydrated ranked rows."""
-        query_assets = {
-            (asset.asset_id, asset.sha256)
-            for asset in context.prepared.assets
-            if asset.sha256 is not None
-        }
+        query_assets = {(asset.asset_id, asset.sha256) for asset in context.prepared.assets}
         if not query_assets:
             return ()
         anchors = tuple(
@@ -617,13 +613,6 @@ class Answering(Traced):
                 after=1,
                 max_rows=self._settings.evidence_expansion_max_rows,
             ).rows
-            # The generic neighbor primitive applies scope but carries no type predicate.
-            # The caller's memory type still constrains this supplemental read.
-            neighbors = tuple(
-                hit
-                for hit in neighbors
-                if context.memory_type is None or hit.memory_type is context.memory_type
-            )
             by_id = {hit.id: hit for hit in (*anchors, *neighbors)}
             span.set_attributes(
                 {EXPANSION_ROWS: len(by_id), EXPANSION_EDGES: (f"query_asset:{len(anchors)}",)}
@@ -682,11 +671,9 @@ class Answering(Traced):
         media_limit -= sum(bool(hit.assets) for hit in hits if hit.id not in required_ids)
         note = recall_prompts.append_note(note, recall_prompts.query_media_note(native_added))
         offered = grounding.semantic_hits(routes, {hit.id for hit in hits} | matched, context.limit)
-        before_semantic = {hit.id for hit in hits}
         hits, semantic_added = grounding.pack_grounding(
             hits, offered, (), budget, media_limit=media_limit
         )
-        media_limit -= sum(bool(hit.assets) for hit in hits if hit.id not in before_semantic)
         if semantic_added:
             note = recall_prompts.append_note(
                 note, recall_prompts.semantic_evidence_note(semantic_added, included=True)

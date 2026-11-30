@@ -521,14 +521,16 @@ async def _arm_answer(  # noqa: C901 - baseline and streamed product paths share
 
     def observe_retrieval(value: object) -> None:
         nonlocal ranked, ranked_complete
-        if isinstance(value, tuple) and all(isinstance(hit, SearchHit) for hit in value):
-            ranked = value
+        if isinstance(value, tuple):
+            ranked = cast("tuple[SearchHit, ...]", value)
             ranked_complete = True
 
     def observe_generation(value: object) -> None:
         nonlocal generation_evidence
-        if isinstance(value, tuple) and all(isinstance(hit, SearchHit) for hit in value):
-            generation_evidence = tuple(evidence_from_hit(hit) for hit in value)
+        if isinstance(value, tuple):
+            generation_evidence = tuple(
+                evidence_from_hit(hit) for hit in cast("tuple[SearchHit, ...]", value)
+            )
 
     try:
         if arm.name == "random":
@@ -1042,14 +1044,13 @@ def _reference_grounding(
 ) -> float | None:
     if task.spec.benchmark != "MM-Lifelong":
         return None
-    reference = question.metadata.get("reference_intervals")
+    reference = cast(
+        "Sequence[tuple[float, float]] | None", question.metadata.get("reference_intervals")
+    )
     ends = tuple(item.end_seconds for item in unit.memories if item.end_seconds is not None)
-    if not isinstance(reference, Sequence) or isinstance(reference, str | bytes) or not ends:
+    if reference is None or not ends:
         return None
-    try:
-        expected = tuple((float(interval[0]), float(interval[1])) for interval in reference)
-    except (IndexError, TypeError, ValueError):
-        return None
+    expected = tuple((float(interval[0]), float(interval[1])) for interval in reference)
     predicted = tuple(
         (item.start_seconds, item.end_seconds)
         for item in evidence
@@ -1068,8 +1069,6 @@ def _ref_at_n(
     """Official MM-Lifelong quantized temporal IoU."""
     if not math.isfinite(total_seconds) or total_seconds <= 0:
         raise ValueError("total_seconds must be positive and finite")
-    if not math.isfinite(bucket_size) or bucket_size <= 0:
-        raise ValueError("bucket_size must be positive and finite")
 
     def buckets(intervals: Sequence[tuple[float, float]]) -> set[int]:
         values: set[int] = set()

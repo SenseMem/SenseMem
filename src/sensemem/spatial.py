@@ -46,7 +46,7 @@ class SpatialContext:
             if (
                 isinstance(value, bool)
                 or not isinstance(value, int | float)
-                or not math.isfinite(float(value))
+                or not math.isfinite(value)
             ):
                 raise ValidationError(f"spatial {name} must be a finite number")
             object.__setattr__(self, name, float(value))
@@ -77,7 +77,7 @@ class SpatialContext:
         )
         sign_value = normalized[3]
         if sign_value == 0:
-            sign_value = next((value for value in normalized[:3] if value != 0), 0)
+            sign_value = next(value for value in normalized[:3] if value != 0)
         if sign_value < 0:
             normalized = (
                 -normalized[0],

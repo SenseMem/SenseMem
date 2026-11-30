@@ -386,7 +386,7 @@ def rejected_media_modality(error: Exception) -> Modality | None:
         not isinstance(error, openai.BadRequestError)
         or error.code not in (None, 400, "400")
         or is_context_length_rejection(error)
-        or _provider_reason(error) == "model_refused"
+        or _is_safety_rejection(error)
     ):
         return None
     message = _member(error.body, "message")

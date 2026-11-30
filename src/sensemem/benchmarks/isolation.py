@@ -160,7 +160,7 @@ class BenchmarkRun:
 
 
 def _safe_component(value: str, label: str) -> str:
-    if not isinstance(value, str) or not value or value != value.strip():
+    if not value or value != value.strip():
         raise ValueError(f"{label} identifier must be non-empty and trimmed")
     encoded = base64.b32encode(value.encode("utf-8")).decode("ascii").rstrip("=").lower()
     component = f"{label}-{encoded}"

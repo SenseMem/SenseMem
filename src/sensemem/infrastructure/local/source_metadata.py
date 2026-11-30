@@ -10,7 +10,7 @@ from opentelemetry import trace
 from sensemem._media_metadata import image_capture_metadata
 from sensemem.content import AssetRef
 from sensemem.exceptions import ModelError
-from sensemem.infrastructure.local.gazetteer import OfflineGazetteer
+from sensemem.infrastructure.local.gazetteer import GazetteerCandidate, OfflineGazetteer
 from sensemem.types import Modality
 
 
@@ -61,21 +61,11 @@ def enrich_metadata(
         if not isinstance(gps, Mapping):
             continue
         response = gazetteer.nearby(gps["latitude"], gps["longitude"])
-        raw_candidates = response["candidates"]
-        candidates = (
-            [entry for entry in raw_candidates if isinstance(entry, dict)]
-            if isinstance(raw_candidates, list)
-            else []
-        )
+        candidates = response["candidates"]
         available += len(candidates)
         if not candidates:
             continue
-        raw_sources = response["sources"]
-        sources = (
-            [entry for entry in raw_sources if isinstance(entry, Mapping)]
-            if isinstance(raw_sources, list)
-            else []
-        )
+        sources = response["sources"]
         enrichment = {
             "untrusted": True,
             "map_sources": [],
@@ -89,17 +79,11 @@ def enrich_metadata(
             "photo_identity_confidence": "unknown",
             "global_complete": False,
         }
-        chosen: list[dict[str, object]] = []
+        chosen: list[GazetteerCandidate] = []
         chosen_payload: dict[str, object] | None = None
         cost = 0
         for candidate in candidates:
-            source_indices = sorted(
-                {
-                    source_index
-                    for value in [*chosen, candidate]
-                    if isinstance(source_index := value["source_index"], int)
-                }
-            )
+            source_indices = sorted({value["source_index"] for value in [*chosen, candidate]})
             trial = {
                 **enrichment,
                 "map_sources": [
@@ -109,11 +93,7 @@ def enrich_metadata(
                         "sha256": sources[index]["sha256"],
                         "snapshot_date": sources[index]["snapshot_date"],
                         "osmosis_replication_timestamp": (
-                            source_header.get("osmosis_replication_timestamp")
-                            if isinstance(
-                                source_header := sources[index].get("header", {}), Mapping
-                            )
-                            else None
+                            sources[index].get("header", {}).get("osmosis_replication_timestamp")
                         ),
                     }
                     for index in source_indices

@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from contextlib import ExitStack, suppress
 from dataclasses import replace
 from pathlib import Path
 from threading import Lock
-from typing import cast
 
 from opentelemetry import trace
 from opentelemetry.trace import Tracer
@@ -23,6 +22,7 @@ from sensemem import (
     Modality,
     ModelError,
     ModelInput,
+    SenseMemError,
     SpeechAnalysis,
     SpeechBackend,
     ValidationError,
@@ -231,7 +231,7 @@ class _BorrowedSpeechBackend:
         for asset_id, future in futures.items():
             # A prefetch that failed is simply analysed again here, where the error belongs to
             # the write that needed it.
-            with suppress(Exception):
+            with suppress(SenseMemError, OSError, CancelledError):
                 ahead[asset_id] = future.result()[asset_id]
         missing = tuple(asset for asset in audible if asset.id not in ahead)
         if missing:
@@ -291,7 +291,7 @@ class BackendPool:
         self._composition = composition
         plugins = composition.plugins
         transcriber = (
-            cast(SpeechBackend, _BorrowedSpeechBackend(plugins.transcriber))
+            _BorrowedSpeechBackend(plugins.transcriber)
             if isinstance(plugins.transcriber, SpeechBackend)
             else plugins.transcriber
         )
@@ -300,10 +300,7 @@ class BackendPool:
             self._description_cache = DescriptionCache(
                 description_cache, vision_describer.vision_space
             )
-            vision_describer = cast(
-                VisionDescriptionBackend,
-                _CachedVisionDescriber(vision_describer, self._description_cache),
-            )
+            vision_describer = _CachedVisionDescriber(vision_describer, self._description_cache)
         self._plugins = replace(
             plugins,
             transcriber=transcriber,
@@ -335,8 +332,9 @@ class BackendPool:
     def close(self) -> None:
         if isinstance(self._plugins.transcriber, _BorrowedSpeechBackend):
             self._plugins.transcriber.shutdown_prefetch()
-        if self._description_cache is not None:
-            with suppress(Exception):
+        try:
+            if self._description_cache is not None:
                 self._description_cache.close()
-            self._description_cache = None
-        self._composition.close()
+                self._description_cache = None
+        finally:
+            self._composition.close()

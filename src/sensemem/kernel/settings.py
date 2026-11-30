@@ -7,7 +7,6 @@ from datetime import timedelta
 
 from sensemem.exceptions import ValidationError
 from sensemem.infrastructure.local.zvec_index import index_recipe_for
-from sensemem.recall import RECALL_MAX_ROWS
 from sensemem.records import RetentionPolicy
 from sensemem.settings import MemorySettings
 from sensemem.types import IndexQuantization, RetrievalMode
@@ -53,8 +52,6 @@ def resolve_settings(config: MemorySettings | None) -> ResolvedSettings:
         config = MemorySettings()
     elif not isinstance(config, MemorySettings):
         raise ValidationError("settings must be a MemorySettings value")
-    if config.evidence_expansion_max_rows > RECALL_MAX_ROWS:
-        raise ValidationError(f"evidence_expansion_max_rows must be at most {RECALL_MAX_ROWS}")
     return ResolvedSettings(
         index_quantization=config.index_quantization,
         index_recipe=index_recipe_for(config.index_quantization),

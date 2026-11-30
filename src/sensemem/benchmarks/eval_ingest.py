@@ -8,7 +8,6 @@ from collections.abc import (
     Awaitable,
     Callable,
     Iterator,
-    Mapping,
     Sequence,
 )
 from contextlib import contextmanager
@@ -17,11 +16,13 @@ from datetime import datetime
 from pathlib import Path
 
 from opentelemetry.trace import Tracer
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from sensemem import (
     AsyncMemory,
     IndexUnavailableError,
     MemoryCategory,
+    SenseMemError,
 )
 from sensemem.benchmarks.eval_adapters import (
     MemoryItem,
@@ -55,6 +56,13 @@ from sensemem.benchmarks.eval_telemetry import (
     benchmark_span,
 )
 from sensemem.benchmarks.isolation import BenchmarkRun
+
+
+class _CheckpointPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    digest: str
+    ingested: StrictInt = Field(ge=0)
+    failures: list[dict[str, object]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,25 +135,16 @@ class IngestCheckpoint:
             return 0, []
         try:
             document = self.run.checkpoint_path(self.unit_id).read_text(encoding="utf-8")
-            payload = json.loads(document)
+            payload = _CheckpointPayload.model_validate_json(document)
         except (OSError, ValueError):
             return 0, []
-        if not isinstance(payload, Mapping) or payload.get("digest") != self.digest:
-            return 0, []
-        ingested = payload.get("ingested")
-        failures = payload.get("failures")
-        if (
-            not isinstance(ingested, int)
-            or isinstance(ingested, bool)
-            or ingested < 0
-            or not isinstance(failures, list)
-        ):
+        if payload.digest != self.digest:
             return 0, []
         try:
-            details = [restored_failure(detail) for detail in failures]
+            details = [restored_failure(detail) for detail in payload.failures]
         except (KeyError, TypeError):
             return 0, []
-        return ingested, details
+        return payload.ingested, details
 
 
 def _holds_anything(directory: Path) -> bool:
@@ -226,7 +225,7 @@ async def _capture_chunk(
                 )
             except IndexUnavailableError:
                 raise
-            except Exception as error:
+            except (SenseMemError, OSError) as error:
                 failures += 1
                 if on_failure is not None:
                     on_failure(failure_detail(error, source_id=item.source_id))
@@ -239,11 +238,11 @@ async def _capture_chunk(
                 settled = await model_operation(model_semaphore, lambda: memory.settle(limit=100))
             except IndexUnavailableError:
                 raise
-            except Exception as error:
+            except (SenseMemError, OSError) as error:
                 failures += 1
                 if on_failure is not None:
                     on_failure(failure_detail(error))
-                continue
+                break
             if not settled:
                 break
     return failures

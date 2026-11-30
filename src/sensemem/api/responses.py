@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import base64
-import math
-from collections.abc import Mapping
 from typing import Annotated, Literal
 
 from pydantic import (
@@ -30,22 +28,6 @@ from sensemem.types import (
 
 class _ResponseModel(BaseModel):
     model_config = ConfigDict(from_attributes=True)
-
-
-def _to_json_value(value: object) -> JsonValue:
-    if value is None or isinstance(value, (str, bool, int)):
-        return value
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, Mapping):
-        return {str(key): _to_json_value(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_to_json_value(item) for item in value]
-    return str(value)
-
-
-def _to_json_object(mapping: Mapping[str, object]) -> dict[str, JsonValue]:
-    return {str(key): _to_json_value(value) for key, value in mapping.items()}
 
 
 class AssetResponse(_ResponseModel):
@@ -275,16 +257,18 @@ def _zoom_asset_response(item: AssetRef | Blob) -> ZoomAssetResponse:
 
 def zoom_response(result: ZoomResult) -> ZoomResponse:
     """Project a ZoomResult onto its JSON transport response."""
-    return ZoomResponse(
-        event_id=result.event_id,
-        resolution=result.resolution,
-        start_ms=result.start_ms,
-        end_ms=result.end_ms,
-        retention_tier=result.retention_tier,
-        degraded=result.degraded,
-        assets=tuple(_zoom_asset_response(item) for item in result.assets),
-        transcript=result.transcript,
-        metadata=_to_json_object(result.metadata),
+    return ZoomResponse.model_validate(
+        {
+            "event_id": result.event_id,
+            "resolution": result.resolution,
+            "start_ms": result.start_ms,
+            "end_ms": result.end_ms,
+            "retention_tier": result.retention_tier,
+            "degraded": result.degraded,
+            "assets": tuple(_zoom_asset_response(item) for item in result.assets),
+            "transcript": result.transcript,
+            "metadata": result.metadata,
+        }
     )
 
 

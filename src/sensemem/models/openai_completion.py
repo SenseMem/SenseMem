@@ -25,7 +25,7 @@ from sensemem._telemetry import (
     mark_model_requests,
     nested_model_span,
 )
-from sensemem._validation import nonempty_text
+from sensemem._validation import nonempty_text, positive_finite, positive_int, strict_bool
 from sensemem.content import AssetRef
 from sensemem.events import EventSegment
 from sensemem.evidence import (
@@ -119,10 +119,7 @@ def _iter_streamed_completion(  # noqa: C901 - one response lifecycle and admiss
             if record_timing and first_chunk:
                 trace.get_current_span().set_attribute(GEN_AI_TTFC, elapsed)
                 first_chunk = False
-            if (
-                isinstance(response_model := getattr(response, "model", None), str)
-                and response_model
-            ):
+            if isinstance(response_model := response.model, str) and response_model:
                 model = response_model
             if (
                 isinstance(response_fingerprint := response.system_fingerprint, str)
@@ -131,7 +128,7 @@ def _iter_streamed_completion(  # noqa: C901 - one response lifecycle and admiss
                 fingerprint = response_fingerprint
             if response.usage is not None:
                 usage = response.usage
-            choices = getattr(response, "choices", None)
+            choices = response.choices
             if not isinstance(choices, list):
                 raise invalid_error()
             content: str | None = None
@@ -264,30 +261,19 @@ class OpenAICompletion(OpenAIClient):
         generation_audio_data_url: bool = False,
     ) -> None:
         super().__init__(client, owns_client=owns_client)
-        if generation_request_max_bytes is not None and (
-            isinstance(generation_request_max_bytes, bool)
-            or not isinstance(generation_request_max_bytes, int)
-            or generation_request_max_bytes < 1
-        ):
-            raise ValidationError("generation_request_max_bytes must be a positive integer")
-        self._generation_request_max_bytes = generation_request_max_bytes
-        if not isinstance(generation_answer_format, str) or generation_answer_format not in {
-            "text",
-            "structured",
-        }:
+        self._generation_request_max_bytes = (
+            None
+            if generation_request_max_bytes is None
+            else positive_int(generation_request_max_bytes, "generation_request_max_bytes")
+        )
+        if generation_answer_format not in ("text", "structured"):
             raise ValidationError("generation_answer_format must be text or structured")
         self._generation_answer_format = generation_answer_format
-        if not isinstance(generation_evidence_operation_tool, bool):
-            raise ValidationError("generation_evidence_operation_tool must be a boolean")
+        strict_bool(generation_evidence_operation_tool, "generation_evidence_operation_tool")
         if generation_evidence_operation_tool and generation_answer_format != "text":
             raise ValidationError("generation_evidence_operation_tool requires text answer format")
         self._generation_evidence_operation_tool = generation_evidence_operation_tool
-        if not isinstance(
-            generation_image_source_prose, str
-        ) or generation_image_source_prose not in {
-            "include",
-            "context_when_supplied",
-        }:
+        if generation_image_source_prose not in ("include", "context_when_supplied"):
             raise ValidationError(
                 "generation_image_source_prose must be include or context_when_supplied"
             )
@@ -295,10 +281,7 @@ class OpenAICompletion(OpenAIClient):
         self._generation_source_metadata_key = nonempty_text(
             generation_source_metadata_key, "generation_source_metadata_key"
         )
-        if not isinstance(generation_answer_style, str) or generation_answer_style not in {
-            "default",
-            "concise",
-        }:
+        if generation_answer_style not in ("default", "concise"):
             raise ValidationError("generation_answer_style must be default or concise")
         self._generation_answer_style = generation_answer_style
         if image_max_pixels is not None and (
@@ -331,31 +314,17 @@ class OpenAICompletion(OpenAIClient):
             or not 0 <= generation_temperature <= 2
         ):
             raise ValidationError("generation_temperature must be between zero and two")
-        if generation_max_tokens is not None and (
-            isinstance(generation_max_tokens, bool)
-            or not isinstance(generation_max_tokens, int)
-            or generation_max_tokens <= 0
-        ):
-            raise ValidationError("generation_max_tokens must be a positive integer")
-        if (
-            isinstance(generation_media_max_tokens, bool)
-            or not isinstance(generation_media_max_tokens, int)
-            or generation_media_max_tokens <= 0
-        ):
-            raise ValidationError("generation_media_max_tokens must be a positive integer")
-        if generation_min_video_seconds is not None and (
-            isinstance(generation_min_video_seconds, bool)
-            or not isinstance(generation_min_video_seconds, int | float)
-            or not math.isfinite(generation_min_video_seconds)
-            or generation_min_video_seconds <= 0
-        ):
-            raise ValidationError("generation_min_video_seconds must be a positive finite number")
-        if generation_video_limit is not None and (
-            isinstance(generation_video_limit, bool)
-            or not isinstance(generation_video_limit, int)
-            or generation_video_limit <= 0
-        ):
-            raise ValidationError("generation_video_limit must be a positive integer")
+        if generation_max_tokens is not None:
+            generation_max_tokens = positive_int(generation_max_tokens, "generation_max_tokens")
+        generation_media_max_tokens = positive_int(
+            generation_media_max_tokens, "generation_media_max_tokens"
+        )
+        if generation_min_video_seconds is not None:
+            generation_min_video_seconds = positive_finite(
+                generation_min_video_seconds, "generation_min_video_seconds"
+            )
+        if generation_video_limit is not None:
+            generation_video_limit = positive_int(generation_video_limit, "generation_video_limit")
         if generation_extra_body is not None and (
             not isinstance(generation_extra_body, Mapping)
             or any(not isinstance(key, str) or not key.strip() for key in generation_extra_body)
@@ -373,12 +342,9 @@ class OpenAICompletion(OpenAIClient):
             raise ValidationError(
                 "generation_extra_body must not override the evidence operation tool"
             )
-        if not isinstance(generation_stream, bool):
-            raise ValidationError("generation_stream must be a boolean")
-        if not isinstance(generation_store, bool):
-            raise ValidationError("generation_store must be a boolean")
-        if not isinstance(generation_audio_data_url, bool):
-            raise ValidationError("generation_audio_data_url must be a boolean")
+        strict_bool(generation_stream, "generation_stream")
+        strict_bool(generation_store, "generation_store")
+        strict_bool(generation_audio_data_url, "generation_audio_data_url")
         validate_sampling(
             generation_model,
             temperature=generation_temperature,
@@ -678,7 +644,7 @@ class OpenAICompletion(OpenAIClient):
                 ) from error
             remember_usage(response)
             content = output._json_completion_text(response, subject=subject, stage=stage)
-            if isinstance(cleanup_error, Exception):
+            if cleanup_error is not None:
                 raise ModelError(
                     f"{subject} response cleanup failed",
                     reason=protocol._provider_reason(cleanup_error),
@@ -770,7 +736,6 @@ class OpenAICompletion(OpenAIClient):
             image_source_context=self._generation_image_source_prose == "context_when_supplied",
         )
         if isinstance(planned, AbstentionReason):
-            mark_model_requests(0, token_usage_expected=0)
             return AnswerResult(
                 answer=prompts.UNKNOWN_ANSWER,
                 abstained=True,
@@ -833,7 +798,6 @@ class OpenAICompletion(OpenAIClient):
             image_source_context=self._generation_image_source_prose == "context_when_supplied",
         )
         if isinstance(planned, AbstentionReason):
-            mark_model_requests(0, token_usage_expected=0)
             yield prompts.UNKNOWN_ANSWER
             return AnswerResult(
                 answer=prompts.UNKNOWN_ANSWER, hits=(), abstained=True, abstention_reason=planned
@@ -884,23 +848,6 @@ class OpenAICompletion(OpenAIClient):
                 yield_text=self._generation_answer_format == "text",
                 retryable_invalid=False,
             )
-            record_usage(snapshot)
-            output.answer_text(snapshot)
-            streamed = snapshot.choices[0].message.content or ""
-            result = output._finish_answer(
-                streamed,
-                question.evidence_sources or hits,
-                grounded,
-                answer_policy=answer_policy,
-                answer_format=self._generation_answer_format,
-                source_metadata_key=self._generation_source_metadata_key,
-            )
-            if cleanup_error is not None:
-                raise ModelError(
-                    "generation response cleanup failed",
-                    reason=protocol._provider_reason(cleanup_error),
-                    stage="generate",
-                ) from cleanup_error
         except ModelError:
             raise
         except Exception as error:
@@ -909,6 +856,23 @@ class OpenAICompletion(OpenAIClient):
                 reason=protocol._provider_reason(error),
                 stage="generate",
             ) from error
+        record_usage(snapshot)
+        output.answer_text(snapshot)
+        streamed = snapshot.choices[0].message.content or ""
+        result = output._finish_answer(
+            streamed,
+            question.evidence_sources or hits,
+            grounded,
+            answer_policy=answer_policy,
+            answer_format=self._generation_answer_format,
+            source_metadata_key=self._generation_source_metadata_key,
+        )
+        if cleanup_error is not None:
+            raise ModelError(
+                "generation response cleanup failed",
+                reason=protocol._provider_reason(cleanup_error),
+                stage="generate",
+            ) from cleanup_error
         # Strict streams report the deltas, including a refusal marker. Best-effort results
         # carry the cleaned prose while preserving the marker's structured abstention status.
         if self._generation_answer_format == "structured":
@@ -1000,7 +964,7 @@ class OpenAICompletion(OpenAIClient):
                     stage="generate",
                 ) from error
             remember(response, modalities)
-            if isinstance(cleanup_error, Exception):
+            if cleanup_error is not None:
                 may_recover = False
                 raise ModelError(
                     "generation response cleanup failed",
@@ -1229,39 +1193,40 @@ class OpenAICompletion(OpenAIClient):
                 self._generation_max_tokens or self._generation_media_max_tokens,
                 self._generation_media_max_tokens,
             )
+            create = self._client("generation").chat.completions.create
             response = None
             span.set_attribute("sensemem.grounding.media_diagnosis.truncated", False)
             mark_model_requests(1)
             try:
-                response = cast(
-                    Callable[..., object], self._client("generation").chat.completions.create
-                )(**request)
-                content = output._json_completion_text(
-                    response, subject="media diagnosis", stage="generate"
-                )
-                selected = output._parse_media_requests(content, count, max_items)
-                chosen = selected
-                span.set_attribute("sensemem.grounding.media_diagnosis.valid", True)
+                response = cast(Callable[..., object], create)(**request)
             except Exception as error:
                 # A failed diagnostic adds no media; the text-only answer can still proceed.
                 span.set_attribute("sensemem.grounding.media_diagnosis.valid", False)
-                span.set_attribute(
-                    "sensemem.grounding.media_diagnosis.truncated",
-                    isinstance(error, ModelOutputTruncatedError),
-                )
-                reason = (
-                    error.reason
-                    if isinstance(error, ModelError)
-                    else protocol._provider_reason(error)
-                )
+                reason = protocol._provider_reason(error)
                 if reason is not None:
                     span.set_attribute("sensemem.grounding.media_diagnosis.error_reason", reason)
-            finally:
-                if response is not None:
-                    telemetry._record_openai_usage(
-                        response,
-                        input_modalities=frozenset({Modality.TEXT}),
-                        output_modalities=frozenset({Modality.TEXT}),
+            else:
+                telemetry._record_openai_usage(
+                    response,
+                    input_modalities=frozenset({Modality.TEXT}),
+                    output_modalities=frozenset({Modality.TEXT}),
+                )
+                try:
+                    content = output._json_completion_text(
+                        response, subject="media diagnosis", stage="generate"
                     )
+                    chosen = output._parse_media_requests(content, count, max_items)
+                except (ModelError, ValueError, RecursionError) as error:
+                    span.set_attribute("sensemem.grounding.media_diagnosis.valid", False)
+                    span.set_attribute(
+                        "sensemem.grounding.media_diagnosis.truncated",
+                        isinstance(error, ModelOutputTruncatedError),
+                    )
+                    if isinstance(error, ModelError) and error.reason is not None:
+                        span.set_attribute(
+                            "sensemem.grounding.media_diagnosis.error_reason", error.reason
+                        )
+                else:
+                    span.set_attribute("sensemem.grounding.media_diagnosis.valid", True)
             span.set_attribute("sensemem.grounding.media_diagnosis.selected", len(chosen))
         return chosen

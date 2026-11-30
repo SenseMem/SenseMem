@@ -13,7 +13,6 @@ from tempfile import TemporaryDirectory
 from typing import Literal, Self
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
-from pydantic import ValidationError as PydanticValidationError
 
 from examples.live import prompts as demo_prompts
 from sensemem import (
@@ -223,7 +222,7 @@ class LivePerception:
             epoch = self.epoch
             try:
                 decision = await asyncio.to_thread(self._analyze, frames, context)
-            except (PydanticValidationError, ValueError):
+            except ValueError:
                 failure: PerceptionFailure | None = "invalid_output"
             except SenseMemError:
                 failure = "model_failed"
@@ -257,7 +256,7 @@ class LivePerception:
                 continue
             self.failure = failure
             self.anchor = frames[-2:]
-            if self.failure is not None and self.on_error is not None and not self.closed:
+            if self.failure is not None and self.on_error is not None:
                 await self.on_error(self.failure)
 
     def _analyze(

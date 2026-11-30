@@ -57,20 +57,21 @@ class MemoryPlugins:
 
 
 def validate_computation_plugins(
-    ranking_policy: RankingPolicy,
+    ranking_policy: RankingPolicy | None,
     ingestion_stages: tuple[IngestionStage, ...],
-    query_policy: QueryPolicy,
-    candidate_source: CandidateSource,
+    query_policy: QueryPolicy | None,
+    candidate_source: CandidateSource | None,
 ) -> None:
     """Validate computation roles and ordered stage identities before opening local storage."""
-    if not isinstance(ranking_policy, RankingPolicy):
+    if ranking_policy is not None and not isinstance(ranking_policy, RankingPolicy):
         raise ValidationError("plugins.ranking_policy must implement RankingPolicy")
-    if not isinstance(query_policy, QueryPolicy):
+    if query_policy is not None and not isinstance(query_policy, QueryPolicy):
         raise ValidationError("plugins.query_policy must implement QueryPolicy")
-    if not isinstance(candidate_source, CandidateSource):
-        raise ValidationError("plugins.candidate_source must implement CandidateSource")
-    if not isinstance(candidate_source.requires_embeddings, bool):
-        raise ValidationError("candidate source requires_embeddings must be a boolean")
+    if candidate_source is not None:
+        if not isinstance(candidate_source, CandidateSource):
+            raise ValidationError("plugins.candidate_source must implement CandidateSource")
+        if not isinstance(candidate_source.requires_embeddings, bool):
+            raise ValidationError("candidate source requires_embeddings must be a boolean")
     stage_names: set[str] = set()
     for stage in ingestion_stages:
         if not isinstance(stage, IngestionStage):

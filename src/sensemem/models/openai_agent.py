@@ -7,7 +7,7 @@ from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Literal, cast
 
 from sensemem._telemetry import mark_model_requests, nested_model_span
-from sensemem._validation import nonempty_text, positive_int
+from sensemem._validation import nonempty_text, positive_int, strict_bool
 from sensemem.agents import AgentStep, AgentTurn
 from sensemem.exceptions import ModelError, ValidationError
 from sensemem.models import _openai_media as media
@@ -56,10 +56,8 @@ class OpenAIAgent(OpenAIClient):
         if max_tokens_parameter not in {"max_tokens", "max_completion_tokens"}:
             raise ValidationError("invalid agent output-limit parameter")
         self._max_tokens_parameter = max_tokens_parameter
-        if not isinstance(strict_tools, bool) or not isinstance(audio_data_url, bool):
-            raise ValidationError("agent protocol switches must be booleans")
-        self._strict_tools = strict_tools
-        self._audio_data_url = audio_data_url
+        self._strict_tools = strict_bool(strict_tools, "strict_tools")
+        self._audio_data_url = strict_bool(audio_data_url, "audio_data_url")
 
     def step(
         self,
@@ -132,6 +130,7 @@ class OpenAIAgent(OpenAIClient):
             request["tool_choice"] = "auto"
         if self._max_tokens is not None:
             request[self._max_tokens_parameter] = self._max_tokens
+        create = self._client("agent").chat.completions.create
         with nested_model_span(
             "sensemem.model.agent",
             attributes={
@@ -143,17 +142,11 @@ class OpenAIAgent(OpenAIClient):
         ):
             mark_model_requests(1)
             try:
-                response = cast(
-                    "Callable[..., ChatCompletion]", self._client("agent").chat.completions.create
-                )(**request)
+                response = cast("Callable[..., ChatCompletion]", create)(**request)
             except Exception as error:
                 raise ModelError(
                     "agent request failed", reason=_provider_reason(error), stage="agent"
                 ) from None
-            if response is None:
-                raise ModelError(
-                    "agent response was invalid", reason="response_invalid", stage="agent"
-                )
             telemetry._record_openai_usage(
                 response,
                 input_modalities=input.modalities,
@@ -170,25 +163,28 @@ class OpenAIAgent(OpenAIClient):
             retryable=False,
             truncated_message="agent response was truncated",
         )
-        try:
-            if finish_reason == "tool_calls" and isinstance(tool_calls, list) and tool_calls:
-                calls = []
-                for call in tool_calls:
-                    if call.type != "function":
-                        raise ValueError("unsupported tool call type")
+        if finish_reason == "tool_calls" and isinstance(tool_calls, list) and tool_calls:
+            calls = []
+            for call in tool_calls:
+                if call.type != "function":
+                    raise ModelError(
+                        "agent response was invalid", reason="response_invalid", stage="agent"
+                    )
+                try:
                     arguments: object = json.loads(call.function.arguments)
                     if not isinstance(arguments, dict):
                         raise ValueError("tool arguments must be an object")
                     calls.append(ToolCall(call.id, call.function.name, arguments))
-                return AgentStep(calls=tuple(calls))
-            if (
-                finish_reason == "stop"
-                and not tool_calls
-                and (content is None or isinstance(content, str))
-            ):
+                except (ValueError, RecursionError):
+                    raise ModelError(
+                        "agent response was invalid", reason="response_invalid", stage="agent"
+                    ) from None
+            return AgentStep(calls=tuple(calls))
+        if finish_reason == "stop" and not tool_calls and isinstance(content, str):
+            try:
                 return AgentStep(content=content)
-        except (ValueError, RecursionError):
-            raise ModelError(
-                "agent response was invalid", reason="response_invalid", stage="agent"
-            ) from None
+            except ValueError:
+                raise ModelError(
+                    "agent response was invalid", reason="response_invalid", stage="agent"
+                ) from None
         raise ModelError("agent response was invalid", reason="response_invalid", stage="agent")

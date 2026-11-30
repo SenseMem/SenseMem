@@ -48,7 +48,7 @@ from sensemem.api.responses import (
     TimelineEntryResponse,
     zoom_response,
 )
-from sensemem.content import Blob, ContentAtom, ContentInput
+from sensemem.content import ContentAtom, ContentInput
 from sensemem.exceptions import (
     RETRYABLE_REASONS,
     IndexUnavailableError,
@@ -87,10 +87,6 @@ class _LocalCommand(Protocol):
 
 class _RemoteCommand(Protocol):
     def __call__(self, arguments: argparse.Namespace, /) -> tuple[str, str, _Document | None]: ...
-
-
-class _RemoteResultTransform(Protocol):
-    def __call__(self, document: _Document, /) -> _Document: ...
 
 
 PROGRAM = "sensemem"
@@ -154,11 +150,11 @@ class _Stdin:
 
 
 def _stdin(arguments: argparse.Namespace) -> _Stdin:
-    state = getattr(arguments, "_stdin", None)
-    if not isinstance(state, _Stdin):
+    state = vars(arguments).get("_stdin")
+    if state is None:
         state = _Stdin()
         arguments._stdin = state
-    return state
+    return cast("_Stdin", state)
 
 
 class _ContextInput(StrictModel):
@@ -814,10 +810,8 @@ def _entities(memory: Memory, arguments: argparse.Namespace) -> _Document:
 
 def _ingest_chunk(memory: Memory, arguments: argparse.Namespace) -> _Document:
     stdin = _stdin(arguments)
-    occurred_at = _optional_time(arguments.occurred_at, "occurred_at")
-    occurred_end = _optional_time(arguments.occurred_end, "occurred_end")
-    if occurred_at is None or occurred_end is None:
-        raise ValidationError("ingest-chunk requires both --occurred-at and --occurred-end")
+    occurred_at = _required_time(arguments.occurred_at, "occurred_at")
+    occurred_end = _required_time(arguments.occurred_end, "occurred_end")
     media = tuple(Path(path) for path in arguments.media)
     metadata = _metadata_value(_json_source(arguments.metadata, stdin)) or {}
     chunk = StreamChunk(
@@ -888,8 +882,7 @@ def _run_remote(arguments: argparse.Namespace) -> _Document:
             subject=command,
         )
     method, path, body = _REMOTE[command](arguments)
-    document = request_json(arguments.url, method, path, body, _remote_timeout(arguments))
-    return _REMOTE_RESULT[command](document) if command in _REMOTE_RESULT else document
+    return request_json(arguments.url, method, path, body, _remote_timeout(arguments))
 
 
 def _remote_add(arguments: argparse.Namespace) -> tuple[str, str, _Document | None]:
@@ -944,7 +937,7 @@ def _remote_list(arguments: argparse.Namespace) -> tuple[str, str, _Document | N
 
 def _remote_timeline(arguments: argparse.Namespace) -> tuple[str, str, _Document | None]:
     params: list[tuple[str, object]] = [
-        ("include_live", str(bool(arguments.include_live)).lower()),
+        ("include_live", "true" if arguments.include_live else "false"),
         ("limit", arguments.limit),
     ]
     if arguments.start is not None:
@@ -1040,10 +1033,8 @@ def _remote_ingest_chunk(arguments: argparse.Namespace) -> tuple[str, str, _Docu
             reason="unsupported_in_remote_mode",
             subject="--media",
         )
-    occurred_at = _remote_time(arguments.occurred_at, "occurred_at")
-    occurred_end = _remote_time(arguments.occurred_end, "occurred_end")
-    if occurred_at is None or occurred_end is None:
-        raise ValidationError("ingest-chunk requires both --occurred-at and --occurred-end")
+    occurred_at = _encode_time(_required_time(arguments.occurred_at, "occurred_at"))
+    occurred_end = _encode_time(_required_time(arguments.occurred_end, "occurred_end"))
     body: _Document = {
         "stream_id": arguments.stream_id,
         "occurred_at": occurred_at,
@@ -1079,7 +1070,6 @@ _REMOTE: Mapping[str, _RemoteCommand] = {
     "ingest-chunk": _remote_ingest_chunk,
     "flush-stream": lambda a: ("POST", f"/v1/streams/{_segment(a.stream_id)}/flush", None),
 }
-_REMOTE_RESULT: Mapping[str, _RemoteResultTransform] = {}
 
 
 def _remote_doctor(arguments: argparse.Namespace) -> _Document:
@@ -1094,7 +1084,9 @@ def _remote_doctor(arguments: argparse.Namespace) -> _Document:
 
 def _remote_timeout(arguments: argparse.Namespace) -> float:
     return (
-        _DEFAULT_REMOTE_TIMEOUT_SECONDS if arguments.timeout is None else float(arguments.timeout)
+        _DEFAULT_REMOTE_TIMEOUT_SECONDS
+        if arguments.timeout is None
+        else cast("float", arguments.timeout)
     )
 
 
@@ -1281,9 +1273,7 @@ def _read_source(value: str, stdin: _Stdin) -> str:
     return value
 
 
-def _optional_time(value: object, name: str) -> datetime | None:
-    if value is None:
-        return None
+def _required_time(value: object, name: str) -> datetime:
     if not isinstance(value, str):
         raise ValidationError(f"{name} must be an ISO 8601 timestamp")
     text = value.strip()
@@ -1296,6 +1286,10 @@ def _optional_time(value: object, name: str) -> datetime | None:
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         raise ValidationError(f"{name} must include a timezone")
     return parsed
+
+
+def _optional_time(value: object, name: str) -> datetime | None:
+    return None if value is None else _required_time(value, name)
 
 
 def _remote_time(value: object, name: str) -> str | None:
@@ -1312,9 +1306,7 @@ def _put(body: _Document, name: str, value: object) -> None:
 
 
 def _dump_model(model: BaseModel) -> _Document:
-    dumped: object = model.model_dump(mode="json")
-    assert isinstance(dumped, dict)
-    return dumped
+    return cast("_Document", model.model_dump(mode="json"))
 
 
 def _entity_document(entity: EntityState) -> _Document:
@@ -1332,16 +1324,12 @@ def _encode_time(value: datetime) -> str:
 
 
 def _document(value: _DataclassInstance) -> _Document:
-    encoded = _json_native(asdict(value))
-    assert isinstance(encoded, dict)
-    return encoded
+    return {key: _json_native(item) for key, item in asdict(value).items()}
 
 
 def _json_native(value: object) -> object:
     if isinstance(value, datetime):
         return _encode_time(value)
-    if isinstance(value, Blob):
-        return {"media_type": value.media_type, "size_bytes": len(value.data), "name": value.name}
     if isinstance(value, Mapping):
         return {str(key): _json_native(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):

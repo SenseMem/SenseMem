@@ -16,7 +16,7 @@ from collections.abc import (
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
-from typing import Protocol, TypeVar, cast
+from typing import Protocol, TypedDict, TypeVar, cast
 
 import httpx
 
@@ -505,13 +505,44 @@ async def model_operation(
             raise
 
 
-def quality_diagnostics(sample: SampleResult) -> dict[str, object]:
-    """Join observed boundaries without inferring missing spans or assigning causal blame."""
+class _CoverageSummary(TypedDict):
+    matched_groups: list[int]
+    group_count: int
+    recall: float
+    all_present: bool
+
+
+class _LayerDiagnostics(TypedDict, total=False):
+    observed: bool
+    measurement: str
+    source_ids: list[str] | None
+    source_coverage: _CoverageSummary | None
+    eligible_source_count: int | None
+    ingest_failure_count: int
+    representation_quality: None
+    index_quality: None
+    partial_source_ids: list[str]
+    text_only_source_ids: list[str]
+    record_ids: list[str] | None
+    unmapped_record_ids: list[str]
+    asset_ids: object
+    text_bytes: object
+    media_fallback: object
+    successful: object
+    perception_quality: None
+    score: float | None
+    abstained: bool
+    error_code: str | None
+    scorer_error: str | None
+    reader_quality: None
+
+
+def _diagnostic_layers(sample: SampleResult) -> tuple[dict[str, _LayerDiagnostics], str | None]:
     key = next((key for key in GOLD_SOURCE_KEYS if gold_source_groups(sample.metadata, key)), None)
     groups = () if key is None else gold_source_groups(sample.metadata, key)
     unresolved = sample.metadata.get("unresolved_evidence_ids", ())
 
-    def coverage(sources: Sequence[str] | None) -> dict[str, object] | None:
+    def coverage(sources: Sequence[str] | None) -> _CoverageSummary | None:
         if sources is None or not groups or unresolved or any(not item.strip() for item in sources):
             return None
         present = set(sources)
@@ -523,7 +554,7 @@ def quality_diagnostics(sample: SampleResult) -> dict[str, object]:
             "all_present": len(matched) == len(groups),
         }
 
-    def layer(sources: Sequence[str] | None, measurement: str) -> dict[str, object]:
+    def layer(sources: Sequence[str] | None, measurement: str) -> _LayerDiagnostics:
         return {
             "observed": sources is not None,
             "measurement": measurement,
@@ -532,31 +563,22 @@ def quality_diagnostics(sample: SampleResult) -> dict[str, object]:
         }
 
     organized = _diagnostic_sources(sample.generation_evidence)
-    layers = {
-        "input": layer(sample.input_source_ids, "eligible_labelled_input_sources"),
-        "retrieval": layer(
-            sample.ranked_source_ids if sample.ranked_source_ids_complete else None,
-            "ranked_candidates_before_recall_and_generation",
-        ),
-        "organization": layer(organized, "last_observed_answerer_input"),
-    }
-    layers["input"].update(
-        eligible_source_count=sample.candidate_count,
-        ingest_failure_count=sample.ingest_failure_count,
-        representation_quality=None,
-        index_quality=None,
+    input_layer = layer(sample.input_source_ids, "eligible_labelled_input_sources")
+    input_layer["eligible_source_count"] = sample.candidate_count
+    input_layer["ingest_failure_count"] = sample.ingest_failure_count
+    input_layer["representation_quality"] = None
+    input_layer["index_quality"] = None
+    organization_layer = layer(organized, "last_observed_answerer_input")
+    organization_layer["observed"] = sample.generation_evidence is not None
+    organization_layer["partial_source_ids"] = list(
+        dict.fromkeys(item.source_id for item in sample.excerpt_evidence if item.source_id)
     )
-    layers["organization"].update(
-        observed=sample.generation_evidence is not None,
-        partial_source_ids=list(
-            dict.fromkeys(item.source_id for item in sample.excerpt_evidence if item.source_id)
-        ),
-        text_only_source_ids=list(
-            dict.fromkeys(item.source_id for item in sample.projection_evidence if item.source_id)
-        ),
+    organization_layer["text_only_source_ids"] = list(
+        dict.fromkeys(item.source_id for item in sample.projection_evidence if item.source_id)
     )
     request = sample.grounding_request
-    record_ids = None if request is None else _diagnostic_ids(request.get("record_ids"))
+    raw_ids = None if request is None else request.get("record_ids")
+    record_ids = list(cast("Sequence[str]", raw_ids)) if isinstance(raw_ids, list | tuple) else None
     # Returned hits cannot map records removed by backend packing. The independently observed
     # answerer input includes those records, and can also include recall-plan additions.
     by_id = {
@@ -568,25 +590,38 @@ def quality_diagnostics(sample: SampleResult) -> dict[str, object]:
     delivered = (
         None if record_ids is None or unmapped else tuple(by_id[item] for item in record_ids)
     )
-    layers["reader_input"] = {
-        **layer(delivered, "last_prepared_generation_request"),
-        "observed": record_ids is not None,
-        "record_ids": record_ids,
-        "unmapped_record_ids": unmapped,
-        "asset_ids": None if request is None else request.get("asset_ids"),
-        "text_bytes": None if request is None else request.get("text_bytes"),
-        "media_fallback": None if request is None else request.get("media_fallback"),
-        "successful": None if request is None else request.get("successful"),
-        "perception_quality": None,
+    reader_layer = layer(delivered, "last_prepared_generation_request")
+    reader_layer["observed"] = record_ids is not None
+    reader_layer["record_ids"] = record_ids
+    reader_layer["unmapped_record_ids"] = unmapped
+    reader_layer["asset_ids"] = None if request is None else request.get("asset_ids")
+    reader_layer["text_bytes"] = None if request is None else request.get("text_bytes")
+    reader_layer["media_fallback"] = None if request is None else request.get("media_fallback")
+    reader_layer["successful"] = None if request is None else request.get("successful")
+    reader_layer["perception_quality"] = None
+    layers: dict[str, _LayerDiagnostics] = {
+        "input": input_layer,
+        "retrieval": layer(
+            sample.ranked_source_ids if sample.ranked_source_ids_complete else None,
+            "ranked_candidates_before_recall_and_generation",
+        ),
+        "organization": organization_layer,
+        "reader_input": reader_layer,
+        "answer": {
+            "observed": bool(sample.prediction) or sample.error_code is not None,
+            "score": sample.score,
+            "abstained": sample.abstained,
+            "error_code": sample.error_code,
+            "scorer_error": sample.scorer_error,
+            "reader_quality": None,
+        },
     }
-    layers["answer"] = {
-        "observed": bool(sample.prediction) or sample.error_code is not None,
-        "score": sample.score,
-        "abstained": sample.abstained,
-        "error_code": sample.error_code,
-        "scorer_error": sample.scorer_error,
-        "reader_quality": None,
-    }
+    return layers, key
+
+
+def quality_diagnostics(sample: SampleResult) -> dict[str, object]:
+    """Join observed boundaries without inferring missing spans or assigning causal blame."""
+    layers, key = _diagnostic_layers(sample)
     return {
         "trace_id": sample.trace_id,
         "answer_span_id": sample.answer_span_id,
@@ -595,41 +630,32 @@ def quality_diagnostics(sample: SampleResult) -> dict[str, object]:
         "label_granularity": None if key is None else "source_group",
         "fact_span_coverage": None,
         "causal_attribution": None,
-        "layers": layers,
+        "layers": {name: dict(row) for name, row in layers.items()},
     }
 
 
 def _diagnostic_sources(evidence: Sequence[EvidenceInterval] | None) -> tuple[str, ...] | None:
-    if evidence is None or any(item.source_id is None for item in evidence):
+    if evidence is None:
         return None
-    return tuple(cast(str, item.source_id) for item in evidence)
-
-
-def _diagnostic_ids(value: object) -> list[str] | None:
-    if not isinstance(value, list | tuple) or any(not isinstance(item, str) for item in value):
-        return None
-    return list(value)
+    sources = tuple(item.source_id for item in evidence if item.source_id is not None)
+    return sources if len(sources) == len(evidence) else None
 
 
 def summarize_diagnostics(samples: Sequence[SampleResult]) -> dict[str, object]:
     """Report separate observation, label and score denominators for every boundary."""
-    diagnostics = [quality_diagnostics(sample) for sample in samples]
+    sample_diagnostics = [_diagnostic_layers(sample) for sample in samples]
     layers: dict[str, object] = {}
     for name in LAYERS[:-1]:
-        rows = [
-            cast(dict[str, dict[str, object]], diagnostic["layers"])[name]
-            for diagnostic in diagnostics
-        ]
-        measured = [row for row in rows if row["source_coverage"] is not None]
+        rows = [layers_row[name] for layers_row, _key in sample_diagnostics]
+        measured = [row for row in rows if row.get("source_coverage") is not None]
         complete = [
             (sample, row)
             for sample, row in zip(samples, rows, strict=True)
-            if row["source_coverage"] is not None
-            and cast(dict[str, object], row["source_coverage"])["all_present"] is True
+            if (coverage := row.get("source_coverage")) is not None and coverage["all_present"]
         ]
         scores = [sample.score for sample, _ in complete if sample.score is not None]
         layers[name] = {
-            "observed_count": sum(row["observed"] is True for row in rows),
+            "observed_count": sum(bool(row.get("observed")) for row in rows),
             "coverage_measured_count": len(measured),
             "all_labelled_sources_present_count": len(complete),
             "scored_with_all_labelled_sources_count": len(scores),
@@ -656,7 +682,7 @@ def summarize_diagnostics(samples: Sequence[SampleResult]) -> dict[str, object]:
     return {
         "question_count": len(samples),
         "source_labelled_question_count": sum(
-            diagnostic["gold_source_key"] is not None for diagnostic in diagnostics
+            key is not None for _layers, key in sample_diagnostics
         ),
         "fact_span_labelled_question_count": 0,
         "causal_attribution": None,

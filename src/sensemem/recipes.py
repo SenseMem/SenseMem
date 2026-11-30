@@ -13,7 +13,7 @@ How deep that probe reaches depends on what each backend publishes; probe() repo
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from importlib import import_module
 from typing import Literal, Protocol, overload, runtime_checkable
 
@@ -83,12 +83,16 @@ def slots(name: str) -> tuple[str, ...]:
     return tuple(sorted(_SLOTS[family]))
 
 
+def _require_family_slot(name: str, family: str, slot: str) -> None:
+    if slot not in _SLOTS[family]:
+        accepted = ", ".join(f"--{value}" for value in sorted(_SLOTS[family]))
+        raise ValidationError(f"recipe {name} cannot fill --{slot}; it fills: {accepted}")
+
+
 def require_slot(name: str, slot: str) -> None:
     """Raise unless one recipe can fill the named composition slot."""
     family, _model = _split(name)
-    if slot not in _SLOTS[family]:
-        accepted = ", ".join(f"--{value}" for value in slots(name))
-        raise ValidationError(f"recipe {name} cannot fill --{slot}; it fills: {accepted}")
+    _require_family_slot(name, family, slot)
 
 
 def probe(name: str) -> str:
@@ -200,13 +204,10 @@ def _owned_openai(
         value = controls.pop(name, None)
         if value is not None:
             connection[name] = value
+    factory: Callable[..., OpenAIEmbedder | OpenAICompletion | OpenAITranscriber] = backend_type
     client = _openai_client(**connection)
     try:
-        constructor: object = backend_type
-        assert callable(constructor)
-        built = constructor(client, owns_client=True, **controls)
-        assert isinstance(built, (OpenAIEmbedder, OpenAICompletion, OpenAITranscriber))
-        return built
+        return factory(client, owns_client=True, **controls)
     except BaseException:
         client.close()
         raise
@@ -214,7 +215,7 @@ def _owned_openai(
 
 def _resolve_slot(name: str, slot: Slot) -> tuple[str, str | None]:
     family, model = _split(name)
-    require_slot(name, slot)
+    _require_family_slot(name, family, slot)
     return family, model
 
 

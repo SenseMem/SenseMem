@@ -107,8 +107,8 @@ class SentenceTransformersEmbedder:
         recipe = _STANDARD_RECIPE
         precision: str | None = None if dtype == "auto" else dtype
         if encoder is None:
-            if self._model_id == EMBEDDINGGEMMA2_MODEL:
-                precision, self._device = _embeddinggemma2_precision(dtype, self._device)
+            if self._model_id == EMBEDDINGGEMMA2_MODEL and dtype == "auto":
+                precision, self._device = _embeddinggemma2_precision(self._device)
             encoder = _load_encoder(
                 self._model_id,
                 revision=self._revision,
@@ -185,7 +185,7 @@ class SentenceTransformersEmbedder:
             raise ValidationError("inputs must be a sequence of ModelInput values")
         try:
             selected_task = EmbedTask(task)
-        except (TypeError, ValueError):
+        except ValueError:
             raise ValidationError("embedding task is invalid") from None
 
         encoding_kwargs: dict[str, object] = {}
@@ -326,9 +326,7 @@ def resolve_hf_revision(
         ) from None
 
 
-def _embeddinggemma2_precision(dtype: str, device: str | None) -> tuple[str, str | None]:
-    if dtype != "auto":
-        return dtype, device
+def _embeddinggemma2_precision(device: str | None) -> tuple[str, str | None]:
     try:
         if device is None:
             device = cast(str, import_module("sentence_transformers.util").get_device_name())
@@ -339,6 +337,10 @@ def _embeddinggemma2_precision(dtype: str, device: str | None) -> tuple[str, str
                 if cuda.is_bf16_supported(including_emulation=False):
                     return "bfloat16", device
         return "float32", device
+    except ImportError:
+        raise ModelError(
+            "Sentence Transformers is unavailable; install SenseMem with the local extra"
+        ) from None
     except Exception:
         raise ModelError("failed to select embedding precision") from None
 
@@ -391,7 +393,7 @@ def _dimensions(
 ) -> tuple[int, int | None]:
     try:
         native = encoder.get_embedding_dimension()
-    except Exception:
+    except (AttributeError, TypeError):
         raise ModelError("embedding model does not declare its native dimension") from None
     if isinstance(native, bool) or not isinstance(native, int) or native <= 0:
         raise ModelError("embedding model does not declare its native dimension")
@@ -456,7 +458,7 @@ def _vectors(
 ) -> tuple[tuple[float, ...], ...]:
     try:
         rows = matrix.tolist()
-    except Exception:
+    except (AttributeError, TypeError):
         raise ModelError("embedding model returned an invalid response") from None
     if not isinstance(rows, list) or len(rows) != expected_count:
         raise ModelError("embedding model returned an invalid response")
@@ -465,17 +467,14 @@ def _vectors(
 
 
 def _vector(row: object, dimension: int) -> tuple[float, ...]:
-    if isinstance(row, (str, bytes)):
+    if not isinstance(row, (list, tuple)):
         raise ModelError("embedding model returned an invalid response")
-    if not isinstance(row, Iterable):
-        raise ModelError("embedding model returned an invalid response") from None
-    raw: tuple[object, ...] = tuple(cast(Iterable[object], row))
-    if len(raw) != dimension or any(
-        isinstance(value, bool) or not isinstance(value, (float, int)) for value in raw
+    if len(row) != dimension or any(
+        isinstance(value, bool) or not isinstance(value, (float, int)) for value in row
     ):
         raise ModelError("embedding model returned an invalid response")
     try:
-        values = tuple(float(cast(float | int, value)) for value in raw)
+        values = tuple(float(cast(float | int, value)) for value in row)
     except OverflowError:
         raise ModelError("embedding model returned an invalid response") from None
     if any(not math.isfinite(value) for value in values):

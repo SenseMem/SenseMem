@@ -20,6 +20,7 @@ from sensemem.infrastructure.local.store._codec import (
     optional_datetime_from_row,
     pack_vector,
     require_storable_vector,
+    row_blob,
     row_text,
     unpack_vector,
 )
@@ -496,9 +497,7 @@ class IndexOutbox:
                     (*batch, space_id, task),
                 )
                 for row in rows:
-                    vector = row["vector"]
-                    if not isinstance(vector, bytes):
-                        raise StoredDataError("stored embedding vector is not a BLOB")
+                    vector = row_blob(row, "vector")
                     dimension = int(row["dimension"])
                     if dimension <= 0 or len(vector) != dimension * 4:
                         raise StoredDataError(
@@ -520,7 +519,7 @@ class IndexOutbox:
         """
         if not 1 <= limit <= 10_000:
             raise ValueError("limit must be between 1 and 10000")
-        if isinstance(after, bool) or not isinstance(after, int) or after < 0:
+        if after < 0:
             raise ValueError("after must be a non-negative integer")
         with self._connections.connection() as connection:
             rows = connection.execute(

@@ -10,6 +10,7 @@ import shutil
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile, mkdtemp
@@ -208,8 +209,7 @@ def _acquire_selected(
     announce: Callable[[str], None] | None,
 ) -> Mapping[str, str]:
     source = spec.media_source
-    if source is None:
-        return {}
+    assert source is not None
     if source.acquirer == "youtube":
         return _acquire_youtube(spec, dataset, root, patterns, download, announce)
     elif source.acquirer == "ego4d":
@@ -461,7 +461,7 @@ def _supermemory_manifest(
         )
         source = media_root / "Person_1" / f"{component}.mp4"
         media_end = min(_duration(source), local_horizon) if source.is_file() else 0.0
-        transcript_end = max((_number(line["end"]) for line in transcript), default=0.0)
+        transcript_end = max((line.end for line in transcript), default=0.0)
         end = min(local_horizon, max((media_end, transcript_end, *question_cuts, 0.0)))
         if end <= 0:
             return ()
@@ -502,7 +502,7 @@ def _supermemory_manifest(
     ]
     if not parts:
         raise FileNotFoundError("SuperMemory-VQA selected no released video or transcript media")
-    parts.sort(key=lambda part: (_number(part["end_seconds"]), str(part["source_id"])))
+    parts.sort(key=lambda part: (_end_seconds(part), str(part["source_id"])))
     return {"subject-1": parts}
 
 
@@ -547,7 +547,15 @@ def _record_start(starts: dict[str, float], video_id: object, value: object) -> 
         raise ValueError(f"SuperMemory-VQA gives {video_id} inconsistent start times")
 
 
-def _supermemory_transcript(root: Path, video_id: str) -> tuple[dict[str, object], ...]:
+@dataclass(frozen=True, slots=True)
+class _TranscriptLine:
+    start: float
+    end: float
+    text: str
+    person: str | None = None
+
+
+def _supermemory_transcript(root: Path, video_id: str) -> tuple[_TranscriptLine, ...]:
     path = (
         root
         / "supermemory-vqa"
@@ -562,29 +570,39 @@ def _supermemory_transcript(root: Path, video_id: str) -> tuple[dict[str, object
     rows = payload.get("transcript", ()) if isinstance(payload, dict) else ()
     if not isinstance(rows, list):
         raise ValueError(f"invalid SuperMemory-VQA transcript: {path}")
-    return tuple(
-        row
-        for row in rows
-        if isinstance(row, dict)
-        and isinstance(row.get("text"), str)
-        and bool(str(row["text"]).strip())
-        and isinstance(row.get("start"), int | float)
-        and isinstance(row.get("end"), int | float)
-        and not isinstance(row["start"], bool)
-        and not isinstance(row["end"], bool)
-        and 0 <= float(row["start"]) <= float(row["end"])
-    )
+    lines: list[_TranscriptLine] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        text, start, end = row.get("text"), row.get("start"), row.get("end")
+        if (
+            not isinstance(text, str)
+            or not text.strip()
+            or isinstance(start, bool)
+            or not isinstance(start, int | float)
+            or isinstance(end, bool)
+            or not isinstance(end, int | float)
+            or not 0 <= float(start) <= float(end)
+        ):
+            continue
+        person = row.get("person")
+        lines.append(
+            _TranscriptLine(
+                start=float(start),
+                end=float(end),
+                text=text.strip(),
+                person=person if isinstance(person, str) and person else None,
+            )
+        )
+    return tuple(lines)
 
 
-def _transcript_text(lines: Sequence[Mapping[str, object]], start: float, end: float) -> str:
+def _transcript_text(lines: Sequence[_TranscriptLine], start: float, end: float) -> str:
     selected = []
     for line in lines:
-        line_start, line_end = _number(line["start"]), _number(line["end"])
-        if line_start >= end or line_end <= start:
+        if line.start >= end or line.end <= start:
             continue
-        text = str(line["text"]).strip()
-        person = line.get("person")
-        selected.append(f"{person}: {text}" if isinstance(person, str) and person else text)
+        selected.append(f"{line.person}: {line.text}" if line.person is not None else line.text)
     return "\n".join(selected)
 
 
@@ -600,8 +618,7 @@ def _acquire_youtube(
     videos = {video.video_id: video for video in load_m3_bench(dataset)}
     selected = tuple(_component(PurePosixPath(pattern).stem) for pattern in patterns)
     source = spec.media_source
-    if source is None:
-        raise ValueError(f"{spec.name} has no media source")
+    assert source is not None
     destination = root / source.release / "videos" / "web"
     unusable = tuple(
         video_id
@@ -734,8 +751,7 @@ def _acquire_ego4d(
     questions = {question.clip_id: question for question in load_egotempo(dataset)}
     selected = tuple(_component(PurePosixPath(pattern).stem) for pattern in patterns)
     media_source = spec.media_source
-    if media_source is None:
-        raise ValueError(f"{spec.name} has no media source")
+    assert media_source is not None
     destination = root / media_source.release / "videos"
     pending = tuple(
         clip_id for clip_id in selected if not (destination / f"{clip_id}.mp4").is_file()
@@ -988,9 +1004,7 @@ def _produce_segments(
     command = _segment_output_command(build_command(normal), boundaries, output)
     _run_ffmpeg(command, source)
     produced = tuple(normal / f"segment-{index:05d}.mp4" for index in range(len(boundaries)))
-    if len(produced) == len(boundaries) and all(
-        _has_preprocessable_video(path) for path in produced
-    ):
+    if all(_has_preprocessable_video(path) for path in produced):
         return produced
     if fallback_command is None:
         if all(_has_structural_video(path) for path in produced):
@@ -1278,7 +1292,7 @@ def _path_part(path: Path, source_id: str, start: float, end: float) -> dict[str
     }
 
 
-def _number(value: object) -> float:
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        raise ValueError("benchmark media timestamp must be numeric")
-    return float(value)
+def _end_seconds(part: Mapping[str, object]) -> float:
+    value = part["end_seconds"]
+    assert isinstance(value, float)
+    return value

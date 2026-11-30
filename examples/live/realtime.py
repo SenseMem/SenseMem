@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import binascii
 import json
 import re
 import struct
@@ -58,7 +57,8 @@ class RealtimeRelay:
         self.stopping = True
         if self.task is not None:
             self.task.cancel()
-            await asyncio.gather(self.task, return_exceptions=True)
+            with suppress(asyncio.CancelledError):
+                await self.task
 
     async def _relay(self, url: str) -> None:
         try:
@@ -190,6 +190,6 @@ class RealtimeRelay:
 def _decode_pcm(audio: str) -> bytes | None:
     try:
         data = base64.b64decode(audio, validate=True)
-    except (binascii.Error, ValueError):
+    except ValueError:
         return None
     return data if data and len(data) % 2 == 0 else None

@@ -184,10 +184,8 @@ def validate_index_configuration(
     quantization: IndexQuantization,
 ) -> None:
     """Validate options before either SQLite metadata or Zvec can be mutated."""
-    if isinstance(dimension, bool) or not isinstance(dimension, int) or dimension <= 0:
+    if dimension <= 0:
         raise ValueError("dimension must be a positive integer")
-    if not isinstance(quantization, IndexQuantization):
-        raise ValueError("quantization must be an IndexQuantization value")
     if quantization is IndexQuantization.RABITQ and not 64 <= dimension <= 4_095:
         raise ValueError("RABITQ requires an embedding dimension between 64 and 4095")
 
@@ -292,7 +290,7 @@ class ZvecIndex:
         # owner -- held by the store's .sensemem.lock -- so no live compaction can own a
         # workspace here; the glob is scoped to this collection's own name regardless.
         for debris in self.path.parent.glob(f".{self.path.name}.compact-*"):
-            with suppress(OSError):
+            with suppress(FileNotFoundError):
                 rmtree(debris)
         with _INDEX_MAINTENANCE_LOCK:
             _require_file_descriptor_headroom(_persisted_index_file_count(self.path))
@@ -522,7 +520,7 @@ class ZvecIndex:
 
     def optimize(self, *, concurrency: int = 0) -> None:
         """Merge pending vectors in place; Zvec 0.8 preserves deleted-row mappings."""
-        if isinstance(concurrency, bool) or concurrency < 0:
+        if concurrency < 0:
             raise ValueError("concurrency must be a non-negative integer")
         with _INDEX_MAINTENANCE_LOCK, self._gate.write():
             collection = self._require_collection()
@@ -638,7 +636,7 @@ class ZvecIndex:
                 self._replace_compacted_collection(source, temporary, backup)
             finally:
                 if target is not None:
-                    with suppress(Exception):
+                    with suppress(OSError, RuntimeError):
                         target.close()
 
     def _replace_compacted_collection(
@@ -678,7 +676,7 @@ class ZvecIndex:
                 replacement_watermark = _indexed_document_count(replacement.stats)
             except BaseException:
                 if replacement is not None:
-                    with suppress(Exception):
+                    with suppress(OSError, RuntimeError):
                         replacement.close()
                 self.path.replace(temporary)
                 backup.replace(self.path)
@@ -718,7 +716,7 @@ class ZvecIndex:
     ) -> int:
         """Replace this disposable collection from authoritative SQLite documents."""
         _require_positive(batch_size, "batch_size")
-        if isinstance(optimize_concurrency, bool) or optimize_concurrency < 0:
+        if optimize_concurrency < 0:
             raise ValueError("optimize_concurrency must be a non-negative integer")
 
         with _INDEX_MAINTENANCE_LOCK, self._gate.write():
@@ -755,7 +753,7 @@ class ZvecIndex:
         with _INDEX_MAINTENANCE_LOCK, self._gate.write():
             if self._collection is None:
                 return
-            collection = self._require_collection()
+            collection = self._collection
             self._collection = None
             collection.close()
 
@@ -1293,7 +1291,7 @@ def _required_score(document: Doc) -> float:
 
 def _required_id(document: Doc) -> str:
     document_id = document.id
-    if not isinstance(document_id, str) or not document_id:
+    if not document_id:
         raise RuntimeError("Zvec query result has no document ID")
     return document_id
 
@@ -1320,7 +1318,7 @@ def _indexed_document_count(stats: CollectionStats) -> int:
 
 
 def _require_positive(value: int, name: str) -> None:
-    if isinstance(value, bool) or value <= 0:
+    if value <= 0:
         raise ValueError(f"{name} must be a positive integer")
 
 

@@ -60,7 +60,7 @@ from sensemem.infrastructure.local.zvec_index import ZvecIndex, validate_index_c
 from sensemem.kernel.answering import Answering
 from sensemem.kernel.boundary import FastBoundaryDetector
 from sensemem.kernel.candidates import Candidates
-from sensemem.kernel.content import decode_metadata, encode_metadata
+from sensemem.kernel.content import validated_metadata
 from sensemem.kernel.contracts import resolve_backends
 from sensemem.kernel.embedding import DOCUMENT_TASK, Embedding
 from sensemem.kernel.events import EventEngine
@@ -220,10 +220,10 @@ class Memory:
             if plugins.tools is not None and not isinstance(plugins.tools, ToolRegistry):
                 raise ValidationError("tools must be a ToolRegistry")
             validate_computation_plugins(
-                self._ranking_policy,
+                plugins.ranking_policy,
                 self._ingestion_stages,
-                self._query_policy,
-                self._candidate_source,
+                plugins.query_policy,
+                plugins.candidate_source,
             )
             self.data_dir = Path(data_dir).expanduser().resolve()
             tracer = trace.get_tracer(TRACER_NAME) if tracer is None else tracer
@@ -292,7 +292,7 @@ class Memory:
                 dimension=self._backends.embedding_dimension,
                 quantization=self._settings.index_quantization,
             )
-        except Exception as error:
+        except (OSError, RuntimeError, ValueError) as error:
             close_quietly(*owned_plugins, self._execution, self._store)
             if isinstance(error, OSError) and error.errno in {errno.EMFILE, errno.ENFILE}:
                 raise StorageError(
@@ -303,6 +303,9 @@ class Memory:
             raise IndexUnavailableError(
                 "failed to open the local search index", stage="open", reason="index_missing"
             ) from error
+        except BaseException:
+            close_quietly(*owned_plugins, self._execution, self._store)
+            raise
 
         speech = Speech(
             tracer=tracer,
@@ -433,7 +436,6 @@ class Memory:
             live_window=self._live_window,
             detector=self._detector,
             projection=self._projection,
-            index=self._index,
         )
         self._retention = TieredRetention(
             tracer=tracer,
@@ -786,7 +788,7 @@ class Memory:
         """Create or update a lightweight entity cluster label and application state."""
         normalized_id = validated_identifier(entity_id, "entity_id")
         normalized_label = None if label is None else validated_identifier(label, "label")
-        validated_state = None if state is None else decode_metadata(encode_metadata(state))
+        validated_state = None if state is None else validated_metadata(state)
         with (
             self._tracer.start_as_current_span("sensemem.upsert_entity"),
             self._lifecycle.operation(),

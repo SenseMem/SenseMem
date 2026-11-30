@@ -57,8 +57,11 @@ class TieredRetention(Traced):
         now: datetime | None = None,
     ) -> RetentionReport:
         """Demote expired or over-budget hot/warm assets while preserving text and vectors."""
-        active_policy = self._settings.retention if policy is None else policy
-        if not isinstance(active_policy, RetentionPolicy):
+        if policy is None:
+            active_policy = self._settings.retention
+        elif isinstance(policy, RetentionPolicy):
+            active_policy = policy
+        else:
             raise ValidationError("policy must be a RetentionPolicy value")
         if now is None:
             current_time = datetime.now(timezone.utc)
@@ -387,7 +390,7 @@ def _proxy_name(original: str | None, *, suffix: str, default: str) -> str:
     if original is None:
         return default
     stem = Path(original).stem or "media"
-    max_stem_bytes = max(1, 255 - len(suffix.encode("utf-8")))
+    max_stem_bytes = 255 - len(suffix.encode("utf-8"))
     trimmed = stem.encode("utf-8")[:max_stem_bytes].decode("utf-8", errors="ignore")
     return f"{trimmed or 'media'}{suffix}"
 
@@ -437,11 +440,8 @@ def _downsample_image_proxy(path: Path, original_name: str | None) -> Blob | Non
             frame.save(encoded, format="JPEG", quality=_WARM_IMAGE_QUALITY, optimize=True)
     except (OSError, ValueError):
         return None
-    data = encoded.getvalue()
-    if not data:
-        return None
     return Blob(
-        data=data,
+        data=encoded.getvalue(),
         media_type="image/jpeg",
         name=_proxy_name(original_name, suffix="-warm.jpg", default="warm-frame.jpg"),
     )

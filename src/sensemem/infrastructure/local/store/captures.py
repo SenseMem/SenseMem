@@ -181,11 +181,9 @@ class CaptureQueue:
         SQLite owes only search-index projection, which is the same test settlement applies
         before deciding whether to re-run the model stages.
         """
-        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        if limit < 1:
             raise ValueError("limit must be a positive integer")
-        if max_attempts is not None and (
-            isinstance(max_attempts, bool) or not isinstance(max_attempts, int) or max_attempts < 1
-        ):
+        if max_attempts is not None and max_attempts < 1:
             raise ValueError("max_attempts must be a positive integer")
         if memory_ids is not None:
             if not memory_ids:

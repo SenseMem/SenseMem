@@ -97,33 +97,41 @@ class MemoryCapabilities:
                 not isinstance(value, Modality) or value is Modality.OMNI for value in values
             ):
                 raise ValidationError(f"{name} capabilities must be a frozenset of modalities")
-        embedding_routes = tuple(self.embedding_routes) or EmbeddingRoute.combinations(
-            self.embedding
-        )
-        if (
-            any(not isinstance(route, EmbeddingRoute) for route in embedding_routes)
-            or frozenset(modality for route in embedding_routes for modality in route.modalities)
-            != self.embedding
-        ):
-            raise ValidationError(
-                "embedding_routes must cover exactly the declared embedding modalities"
-            )
-        object.__setattr__(self, "embedding_routes", tuple(dict.fromkeys(embedding_routes)))
-        routes = tuple(self.generation_routes) or ((self.generation,) if self.generation else ())
-        if (
-            any(
-                not isinstance(route, frozenset)
-                or not route
-                or any(not isinstance(modality, Modality) for modality in route)
-                or not route <= self.generation
-                for route in routes
-            )
-            or frozenset(modality for route in routes for modality in route) != self.generation
-        ):
-            raise ValidationError(
-                "generation_routes must cover exactly the declared generation modalities"
-            )
-        object.__setattr__(self, "generation_routes", tuple(dict.fromkeys(routes)))
+        if self.embedding_routes:
+            embedding_routes = tuple(self.embedding_routes)
+            if (
+                any(not isinstance(route, EmbeddingRoute) for route in embedding_routes)
+                or frozenset(
+                    modality for route in embedding_routes for modality in route.modalities
+                )
+                != self.embedding
+            ):
+                raise ValidationError(
+                    "embedding_routes must cover exactly the declared embedding modalities"
+                )
+            embedding_routes = tuple(dict.fromkeys(embedding_routes))
+        else:
+            embedding_routes = EmbeddingRoute.combinations(self.embedding)
+        object.__setattr__(self, "embedding_routes", embedding_routes)
+        if self.generation_routes:
+            routes = tuple(self.generation_routes)
+            if (
+                any(
+                    not isinstance(route, frozenset)
+                    or not route
+                    or any(not isinstance(modality, Modality) for modality in route)
+                    or not route <= self.generation
+                    for route in routes
+                )
+                or frozenset(modality for route in routes for modality in route) != self.generation
+            ):
+                raise ValidationError(
+                    "generation_routes must cover exactly the declared generation modalities"
+                )
+            routes = tuple(dict.fromkeys(routes))
+        else:
+            routes = (self.generation,) if self.generation else ()
+        object.__setattr__(self, "generation_routes", routes)
 
     def supports_embedding(
         self, modalities: frozenset[Modality], *, assets_per_modality: int = 1

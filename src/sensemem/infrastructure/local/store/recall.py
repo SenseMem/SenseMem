@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import datetime
-from sqlite3 import Connection
 
 from sensemem.infrastructure.local.store._codec import (
     RECALL_FOLD_FUNCTION,
@@ -23,6 +22,7 @@ from sensemem.infrastructure.local.store.rows import (
     RecallRead,
     require_aware,
     require_identifier,
+    require_optional_identifier,
 )
 from sensemem.recall import RECALL_MAX_ROWS, RECALL_MAX_TERM_CHARS
 
@@ -34,7 +34,7 @@ def _recall_terms(terms: Sequence[str]) -> tuple[str, ...]:
         raise ValueError("terms must be a sequence of strings")
     folded: list[str] = []
     for term in terms:
-        if not isinstance(term, str) or not term.strip():
+        if not term.strip():
             raise ValueError("every term must be non-empty text")
         if len(term) > RECALL_MAX_TERM_CHARS:
             raise ValueError(f"a term must be at most {RECALL_MAX_TERM_CHARS} characters")
@@ -59,9 +59,7 @@ def _require_recall_filters(modality: str | None, memory_type: str | None, max_r
         raise ValueError("modality is invalid")
     if memory_type is not None and memory_type not in MEMORY_TYPES:
         raise ValueError("memory_type is invalid")
-    if isinstance(max_rows, bool) or not isinstance(max_rows, int):
-        raise ValueError(f"max_rows must be between 1 and {RECALL_MAX_ROWS}")
-    if not 1 <= max_rows <= RECALL_MAX_ROWS:
+    if isinstance(max_rows, bool) or not 1 <= max_rows <= RECALL_MAX_ROWS:
         raise ValueError(f"max_rows must be between 1 and {RECALL_MAX_ROWS}")
 
 
@@ -89,8 +87,6 @@ def _recall_time_clause(
 def _recall_term_clause(terms: Sequence[str], *, any_of: bool) -> tuple[str, tuple[object, ...]]:
     if not terms:
         return "", ()
-    if not isinstance(any_of, bool):
-        raise ValueError("any_of must be a boolean")
     joiner = " OR " if any_of else " AND "
     tests = joiner.join(f"instr({RECALL_FOLD_FUNCTION}(content), ?) > 0" for _term in terms)
     return f"AND ({tests})", tuple(terms)
@@ -137,6 +133,8 @@ class RecallReads:
         folded = _recall_terms(terms)
         _require_recall_window(occurred_from, occurred_until)
         _require_recall_filters(modality, memory_type, max_rows)
+        require_optional_identifier(place_id, "place_id")
+        require_optional_identifier(entity_id, "entity_id")
         clauses: list[str] = []
         parameters: list[object] = []
         time_clause, time_parameters = _recall_time_clause(occurred_from, occurred_until)
@@ -167,17 +165,7 @@ class RecallReads:
                 (*parameters, *entity_parameters, max_rows),
             ).fetchall()
             selected = tuple(row_text(row, "memory_id") for row in rows)
-            hydrated = (
-                read_memories(
-                    connection,
-                    selected,
-                    place_id=place_id,
-                    entity_id=entity_id,
-                    active_only=True,
-                )
-                if selected
-                else ()
-            )
+            hydrated = read_memories(connection, selected) if selected else ()
         return RecallRead(hydrated, selected=len(selected))
 
     def memories_in_window(
@@ -220,6 +208,8 @@ class RecallReads:
         if before == 0 and after == 0:
             raise ValueError("before and after must not both be zero")
         _require_recall_filters(None, None, max_rows)
+        require_optional_identifier(place_id, "place_id")
+        require_optional_identifier(entity_id, "entity_id")
         if not anchors:
             return RecallRead()
         found: list[tuple[str, int, str]] = []
@@ -283,17 +273,7 @@ class RecallReads:
                 )
             )
             selected = ordered[:max_rows]
-            hydrated = (
-                read_memories(
-                    connection,
-                    selected,
-                    place_id=place_id,
-                    entity_id=entity_id,
-                    active_only=True,
-                )
-                if selected
-                else ()
-            )
+            hydrated = read_memories(connection, selected) if selected else ()
         return RecallRead(hydrated, selected=len(selected))
 
     def order_memory_ids(self, memory_ids: Sequence[str]) -> tuple[str, ...]:
@@ -302,34 +282,25 @@ class RecallReads:
             require_identifier(memory_id, "memory_id")
         if not candidates:
             return ()
-        with self._connections.read_transaction() as connection:
-            return self._ordered_candidates(connection, candidates)
-
-    def _ordered_candidates(
-        self,
-        connection: Connection,
-        candidates: Sequence[str],
-    ) -> tuple[str, ...]:
-        if not candidates:
-            return ()
         found: list[tuple[str, int, str]] = []
-        for batch, placeholders in batched_ids(candidates):
-            found.extend(
-                (
-                    row_text(row, "event_time"),
-                    int(row["row_position"]),
-                    row_text(row, "memory_id"),
+        with self._connections.read_transaction() as connection:
+            for batch, placeholders in batched_ids(candidates):
+                found.extend(
+                    (
+                        row_text(row, "event_time"),
+                        int(row["row_position"]),
+                        row_text(row, "memory_id"),
+                    )
+                    for row in connection.execute(
+                        f"""
+                        SELECT memory_id, {RECALL_EVENT_TIME} AS event_time, rowid AS row_position
+                        FROM memory_records
+                        WHERE memory_id IN ({placeholders})
+                          AND forgotten_at IS NULL
+                        """,
+                        tuple(batch),
+                    )
                 )
-                for row in connection.execute(
-                    f"""
-                    SELECT memory_id, {RECALL_EVENT_TIME} AS event_time, rowid AS row_position
-                    FROM memory_records
-                    WHERE memory_id IN ({placeholders})
-                      AND forgotten_at IS NULL
-                    """,
-                    tuple(batch),
-                )
-            )
         return tuple(memory_id for _event_time, _row_position, memory_id in sorted(found))
 
     def recall_digest(self) -> RecallDigest:
@@ -359,12 +330,13 @@ class RecallReads:
             named = connection.execute(
                 "SELECT COUNT(*) AS named FROM entities WHERE label IS NOT NULL"
             ).fetchone()
+        assert span is not None and named is not None
         digest = RecallDigest(
-            records=0 if span is None else int(span["records"]),
-            earliest=None if span is None else optional_datetime_from_row(span, "earliest"),
-            latest=None if span is None else optional_datetime_from_row(span, "latest"),
+            records=int(span["records"]),
+            earliest=optional_datetime_from_row(span, "earliest"),
+            latest=optional_datetime_from_row(span, "latest"),
             modalities=tuple(row_text(row, "modality") for row in modalities),
-            named_entities=0 if named is None else int(named["named"]),
+            named_entities=int(named["named"]),
         )
         if generation is not None and generation == self._connections.read_generation:
             self._digest = (generation, digest)

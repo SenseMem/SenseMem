@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Literal
@@ -96,8 +97,12 @@ class LiveUpdates:
         """Accept only durable native event commits; perform no model work here."""
         if self.closed:
             return
+        raw = commit.record.metadata.get("event_segmentation")
+        if raw is None:
+            self._observe_visual(commit)
+            return
         try:
-            boundary = _NativeEvent.model_validate(commit.record.metadata.get("event_segmentation"))
+            boundary = _NativeEvent.model_validate(raw)
         except PydanticValidationError:
             self._observe_visual(commit)
             return
@@ -125,9 +130,12 @@ class LiveUpdates:
 
     def _observe_visual(self, commit: StreamCommit) -> None:
         record = commit.record
-        try:
-            window = _VisualWindow.model_validate(record.metadata.get("visual_observation"))
-        except PydanticValidationError:
+        raw = record.metadata.get("visual_observation")
+        window: _VisualWindow | None = None
+        if raw is not None:
+            with suppress(PydanticValidationError):
+                window = _VisualWindow.model_validate(raw)
+        if window is None:
             if record.occurred_at is None:
                 return
             modalities: tuple[EventModality, ...] = tuple(

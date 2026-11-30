@@ -272,7 +272,6 @@ def compute_task_metrics(
         ),
     }
     if task.spec.name == "personamem-v3":
-        scored_rows = tuple(sample for sample in primary_samples if sample.score is not None)
         eligible_rows = tuple(
             sample
             for sample in samples
@@ -281,11 +280,13 @@ def compute_task_metrics(
         score_coverage_complete = bool(primary_samples) and all(
             sample.score is not None for sample in eligible_rows
         )
+        scored_values = tuple(
+            ScoredValue(sample.sample_id, sample.unit_id, 100.0 * sample.score)
+            for sample in primary_samples
+            if sample.score is not None
+        )
         supported_subset_accuracy = summarize(
-            tuple(
-                ScoredValue(sample.sample_id, sample.unit_id, 100.0 * cast(float, sample.score))
-                for sample in scored_rows
-            ),
+            scored_values,
             seed=seed,
             bootstrap_samples=arguments.bootstrap_samples,
             clamp=(0.0, 100.0),
@@ -315,7 +316,7 @@ def compute_task_metrics(
                 "score_valid": bool(result["score_valid"]) and score_coverage_complete,
                 "score_coverage": {
                     "complete": score_coverage_complete,
-                    "scored_question_count": len(scored_rows),
+                    "scored_question_count": len(scored_values),
                     "unscored_question_count": sum(
                         sample.score is None for sample in eligible_rows
                     ),
@@ -916,22 +917,13 @@ def build_comparisons(
         if task.spec.name == "videozerobench":
             rows.extend(_videozerobench_comparisons(arguments, task, task_samples, previous_rows))
             continue
-        current_scored = tuple(sample for sample in task_samples if sample.score is not None)
-        previous_scored = tuple(row for row in previous_rows if _has_score(row))
-        if task.spec.name == "mosaic":
-            current_scored = tuple(
-                sample for sample in current_scored if _primary_sample("mosaic", sample.metadata)
-            )
-            previous_scored = tuple(
-                row
-                for row in previous_scored
-                if _primary_sample("mosaic", cast(Mapping[str, object], row["metadata"]))
-            )
         current = tuple(
-            ScoredValue(sample.sample_id, sample.unit_id, cast(float, sample.score))
-            for sample in current_scored
+            ScoredValue(sample.sample_id, sample.unit_id, sample.score)
+            for sample in task_samples
+            if sample.score is not None
+            and (task.spec.name != "mosaic" or _primary_sample("mosaic", sample.metadata))
         )
-        previous = tuple(_baseline_value(row) for row in previous_scored)
+        previous = _baseline_values(previous_rows, mosaic_primary_only=task.spec.name == "mosaic")
         if not current:
             continue
         rows.append(
@@ -1044,19 +1036,23 @@ def _comparison_row(
     }
 
 
-def _has_score(row: Mapping[str, object]) -> bool:
-    value = row.get("score")
-    return not isinstance(value, bool) and isinstance(value, int | float)
-
-
-def _baseline_value(row: Mapping[str, object]) -> ScoredValue:
-    value = row["score"]
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        raise ValueError("baseline score must be numeric")
-    sample_id, unit_id = row.get("sample_id"), row.get("unit_id")
-    if not isinstance(sample_id, str) or not isinstance(unit_id, str):
-        raise ValueError("baseline sample and unit IDs must be strings")
-    return ScoredValue(sample_id, unit_id, float(value))
+def _baseline_values(
+    rows: Sequence[Mapping[str, object]], *, mosaic_primary_only: bool
+) -> tuple[ScoredValue, ...]:
+    values: list[ScoredValue] = []
+    for row in rows:
+        value = row.get("score")
+        if isinstance(value, bool) or not isinstance(value, int | float):
+            continue
+        if mosaic_primary_only and not _primary_sample(
+            "mosaic", cast(Mapping[str, object], row["metadata"])
+        ):
+            continue
+        sample_id, unit_id = row.get("sample_id"), row.get("unit_id")
+        if not isinstance(sample_id, str) or not isinstance(unit_id, str):
+            raise ValueError("baseline sample and unit IDs must be strings")
+        values.append(ScoredValue(sample_id, unit_id, float(value)))
+    return tuple(values)
 
 
 def _baseline_samples(path: Path) -> tuple[dict[str, object], ...]:

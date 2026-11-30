@@ -89,34 +89,21 @@ class StoredAsset:
     end_ms: int | None = None
 
     def __post_init__(self) -> None:
-        digest = validated_sha256(self.sha256)
-        if self.asset_id != digest:
+        validated_sha256(self.sha256)
+        if self.asset_id != self.sha256:
             raise ValueError("asset_id must equal the asset sha256")
-        object.__setattr__(self, "sha256", digest)
-        modality = validated_modality(self.modality, asset=True)
-        object.__setattr__(self, "modality", modality)
-        mime_type = validated_mime_type(self.mime_type, modality)
-        object.__setattr__(self, "mime_type", mime_type)
-        if (
-            isinstance(self.size_bytes, bool)
-            or not isinstance(self.size_bytes, int)
-            or self.size_bytes <= 0
-        ):
+        validated_modality(self.modality, asset=True)
+        object.__setattr__(self, "mime_type", validated_mime_type(self.mime_type, self.modality))
+        if self.size_bytes <= 0:
             raise ValueError("size_bytes must be a positive integer")
-        expected_path = _asset_relative_path(digest)
+        expected_path = _asset_relative_path(self.sha256)
         if self.relative_path != expected_path:
             raise ValueError(f"relative_path must be {expected_path!r}")
         if self.name is not None:
-            object.__setattr__(self, "name", validate_asset_name(self.name))
-        if self.transcript is not None and not isinstance(self.transcript, str):
-            raise ValueError("transcript must be text or None")
+            validate_asset_name(self.name)
         if self.retention_tier not in RETENTION_TIERS:
             raise ValueError("retention_tier must be hot, warm, or cold")
-        if self.duration_ms is not None and (
-            isinstance(self.duration_ms, bool)
-            or not isinstance(self.duration_ms, int)
-            or self.duration_ms < 0
-        ):
+        if self.duration_ms is not None and self.duration_ms < 0:
             raise ValueError("duration_ms must be a non-negative integer")
         if self.parent_asset_id is not None:
             validated_sha256(self.parent_asset_id)
@@ -149,7 +136,7 @@ class StoredMemory:
         require_identifier(self.memory_id, "memory_id")
         require_optional_identifier(self.place_id, "place_id")
         require_optional_identifier(self.stream_id, "stream_id")
-        object.__setattr__(self, "modality", validated_modality(self.modality, asset=False))
+        validated_modality(self.modality, asset=False)
         if self.memory_type not in MEMORY_TYPES:
             raise ValueError("memory_type must be semantic, episodic, or procedural")
         if self.event_level not in EVENT_LEVELS:
@@ -158,10 +145,8 @@ class StoredMemory:
             raise ValueError("retention_tier must be hot, warm, or cold")
         _validate_memory_content_and_assets(self.modality, self.content, self.assets)
         object.__setattr__(self, "metadata_json", canonical_object_json(self.metadata_json))
-        source_ids = tuple(self.source_event_ids)
-        for source_id in source_ids:
+        for source_id in self.source_event_ids:
             require_identifier(source_id, "source_event_id")
-        object.__setattr__(self, "source_event_ids", source_ids)
         if not self.parts:
             object.__setattr__(
                 self,
@@ -341,8 +326,7 @@ def require_optional_identifier(value: str | None, name: str) -> None:
 
 def validated_sha256(value: str) -> str:
     if (
-        not isinstance(value, str)
-        or len(value) != _SHA256_HEX_LENGTH
+        len(value) != _SHA256_HEX_LENGTH
         or value != value.lower()
         or any(character not in "0123456789abcdef" for character in value)
     ):
@@ -352,14 +336,14 @@ def validated_sha256(value: str) -> str:
 
 def validated_modality(value: str, *, asset: bool) -> str:
     choices = _ASSET_MODALITIES if asset else MEMORY_MODALITIES
-    if not isinstance(value, str) or value not in choices:
+    if value not in choices:
         allowed = ", ".join(sorted(choices))
         raise ValueError(f"modality must be one of: {allowed}")
     return value
 
 
 def validated_mime_type(value: str, modality: str) -> str:
-    if not isinstance(value, str) or not value or value != value.strip():
+    if not value or value != value.strip():
         raise ValueError("mime_type must be non-empty and trimmed")
     canonical = value.casefold()
     if _MEDIA_TYPE.fullmatch(canonical) is None or canonical.split("/", 1)[0] != modality:
@@ -373,8 +357,7 @@ def _asset_relative_path(digest: str) -> str:
 
 def validate_asset_name(value: str) -> str:
     if (
-        not isinstance(value, str)
-        or not value
+        not value
         or value != value.strip()
         or value in {".", ".."}
         or "/" in value
@@ -403,7 +386,7 @@ def _canonical_object_json_cached(value: str) -> str:
 def _canonical_object_json_uncached(value: str) -> str:
     try:
         decoded: object = json.loads(value, parse_constant=_reject_json_constant)
-    except (TypeError, ValueError) as error:
+    except ValueError as error:
         raise ValueError("metadata_json must be valid JSON") from error
     if not isinstance(decoded, dict):
         raise ValueError("metadata_json must encode an object")

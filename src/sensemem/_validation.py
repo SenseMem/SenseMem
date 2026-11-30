@@ -59,7 +59,7 @@ def unit_interval(value: object, name: str) -> float:
     if (
         isinstance(value, bool)
         or not isinstance(value, int | float)
-        or not math.isfinite(float(value))
+        or not math.isfinite(value)
         or not 0.0 <= value <= 1.0
     ):
         raise ValidationError(f"{name} must be between zero and one")
@@ -82,7 +82,7 @@ def positive_finite(value: object, name: str) -> float:
     if (
         isinstance(value, bool)
         or not isinstance(value, int | float)
-        or not math.isfinite(float(value))
+        or not math.isfinite(value)
         or value <= 0
     ):
         raise ValidationError(f"{name} must be a positive finite number")
@@ -93,7 +93,7 @@ def non_negative_finite(value: object, name: str) -> float:
     if (
         isinstance(value, bool)
         or not isinstance(value, int | float)
-        or not math.isfinite(float(value))
+        or not math.isfinite(value)
         or value < 0
     ):
         raise ValidationError(f"{name} must be a non-negative finite number")
@@ -202,7 +202,7 @@ def trace_number(value: object, name: str, *, maximum: float | None = None) -> N
     if (
         isinstance(value, bool)
         or not isinstance(value, int | float)
-        or not math.isfinite(float(value))
+        or not math.isfinite(value)
         or value < 0.0
     ):
         raise ValidationError(f"trace {name} must be a non-negative finite number")

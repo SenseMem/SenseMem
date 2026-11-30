@@ -19,6 +19,7 @@ from sensemem._telemetry import (
     mark_model_requests,
     record_unmetered_model_usage,
 )
+from sensemem._validation import positive_int
 from sensemem.content import AssetRef
 from sensemem.exceptions import ModelError, ValidationError
 from sensemem.models._media import media_duration_seconds
@@ -74,10 +75,8 @@ class FunASRRecipe:
             for value in optional
         ):
             raise ValidationError("FunASR optional recipe values must not be blank")
-        if self.vad_max_single_segment_ms is not None and (
-            isinstance(self.vad_max_single_segment_ms, bool) or self.vad_max_single_segment_ms <= 0
-        ):
-            raise ValidationError("FunASR VAD segment ceiling must be positive")
+        if self.vad_max_single_segment_ms is not None:
+            positive_int(self.vad_max_single_segment_ms, "vad_max_single_segment_ms")
 
     def auto_model_arguments(self) -> dict[str, object]:
         """Return the standard FunASR AutoModel composition arguments."""
@@ -129,11 +128,9 @@ class FunASRTranscriber:
     ) -> None:
         if not isinstance(recipe, FunASRRecipe):
             raise ValidationError("recipe must be a FunASRRecipe value")
-        if isinstance(ncpu, bool) or not isinstance(ncpu, int) or ncpu <= 0:
-            raise ValidationError("ncpu must be a positive integer")
+        self._ncpu = positive_int(ncpu, "ncpu")
         self._recipe = recipe
         self._device = _device(device, allow_auto=True)
-        self._ncpu = ncpu
         self._submodel_devices = {
             name: _device(value)
             for name, value in (("vad_kwargs", vad_device), ("spk_kwargs", speaker_device))
@@ -441,16 +438,11 @@ def _untagged_turns(result: Mapping[str, object], text: str) -> tuple[SpeechTurn
             if index == len(chunks) - 1
             else max(start_index + 1, len(bounds) * consumed // total)
         )
-        turn = _turn(
-            {
-                "start": bounds[start_index][0],
-                "end": bounds[min(len(bounds), end_index) - 1][1],
-                "text": chunk,
-            }
-        )
-        if turn is None:
-            raise ModelError("FunASR returned invalid transcription text")
-        turns.append(turn)
+        start_ms = round(bounds[start_index][0])
+        end_ms = round(bounds[min(len(bounds), end_index) - 1][1])
+        if end_ms <= start_ms:
+            raise ModelError("FunASR returned an invalid speaker turn range")
+        turns.append(SpeechTurn(start_ms, end_ms, chunk, None))
     return tuple(turns)
 
 

@@ -91,7 +91,6 @@ class OpenAITranscriber(OpenAIClient):
         if any(not isinstance(asset, AssetRef) for asset in batch):
             raise ValidationError("assets must contain AssetRef values")
         if not batch:
-            mark_model_requests(0, token_usage_expected=0)
             return ()
         usages: list[telemetry._ModelUsage | None] = []
         attempted: list[None] = []
@@ -105,30 +104,27 @@ class OpenAITranscriber(OpenAIClient):
                 Callable[..., object],
                 self._client("transcription").audio.transcriptions.create,
             )
-            try:
-                with media.transcription_file(asset, modality, media_type, path) as file:
-                    if file is None:
-                        # A video with no audio stream carries no speech to preserve, so it
-                        # costs neither a request nor a usage slot.
-                        return ""
-                    attempted.append(None)
-                    response = create_transcription(
-                        **requests.transcription_request(
-                            self.transcription_model,
-                            file,
-                            prompt=self._transcription_prompt,
-                            keywords=self._transcription_keywords,
-                            languages=self._transcription_languages,
-                        )
-                    )
-            except ModelError:
-                raise
-            except Exception as error:
-                raise ModelError(
-                    "transcription request failed",
-                    reason=protocol._provider_reason(error),
-                    stage="transcribe",
-                ) from error
+            with media.transcription_file(asset, modality, media_type, path) as file:
+                if file is None:
+                    # A video with no audio stream carries no speech to preserve, so it
+                    # costs neither a request nor a usage slot.
+                    return ""
+                attempted.append(None)
+                request_kwargs = requests.transcription_request(
+                    self.transcription_model,
+                    file,
+                    prompt=self._transcription_prompt,
+                    keywords=self._transcription_keywords,
+                    languages=self._transcription_languages,
+                )
+                try:
+                    response = create_transcription(**request_kwargs)
+                except Exception as error:
+                    raise ModelError(
+                        "transcription request failed",
+                        reason=protocol._provider_reason(error),
+                        stage="transcribe",
+                    ) from error
             usages.append(
                 telemetry._model_usage(
                     response,

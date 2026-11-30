@@ -536,11 +536,7 @@ class OpenAIRequestBuilder:
                 )
         if "tools" in request:
             texts.append(_json_text(request["tools"]))
-        try:
-            _require_answer_text_size(texts)
-        except ModelError as error:
-            if error.reason != "payload_too_large":
-                raise
+        if sum(len(part.encode("utf-8")) for part in texts) > _MAX_GROUNDED_TEXT_BYTES:
             return False
         return self.request_max_bytes is None or (
             _answer_wire_size(request, stream=stream) <= self.request_max_bytes
@@ -701,6 +697,7 @@ class OpenAIRequestBuilder:
                 source_hits,
                 sampled_parts,
                 capture_metadata,
+                maximum=self.request_max_bytes,
                 answer_policy=answer_policy,
                 exhaustive=exhaustive,
                 stream=stream,
@@ -826,12 +823,12 @@ class OpenAIRequestBuilder:
         sampled_parts: dict[str, tuple[dict[str, object], ...]],
         capture_metadata: dict[str, dict[str, object]],
         *,
+        maximum: int,
         answer_policy: AnswerPolicy,
         exhaustive: bool,
         stream: bool,
         metadata_source_hits: Sequence[SearchHit],
     ) -> tuple[SearchHit, ...]:
-        maximum = cast(int, self.request_max_bytes)
 
         def size(selected: tuple[SearchHit, ...]) -> int:
             request, _, _, _ = self.render_answer_request(
@@ -1053,10 +1050,7 @@ class OpenAIRequestBuilder:
             exhaustive=exhaustive,
             answer_style=self.answer_style,
             answer_format=self.answer_format,
-            has_qualified_evidence=False,
-            has_compact_provenance=False,
             has_omitted_media=any(bool(omitted_media.get(hit.id)) for hit in grounded),
-            has_constraints=False,
             has_withheld_sources=any(hit.id not in delivered_ids for hit in source_hits),
             image_source_context=any(
                 "auxiliary_source_text" in payload for payload in evidence_payloads

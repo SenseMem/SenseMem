@@ -15,7 +15,7 @@ from collections.abc import (
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from threading import Event, RLock, Thread
-from typing import Protocol
+from typing import NotRequired, Protocol, TypedDict, cast
 
 from tqdm import tqdm
 
@@ -206,91 +206,95 @@ def deferred_progress(
         yield advance
 
 
-def _expect_mapping(value: object) -> Mapping[str, object]:
-    if not isinstance(value, Mapping):
-        raise TypeError("expected mapping in evaluation results")
-    return value
+class _ControlMetric(TypedDict, total=False):
+    mean: float | None
 
 
-def _optional_mapping(value: object) -> Mapping[str, object] | None:
-    if value is None:
-        return None
-    return _expect_mapping(value)
+class _Controls(TypedDict, total=False):
+    random_ranker: Mapping[str, _ControlMetric] | None
+    recall_at_1: _ControlMetric | None
+    recall_at_20: _ControlMetric | None
+    blind: _ControlMetric | None
+    is_blind_run: bool
+    missing: Sequence[str]
+    interpretable: bool
+    reason: str | None
 
 
-def _expect_mapping_sequence(value: object) -> tuple[Mapping[str, object], ...]:
-    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
-        raise TypeError("expected sequence of mappings in evaluation results")
-    return tuple(_expect_mapping(item) for item in value)
+class _ScoreSummary(TypedDict):
+    mean: float | None
+    confidence_interval_95: Sequence[float] | None
+    sample_count: NotRequired[int]
 
 
-def _optional_float(value: object) -> float | None:
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError("expected numeric value in evaluation results")
-    return float(value)
+class _DurationSummary(TypedDict):
+    total: float | None
+    average: float | None
 
 
-def _optional_int(value: object) -> int | None:
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError("expected integer value in evaluation results")
-    return value
+class _TokenUsageProduct(TypedDict):
+    total_tokens: int | None
+    average_tokens: float | None
 
 
-def _optional_interval(value: object) -> tuple[float, float] | None:
-    if value is None:
-        return None
-    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)) or len(value) < 2:
-        raise TypeError("expected confidence interval sequence in evaluation results")
-    low = _optional_float(value[0])
-    high = _optional_float(value[1])
-    if low is None or high is None:
-        return None
-    return (low, high)
+class _TokenUsageSummary(TypedDict):
+    total_tokens: int | None
+    average_tokens: float | None
+    product: NotRequired[_TokenUsageProduct | None]
 
 
-def _string_sequence(value: object) -> tuple[str, ...]:
-    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
-        return ()
-    return tuple(str(item) for item in value)
+class _PerformanceSummary(TypedDict):
+    duration_seconds: _DurationSummary
+    token_usage: _TokenUsageSummary
+
+
+class _TaskSummary(TypedDict):
+    task: str
+    arm: NotRequired[str]
+    primary_metric: str
+    score: _ScoreSummary
+    score_valid: NotRequired[bool]
+    question_count: int
+    error_count: int
+    ingest_failure_count: int
+    performance: _PerformanceSummary
+    controls: _Controls
+    metrics: NotRequired[Mapping[str, _ScoreSummary]]
 
 
 def render_summary_table(results: Mapping[str, object]) -> str:
-    tasks = _expect_mapping_sequence(results["tasks"])
+    tasks = cast("Sequence[_TaskSummary]", results["tasks"])
     rows = []
     for task in tasks:
-        score = _expect_mapping(task["score"])
-        performance = _expect_mapping(task["performance"])
-        duration = _expect_mapping(performance["duration_seconds"])
-        usage = _expect_mapping(performance["token_usage"])
-        controls = _expect_mapping(task["controls"])
-        mean = _optional_float(score.get("mean"))
-        interval = _optional_interval(score["confidence_interval_95"])
-        total_duration = _optional_float(duration["total"])
-        average_duration = _optional_float(duration["average"])
-        total_tokens = _optional_int(usage["total_tokens"])
-        average_tokens = _optional_float(usage["average_tokens"])
+        score = task["score"]
+        performance = task["performance"]
+        duration = performance["duration_seconds"]
+        usage = performance["token_usage"]
+        controls = task["controls"]
+        mean = score.get("mean")
+        interval = score["confidence_interval_95"]
+        total_duration = duration["total"]
+        average_duration = duration["average"]
+        total_tokens = usage["total_tokens"]
+        average_tokens = usage["average_tokens"]
         # When the judge's usage is incomplete the task total is honestly null, but the product's
         # own spend is usually complete; print that with a marker rather than a dash.
         token_marker = ""
-        product = _optional_mapping(usage.get("product"))
+        product = usage.get("product")
         if total_tokens is None and product is not None and product["total_tokens"] is not None:
-            total_tokens = _optional_int(product["total_tokens"])
-            average_tokens = _optional_float(product["average_tokens"])
+            total_tokens = product["total_tokens"]
+            average_tokens = product["average_tokens"]
             token_marker = "*"
-        random_ranker = _optional_mapping(controls["random_ranker"])
+        random_ranker = controls["random_ranker"]
         valid = task.get("score_valid") is not False
         rows.append(
             (
                 (
-                    str(task["task"])
+                    task["task"]
                     if task.get("arm", DEFAULT_ARM) == DEFAULT_ARM
                     else f"{task['task']} [{task['arm']}]"
                 ),
-                str(task["primary_metric"]),
+                task["primary_metric"],
                 ("INVALID" if not valid else "—" if mean is None else f"{mean:.4f}"),
                 ("—" if interval is None else f"[{interval[0]:.4f}, {interval[1]:.4f}]"),
                 str(task["question_count"]),
@@ -307,7 +311,7 @@ def render_summary_table(results: Mapping[str, object]) -> str:
                 (
                     "ok"
                     if controls.get("interpretable")
-                    else "MISSING " + ",".join(_string_sequence(controls.get("missing", ())))
+                    else "MISSING " + ",".join(controls.get("missing", ()))
                 ),
             )
         )
@@ -343,18 +347,17 @@ def render_summary_table(results: Mapping[str, object]) -> str:
     for task in tasks:
         if task["task"] != "videozerobench":
             continue
-        metrics = _expect_mapping(task["metrics"])
-        label = str(task["task"])
+        metrics = task["metrics"]
+        label = task["task"]
         if task.get("arm", DEFAULT_ARM) != DEFAULT_ARM:
             label += f" [{task['arm']}]"
         level_lines.append(f"\n{label}: all levels (0-100)")
         for name in VIDEOZERO_METRICS:
-            raw_summary = metrics.get(name)
-            if raw_summary is None:
+            summary = metrics.get(name)
+            if summary is None:
                 level_lines.append(f"  {name:<22} NOT SCORED")
                 continue
-            summary = _expect_mapping(raw_summary)
-            mean = _optional_float(summary["mean"])
+            mean = summary["mean"]
             count = summary["sample_count"]
             value = (
                 "INVALID"
@@ -363,18 +366,17 @@ def render_summary_table(results: Mapping[str, object]) -> str:
                 if mean is None or not count
                 else f"{mean:.4f}"
             )
-            interval = _optional_interval(summary["confidence_interval_95"])
+            interval = summary["confidence_interval_95"]
             confidence = "—" if interval is None else f"[{interval[0]:.4f}, {interval[1]:.4f}]"
             level_lines.append(f"  {name:<22} {value:<10} 95% CI {confidence}  n={count}")
     return "\n".join((table, *level_lines))
 
 
-def _control_cell(value: object) -> str:
+def _control_cell(value: _ControlMetric | None) -> str:
     """Render one control value, and never let an absent control render as a number."""
-    mapping = _optional_mapping(value)
-    if mapping is None:
+    if value is None:
         return "MISSING"
-    mean = _optional_float(mapping.get("mean"))
+    mean = value.get("mean")
     if mean is None:
         return "MISSING"
     return f"{mean:.4f}"
@@ -382,9 +384,7 @@ def _control_cell(value: object) -> str:
 
 def uninterpretable_tasks(results: Mapping[str, object]) -> tuple[str, ...]:
     """Return the tasks whose mandatory controls are absent."""
-    tasks = _expect_mapping_sequence(results["tasks"])
+    tasks = cast("Sequence[_TaskSummary]", results["tasks"])
     return tuple(
-        str(_expect_mapping(task["controls"])["reason"])
-        for task in tasks
-        if not _expect_mapping(task["controls"])["interpretable"]
+        str(task["controls"]["reason"]) for task in tasks if not task["controls"]["interpretable"]
     )

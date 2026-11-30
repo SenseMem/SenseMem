@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Protocol, TypedDict, cast
 
 from sensemem._telemetry import mark_model_requests, record_unmetered_model_usage
-from sensemem._validation import nonempty_text, optional_text, positive_int
+from sensemem._validation import non_negative_int, nonempty_text, optional_text, positive_int
 from sensemem.content import AssetRef
 from sensemem.exceptions import ModelError, ValidationError
 from sensemem.models._concurrency import LifecycleGate
@@ -175,27 +175,32 @@ class _VLLMScoringEngine:
         self._batch_size = batch_size
         self._videos = _VideoCache(video_cache_bytes)
         self._inference_lock = threading.Lock()
-        self._llm = factory(
-            model=model_id,
-            revision=revision,
-            tokenizer_revision=revision,
-            runner="pooling",
-            dtype="auto",
-            trust_remote_code=False,
-            load_format="safetensors",
-            hf_overrides={
-                "architectures": ["Qwen3VLForSequenceClassification"],
-                "classifier_from_token": ["no", "yes"],
-                "is_original_qwen3_reranker": True,
-            },
-            max_model_len=max_length,
-            max_num_seqs=batch_size,
-            gpu_memory_utilization=gpu_memory_utilization,
-            limit_mm_per_prompt={"image": image_limit, "video": video_limit},
-            mm_processor_kwargs={"max_pixels": image_max_pixels, "do_sample_frames": False},
-            disable_log_stats=True,
-        )
-        self._tokenizer = self._llm.get_tokenizer()
+        try:
+            self._llm = factory(
+                model=model_id,
+                revision=revision,
+                tokenizer_revision=revision,
+                runner="pooling",
+                dtype="auto",
+                trust_remote_code=False,
+                load_format="safetensors",
+                hf_overrides={
+                    "architectures": ["Qwen3VLForSequenceClassification"],
+                    "classifier_from_token": ["no", "yes"],
+                    "is_original_qwen3_reranker": True,
+                },
+                max_model_len=max_length,
+                max_num_seqs=batch_size,
+                gpu_memory_utilization=gpu_memory_utilization,
+                limit_mm_per_prompt={"image": image_limit, "video": video_limit},
+                mm_processor_kwargs={"max_pixels": image_max_pixels, "do_sample_frames": False},
+                disable_log_stats=True,
+            )
+            self._tokenizer = self._llm.get_tokenizer()
+        except ModelError:
+            raise
+        except Exception:
+            raise ModelError("failed to load the reranking model", stage="reranking") from None
 
     def _load_media(
         self, value: ModelInput, loaded: dict[AssetRef, object], cleanup: ExitStack
@@ -370,12 +375,7 @@ class Qwen3VLReranker:
         self._video_frames = positive_int(video_frames, "video_frames")
         if not 2 <= self._video_frames <= 64:
             raise ValidationError("video_frames must be between 2 and 64")
-        if (
-            isinstance(video_cache_bytes, bool)
-            or not isinstance(video_cache_bytes, int)
-            or video_cache_bytes < 0
-        ):
-            raise ValidationError("video_cache_bytes must be a non-negative integer")
+        non_negative_int(video_cache_bytes, "video_cache_bytes")
         if (
             isinstance(gpu_memory_utilization, bool)
             or not isinstance(gpu_memory_utilization, (int, float))
@@ -388,23 +388,18 @@ class Qwen3VLReranker:
         self._score_lock = threading.RLock() if engine is not None else nullcontext()
         self._native_engine = engine is None
         if engine is None:
-            try:
-                engine = _VLLMScoringEngine(
-                    self._model_id,
-                    self._revision,
-                    batch_size=batch_size,
-                    max_length=self._max_length,
-                    gpu_memory_utilization=float(gpu_memory_utilization),
-                    image_limit=image_limit,
-                    video_limit=video_limit,
-                    image_max_pixels=self._image_max_pixels,
-                    video_frames=self._video_frames,
-                    video_cache_bytes=video_cache_bytes,
-                )
-            except ModelError:
-                raise
-            except Exception:
-                raise ModelError("failed to load the reranking model", stage="reranking") from None
+            engine = _VLLMScoringEngine(
+                self._model_id,
+                self._revision,
+                batch_size=batch_size,
+                max_length=self._max_length,
+                gpu_memory_utilization=float(gpu_memory_utilization),
+                image_limit=image_limit,
+                video_limit=video_limit,
+                image_max_pixels=self._image_max_pixels,
+                video_frames=self._video_frames,
+                video_cache_bytes=video_cache_bytes,
+            )
         self._engine: _ScoringEngine | None = engine
         self._gate = LifecycleGate()
 

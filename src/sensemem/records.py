@@ -364,10 +364,8 @@ class EntityState:
         if self.label is not None:
             object.__setattr__(self, "label", nonempty_text(self.label, "entity label"))
         object.__setattr__(self, "state", dict(self.state))
-        if self.created_at is not None:
-            require_aware(self.created_at, "created_at")
-        if self.updated_at is not None:
-            require_aware(self.updated_at, "updated_at")
+        require_aware(self.created_at, "created_at")
+        require_aware(self.updated_at, "updated_at")
 
 
 @dataclass(frozen=True, slots=True)
@@ -391,7 +389,6 @@ class TimelineEntry:
             raise ValidationError("timeline level is invalid")
         if self.stream_id is not None:
             object.__setattr__(self, "stream_id", trimmed_text(self.stream_id, "stream_id"))
-        require_aware(self.occurred_at, "occurred_at")
         require_interval(self.occurred_at, self.occurred_end)
         if not isinstance(self.retention_tier, RetentionTier):
             raise ValidationError("retention_tier is invalid")

@@ -14,7 +14,7 @@ from datetime import date
 from functools import lru_cache
 from importlib.metadata import version
 from pathlib import Path
-from typing import Protocol
+from typing import Literal, NotRequired, Protocol, TypedDict
 
 from sensemem.exceptions import StorageError, ValidationError
 
@@ -30,8 +30,54 @@ _NAME_KEYS = ("name:en", "name", "official_name", "alt_name")
 _GeometryRow = tuple[str, int, str, str, bytes, int]
 
 
+class GazetteerSource(TypedDict):
+    url: str
+    sha256: str
+    snapshot_date: str
+    extract_bbox_lonlat: list[float]
+    header: NotRequired[dict[str, object]]
+
+
+GazetteerCandidate = TypedDict(
+    "GazetteerCandidate",
+    {
+        "osm_type": str,
+        "osm_id": int,
+        "kind": str,
+        "geometry_type": str,
+        "name": NotRequired[str],
+        "name:en": NotRequired[str],
+        "aliases": dict[str, str],
+        "address_tags": dict[str, str],
+        "distance_m": float,
+        "covers_coordinate": bool,
+        "coordinate_on_boundary": bool,
+        "spatial_relation": str,
+        "source_index": int,
+    },
+)
+
+
+class GazetteerResponse(TypedDict):
+    index_sha256: str
+    sources: list[GazetteerSource]
+    attribution: str
+    license_url: str
+    geometry_recipe: str
+    runtime_versions: dict[str, str]
+    radius_m: float
+    limit: int
+    budget_chars: int
+    status: Literal["unknown", "candidates"]
+    candidates: list[GazetteerCandidate]
+    global_complete: bool
+    photo_identity_confidence: str
+    reason: NotRequired[str | None]
+    lookup_incomplete: NotRequired[bool]
+
+
 class _GazetteerLookup(Protocol):
-    def __call__(self, latitude: float, longitude: float) -> dict[str, object]: ...
+    def __call__(self, latitude: float, longitude: float) -> GazetteerResponse: ...
 
 
 def _number(value: object, name: str, low: float, high: float) -> float:
@@ -56,32 +102,47 @@ def _mapping(value: object) -> dict[str, object]:
     return result
 
 
-def _validate_source(value: object) -> None:
+def _validated_source(value: object) -> tuple[GazetteerSource, tuple[float, float, float, float]]:
     source = _mapping(value)
+    url = source["url"]
+    sha256 = source["sha256"]
+    snapshot_date = source["snapshot_date"]
     if (
-        not isinstance(source["url"], str)
-        or not source["url"].startswith("https://")
-        or not isinstance(source["sha256"], str)
-        or re.fullmatch("[0-9a-f]{64}", source["sha256"]) is None
-        or not isinstance(source["snapshot_date"], str)
+        not isinstance(url, str)
+        or not url.startswith("https://")
+        or not isinstance(sha256, str)
+        or re.fullmatch("[0-9a-f]{64}", sha256) is None
+        or not isinstance(snapshot_date, str)
     ):
         raise ValueError("unsupported index provenance")
-    date.fromisoformat(source["snapshot_date"])
+    date.fromisoformat(snapshot_date)
     bounds = source["extract_bbox_lonlat"]
     if not isinstance(bounds, list) or len(bounds) != 4:
         raise ValueError("invalid extract bounds")
     west, south, east, north = (
         _number(
-            value, "extract bound", -180 if index % 2 == 0 else -90, 180 if index % 2 == 0 else 90
+            bound, "extract bound", -180 if index % 2 == 0 else -90, 180 if index % 2 == 0 else 90
         )
-        for index, value in enumerate(bounds)
+        for index, bound in enumerate(bounds)
     )
     if west > east or south > north:
         raise ValueError("invalid extract bounds")
-    _mapping(source.get("header", {}))
+    typed_source: GazetteerSource = {
+        "url": url,
+        "sha256": sha256,
+        "snapshot_date": snapshot_date,
+        "extract_bbox_lonlat": [west, south, east, north],
+    }
+    if "header" in source:
+        typed_source["header"] = _mapping(source["header"])
+    return typed_source, (west, south, east, north)
 
 
-def _metadata(connection: sqlite3.Connection) -> dict[str, object]:
+def _metadata(
+    connection: sqlite3.Connection,
+) -> tuple[
+    dict[str, object], tuple[GazetteerSource, ...], tuple[tuple[float, float, float, float], ...]
+]:
     metadata = {
         key: json.loads(value)
         for key, value in connection.execute("SELECT key,value FROM metadata")
@@ -110,11 +171,12 @@ def _metadata(connection: sqlite3.Connection) -> dict[str, object]:
     for table, columns in expected.items():
         if tuple(row[1] for row in connection.execute(f"PRAGMA table_info({table})")) != columns:
             raise ValueError("unsupported index schema")
-    sources = metadata["sources"]
-    if "source" in metadata or not isinstance(sources, list) or not sources:
+    raw_sources = metadata["sources"]
+    if "source" in metadata or not isinstance(raw_sources, list) or not raw_sources:
         raise ValueError("at least one source is required")
-    for source in sources:
-        _validate_source(source)
+    validated = [_validated_source(source) for source in raw_sources]
+    sources = tuple(item[0] for item in validated)
+    bboxes = tuple(item[1] for item in validated)
     if (
         connection.execute(
             "SELECT 1 FROM features WHERE typeof(source_index)!='integer' "
@@ -131,7 +193,7 @@ def _metadata(connection: sqlite3.Connection) -> dict[str, object]:
         is not None
     ):
         raise ValueError("duplicate OSM feature identity")
-    return metadata
+    return metadata, sources, bboxes
 
 
 class OfflineGazetteer:
@@ -186,7 +248,7 @@ class OfflineGazetteer:
             if digest.hexdigest() != index_sha256:
                 raise ValueError("index SHA mismatch")
             with closing(self._connect()) as connection:
-                self._metadata = _metadata(connection)
+                self._metadata, self._sources, self._source_bboxes = _metadata(connection)
             self._check_file()
         except (
             OSError,
@@ -194,7 +256,6 @@ class OfflineGazetteer:
             KeyError,
             TypeError,
             ValueError,
-            RecursionError,
             StorageError,
         ):
             raise ValidationError(
@@ -229,7 +290,7 @@ class OfflineGazetteer:
             }
         )
 
-    def nearby(self, latitude: float, longitude: float) -> dict[str, object]:
+    def nearby(self, latitude: float, longitude: float) -> GazetteerResponse:
         """Return nearby/covering geometry; unknown coverage never means no place exists."""
         latitude = _number(latitude, "latitude", -90, 90)
         longitude = _number(longitude, "longitude", -180, 180)
@@ -254,24 +315,27 @@ class OfflineGazetteer:
         # Only the complete main snapshot is SHA-bound, never adjacent WAL/SHM contents.
         return sqlite3.connect(self._path.as_uri() + "?mode=ro&immutable=1", uri=True)
 
-    def _query(self, latitude: float, longitude: float) -> dict[str, object]:
-        result: dict[str, object] = {
-            **self.provenance,
+    def _query(self, latitude: float, longitude: float) -> GazetteerResponse:
+        result: GazetteerResponse = {
+            "index_sha256": self._index_sha256,
+            "sources": list(copy.deepcopy(self._sources)),
+            "attribution": str(self._metadata["attribution"]),
+            "license_url": str(self._metadata["license_url"]),
+            "geometry_recipe": str(self._metadata["recipe"]),
+            "runtime_versions": {name: version(name) for name in ("shapely", "pyproj")},
+            "radius_m": self._radius_m,
+            "limit": self._limit,
+            "budget_chars": self._budget_chars,
             "status": "unknown",
             "candidates": [],
             "global_complete": False,
             "photo_identity_confidence": "unknown",
         }
-        raw_sources = self._metadata["sources"]
-        sources: list[object] = raw_sources if isinstance(raw_sources, list) else []
-        allowed = []
-        for index, value in enumerate(sources):
-            bounds = _mapping(value)["extract_bbox_lonlat"]
-            if not isinstance(bounds, list) or len(bounds) != 4:
-                continue
-            west, south, east, north = (float(bound) for bound in bounds)
-            if west <= longitude <= east and south <= latitude <= north:
-                allowed.append(index)
+        allowed = [
+            index
+            for index, (west, south, east, north) in enumerate(self._source_bboxes)
+            if west <= longitude <= east and south <= latitude <= north
+        ]
         if not allowed:
             return {**result, "reason": "outside_extract_bbox"}
         try:
@@ -285,7 +349,7 @@ class OfflineGazetteer:
             if rows is None:
                 return {**result, "reason": "candidate_scan_limit", "lookup_incomplete": True}
             candidates = _nearby_geometries(rows, latitude, longitude, self._radius_m)
-        except (OSError, sqlite3.Error, TypeError, ValueError):
+        except (OSError, sqlite3.Error):
             raise StorageError("offline gazetteer query failed") from None
         return {
             **result,
@@ -321,26 +385,35 @@ class OfflineGazetteer:
                 + source_filter,
                 (high, low, latitude + delta_lat, latitude - delta_lat, *source_indices),
             ):
-                identifier = int(row[0])
-                if identifier not in found:
-                    geometry_wkb = bytes(row[5])
-                    used += len(geometry_wkb)
+                row_id, osm_type, osm_id, kind, tags_json, raw_wkb, source_index = row
+                if (
+                    not isinstance(row_id, int)
+                    or not isinstance(osm_type, str)
+                    or not isinstance(osm_id, int)
+                    or not isinstance(kind, str)
+                    or not isinstance(tags_json, str)
+                    or not isinstance(raw_wkb, bytes)
+                    or not isinstance(source_index, int)
+                ):
+                    raise StorageError("offline gazetteer query failed")
+                if row_id not in found:
+                    used += len(raw_wkb)
                     if len(found) >= _MAX_PREFILTER_ROWS or used > _MAX_GEOMETRY_BYTES:
                         return None
-                    found[identifier] = (
-                        str(row[1]),
-                        int(row[2]),
-                        str(row[3]),
-                        str(row[4]),
-                        geometry_wkb,
-                        int(row[6]),
+                    found[row_id] = (
+                        osm_type,
+                        osm_id,
+                        kind,
+                        tags_json,
+                        raw_wkb,
+                        source_index,
                     )
         return list(found.values())
 
 
 def _nearby_geometries(
     rows: list[_GeometryRow], latitude: float, longitude: float, radius_m: float
-) -> list[dict[str, object]]:
+) -> list[GazetteerCandidate]:
     import pyproj
     from shapely import transform, wkb
     from shapely.errors import GEOSException
@@ -357,7 +430,7 @@ def _nearby_geometries(
         return projection.transform(list(x), list(y))
 
     point, source_point = Point(0, 0), Point(longitude, latitude)
-    ranked: list[tuple[float, str, int, dict[str, object]]] = []
+    ranked: list[tuple[float, str, int, GazetteerCandidate]] = []
     for row in rows:
         osm_type, osm_id, kind, tags_json, raw = row[0], row[1], row[2], row[3], row[4]
         try:
@@ -394,12 +467,11 @@ def _nearby_geometries(
                 if kind == "named_waterway" and distance < 1e-7
                 else "nearby"
             )
-            candidate: dict[str, object] = {
+            candidate: GazetteerCandidate = {
                 "osm_type": osm_type,
                 "osm_id": osm_id,
                 "kind": kind,
                 "geometry_type": str(source_geometry.geom_type),
-                **{key: names[key] for key in ("name", "name:en") if key in names},
                 "aliases": {
                     key: names[key] for key in ("official_name", "alt_name") if key in names
                 },
@@ -414,8 +486,12 @@ def _nearby_geometries(
                 "spatial_relation": relation,
                 "source_index": row[5],
             }
+            if "name" in names:
+                candidate["name"] = names["name"]
+            if "name:en" in names:
+                candidate["name:en"] = names["name:en"]
             ranked.append((distance, osm_type, osm_id, candidate))
-        except (ValueError, KeyError, TypeError, GEOSException, pyproj.exceptions.ProjError):
+        except (ValueError, GEOSException, pyproj.exceptions.ProjError):
             continue
     ranked.sort(key=lambda entry: (entry[0], entry[1], entry[2]))
     return [entry[3] for entry in ranked]

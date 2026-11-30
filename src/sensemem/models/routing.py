@@ -94,11 +94,15 @@ class GenerationRouter:
                     if error.reason != "unsupported_modality":
                         raise
                     continue
-            if required <= item.generation_capabilities or (
-                Modality.TEXT in item.generation_capabilities
-                and required - item.generation_capabilities <= convertible
-            ):
-                candidates.append(item)
+                if not (
+                    required <= item.generation_capabilities
+                    or (
+                        Modality.TEXT in item.generation_capabilities
+                        and required - item.generation_capabilities <= convertible
+                    )
+                ):
+                    continue
+            candidates.append(item)
         if not candidates:
             raise ModelError("no generation route covers this input", reason="unsupported_modality")
         return min(

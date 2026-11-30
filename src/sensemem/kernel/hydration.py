@@ -17,7 +17,6 @@ class Hydrator:
 
     def __init__(self, *, storage: Storage) -> None:
         self._assets = storage.assets
-        self._store = storage.store
 
     def memory_record(self, memory: StoredMemory) -> MemoryRecord:
         return MemoryRecord(
@@ -43,7 +42,7 @@ class Hydrator:
         return SearchHit(
             id=memory.memory_id,
             content=memory.content,
-            score=max(0.0, min(1.0, relevance)),
+            score=relevance,
             created_at=memory.created_at,
             occurred_at=memory.occurred_at,
             occurred_end=memory.occurred_end,

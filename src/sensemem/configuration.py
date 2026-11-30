@@ -25,7 +25,7 @@ from pydantic import (
 )
 
 import sensemem.recipes as recipes
-from sensemem._resources import Closable, close_quietly
+from sensemem._resources import Closable, close_quietly, present_resources, unique_resources
 from sensemem._validation import absolute_http_url, server_base_url
 from sensemem.candidate_sources import CandidateSource, DefaultCandidateSource
 from sensemem.exceptions import ValidationError
@@ -106,7 +106,6 @@ class _ConfigModel(BaseModel):
         extra="forbid",
         frozen=True,
         allow_inf_nan=False,
-        revalidate_instances="always",
     )
 
     @field_serializer("modalities", check_fields=False, when_used="json")
@@ -383,7 +382,14 @@ class MemoryComposition:
 
     def close(self) -> None:
         """Release constructed plugins, including resources shared across slots."""
-        close_quietly(self.plugins)
+        failures: list[Exception] = []
+        for resource in unique_resources(present_resources(self.plugins)):
+            try:
+                resource.close()
+            except Exception as error:
+                failures.append(error)
+        if failures:
+            raise failures[0]
 
 
 def build_memory_composition(

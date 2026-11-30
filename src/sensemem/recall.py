@@ -276,7 +276,7 @@ def parse_recall_program(payload: str, *, reference_at: datetime) -> RecallProgr
         return None
     try:
         document = json.loads(payload)
-    except (TypeError, ValueError):
+    except ValueError:
         return None
     if not isinstance(document, dict):
         return None

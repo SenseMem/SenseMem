@@ -8,7 +8,7 @@ from collections.abc import AsyncGenerator, Awaitable, Generator
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from contextlib import suppress
 from contextvars import Context, copy_context
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, TypeVar, runtime_checkable
 
 from opentelemetry import trace
 from opentelemetry.trace import StatusCode
@@ -21,6 +21,8 @@ if TYPE_CHECKING:
     from fastapi import Request
     from fastapi.responses import StreamingResponse
     from starlette.types import Receive, Scope, Send
+
+_FutureT = TypeVar("_FutureT")
 
 
 class _StreamExhausted:
@@ -66,7 +68,7 @@ async def stream_answer_response(
     except BaseException:
         worker.shutdown(wait=False)
         raise
-    if first is STREAM_EXHAUSTED:
+    if isinstance(first, _StreamExhausted):
         worker.shutdown(wait=False)
         raise RuntimeError("answer stream ended without a terminal result")
     return _make_streaming_response(
@@ -78,7 +80,7 @@ async def stream_answer_response(
 
 
 def _make_streaming_response(
-    first: AnswerChunk | _StreamExhausted,
+    first: AnswerChunk,
     rest: Generator[AnswerChunk, None, AnswerResult],
     *,
     worker: Executor,
@@ -155,19 +157,13 @@ async def _first_chunk_or_disconnect(
             await disconnected
 
 
-def _discard_future_result(
-    future: (
-        asyncio.Future[AnswerChunk | _StreamExhausted]
-        | asyncio.Future[AnswerResult | None]
-        | asyncio.Future[None]
-    ),
-) -> None:
-    with suppress(BaseException):
-        future.result()
+def _discard_future_result(future: asyncio.Future[_FutureT]) -> None:
+    if not future.cancelled():
+        future.exception()
 
 
 async def _answer_events(
-    first: AnswerChunk | _StreamExhausted,
+    first: AnswerChunk,
     rest: Generator[AnswerChunk, None, AnswerResult],
     *,
     worker: Executor,

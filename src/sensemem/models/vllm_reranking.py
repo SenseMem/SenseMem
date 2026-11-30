@@ -19,7 +19,13 @@ from sensemem._telemetry import (
     record_model_request_id,
     record_model_usage,
 )
-from sensemem._validation import nonempty_text, optional_text, positive_int, server_base_url
+from sensemem._validation import (
+    nonempty_text,
+    optional_text,
+    positive_finite,
+    positive_int,
+    server_base_url,
+)
 from sensemem.exceptions import ModelError, ValidationError
 from sensemem.models._concurrency import LifecycleGate, ordered_calls
 from sensemem.models._media import asset_url_part
@@ -109,14 +115,7 @@ class VLLMReranker:
         self._media_weight = float(media_weight)
         if not self._capabilities or self._capabilities - _CAPABILITIES:
             raise ValidationError("reranking modalities must contain only text, image, or video")
-        if (
-            isinstance(timeout, bool)
-            or not isinstance(timeout, (int, float))
-            or not math.isfinite(timeout)
-            or timeout <= 0
-        ):
-            raise ValidationError("timeout must be a positive finite number")
-        self._timeout = float(timeout)
+        self._timeout = positive_finite(timeout, "timeout")
         if client is None:
             try:
                 import httpx2

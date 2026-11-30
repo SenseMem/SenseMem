@@ -5,8 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from importlib import import_module
+from itertools import islice
 from numbers import Real
 from pathlib import Path
 from threading import RLock
@@ -205,27 +206,39 @@ class OpenCVFaceAnalyzer:
     ) -> FaceAnalysis:
         faces: list[FaceEmbedding] = []
         try:
-            for observed_at_ms, image in self._frames(cv, asset):
-                height, width = _image_size(image)
-                detector.setInputSize((width, height))
-                detected = detector.detect(image)[1]
-                if detected is None:
-                    continue
-                for row in detected:
-                    aligned = recognizer.alignCrop(image, row)
-                    values = _feature_vector(recognizer.feature(aligned))
-                    faces.append(
-                        FaceEmbedding(
-                            face_label=f"face_{len(faces)}",
-                            values=values,
-                            bounding_box=_bounding_box(row, width=width, height=height),
-                            observed_at_ms=observed_at_ms,
-                        )
-                    )
+            frames = list(self._frames(cv, asset))
         except ModelError:
             raise
         except Exception:
             raise ModelError("OpenCV face analysis failed") from None
+        for observed_at_ms, image in frames:
+            height, width = _image_size(image)
+            try:
+                detector.setInputSize((width, height))
+                detected = detector.detect(image)[1]
+            except ModelError:
+                raise
+            except Exception:
+                raise ModelError("OpenCV face analysis failed") from None
+            if detected is None:
+                continue
+            for row in detected:
+                try:
+                    aligned = recognizer.alignCrop(image, row)
+                    raw_feature = recognizer.feature(aligned)
+                except ModelError:
+                    raise
+                except Exception:
+                    raise ModelError("OpenCV face analysis failed") from None
+                values = _feature_vector(raw_feature)
+                faces.append(
+                    FaceEmbedding(
+                        face_label=f"face_{len(faces)}",
+                        values=values,
+                        bounding_box=_bounding_box(row, width=width, height=height),
+                        observed_at_ms=observed_at_ms,
+                    )
+                )
         return FaceAnalysis(tuple(faces))
 
     def _frames(self, cv: _OpenCV, asset: AssetRef) -> Iterator[tuple[int | None, _Image]]:
@@ -322,14 +335,13 @@ def _bounding_box(
     width: int,
     height: int,
 ) -> tuple[float, float, float, float]:
-    try:
-        raw = tuple(cast(Sequence[object], value))
-    except TypeError:
-        raise ModelError("OpenCV returned an invalid face detection") from None
-    if any(isinstance(item, bool) or not isinstance(item, Real) for item in raw):
+    if not isinstance(value, Iterable):
+        raise ModelError("OpenCV returned an invalid face detection")
+    raw = tuple(islice(value, 4))
+    if len(raw) < 4 or any(isinstance(item, bool) or not isinstance(item, Real) for item in raw):
         raise ModelError("OpenCV returned an invalid face detection")
     row = tuple(float(item) for item in cast(tuple[Real, ...], raw))
-    if len(row) < 4 or any(not math.isfinite(item) for item in row[:4]):
+    if any(not math.isfinite(item) for item in row):
         raise ModelError("OpenCV returned an invalid face detection")
     left = min(float(width), max(0.0, row[0]))
     top = min(float(height), max(0.0, row[1]))

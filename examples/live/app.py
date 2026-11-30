@@ -18,7 +18,6 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from openai import OpenAIError
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr, model_validator
 from pydantic import ValidationError as PydanticValidationError
 from starlette.types import Scope
@@ -437,17 +436,12 @@ class LiveRuntime:
                 task.add_done_callback(self.recall_closing.discard)
             if self.recall is not None:
                 recall, self.recall = self.recall, None
-                task = asyncio.create_task(self._close_recall(recall))
+                task = asyncio.create_task(recall.close())
                 self.recall_closing.add(task)
                 task.add_done_callback(self.recall_closing.discard)
             if self.realtime is not None:
                 realtime, self.realtime = self.realtime, None
                 await realtime.close()
-
-    async def _close_recall(self, recall: LiveRecall) -> None:
-        # Native provider work drains in the background, independently of call teardown.
-        with suppress(SenseMemError):
-            await recall.close()
 
     async def _close_user_audio(self, capture: UserAudioCapture) -> None:
         await capture.close()
@@ -462,12 +456,10 @@ class LiveRuntime:
         self.state_changed()
 
     async def close(self) -> None:
-        with suppress(OpenAIError):
-            await self.disconnect()
-        with suppress(SenseMemError, OpenAIError):
-            await self.finish_capture()
+        await self.disconnect()
+        await self.finish_capture()
         for capture in tuple(self.finishing):
-            with suppress(SenseMemError, OpenAIError):
+            with suppress(SenseMemError):
                 await capture.wait()
         for task in tuple(self.recall_closing):
             await task
@@ -582,10 +574,6 @@ def create_app(  # noqa: C901 - one literal example route registry
             status = 422
         return JSONResponse({"detail": "The memory operation could not be completed."}, status)
 
-    @app.exception_handler(OpenAIError)
-    async def provider_error(_request: Request, _error: OpenAIError) -> JSONResponse:
-        return JSONResponse({"detail": "The model operation could not be completed."}, 502)
-
     @app.get("/api/config")
     async def public_config() -> dict[str, object]:
         realtime_model = os.environ.get("SENSEMEM_REALTIME_MODEL") or (
@@ -613,7 +601,7 @@ def create_app(  # noqa: C901 - one literal example route registry
             "visual_unavailable_instructions": demo_prompts.VISUAL_UNAVAILABLE_INSTRUCTIONS,
             "proactive_instructions": demo_prompts.PROACTIVE_INSTRUCTIONS,
             "perception_instructions": demo_prompts.PERCEPTION_RESPONSE_INSTRUCTIONS,
-            "perception_ready": isinstance(runtime.generation, GenerationBackend),
+            "perception_ready": runtime.generation is not None,
             "realtime_ready": bool(runtime.realtime_url),
             "maintenance_enabled": True,
         }
@@ -635,7 +623,11 @@ def create_app(  # noqa: C901 - one literal example route registry
         memory = await runtime.open_memory()
         reviewed_memory_ids: list[str] | None = None
         if supplied.origin == "proactive":
-            issued = runtime.initiatives.get(supplied.candidate_id or "")
+            issued = (
+                None
+                if supplied.candidate_id is None
+                else runtime.initiatives.get(supplied.candidate_id)
+            )
             if issued is None or (
                 issued["event_id"] != supplied.event_id
                 or issued["source_id"] != supplied.source_id
@@ -644,7 +636,11 @@ def create_app(  # noqa: C901 - one literal example route registry
                 raise HTTPException(422, "The proactive reply needs its issued native evidence.")
             reviewed_memory_ids = cast(list[str], issued["reviewed_memory_ids"])
         elif supplied.origin == "perception":
-            issued = runtime.visual_initiatives.get(supplied.candidate_id or "")
+            issued = (
+                None
+                if supplied.candidate_id is None
+                else runtime.visual_initiatives.get(supplied.candidate_id)
+            )
             assert supplied.perception is not None
             if issued is None or (
                 issued["perception_id"] != supplied.event_id
@@ -664,12 +660,12 @@ def create_app(  # noqa: C901 - one literal example route registry
             supplied.playback is None or supplied.playback.status == "completed"
         ):
             for receipt in supplied.feedback_receipts:
-                issued = runtime.initiatives.get(receipt.candidate_id or "")
-                if issued is not None and (
-                    issued["source_id"] == supplied.source_id
+                if (
+                    receipt.candidate_id is not None
+                    and (issued := runtime.initiatives.get(receipt.candidate_id)) is not None
+                    and issued["source_id"] == supplied.source_id
                     and issued["memory_revision"] == receipt.memory_revision
                 ):
-                    assert receipt.candidate_id is not None
                     runtime.completed_initiatives.add(receipt.candidate_id)
         if supplied.source_id == runtime.source_id and (
             supplied.playback is None or supplied.playback.status == "completed"
@@ -722,7 +718,7 @@ def create_app(  # noqa: C901 - one literal example route registry
                 runtime.vision is not None
                 or runtime.recall is None
                 or runtime.source_id is None
-                or not isinstance(runtime.generation, GenerationBackend)
+                or runtime.generation is None
             ):
                 await socket.accept()
                 await socket.close(code=1008)

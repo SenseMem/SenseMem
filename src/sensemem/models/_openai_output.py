@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import replace
 from typing import Literal, cast
 
@@ -65,7 +65,7 @@ def invalid_response(subject: str, stage: str, *, retryable: bool) -> ModelError
 
 def _single_choice(
     response: object, *, invalid_error: ModelError
-) -> tuple[object, object, object, object, object]:
+) -> tuple[object, object, object, object]:
     """Extract the single index-0 choice fields once at the untrusted provider boundary."""
     choices = _member(response, "choices")
     if not isinstance(choices, list) or len(choices) != 1 or _member(choices[0], "index") != 0:
@@ -78,7 +78,6 @@ def _single_choice(
         _member(message, "refusal"),
         _member(message, "content"),
         _member(message, "tool_calls"),
-        choice,
     )
 
 
@@ -91,7 +90,7 @@ def single_choice(
     truncated_message: str | None = None,
 ) -> tuple[object, object, object]:
     """Validate single-choice envelope, record finish reason, and map refusal/truncation."""
-    finish_reason, refusal, content, tool_calls, _choice = _single_choice(
+    finish_reason, refusal, content, tool_calls = _single_choice(
         response, invalid_error=invalid_response(subject, stage, retryable=retryable)
     )
     record_finish_reason(finish_reason)
@@ -136,14 +135,17 @@ def _evidence_operation_response(  # noqa: C901 - preserve ordered native protoc
     hits: Sequence[SearchHit],
 ) -> tuple[str | None, str | None, EvidenceOperationRejection | None]:
     """Admit ordinary text or return native arguments with the first protocol rejection."""
-    invalid = ModelError(
-        "generation response was invalid", reason="response_invalid", stage="generate"
+    reason, content, calls = single_choice(
+        response,
+        subject="generation",
+        stage="generate",
+        retryable=False,
+        truncated_message=TRUNCATED_ANSWER_ERROR,
     )
-    reason, refusal, _content, calls, _choice = _single_choice(response, invalid_error=invalid)
-    if refusal or reason in {"length", "content_filter"}:
-        answer_text(response)
     if not calls:
-        answer = answer_text(response)
+        if reason != "stop" or not isinstance(content, str) or not content.strip():
+            raise invalid_response("generation", "generate", retryable=False)
+        answer = content.strip()
         if tools_allowed:
             labels = "|".join(re.escape(label) for label in evidence_aliases(hits).values())
             item = rf"(?:{labels}|\"(?:{labels})\"|'(?:{labels})')"
@@ -198,13 +200,17 @@ def _require_no_evidence_operation_text(answer: str) -> None:
 
 def evidence_operation_recovery_answer(response: object) -> str:
     """Accept recovery text only, rejecting protocol imitations before native calls."""
-    invalid = ModelError(
-        "generation response was invalid", reason="response_invalid", stage="generate"
+    finish_reason, content, tool_calls = single_choice(
+        response,
+        subject="generation",
+        stage="generate",
+        retryable=False,
+        truncated_message=TRUNCATED_ANSWER_ERROR,
     )
-    _reason, _refusal, _content, tool_calls, _choice = _single_choice(
-        response, invalid_error=invalid
-    )
-    answer = answer_text(response)
+    invalid = invalid_response("generation", "generate", retryable=False)
+    if finish_reason != "stop" or not isinstance(content, str) or not content.strip():
+        raise invalid
+    answer = content.strip()
     _require_no_evidence_operation_text(answer)
     if tool_calls:
         raise invalid
@@ -226,22 +232,20 @@ def event_segments(content: str, count: int) -> tuple[EventSegment, ...]:
     for event in events:
         if not isinstance(event, dict) or set(event) != {"end_chunk", "summary", "complete"}:
             raise invalid_json_response("event segmentation", "segment_events")
-        end, summary, complete = event["end_chunk"], event["summary"], event["complete"]
-        if (
-            isinstance(end, bool)
-            or not isinstance(end, int)
-            or not previous < end <= count
-            or not isinstance(summary, str)
-            or not summary.strip()
-            or not isinstance(complete, bool)
-            or (not complete and (event is not events[-1] or end != count))
-        ):
-            raise invalid_json_response("event segmentation", "segment_events")
         try:
-            result.append(EventSegment(end_chunk=end, summary=summary, complete=complete))
+            segment = EventSegment(
+                end_chunk=event["end_chunk"],
+                summary=event["summary"],
+                complete=event["complete"],
+            )
         except ValidationError:
             raise invalid_json_response("event segmentation", "segment_events") from None
-        previous = end
+        if not previous < segment.end_chunk <= count or (
+            not segment.complete and (event is not events[-1] or segment.end_chunk != count)
+        ):
+            raise invalid_json_response("event segmentation", "segment_events")
+        result.append(segment)
+        previous = segment.end_chunk
     return tuple(result)
 
 
@@ -251,7 +255,9 @@ def vision_captions(content: str, count: int) -> tuple[str, ...]:
         payload = json.loads(content)
     except (json.JSONDecodeError, RecursionError):
         raise invalid_json_response("vision description", "describe") from None
-    values = payload.get("descriptions") if isinstance(payload, Mapping) else None
+    if not isinstance(payload, dict):
+        raise invalid_json_response("vision description", "describe")
+    values = payload.get("descriptions")
     if (
         not isinstance(values, list)
         or len(values) != count
@@ -444,11 +450,7 @@ def _forced_abstention(
     """
     if answer_policy == "strict" or grounded:
         return None
-    return (
-        AbstentionReason.NO_EVIDENCE
-        if not tuple(retrieved)
-        else AbstentionReason.INSUFFICIENT_EVIDENCE
-    )
+    return AbstentionReason.NO_EVIDENCE if not retrieved else AbstentionReason.INSUFFICIENT_EVIDENCE
 
 
 def _without_marker(answer: str) -> str:

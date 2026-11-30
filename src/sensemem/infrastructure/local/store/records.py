@@ -64,10 +64,7 @@ def enqueue_capture(connection: sqlite3.Connection, memory_id: str, enqueued_at:
             "pending capture capacity exceeded; settle existing captures before retrying"
         )
     connection.execute(
-        """
-        INSERT INTO capture_queue (memory_id, enqueued_at) VALUES (?, ?)
-        ON CONFLICT (memory_id) DO NOTHING
-        """,
+        "INSERT INTO capture_queue (memory_id, enqueued_at) VALUES (?, ?)",
         (memory_id, datetime_text(enqueued_at)),
     )
 
@@ -120,7 +117,7 @@ def _read_memory_assets(
             tuple(batch),
         ).fetchall()
         for row in rows:
-            collected[row_text(row, "memory_id")].append(asset_from_row(row))
+            collected[row_text(row, "memory_id")].append(asset_from_row(row, include_span=True))
     return {memory_id: tuple(assets) for memory_id, assets in collected.items()}
 
 

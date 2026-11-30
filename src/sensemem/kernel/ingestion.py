@@ -607,10 +607,7 @@ class Ingestion(Traced):
                     rescuable=self._speech.transcript_fallback(memory.content.assets),
                 )
         memories = [self._embedding.prepare_document(memory, operation) for memory in memories]
-        selector_maps = {
-            memory.memory_id: text_selector_map(memory.content, raw_observation=True)
-            for memory in memories
-        }
+        selector_maps = {memory.memory_id: text_selector_map(memory.content) for memory in memories}
         embedding_parts = tuple(
             (memory, object_part, model_input)
             for memory in memories
@@ -671,15 +668,14 @@ class Ingestion(Traced):
             for memory_id in ordered_ids
             if memory_id in candidates_by_id and memory_id not in refreshed
         )
-        existing_ids = set(candidates_by_id) & set(ordered_ids)
         missing = [
             unique[memory_id]
             for memory_id in ordered_ids
-            if memory_id not in existing_ids or memory_id in refreshed
+            if memory_id not in candidates_by_id or memory_id in refreshed
         ]
         # Settle before preparing this write: the two batches are
         # independent and must not share pending speech identity plans.
-        self._settle_queued(existing_rows, operation=operation)
+        self._settle_queued(existing_rows)
         stored_memories: tuple[StoredMemory, ...] = ()
         stored_embeddings: tuple[StoredEmbedding, ...] = ()
         if missing:
@@ -735,12 +731,7 @@ class Ingestion(Traced):
             self._hydrator.memory_record(rows_by_id[memory.memory_id]) for memory in prepared
         )
 
-    def _settle_queued(
-        self,
-        existing: Sequence[StoredMemory],
-        *,
-        operation: OperationAssets,
-    ) -> None:
+    def _settle_queued(self, existing: Sequence[StoredMemory]) -> None:
         """Settle rows add() found already stored but still queued from capture().
 
         Such a row is durable and has no vectors, so add() owes it the enrichment capture()
@@ -871,7 +862,7 @@ class Ingestion(Traced):
             now = datetime.now(timezone.utc)
             by_id: dict[str, list[StoredEmbedding]] = {}
             for (memory, part, model_input), vector in zip(parts, vectors, strict=True):
-                selectors = text_selector_map(memory.content, raw_observation=True)
+                selectors = text_selector_map(memory.content)
                 by_id.setdefault(memory.memory_id, []).append(
                     StoredEmbedding(
                         embedding_id=embedding_row_id(memory.memory_id, part),

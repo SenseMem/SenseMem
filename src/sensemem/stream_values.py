@@ -252,9 +252,12 @@ class StreamEvent:
         else:
             content = _stream_content(self.item)
             object.__setattr__(self, "item", content)
-        atoms = (content,) if isinstance(content, (str, Path, Blob, AssetRef)) else tuple(content)
-        if self.phase is StreamPhase.UPDATE and any(isinstance(atom, Path) for atom in atoms):
-            raise ValidationError("update stream paths are mutable; use Blob or AssetRef")
+        if self.phase is StreamPhase.UPDATE:
+            atoms = (
+                (content,) if isinstance(content, (str, Path, Blob, AssetRef)) else tuple(content)
+            )
+            if any(isinstance(atom, Path) for atom in atoms):
+                raise ValidationError("update stream paths are mutable; use Blob or AssetRef")
 
 
 @dataclass(frozen=True, slots=True)

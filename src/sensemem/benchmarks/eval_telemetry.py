@@ -151,7 +151,6 @@ class _Durations:
     ttft_total_ms: float = 0.0
     ttfc_count: int = 0
     ttfc_total_ms: float = 0.0
-    interval_count: int = 0
     durations_ns: list[int] = field(default_factory=list)
     ttft_ms: list[float] = field(default_factory=list)
     ttfc_ms: list[float] = field(default_factory=list)
@@ -165,7 +164,6 @@ class _Durations:
         self.total_ns += duration_ns
         self.durations_ns.append(duration_ns)
         if span.start_time is not None and span.end_time is not None:
-            self.interval_count += 1
             self.intervals_ns.append((span.start_time, max(span.start_time, span.end_time)))
             self.first_start_ns = (
                 span.start_time
@@ -202,7 +200,7 @@ class _Durations:
 
     def active_seconds(self) -> float | None:
         """Return the union of span intervals, excluding gaps and overlap."""
-        if not self.intervals_ns or len(self.intervals_ns) != self.interval_count:
+        if not self.intervals_ns:
             return None
         intervals = sorted(self.intervals_ns)
         start, end = intervals[0]
@@ -373,12 +371,10 @@ class _Tokens:
             self.exact_call_token_total += resolved_total
             self.exact_call_tokens.append(float(resolved_total))
         self.audio_seconds += _float_attribute(attributes, TOKEN_AUDIO_SECONDS) or 0.0
-        requested = attributes.get("sensemem.input.modalities")
-        if isinstance(requested, tuple) and all(isinstance(value, str) for value in requested):
-            for modality in requested:
-                self.calls_by_input_modality[modality] = (
-                    self.calls_by_input_modality.get(modality, 0) + requests
-                )
+        for modality in _string_tuple_attribute(attributes, "sensemem.input.modalities"):
+            self.calls_by_input_modality[modality] = (
+                self.calls_by_input_modality.get(modality, 0) + requests
+            )
         self._add_modalities(attributes, "input", self.input_by_modality)
         self._add_modalities(attributes, "output", self.output_by_modality)
 
@@ -541,12 +537,7 @@ class _NodeDimensions:
     @classmethod
     def from_span(cls, span: ReadableSpan) -> _NodeDimensions:
         attributes = span.attributes or {}
-        requested = attributes.get(_INPUT_MODALITIES)
-        modalities = (
-            tuple(sorted(requested))
-            if isinstance(requested, tuple) and all(isinstance(value, str) for value in requested)
-            else ()
-        )
+        modalities = tuple(sorted(_string_tuple_attribute(attributes, _INPUT_MODALITIES)))
         return cls(
             requested_model=_string_attribute(attributes, _GEN_AI_REQUEST_MODEL),
             response_model=_string_attribute(attributes, "gen_ai.response.model"),
@@ -945,9 +936,9 @@ class _TaskTelemetry:
     def json(self, question_count: int) -> dict[str, object]:
         run_seconds = self.run.active_seconds()
         judge_seconds = self.judge.active_seconds()
-        if not self.run.interval_count:
+        if not self.run.intervals_ns:
             run_seconds = 0.0
-        if not self.judge.interval_count:
+        if not self.judge.intervals_ns:
             judge_seconds = 0.0
         total_seconds = (
             None if run_seconds is None or judge_seconds is None else run_seconds + judge_seconds

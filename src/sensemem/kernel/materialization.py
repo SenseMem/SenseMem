@@ -12,6 +12,7 @@ from sensemem.exceptions import SenseMemError, StorageError, ValidationError
 from sensemem.infrastructure.local.assets import AssetStoreError, AssetTooLargeError
 from sensemem.infrastructure.local.store.rows import StoredAsset
 from sensemem.kernel.content import (
+    ContentPartKind,
     PreparedContent,
     PreparedMemory,
     media_hint,
@@ -58,7 +59,7 @@ class Materializer:
         atoms = content_atoms(content)
         text_parts: list[str] = []
         assets: list[StoredAsset] = []
-        canonical: list[tuple[str, str]] = []
+        canonical: list[tuple[ContentPartKind, str]] = []
         for atom in atoms:
             if isinstance(atom, str):
                 text = validated_text(atom, "content")
@@ -160,10 +161,8 @@ class Materializer:
                 asset = self._store.media.read_asset(reference.id)
                 if asset is not None:
                     self._lifecycle.lease_assets((asset,), operation.leased)
-        except StorageError as error:
-            if isinstance(error.__cause__, ValueError):
-                raise ValidationError("asset id must be a SHA-256 identifier") from None
-            raise
+        except ValueError:
+            raise ValidationError("asset id must be a SHA-256 identifier") from None
         if asset is None:
             raise ValidationError("asset reference does not exist in this data directory")
         self._lifecycle.reserve_payload(operation, asset.size_bytes)
@@ -180,9 +179,10 @@ class Materializer:
 
     @staticmethod
     def _validate_asset_match(candidate: StoredAsset, stored: StoredAsset) -> None:
-        if any(
-            getattr(candidate, name) != getattr(stored, name)
-            for name in ("modality", "mime_type", "size_bytes", "sha256", "relative_path")
+        if (candidate.modality, candidate.mime_type, candidate.size_bytes) != (
+            stored.modality,
+            stored.mime_type,
+            stored.size_bytes,
         ):
             raise StorageError(
                 "content-addressed media metadata is inconsistent", reason="asset_changed"

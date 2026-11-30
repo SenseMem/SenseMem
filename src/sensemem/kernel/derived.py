@@ -19,7 +19,12 @@ from sensemem.infrastructure.local.store.rows import (
     StoredAsset,
     StoredMemory,
 )
-from sensemem.kernel.content import PreparedContent, PreparedMemory, is_derived_only_text
+from sensemem.kernel.content import (
+    ContentPartKind,
+    PreparedContent,
+    PreparedMemory,
+    is_derived_only_text,
+)
 from sensemem.kernel.lifecycle import OperationLease
 from sensemem.kernel.validation import MAX_TEXT_CHARACTERS, validated_text
 from sensemem.models.base import ModelInput
@@ -74,8 +79,8 @@ def has_asset_section(text: str, asset_id: str, *kinds: str) -> bool:
 
 def strip_derived_sections(
     content: PreparedContent,
-    removed: Sequence[tuple[str, str]],
-) -> tuple[str, tuple[tuple[str, str], ...]]:
+    removed: Sequence[tuple[ContentPartKind, str]],
+) -> tuple[str, tuple[tuple[ContentPartKind, str], ...]]:
     """Remove selected derived sections from the trailing derived suffix without touching originals."""
     original = "\n\n".join(value for kind, value in content.canonical_parts if kind == "text")
     # Enrichment follows the original words. Restrict replacement to that suffix so an
@@ -443,7 +448,7 @@ def speech_retrieval_text(payload: str, asset_id: str) -> str | None:
             speaker = name if isinstance(name, str) and name.strip() else speaker_id
             spoken = segment.get("text")
             said = spoken.strip() if isinstance(spoken, str) else ""
-            if not isinstance(speaker, str) or not speaker.strip():
+            if speaker is None or not speaker.strip():
                 if said:
                     lines.append(said)
                 continue
@@ -453,7 +458,7 @@ def speech_retrieval_text(payload: str, asset_id: str) -> str | None:
             # empty analysis byte-identical to what it was before this projection existed.
             return payload
         return "\n".join(lines)
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, ValueError):
         return None
 
 

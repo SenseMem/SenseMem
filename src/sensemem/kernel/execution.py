@@ -123,15 +123,14 @@ class StreamWorker(Executor):
 class StreamWorkers:
     """At most eight pinned workers, shared by all wrappers around one Memory."""
 
-    def __init__(self, *, require_open: _OpenGuard | None = None) -> None:
+    def __init__(self, *, require_open: _OpenGuard) -> None:
         self._require_open = require_open
         self._lock = Lock()
         self._borrowed = 0
         self._closed = False
 
     def borrow(self) -> StreamWorker:
-        if self._require_open is not None:
-            self._require_open()
+        self._require_open()
         with self._lock:
             if self._closed:
                 raise StorageError("Memory is closed", reason="instance_unusable")
