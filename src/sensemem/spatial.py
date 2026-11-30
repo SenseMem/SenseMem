@@ -148,11 +148,8 @@ class RetrievalScope:
     are independent: a symbolic equality is the one spatial predicate SQLite indexes cheaply,
     while the metric radius is a filter over retrieved candidates.
 
-    identity_id answers "about this person". A memory is in scope when its semantic subject is
-    that identity (memory_semantics.identity_id, the binding a naming or claim assertion
-    carries) **or** the identity was observed in it: a diarised speech segment or a face
-    observation on one of the memory's media assets. A merged alias resolves to the surviving
-    identity, so scoping by either ID of a merged pair returns the same memories.
+    identity_id answers "about this entity". A memory is in scope when a diarised speech segment or
+    a face observation on one of the memory's media assets matches that entity ID.
     """
 
     valid_at: datetime | None = None

@@ -85,7 +85,7 @@ The [quick start](docs/quickstart.md) takes you through persistence, grounded an
 
 ## Watch audio/video become memory
 
-Open the [best practices notebook](examples/best_practices.ipynb), configure its API key and model settings, and execute the cells from the beginning. Use the [repository environment](CONTRIBUTING.md#setup) with `ffmpeg` available. The replay, event formation, retrieval, and playback code runs directly in the notebook.
+Open the [best practices notebook](examples/best_practices.ipynb), configure its API key and model settings, and execute the cells from the beginning. Use the [repository environment](CONTRIBUTING.md#setup). The replay, event formation, retrieval, and progressive recall code runs directly in the notebook.
 
 The bundled 52-second Sintel trailer includes **14 prepared, timestamped audio/video input windows**. Each window pairs an independently playable MP4 with sound and synchronized WAV audio. Three async tasks accept these windows, form searchable events, and query the growing memory concurrently. `append()` durably accepts a window; `process()` asks the model to group consecutive windows into complete events. Each event retains its source interval, summary, and original media.
 

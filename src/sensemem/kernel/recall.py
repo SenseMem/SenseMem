@@ -27,7 +27,6 @@ from sensemem.infrastructure.local.media_codec import extract_zoom_media
 from sensemem.infrastructure.local.store._codec import datetime_text
 from sensemem.infrastructure.local.store.local_store import LocalStore
 from sensemem.infrastructure.local.store.rows import RecallRead, StoredAsset, StoredMemory
-from sensemem.kernel import grounding
 from sensemem.kernel.content import PreparedContent, decode_metadata
 from sensemem.kernel.contracts import generation_model_name
 from sensemem.kernel.derived import OperationAssets
@@ -352,13 +351,6 @@ class Recall(Traced):
                 }
             )
             return program
-
-    def expand(
-        self, hits: Sequence[SearchHit], context: RecallRequest
-    ) -> grounding.EvidenceExpansion:
-        """Compatibility hook for answering when expansion is disabled in v2."""
-        del hits, context
-        return grounding.EvidenceExpansion(hits=(), edges={}, dropped=())
 
     def plan(
         self,

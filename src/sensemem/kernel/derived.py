@@ -8,8 +8,7 @@ reader can strip or select the derived sections without a second table.
 from __future__ import annotations
 
 import json
-import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
@@ -49,17 +48,8 @@ class OperationAssets:
     face_observations: dict[str, tuple[FaceObservation, ...]] = field(default_factory=dict)
     descriptions: dict[str, VisualDescription] = field(default_factory=dict)
     query_descriptions: dict[str, VisualDescription | ModelError] = field(default_factory=dict)
-    # Identity ID -> inferred name and the source assets whose captions stated it. Staged rather
-    # than applied on the spot: the naming assertion reindexes every memory that mentions the
-    # person, and this write's own memory does not exist until it commits.
-    speaker_names: dict[str, tuple[str, set[str]]] = field(default_factory=dict)
     speech_plans: list[SpeechPlan] = field(default_factory=list)
     stage_results: dict[tuple[str, str, str], StageResult] = field(default_factory=dict)
-    # A naming fact that named nobody: a label no recognizer in this clip produced, an identity
-    # that no longer exists by binding time, or a name that failed validation. Counted rather
-    # than only logged, alongside the refusals `_bind_speaker_names` already counts for a name
-    # that conflicts with one a person already carries.
-    speaker_names_refused: int = 0
 
     @property
     def leased(self) -> list[StoredAsset]:
@@ -218,43 +208,20 @@ def has_stream_description(text: str, assets: Sequence[StoredAsset]) -> bool:
     )
 
 
-_NO_NAMES: Mapping[str, str] = {}
-
-
 def description_sections(
-    asset_id: str, description: VisualDescription, names: Mapping[str, str] = _NO_NAMES
+    asset_id: str,
+    description: VisualDescription,
 ) -> tuple[str, ...]:
     """Render one caption as the document sections it becomes, what-is-shown first.
 
     A caption whose visible half is empty still contributes its facts, and one with no facts is
     exactly the single section this produced before facts existed.
-
-    names projects the facts half through whatever speaker_N -> name binding this write
-    already knows, the same way transcript prose is projected (speech_retrieval_text) -- see
-    project_fact_labels for why this projection runs once, here, and never again.
     """
     visible, facts = description.text, "\n".join(description.facts)
-    if facts and names:
-        facts = project_fact_labels(facts, names)
     return (
         *((f"[visual description:{asset_id}]\n{visible}",) if visible else ()),
         *((f"[facts:{asset_id}]\n{facts}",) if facts else ()),
     )
-
-
-def project_fact_labels(facts: str, names: Mapping[str, str]) -> str:
-    """Replace a speaker label with the name already known for it, at write time only.
-
-    Unlike [speech identities:], which _retrieval_text re-projects from the current name on
-    every index rebuild, [facts:] is rendered once, when the memory is written, from whatever
-    names this write already knows -- its own newly staged ones and any identity already named
-    before it. A name a *later* clip asserts does not retroactively rewrite an earlier one's
-    stored facts; only the identity's own projected name (identities(), [speech identities:])
-    stays current for a person the store keeps renaming.
-    """
-    for label, name in names.items():
-        facts = re.sub(rf"\b{re.escape(label)}\b", name, facts)
-    return facts
 
 
 def derived_text(text: str, assets: Sequence[StoredAsset]) -> str:
@@ -350,8 +317,8 @@ def speaker_prose(asset_id: str, segments: Sequence[SpeakerSegment]) -> str | No
 
 
 def _speaker_alias(speaker_id: object, aliases: dict[str, str]) -> str | None:
-    """Assign each per-run ent_*/identity_* ID a deterministic speaker_N alias in encounter order."""
-    if isinstance(speaker_id, str) and speaker_id.startswith(("ent_", "identity_")):
+    """Assign each per-run ent_* ID a deterministic speaker_N alias in encounter order."""
+    if isinstance(speaker_id, str) and speaker_id.startswith("ent_"):
         return aliases.setdefault(speaker_id, f"speaker_{len(aliases) + 1}")
     return speaker_id if isinstance(speaker_id, str) else None
 
@@ -471,7 +438,7 @@ def speech_retrieval_text(payload: str, asset_id: str) -> str | None:
     only lever that moves the R@20 ceiling, so the projection carries the utterance and who said
     it and nothing else.
 
-    An unstable per-run identity_* id is still replaced by a stable speaker_N alias, which is
+    An unstable per-run ent_* id is replaced by a stable speaker_N alias, which is
     what this function existed for: without it a recognizer that re-minted a person rewrote every
     document that mentioned them. A named speaker is projected under their name, which is also the
     token a caller would search for.
@@ -557,8 +524,6 @@ def derived_modalities(values: Sequence[ModelInput]) -> frozenset[Modality]:
 def with_descriptions(
     prepared: PreparedContent,
     descriptions: Mapping[str, VisualDescription | ModelError],
-    *,
-    names_for: Callable[[str], Mapping[str, str]] | None = None,
 ) -> PreparedContent:
     """Attach bounded, source-labelled descriptions without changing source identity."""
     sections = tuple(
@@ -570,7 +535,6 @@ def with_descriptions(
         for section in description_sections(
             asset.asset_id,
             description,
-            _NO_NAMES if names_for is None else names_for(asset.asset_id),
         )
     )
     if not sections:

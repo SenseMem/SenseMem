@@ -8,18 +8,13 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import datetime
-from math import ceil
 from types import MappingProxyType
 
 from sensemem.models.base import ModelInput
 from sensemem.prompts import recall as recall_prompts
-from sensemem.recall import (
-    RECALL_NON_SELECTIVE_MIN_ROWS,
-    RECALL_NON_SELECTIVE_SHARE,
-    RecallResult,
-)
+from sensemem.recall import RecallResult
 from sensemem.records import AnswerResult, SearchHit
 from sensemem.types import Modality
 
@@ -41,27 +36,6 @@ def evidence_cost(hit: SearchHit) -> int:
         if asset.modality is None
         else _ASSET_EVIDENCE_CHARS.get(asset.modality, _DEFAULT_ASSET_EVIDENCE_CHARS)
         for asset in hit.assets
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class EvidenceExpansion:
-    """The linked rows one expansion read, and which edge each of them came through."""
-
-    hits: tuple[SearchHit, ...]
-    edges: Mapping[str, int]
-    dropped: tuple[str, ...]
-
-
-def expansion_ceiling(limit: int, active_records: int) -> int:
-    """The per-edge bound, which is the bound recall programs already apply to a predicate.
-
-    Reused rather than restated: an edge that links to a fifth of the corpus and a match that
-    selects a fifth of it fail the same way, by describing the store instead of the question.
-    """
-    return max(
-        RECALL_NON_SELECTIVE_MIN_ROWS * limit,
-        ceil(RECALL_NON_SELECTIVE_SHARE * active_records),
     )
 
 

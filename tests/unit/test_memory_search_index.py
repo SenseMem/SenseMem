@@ -866,7 +866,7 @@ def test_indexed_speech_is_prose_and_not_a_json_blob(tmp_path: Path) -> None:
                         "start_ms": 0,
                         "end_ms": 900,
                         "text": "the sourdough needs another hour",
-                        "speaker_id": "identity_9f2c",
+                        "speaker_id": "ent_9f2c",
                         "speaker_name": "Mum",
                         "identity_score": None,
                     },
@@ -874,7 +874,7 @@ def test_indexed_speech_is_prose_and_not_a_json_blob(tmp_path: Path) -> None:
                         "start_ms": 900,
                         "end_ms": 1500,
                         "text": "I will set a timer",
-                        "speaker_id": "identity_44ab",
+                        "speaker_id": "ent_44ab",
                         "speaker_name": None,
                         "identity_score": 0.91,
                     },
@@ -889,10 +889,10 @@ def test_indexed_speech_is_prose_and_not_a_json_blob(tmp_path: Path) -> None:
     assert "Mum" in projected
     for noise in ("start_ms", "end_ms", "identity_score", "asset_id", "segments"):
         assert noise not in projected, f"{noise} must not be a lexical token"
-    # An unstable per-run identity is still projected to a stable alias, which is what kept the
-    # document from changing every time the recognizer re-minted a person.
-    assert "identity_9f2c" not in projected
-    assert "identity_44ab" not in projected
+    # An unstable per-run entity is projected to a stable alias, which keeps the
+    # document from changing every time the recognizer re-mints an entity.
+    assert "ent_9f2c" not in projected
+    assert "ent_44ab" not in projected
     assert "speaker_" in projected, "an unnamed speaker keeps a stable alias"
 
 

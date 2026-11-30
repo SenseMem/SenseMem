@@ -1083,7 +1083,6 @@ def test_remote_mode_passes_the_cursor_through_unparsed(
         ("add-stream", ("[]",)),
         ("add-many", ("[]",)),
         ("pending-captures", ()),
-        ("rebuild-index", ()),
         ("reindex", ()),
         ("optimize", ()),
     ),

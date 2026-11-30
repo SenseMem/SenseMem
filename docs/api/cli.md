@@ -91,7 +91,7 @@ sensemem --embedder openai --answerer openai --vision openai add @panel.png
 | `entities` | subcommands: `list`, `get ENTITY_ID`, `upsert ENTITY_ID`, `delete ENTITY_ID` | entity list / object / delete result | yes |
 | `ingest-chunk` | `--stream-id`; `--occurred-at`; `--occurred-end`; `--text`; `--media`; `--metadata` | `{"snapshot":...,"sealed":...}` | yes |
 | `flush-stream` | `STREAM_ID` | `{"sealed":...}` | yes |
-| `rebuild-index` / `reindex` | none | `{"memories":int}` | no |
+| `reindex` | none | `{"memories":int}` | no |
 | `optimize` | none | `{}` | no |
 | `doctor` | none | composition and loader report | yes |
 
@@ -128,7 +128,7 @@ On success, stdout receives one JSON document and a trailing newline matching th
 
 ### Doctor and explain
 
-`--explain` prints the resolved composition without running the command. `doctor` reports installed versions and composition checks: `--embedder` exercises each recipe's loader probe and prints `capabilities` without opening storage; `--app` resolves the target without invoking factories; `--url` calls `GET /v1/health`.
+`--explain` prints the resolved composition without running the command. `doctor` reports installed versions and composition checks: `--embedder` exercises each recipe's loader probe and prints `capabilities` without opening storage; `--app` resolves the target without invoking factories; `--url` calls `GET /healthz`.
 
 ## Errors and limits
 
@@ -151,10 +151,10 @@ On success, stdout receives one JSON document and a trailing newline matching th
 
 ### Operations without a remote route
 
-Six local commands exit 10 with `unsupported_in_remote_mode` under `--url` because they have no `/v1` route:
+Five local commands exit 10 with `unsupported_in_remote_mode` under `--url` because they have no `/v1` route:
 
 - Batch and local stream ingestion: `add-many`, `add-stream`, `pending-captures`.
-- Local index maintenance: `rebuild-index`, `reindex`, `optimize`.
+- Local index maintenance: `reindex`, `optimize`.
 
 ### Input limits
 

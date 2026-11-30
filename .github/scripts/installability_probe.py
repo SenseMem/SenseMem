@@ -198,7 +198,6 @@ def _probe_server_surface() -> None:
         "/v1/events/compact",
         "/v1/events/search",
         "/v1/events/{event_id}/zoom",
-        "/v1/health",
         "/v1/live-window",
         "/v1/memories",
         "/v1/memories/capture",

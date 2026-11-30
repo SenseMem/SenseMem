@@ -46,7 +46,7 @@ Public values live in domain modules (`content.py`, `records.py`, `events.py`, `
 | `kernel/answering.py` | `Answering` | Generation routing, answer rounds, and streamed answer validation (evidence packing lives in `kernel/grounding.py`). |
 | `kernel/records.py` | `Records` | `get`, `read_asset`, `list`, and `delete`. |
 
-Pure helper modules beside the planes (`content.py`, `derived.py`, `grounding.py`, `temporal.py`, `ranking.py`, `tracing.py`, `validation.py`, `answer_evidence.py`, `evidence_ops.py`, `evidence_policy.py`) read no storage and call no model. Built-in model instructions and text composers live in pure `prompts/` modules.
+Pure helper modules beside the planes (`content.py`, `derived.py`, `grounding.py`, `temporal.py`, `ranking.py`, `tracing.py`, `validation.py`, `answer_evidence.py`, `evidence_ops.py`) read no storage and call no model. Built-in model instructions and text composers live in pure `prompts/` modules.
 
 `infrastructure/local/store/` exposes `LocalStore` over one SQLite connection pool with six table families (`records`, `captures`, `entities`, `media`, `index`, `recall`). `api/responses.py` defines the shared Pydantic response shapes for REST, MCP, and CLI. Benchmark packages under `src/sensemem/benchmarks/` are leaves that call the public SDK; no product module imports them.
 

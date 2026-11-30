@@ -128,7 +128,6 @@ SDK validator and error contract.
 | Method and path | Operation ID | Input | Success |
 | --- | --- | --- | --- |
 | `GET /healthz` | `healthz` | none | `200 HealthResponse` |
-| `GET /v1/health` | `health` | none | `200 HealthResponse` |
 | `GET /v1/stats` | `getStats` | none | `200 StatsResponse` |
 | `POST /v1/memories` | `createMemory` | `MemoryCreate` | `201 MemoryResponse` |
 | `POST /v1/memories/capture` | `captureMemory` | `MemoryCreate` | `201 MemoryResponse` |
@@ -292,7 +291,7 @@ answer the evidence supports and instructs the model to choose an offered option
 choice. On `POST /v1/ask/stream` the deltas are the provider's own and may carry the marker; the
 terminal `result` event holds the cleaned answer.
 
-`/healthz` and `/v1/health` report liveness and the composition behind the process:
+`/healthz` reports liveness and the composition behind the process:
 
 ```json
 {
@@ -408,7 +407,7 @@ REST has no route for these Python operations:
 | Operation | Boundary |
 | --- | --- |
 | `add_many`, `add_stream`, `pending_captures` | Use the Python SDK or local CLI, or send individual observations to `POST /v1/memories` / `POST /v1/memories/capture`. |
-| `reindex`, `rebuild_index`, `optimize` | Index maintenance an operator schedules in the owning process. |
+| `reindex`, `optimize` | Index maintenance an operator schedules in the owning process. |
 
 Use the [Python SDK](python-sdk.md) or local CLI for owner-only operations.
 

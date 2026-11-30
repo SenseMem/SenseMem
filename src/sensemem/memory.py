@@ -912,10 +912,6 @@ class Memory:
                 "live_chunks": sum(snap.chunk_count for snap in live),
             }
 
-    def rebuild_index(self) -> int:
-        """Rebuild the disposable Zvec collection from authoritative SQLite rows."""
-        return self._projection.reindex()
-
     def reindex(self) -> int:
         """Rebuild the disposable Zvec collection from authoritative SQLite rows."""
         return self._projection.reindex()
@@ -1390,9 +1386,6 @@ class AsyncMemory:
 
     async def stats(self) -> dict[str, object]:
         return await self._memory._execution.run_in_worker(self._memory.stats)
-
-    async def rebuild_index(self) -> int:
-        return await self._memory._execution.run_in_worker(self._memory.rebuild_index)
 
     async def reindex(self) -> int:
         return await self._memory._execution.run_in_worker(self._memory.reindex)

@@ -630,53 +630,6 @@ class Answering(Traced):
             )
             return tuple(by_id.values())
 
-    def _append_expansion(
-        self,
-        hits: tuple[SearchHit, ...],
-        note: str | None,
-        context: AnswerContext,
-        program: RecallResult | None,
-        *,
-        budget: int | None,
-        media_limit: int,
-        ranked: Sequence[SearchHit] = (),
-        max_added: int | None = None,
-        excluded: frozenset[str] = frozenset(),
-        filter_memory_type: bool = False,
-    ) -> tuple[tuple[SearchHit, ...], str | None]:
-        """Expand linked rows for `hits`, pack them inside the remaining budget, and annotate."""
-        expansion = self._recall.expand(hits, context)
-        candidates = (
-            tuple(
-                hit
-                for hit in expansion.hits
-                if hit.id not in excluded
-                and (
-                    not filter_memory_type
-                    or context.memory_type is None
-                    or hit.memory_type is context.memory_type
-                )
-            )
-            if excluded or filter_memory_type
-            else expansion.hits
-        )
-        packed, linked = grounding.pack_grounding(
-            hits,
-            candidates,
-            ranked,
-            budget,
-            media_limit=media_limit,
-            max_added=max_added,
-        )
-        if not linked:
-            return packed, note
-        linked_note = recall_prompts.expansion_note(
-            linked,
-            expansion.edges,
-            chronological=program is not None and program.plan.shape == "sequence",
-        )
-        return packed, recall_prompts.append_note(note, linked_note)
-
     def _ground_query_media_recall(
         self,
         program: RecallResult | None,
@@ -745,19 +698,6 @@ class Answering(Traced):
             evidence_budget=self._settings.evidence_budget,
             budget=budget,
         )
-        remaining = self._settings.evidence_expansion_max_rows - native_added
-        if remaining:
-            hits, note = self._append_expansion(
-                hits,
-                note,
-                context,
-                program,
-                budget=budget,
-                media_limit=media_limit,
-                max_added=remaining,
-                excluded=frozenset(matched),
-                filter_memory_type=True,
-            )
         return hits, note
 
     def _ground_semantic_recall(
@@ -823,15 +763,6 @@ class Answering(Traced):
             evidence_budget=self._settings.evidence_budget,
             budget=budget,
         )
-        if self._settings.evidence_expansion:
-            hits, note = self._append_expansion(
-                hits,
-                note,
-                context,
-                program,
-                budget=budget,
-                media_limit=_RECALL_MEDIA_FACTOR * context.limit,
-            )
         return hits, note
 
     def _grounded_recall(
@@ -870,23 +801,11 @@ class Answering(Traced):
                 ),
             )
         if program is None or not program.plan.exhaustive:
-            if defer_tail:
-                return grounding.grounding_hits(context.ranked, context.limit), None
-            budget = self._settings.evidence_budget
-            if not self._settings.evidence_expansion:
-                return grounding.grounding_hits(
-                    context.ranked, context.limit, budget_chars=budget
-                ), None
-            required = grounding.grounding_hits(context.ranked, context.limit)
-            return self._append_expansion(
-                required,
-                None,
-                context,
-                program,
-                budget=budget,
-                media_limit=_RECALL_MEDIA_FACTOR * context.limit,
-                ranked=context.ranked,
-            )
+            return grounding.grounding_hits(
+                context.ranked,
+                context.limit,
+                budget_chars=None if defer_tail else self._settings.evidence_budget,
+            ), None
         # Both settings constrain supplemental packing, after charging the mandatory ranked
         # window. A set plan may narrow that allowance, never widen it. Neither setting trims
         # the mandatory window or promises a provider input limit.
@@ -905,19 +824,6 @@ class Answering(Traced):
             required=grounding.grounding_hits(context.ranked, context.limit),
         )
         note = recall_prompts.recall_note(program, omitted=omitted)
-        if self._settings.evidence_expansion and not defer_tail:
-            # A plan already decided what else to read, so expansion follows its set rather than
-            # competing with it: the rows go after everything the plan grounded, on whatever the
-            # budget has left. Planning and expansion are separate mechanisms and this is the
-            # only place they meet.
-            return self._append_expansion(
-                hits,
-                note,
-                context,
-                program,
-                budget=budget,
-                media_limit=_RECALL_MEDIA_FACTOR * context.limit,
-            )
         return hits, note
 
     def _answer_chunks(

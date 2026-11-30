@@ -78,7 +78,7 @@ SHARED_OPERATIONS: dict[str, tuple[str | None, str | None]] = {
     "get_entity": ("getEntity", None),
     "delete_entity": ("deleteEntity", None),
 }
-REST_TRANSPORT_ROUTES = frozenset({"health"})
+REST_TRANSPORT_ROUTES: frozenset[str] = frozenset()
 # Operations no transport exposes, each with the reason.
 UNEXPOSED_OPERATIONS: dict[str, str] = {
     "add_many": "batch ingestion stays on the in-process SDK",
@@ -88,7 +88,6 @@ UNEXPOSED_OPERATIONS: dict[str, str] = {
     "call_tool": "application-defined capabilities are granted by the host, outside fixed transports",
     "prepare_input": "a leased model-input context manager is an in-process lifecycle boundary",
     "reindex": "unbounded index maintenance an operator schedules, not a caller",
-    "rebuild_index": "index rebuild maintenance an operator schedules, not a caller",
     "optimize": "index maintenance an operator schedules, not a caller",
 }
 NON_OPERATIONS = frozenset({"capabilities", "tools", "close", "from_config", "from_plugins"})

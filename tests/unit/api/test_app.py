@@ -200,7 +200,6 @@ def test_resource_routes_map_the_public_memory_values() -> None:
 
     with TestClient(app) as client:
         healthz = client.get("/healthz")
-        v1_health = client.get("/v1/health")
         stats = client.get("/v1/stats")
         created = client.post(
             "/v1/memories",
@@ -238,7 +237,6 @@ def test_resource_routes_map_the_public_memory_values() -> None:
         openapi = client.get("/openapi.json").json()
 
     assert healthz.json()["status"] == "ok"
-    assert v1_health.json()["status"] == "ok"
     assert stats.status_code == 200 and stats.json()["records"] == 1
     assert created.status_code == 201
     assert created.json()["content"] == "The toolbox is blue."
@@ -767,7 +765,7 @@ def test_memory_routes_are_sync_for_fastapi_threadpool_execution() -> None:
     ]
 
     assert routes
-    assert len(routes) == 25
+    assert len(routes) == 24
     assert {
         route.operation_id for route in routes if inspect.iscoroutinefunction(route.endpoint)
     } == {"askStream"}

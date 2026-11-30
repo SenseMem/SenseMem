@@ -66,7 +66,7 @@ ANSWER_POLICY_DESCRIPTION = (
 
 
 MEMORY_ID_DESCRIPTION = (
-    "The `id` a previous `add_memory`, `browse_timeline`, `search_events`, `search_memories`, "
+    "The `id` a previous `remember`, `browse_timeline`, `search_events`, "
     "or `list_memories` result returned."
 )
 
@@ -232,8 +232,8 @@ recover a missing record without a change to stored state. Changes nothing."""
 
 LIST_MEMORIES_DESCRIPTION = """Page through every stored memory, newest first.
 
-Call this to inventory what is stored when you have no query; use `search_events` or
-`search_memories` when you know what you are looking for. Changes nothing and is safe to
+Call this to inventory what is stored when you have no query; use `search_events`
+when you know what you are looking for. Changes nothing and is safe to
 retry, but a page is a snapshot: memories added or deleted while you page can appear twice
 or not at all."""
 
@@ -313,7 +313,7 @@ def server_instructions(
                 "This memory is read-only to you: adding and deleting stay with the process that"
                 " owns it."
                 if not write_operations
-                else "add_memory and delete_memory change durable state."
+                else "remember, capture, and delete_memory change durable state."
             ),
             "Declared capabilities of this composition, the same JSON document GET /healthz"
             " serves. `operations` names the optional operations these backends can serve and"

@@ -545,7 +545,6 @@ class Ingestion(Traced):
         for plan in operation.speech_plans:
             operation.speech_segments.pop(plan.asset.asset_id, None)
         operation.speech_plans.clear()
-        operation.speaker_names.clear()
 
     def _add_prepared(
         self, prepared: Sequence[PreparedMemory], *, operation: OperationAssets

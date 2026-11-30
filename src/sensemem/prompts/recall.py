@@ -227,26 +227,6 @@ def _span_note(outcome: RecallStepResult) -> str:
     return ""
 
 
-def expansion_note(added: int, edges: Mapping[str, int], *, chronological: bool = False) -> str:
-    """Say what the linked rows are, and refuse to let them be read as a set.
-
-    They are records the evidence above is linked to, not records a predicate matched, so nothing
-    here licenses a count -- and the note says which link, because "same conversation" and "same
-    person" are different reasons for a reader to trust a row.
-    """
-    edge_names = ", ".join(edge for edge, count in edges.items() if count)
-    position = (
-        f"{added} further records linked to the selected evidence ({edge_names}) are included. "
-        if chronological
-        else f"{added} further records linked to the evidence above ({edge_names}) follow it. "
-    )
-    return (
-        position
-        + "They were not matched by a predicate and are not a complete set: do not state a total "
-        "over them."
-    )
-
-
 def attempt_evidence(
     *,
     status: str,

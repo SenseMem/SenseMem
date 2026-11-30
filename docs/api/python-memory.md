@@ -12,7 +12,7 @@ See [construction and content](python-sdk.md) and [async streams](python-streams
 | Progressive agentic recall | [browse_timeline](#browse_timeline), [search_events](#search_events), [live_window](#live_window), [zoom_in](#zoom_in), [operate](#operate) |
 | Search and answer | [search](#search), [ask](#ask), [ask_stream](#ask_stream) |
 | Retention and entities | [apply_retention](#apply_retention), [upsert_entity](#upsert_entity), [get_entity](#get_entity), [list_entities](#list_entities), [delete_entity](#delete_entity) |
-| Read, stats, or maintain | [get](#get), [read_asset](#read_asset), [list](#list), [stats](#stats), [delete](#delete), [reindex](#reindex), [rebuild_index](#rebuild_index), [optimize](#optimize) |
+| Read, stats, or maintain | [get](#get), [read_asset](#read_asset), [list](#list), [stats](#stats), [delete](#delete), [reindex](#reindex), [optimize](#optimize) |
 
 ## add
 
@@ -464,14 +464,6 @@ reindex() -> int
 
 Rebuilds Zvec from authoritative SQLite embeddings without calling the embedder. Returns the
 number of memories rebuilt. See [index maintenance](../operations.md#index-maintenance-and-repair).
-
-## rebuild_index
-
-```text
-rebuild_index() -> int
-```
-
-Alias for `reindex()`.
 
 ## optimize
 

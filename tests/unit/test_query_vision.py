@@ -196,7 +196,6 @@ def test_query_description_cache_lives_for_one_operation_only(tmp_path: Path, fa
             assert len(describer.inputs) == 1
             assert len(describer.inputs[0]) == 1
             assert operation.descriptions == {}
-            assert operation.speaker_names == {}
         memory.search(query)
         memory.search(query)
         assert len(describer.inputs) == 3

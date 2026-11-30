@@ -87,21 +87,12 @@ GROUNDING_MEDIA_FALLBACK = "sensemem.grounding.media_fallback"
 # Proposals the model adapter could not read, counted on the model span, and proposals the kernel
 # refused for how they were grounded, accumulated over a whole operation. They answer different
 # questions -- a backend returning garbage, against a backend grounding an opinion wrongly -- so
-# they stay separate names.
-FORMATION_PROPOSALS_DROPPED = "sensemem.formation.dropped_proposals"
-FORMATION_PROPOSALS_REFUSED = "sensemem.formation.refused_proposals"
 VISION_BATCHES_FAILED = "sensemem.vision.failed_batches"
 IDENTITY_OBSERVATIONS = "sensemem.identity.observations"
 IDENTITY_MATCHED = "sensemem.identity.matched_existing"
 IDENTITY_IDENTITIES = "sensemem.identity.identities"
 IDENTITY_CREATED = "sensemem.identity.created"
 IDENTITY_CACHED = "sensemem.identity.cached"
-# Names a distillation read out of a clip's dialogue: how many were registered against a person
-# who had none, and how many were refused because that person already had a different one. The
-# refusals are the interesting half -- a name is what the index keys a person under, so a wrong
-# one propagates to every clip they appear in and has to be countable rather than only logged.
-IDENTITY_NAMES_BOUND = "sensemem.identity.names_bound"
-IDENTITY_NAMES_REFUSED = "sensemem.identity.names_refused"
 
 TOKEN_MODALITIES = ("text", "image", "video", "audio", "unattributed")
 _TOKEN_COMPONENTS: tuple[tuple[str, str, str], ...] = (
@@ -187,34 +178,12 @@ class _OperationUsage:
         _record_modalities(span, "output", self.output_by_modality)
 
 
-@dataclass(slots=True)
-class _FormationRefusals:
-    lock: Lock = field(default_factory=Lock)
-    count: int = 0
-    formed: bool = False
-
-    def add(self, count: int) -> None:
-        with self.lock:
-            self.count += count
-            self.formed = True
-
-    def write(self, span: Span) -> None:
-        # Only once formation actually ran: the absence of the attribute is otherwise
-        # indistinguishable from a pass that refused nothing, which is what it exists to tell
-        # apart. Every operation opens one of these, and most never form anything.
-        if self.formed:
-            span.set_attribute(FORMATION_PROPOSALS_REFUSED, self.count)
-
-
 _CURRENT_MODEL_USAGE: ContextVar[_ModelUsage | None] = ContextVar(
     "sensemem_model_usage", default=None
 )
 _CURRENT_MODEL_TRACER: ContextVar[Tracer | None] = ContextVar("sensemem_model_tracer", default=None)
 _CURRENT_OPERATION_USAGE: ContextVar[_OperationUsage | None] = ContextVar(
     "sensemem_operation_usage", default=None
-)
-_CURRENT_FORMATION_REFUSALS: ContextVar[_FormationRefusals | None] = ContextVar(
-    "sensemem_formation_refusals", default=None
 )
 
 
@@ -301,18 +270,14 @@ def operation_span(
             yield span
             return
         usage = _OperationUsage()
-        refusals = _FormationRefusals()
         token = _CURRENT_OPERATION_USAGE.set(usage)
-        refusals_token = _CURRENT_FORMATION_REFUSALS.set(refusals)
         try:
             yield span
         finally:
             try:
                 usage.write(span)
-                refusals.write(span)
             finally:
                 _CURRENT_OPERATION_USAGE.reset(token)
-                _CURRENT_FORMATION_REFUSALS.reset(refusals_token)
 
 
 @contextmanager
@@ -371,17 +336,6 @@ def mark_model_requests(count: int, *, token_usage_expected: int | None = None) 
     span.set_attribute(TOKEN_COMPLETE, expected == 0)
     for _name, _token_attr, complete_attr in _TOKEN_COMPONENTS:
         span.set_attribute(complete_attr, False)
-
-
-def record_formation_refusals(count: int) -> None:
-    """Add one formation pass's refused proposals to the current operation's total.
-
-    Called even at zero, because one operation forms many records: settle runs a pass per
-    captured row, and publishing per pass let the last row overwrite what the first one lost.
-    """
-    refusals = _CURRENT_FORMATION_REFUSALS.get()
-    if refusals is not None:
-        refusals.add(count)
 
 
 def current_model_request_count() -> int:

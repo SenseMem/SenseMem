@@ -122,7 +122,7 @@ class EventEngine(Traced):
         )
         if not decision.should_seal:
             return snapshot, None
-        return snapshot, self.seal_stream(chunk.stream_id)
+        return snapshot, self._seal_stream(chunk.stream_id)
 
     def flush_stream(self, stream_id: str) -> MemoryRecord | None:
         """Force-seal any open chunks in ``live_window`` for ``stream_id``."""
@@ -131,9 +131,9 @@ class EventEngine(Traced):
         if self._live_window.open_event_chunks(normalized) is None:
             self._detector.reset(normalized)
             return None
-        return self.seal_stream(normalized)
+        return self._seal_stream(normalized)
 
-    def seal_stream(self, stream_id: str) -> MemoryRecord | None:
+    def _seal_stream(self, stream_id: str) -> MemoryRecord | None:
         """Atomically drain and persist open chunks for ``stream_id`` as an atomic event."""
         self._lifecycle.require_open()
         normalized = nonempty_text(stream_id, "stream_id")

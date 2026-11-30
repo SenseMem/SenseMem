@@ -353,19 +353,6 @@ def _add_health_and_stats_routes(
     *,
     standard_errors: dict[int | str, dict[str, object]],
 ) -> None:
-    from fastapi import status
-
-    @router.get(
-        "/health",
-        response_model=HealthResponse,
-        operation_id="health",
-        responses=error_responses(status.HTTP_500_INTERNAL_SERVER_ERROR),
-    )
-    def health() -> HealthResponse:
-        return HealthResponse(
-            capabilities=_capabilities_response(memory.capabilities, served=_ROUTED_OPERATIONS)
-        )
-
     @router.get(
         "/stats",
         response_model=StatsResponse,

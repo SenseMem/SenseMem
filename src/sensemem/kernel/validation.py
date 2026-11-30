@@ -97,14 +97,6 @@ def memory_id_filter(memory_ids: Sequence[str] | None) -> tuple[str, ...] | None
     return None if memory_ids is None else validated_memory_ids(memory_ids)
 
 
-def validated_identity_name(value: object, label: str = "identity name") -> str:
-    """Validate an identity's name or, with label="identity relationship", its relationship."""
-    name = validated_text(value, label)
-    if len(name) > 255 or not name.isprintable():
-        raise ValidationError(f"{label} must be at most 255 printable characters")
-    return name
-
-
 def validate_limit(value: object, *, maximum: int) -> None:
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= maximum:
         raise ValidationError(f"limit must be between 1 and {maximum}")

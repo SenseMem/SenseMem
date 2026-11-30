@@ -686,8 +686,8 @@ def _stats(memory: Memory, _arguments: argparse.Namespace) -> _Document:
     return _dump_model(StatsResponse.model_validate(memory.stats()))
 
 
-def _rebuild_index(memory: Memory, _arguments: argparse.Namespace) -> _Document:
-    return {"memories": memory.rebuild_index()}
+def _reindex(memory: Memory, _arguments: argparse.Namespace) -> _Document:
+    return {"memories": memory.reindex()}
 
 
 def _optimize(memory: Memory, _arguments: argparse.Namespace) -> _Document:
@@ -853,8 +853,7 @@ _LOCAL: Mapping[str, _LocalCommand] = {
     "list": _list,
     "delete": _delete,
     "stats": _stats,
-    "rebuild-index": _rebuild_index,
-    "reindex": _rebuild_index,
+    "reindex": _reindex,
     "optimize": _optimize,
     "timeline": _timeline,
     "search-events": _search_events,
@@ -1088,9 +1087,7 @@ def _remote_doctor(arguments: argparse.Namespace) -> _Document:
         "version": _installed_version(),
         "python": ".".join(str(part) for part in sys.version_info[:3]),
         "url": arguments.url,
-        "health": request_json(
-            arguments.url, "GET", "/v1/health", None, _remote_timeout(arguments)
-        ),
+        "health": request_json(arguments.url, "GET", "/healthz", None, _remote_timeout(arguments)),
         "composition": {"source": f"--url {arguments.url}", "owner": "remote"},
     }
 
@@ -1537,7 +1534,6 @@ def _core_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]
     pending.add_argument("memory_ids", nargs="*", metavar="MEMORY_ID")
     for name, help_text in (
         ("stats", "inspect store counts, tier totals, and live streams"),
-        ("rebuild-index", "rebuild the search index from SQLite"),
         ("reindex", "rebuild the search index from SQLite"),
         ("optimize", "merge staged index vectors"),
         (DOCTOR, "resolve the composition and exercise each loader"),
