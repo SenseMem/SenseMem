@@ -102,22 +102,12 @@ def benchmark_span(
             raise
 
 
-# The fast plane's three product operations: capture() acknowledges after the SQLite commit,
+# The fast plane's capture/settle operations: capture() acknowledges after the SQLite commit,
 # so its own span duration *is* capture-acknowledgement latency; settle()'s span duration is the
-# model-dependent formation work one settle() call paid, i.e. formation lag; compile()'s span
-# duration is compile latency. None of these run unless the harness actually calls them --
-# --ingest capture for the first two, the compile answering arm for the third -- so a run that
-# never exercises a path reports nothing under it, as ASK_RETRIEVAL_SPAN does.
+# model-dependent enrichment work one settle() call paid. Neither runs unless the harness
+# exercises --ingest capture, so a run that never calls them reports nothing under them.
 CAPTURE_SPAN = "sensemem.capture"
 SETTLE_SPAN = "sensemem.settle"
-COMPILE_SPAN = "sensemem.compile"
-# Harness-owned spans (like BENCHMARK_INGEST_SPAN) that carry a compile() bundle's size:
-# compile() itself sets no such attribute, so the eval driver tags one stage span per compiled
-# answer instead of asking product code to carry a benchmark-only measurement.
-BENCHMARK_COMPILE_SPAN = "sensemem.benchmark.compile"
-BENCHMARK_COMPILE_CHARS = "sensemem.benchmark.compile.chars"
-BENCHMARK_COMPILE_ITEMS = "sensemem.benchmark.compile.items"
-BENCHMARK_COMPILE_MEDIA_ITEMS = "sensemem.benchmark.compile.media_items"
 SHARED_BENCHMARK_ARM = "shared"
 PRODUCT_PURPOSE = "product"
 DIAGNOSTIC_PURPOSE = "diagnostic"
@@ -620,12 +610,9 @@ class _TaskTelemetry:
     media_elided_hits: int = 0
     dropped_hits: int = 0
     vision_failed_batches: int = 0
-    # Fast-plane and compiler measurements: populated only when the run actually exercises
-    # capture()/settle() (the --ingest capture path) or the compile answering arm.
+    # Fast-plane measurements: populated only when the run actually exercises
+    # capture()/settle() (the --ingest capture path).
     time_to_searchable_ms: _Samples = field(default_factory=_Samples)
-    compile_chars: _Samples = field(default_factory=_Samples)
-    compile_items: _Samples = field(default_factory=_Samples)
-    compile_media_items: _Samples = field(default_factory=_Samples)
     ingest_attempted_items: int = 0
     ingest_successful_items: int = 0
     ingest_error_count: int = 0
@@ -668,8 +655,6 @@ class _TaskTelemetry:
                 self.ingest_error_count += 1
         elif span.name == SETTLE_SPAN:
             self._add_time_to_searchable(attributes)
-        elif span.name == BENCHMARK_COMPILE_SPAN:
-            self._add_compile_bundle(attributes)
         elif span.name == RECALL_SPAN:
             self._add_recall_plan(attributes)
         elif span.name == BENCHMARK_JUDGE_SPAN:
@@ -743,17 +728,6 @@ class _TaskTelemetry:
         rows = _int_attribute(attributes, RECALL_EXHAUSTIVE_ROWS)
         if rows is not None:
             self.recall_exhaustive_rows.add(rows)
-
-    def _add_compile_bundle(self, attributes: Mapping[str, AttributeValue]) -> None:
-        chars = _int_attribute(attributes, BENCHMARK_COMPILE_CHARS)
-        items = _int_attribute(attributes, BENCHMARK_COMPILE_ITEMS)
-        media_items = _int_attribute(attributes, BENCHMARK_COMPILE_MEDIA_ITEMS)
-        if chars is not None:
-            self.compile_chars.add(chars)
-        if items is not None:
-            self.compile_items.add(items)
-        if media_items is not None:
-            self.compile_media_items.add(media_items)
 
     def _product_tokens_json(self, question_count: int) -> dict[str, object]:
         modules = {
@@ -924,16 +898,6 @@ class _TaskTelemetry:
             **self.time_to_searchable_ms.json(),
         }
 
-    def _compile_json(self) -> dict[str, object]:
-        latency = self._span_latency_json(COMPILE_SPAN)
-        return {
-            **latency,
-            "measures": "Memory.compile latency and the size of the bundle it returned",
-            "bundle_chars": self.compile_chars.json(),
-            "bundle_items": self.compile_items.json(),
-            "bundle_media_items": self.compile_media_items.json(),
-        }
-
     def _recall_json(self) -> dict[str, object]:
         return {
             **self._span_latency_json(RECALL_SPAN),
@@ -1049,7 +1013,6 @@ class _TaskTelemetry:
             "capture": self._span_latency_json(CAPTURE_SPAN),
             "time_to_searchable_ms": self._time_to_searchable_json(),
             "formation": self._span_latency_json(SETTLE_SPAN),
-            "compile": self._compile_json(),
             "recall": self._recall_json(),
             "nodes": self._nodes_json(self.nodes, self.node_breakdowns),
             "diagnostic": {

@@ -20,7 +20,6 @@ from pydantic import SecretStr
 
 from sensemem import (
     AnswerPolicy,
-    ContextBudget,
     MemorySpec,
     Modality,
 )
@@ -42,7 +41,7 @@ from sensemem.configuration import (
 )
 from sensemem.models._openai_protocol import reasoning_model, sampling_supported
 
-BASELINE_ARMS = ("blind", "full-context", "random", "compile")
+BASELINE_ARMS = ("blind", "full-context", "random", "progressive")
 
 
 ARMS = (DEFAULT_ARM, *BASELINE_ARMS)
@@ -57,11 +56,6 @@ DEFAULT_INGEST_MODE = "add"
 INGEST_MODES = (DEFAULT_INGEST_MODE, "capture")
 
 
-# A frozen dataclass instance is a safe default argument value; naming it once avoids repeating
-# the call (and the linter's objection to a call in a default) at every threading site below.
-DEFAULT_COMPILE_BUDGET = ContextBudget()
-
-
 @dataclass(frozen=True, slots=True, kw_only=True)
 class EvaluationOptions:
     """Immutable controls shared by one evaluation task and its question workers."""
@@ -73,10 +67,8 @@ class EvaluationOptions:
     predict_only: bool = False
     log_samples: bool = False
     full_context_chars: int = DEFAULT_FULL_CONTEXT_CHARS
-    compile_budget: ContextBudget = DEFAULT_COMPILE_BUDGET
     answer_policy: AnswerPolicy | None = None
     ingest_mode: str = DEFAULT_INGEST_MODE
-    deliberate: bool = False
     ingest_concurrency: int = 1
     stream_answers: bool = True
 
@@ -96,8 +88,8 @@ class EvaluationOptions:
             raise ValueError("recall limit must not exceed 100")
         if self.ingest_mode not in INGEST_MODES:
             raise ValueError(f"unknown ingest mode {self.ingest_mode!r}")
-        if self.ingest_concurrency > 1 and (self.ingest_mode != "add" or self.deliberate):
-            raise ValueError("concurrent ingest requires add without deliberation")
+        if self.ingest_concurrency > 1 and self.ingest_mode != "add":
+            raise ValueError("concurrent ingest requires add mode")
 
 
 # The largest ranked window requested by an answer or the random retrieval control.
@@ -153,10 +145,6 @@ class Arguments:
     arms: tuple[str, ...]
     full_context_chars: int
     ingest: str
-    deliberate: bool
-    compile_max_items: int
-    compile_max_chars: int
-    compile_allow_partial_sources: bool
     model_args: str
     memory_config: Path | None
     judge_model_args: str
@@ -229,8 +217,8 @@ def build_parser(prog: str | None) -> argparse.ArgumentParser:
         help=(
             "comma-separated evaluation arms: sensemem (the product), blind (no evidence), "
             "full-context (corpus stuffed into the prompt), random (shuffled candidates, "
-            "retrieval metrics only), compile (Memory.compile's rendered bundle). Baseline arms "
-            "share one ingest and are never official."
+            "retrieval metrics only), progressive (browse_timeline + search_events + zoom_in). "
+            "Baseline arms share one ingest and are never official."
         ),
     )
     parser.add_argument(
@@ -238,33 +226,6 @@ def build_parser(prog: str | None) -> argparse.ArgumentParser:
         type=positive_int,
         default=None,
         help="character budget the full-context arm stuffs into one prompt",
-    )
-    parser.add_argument(
-        "--compile-max-items",
-        type=positive_int,
-        default=None,
-        help="ContextBudget.max_items for the compile arm",
-    )
-    parser.add_argument(
-        "--compile-max-chars",
-        type=positive_int,
-        default=None,
-        help="ContextBudget.max_chars for the compile arm",
-    )
-    parser.add_argument(
-        "--compile-allow-partial-sources",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="opt the compile arm into verified partial raw-text sources",
-    )
-    parser.add_argument(
-        "--deliberate",
-        action="store_true",
-        help=(
-            "run Memory.consolidate() after each cutoff's ingest and before its questions, so "
-            "the slow loop's effect on QA scores is measurable; requires a config declaring "
-            "`consolidation`"
-        ),
     )
     parser.add_argument(
         "--fallback-reference-at",
@@ -504,20 +465,9 @@ def resolve_arguments(
     full_context_chars = picked(
         parsed.full_context_chars, run.full_context_chars, DEFAULT_FULL_CONTEXT_CHARS
     )
-    compile_max_items = picked(
-        parsed.compile_max_items, run.compile_max_items, DEFAULT_COMPILE_BUDGET.max_items
-    )
-    compile_max_chars = picked(
-        parsed.compile_max_chars, run.compile_max_chars, DEFAULT_COMPILE_BUDGET.max_chars
-    )
-    compile_allow_partial_sources = picked(
-        parsed.compile_allow_partial_sources,
-        run.compile_allow_partial_sources,
-        False,
-    )
     ingest = picked(parsed.ingest, run.ingest, DEFAULT_INGEST_MODE)
-    if ingest_concurrency > 1 and (ingest != "add" or parsed.deliberate):
-        parser.error("--ingest-concurrency above 1 requires --ingest add without --deliberate")
+    if ingest_concurrency > 1 and ingest != "add":
+        parser.error("--ingest-concurrency above 1 requires --ingest add")
     bootstrap_samples = picked(
         parsed.bootstrap_samples, run.bootstrap_samples, DEFAULT_BOOTSTRAP_SAMPLES
     )
@@ -602,10 +552,6 @@ def resolve_arguments(
         arms=arms,
         full_context_chars=full_context_chars,
         ingest=ingest,
-        deliberate=parsed.deliberate,
-        compile_max_items=compile_max_items,
-        compile_max_chars=compile_max_chars,
-        compile_allow_partial_sources=compile_allow_partial_sources,
         model_args=parsed.model_args,
         memory_config=(
             None if parsed.memory_config is None else parsed.memory_config.expanduser().resolve()
@@ -919,14 +865,6 @@ def evaluation_memory_config(
 ) -> MemorySpec | None:
     if config is None:
         return None
-    # The pool pins answer-time reinforcement off for every product arm (see _BackendPool), so
-    # the settings this run reports -- in the effective-config artifact, results.jsonl, and
-    # the resume checkpoints -- have to say so too, whether or not the file has a generation
-    # section. The 2026-09-11 baseline's config.yaml said reinforce_on_answer: true while
-    # every store's access_count column stayed at zero.
-    config = config.model_copy(
-        update={"settings": replace(config.settings, reinforce_on_answer=False)}
-    )
     generation = config.generation
     if not isinstance(generation, OpenAIGenerationConfig):
         return config

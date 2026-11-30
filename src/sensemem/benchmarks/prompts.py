@@ -12,7 +12,7 @@ from typing import Literal
 
 from sensemem import AnswerPolicy
 
-AnswerSurface = Literal["ask", "compile"]
+AnswerSurface = Literal["ask", "assistant"]
 
 # The tasks whose official evaluation gives no credit for "unknown" and whose question sets hold
 # no genuinely unanswerable item, so an abstention there is a lost point rather than a correct
@@ -38,9 +38,9 @@ BEST_EFFORT_TASKS = frozenset(
 # Memory.ask answers only from retrieved hits, uses no outside knowledge, and abstains when the
 # hits are thin -- the right contract for a question with an answer in memory, and the wrong one
 # for "write this post in my voice" or "[system prompt] Decide: ping again, or stay silent".
-# Those tasks answer through Memory.compile plus the configured generator. One task has one
-# surface, ranking rows included.
-COMPILE_SURFACE_TASKS = frozenset({"personamem-v3"})
+# Those tasks retrieve through Memory.search and answer through the configured generator. One task
+# has one surface, ranking rows included.
+ASSISTANT_SURFACE_TASKS = frozenset({"personamem-v3"})
 
 
 def task_answer_policy(task_name: str, override: AnswerPolicy | None = None) -> AnswerPolicy:
@@ -56,7 +56,7 @@ def task_answer_policy(task_name: str, override: AnswerPolicy | None = None) -> 
 
 def task_answer_surface(task_name: str) -> AnswerSurface:
     """Return the product surface the default arm answers one task through."""
-    return "compile" if task_name in COMPILE_SURFACE_TASKS else "ask"
+    return "assistant" if task_name in ASSISTANT_SURFACE_TASKS else "ask"
 
 
 @dataclass(frozen=True, slots=True)

@@ -23,8 +23,6 @@ import httpx
 from sensemem import (
     AnswerPolicy,
     AsyncMemory,
-    ContextExcerpt,
-    ContextProjection,
     SearchHit,
     SenseMemError,
 )
@@ -107,17 +105,6 @@ def evidence_from_hit(hit: SearchHit) -> EvidenceInterval:
         source_id if isinstance(source_id, str) else None,
         _optional_seconds(start),
         _optional_seconds(end),
-    )
-
-
-def limited_source_evidence(source: ContextExcerpt | ContextProjection) -> EvidenceInterval:
-    """Record limited delivery without certifying original media, complete spans, or support."""
-    context = source.context
-    return EvidenceInterval(
-        source.source_memory_id,
-        None if context is None else context.source_id,
-        None,
-        None,
     )
 
 
@@ -435,10 +422,6 @@ class AnswerOutcome:
     ranked_source_ids: tuple[str, ...] = ()
     ranked_source_ids_complete: bool = False
     retrieval_diagnostic_error: BaseException | None = None
-    # Set only by the compile arm: the bundle's own size, so "useful evidence per token" is
-    # computable per answered question without a second call to reconstruct it.
-    compiled_chars: int | None = None
-    compiled_items: int | None = None
     excerpt_source_ids: tuple[str, ...] = ()
     excerpt_evidence: tuple[EvidenceInterval, ...] = ()
     projection_source_ids: tuple[str, ...] = ()

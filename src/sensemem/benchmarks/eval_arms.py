@@ -66,11 +66,10 @@ class Arm:
     name: str
     generator: BaselineGenerator | None = None
     seed: int = 0
-    allow_partial_sources: bool = False
 
     @property
     def retrieves(self) -> bool:
-        return self.name in {DEFAULT_ARM, "random"}
+        return self.name in {DEFAULT_ARM, "random", "progressive"}
 
     @property
     def generates(self) -> bool:
@@ -79,7 +78,7 @@ class Arm:
     @property
     def reads_memory(self) -> bool:
         """Report whether this arm needs the ingested store at all."""
-        return self.retrieves or self.name == "compile"
+        return self.retrieves
 
 
 PRODUCT_ARM = Arm(DEFAULT_ARM)
@@ -264,7 +263,7 @@ class BaselineGenerator:
         if not hits:
             hits = (
                 SearchHit(
-                    id="benchmark-compiled-context",
+                    id="benchmark-context",
                     content=user,
                     score=1.0,
                     created_at=datetime(1970, 1, 1, tzinfo=timezone.utc),
@@ -274,7 +273,7 @@ class BaselineGenerator:
             ModelInput(text=question, assets=question_assets), hits
         )
         if isinstance(prepared, AbstentionReason):
-            raise RuntimeError("native-media preparation rejected a compiled context")
+            raise RuntimeError("native-media preparation rejected a benchmark context")
         request, grounded, _prepared_modalities = prepared
         messages = cast(list[dict[str, object]], request["messages"])
         native_content = messages[-1]["content"]
@@ -379,24 +378,25 @@ class BaselineGenerator:
     @staticmethod
     def _media_binding(hit: SearchHit, asset_ids: Sequence[str]) -> dict[str, object]:
         """Bind media to the already-rendered memory without repeating its content."""
-        context = hit.context
-        source_id = None if context is None else context.source_id
-        if source_id is None:
-            candidate = hit.metadata.get("source_id")
-            source_id = candidate if isinstance(candidate, str) and candidate else None
+        candidate = hit.metadata.get("source_id")
+        source_id = candidate if isinstance(candidate, str) and candidate else None
         binding: dict[str, object] = {
             "memory_id": hit.id,
             "memory_type": hit.memory_type.value,
+            "event_level": hit.event_level.value,
+            "retention_tier": hit.retention_tier.value,
+            "is_live": hit.is_live,
             "event_time": (hit.occurred_at or hit.created_at).isoformat(),
             "asset_ids": tuple(asset_ids),
         }
         if source_id is not None:
             binding["source_id"] = source_id
+        if hit.stream_id is not None:
+            binding["stream_id"] = hit.stream_id
+        if hit.source_event_ids:
+            binding["source_event_ids"] = hit.source_event_ids
         if hit.occurred_end is not None:
             binding["event_end"] = hit.occurred_end.isoformat()
-        if context is not None:
-            binding["kind"] = context.kind.value
-            binding["basis"] = context.basis.value
         return binding
 
     async def close(self) -> None:
@@ -441,7 +441,7 @@ def answers_through_ask(arm: Arm | str, task_name: str) -> bool:
     """Report whether this arm reaches Memory.ask on this task.
 
     Only that path exposes the in-answer ranked list; baseline generators request an answer
-    policy too, while the product's compile surface follows its host-assistant prompt.
+    policy too, while the assistant surface follows its host-assistant prompt.
     """
     name = arm if isinstance(arm, str) else arm.name
     return name == DEFAULT_ARM and task_answer_surface(task_name) == "ask"
@@ -449,15 +449,15 @@ def answers_through_ask(arm: Arm | str, task_name: str) -> bool:
 
 def requests_answer_policy(arm: Arm | str, task_name: str) -> bool:
     name = arm if isinstance(arm, str) else arm.name
-    return name in {"blind", "full-context", "compile"} or answers_through_ask(name, task_name)
+    return name in {"blind", "full-context", "progressive"} or answers_through_ask(name, task_name)
 
 
 def generator_arms(arms: Sequence[str], task_names: Sequence[str]) -> frozenset[str]:
     """Name the arms that answer through the harness generator.
 
     The generating baselines always do. The product arm does only when a selected task answers
-    through Memory.compile, whose bundle is handed to the same generator standing in for the
-    host assistant; on every other task it answers through Memory.ask and needs none.
+    through the assistant surface (Memory.search plus generator); on every other task it answers
+    through Memory.ask and needs none.
     """
     names = {name for name in arms if name in BASELINE_ARMS and Arm(name).generates}
     if DEFAULT_ARM in arms and not all(

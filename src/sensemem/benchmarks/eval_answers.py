@@ -28,8 +28,11 @@ from sensemem import (
     AnswerPolicy,
     AnswerResult,
     AsyncMemory,
-    ContextBundle,
+    Modality,
+    RetentionTier,
     SearchHit,
+    TimelineEntry,
+    ZoomResolution,
 )
 from sensemem._telemetry import (
     OPERATION_TTFT,
@@ -39,7 +42,7 @@ from sensemem._telemetry import (
 from sensemem.benchmarks._official import personamem_v3_prompts as pm3_prompts
 from sensemem.benchmarks._official import personamem_v3_tasks as pm3_tasks
 from sensemem.benchmarks.baseline_prompts import (
-    COMPILE_SURFACE_SYSTEM_PROMPT,
+    ASSISTANT_SURFACE_SYSTEM_PROMPT,
 )
 from sensemem.benchmarks.eval_adapters import (
     EvalQuestion,
@@ -49,6 +52,7 @@ from sensemem.benchmarks.eval_adapters import (
 from sensemem.benchmarks.eval_arms import (
     PRODUCT_ARM,
     Arm,
+    BaselineGenerator,
     answers_through_ask,
     requests_answer_policy,
 )
@@ -70,7 +74,6 @@ from sensemem.benchmarks.eval_results import (
     SystemicEmbeddingFailure,
     evidence_from_hit,
     failure_detail,
-    limited_source_evidence,
     model_operation,
     retry_transient,
     systemic_embedding_stage_failure,
@@ -80,10 +83,6 @@ from sensemem.benchmarks.eval_telemetry import (
     BENCHMARK_ANSWER_SPAN,
     BENCHMARK_ARM,
     BENCHMARK_ARM_SPAN,
-    BENCHMARK_COMPILE_CHARS,
-    BENCHMARK_COMPILE_ITEMS,
-    BENCHMARK_COMPILE_MEDIA_ITEMS,
-    BENCHMARK_COMPILE_SPAN,
     BENCHMARK_PURPOSE,
     BENCHMARK_SAMPLE,
     BENCHMARK_TASK,
@@ -275,9 +274,9 @@ async def answer_many(  # noqa: C901 - shared sequences and admission use one re
             ),
         )
         if isinstance(outcome, AnswerOutcome)
-        # Memory.compile exposes no ranked list, so a product answer on a compile task has
-        # none to observe; only the ask and random paths owe one.
-        and (arm.name == "random" or answers_through_ask(arm, task_name))
+        # Assistant-surface tasks retrieve via Memory.search rather than Memory.ask; random,
+        # progressive, and ask paths all expose ranked lists when gold retrieval labels exist.
+        and (arm.name in {"random", "progressive"} or answers_through_ask(arm, task_name))
         and retrieval_gold_ids(question.metadata)
         and not outcome.ranked_source_ids_complete
         else outcome
@@ -330,38 +329,6 @@ async def _answer_personamem_cluster(
 
 
 @contextmanager
-def _compile_span(tracer: Tracer | None, bundle: ContextBundle) -> Iterator[None]:
-    """Tag one compiled bundle's size so eval_telemetry can report it next to its latency.
-
-    compile() itself carries no size attribute -- it is a benchmark-only measurement, so the
-    harness tags it on a harness-owned span rather than asking product code to carry it.
-    """
-    if tracer is None:
-        yield
-        return
-    with benchmark_span(
-        tracer,
-        BENCHMARK_COMPILE_SPAN,
-        attributes={
-            SPAN_KIND: "stage",
-            BENCHMARK_COMPILE_CHARS: bundle.chars,
-            BENCHMARK_COMPILE_ITEMS: (
-                len(bundle.hits)
-                + len(bundle.excerpts)
-                + len(bundle.projections)
-                + len(bundle.supplements)
-            ),
-            # Grounded parts, not memories carrying them, because that is the quantity
-            # ContextBudget.max_media_items bounds: an omni memory with a still and a clip is
-            # two parts against the budget and has to be two here, or a multi-asset bundle
-            # reports as thrifty as a single-asset one.
-            BENCHMARK_COMPILE_MEDIA_ITEMS: sum(len(hit.assets) for hit in bundle.hits),
-        },
-    ):
-        yield
-
-
-@contextmanager
 def _arm_run_span(tracer: Tracer | None, task_name: str, arm: str) -> Iterator[None]:
     if tracer is None:
         yield
@@ -411,6 +378,109 @@ def _answer_span(
         yield span, time.perf_counter()
 
 
+def _render_search_hits(hits: Sequence[SearchHit]) -> str:
+    """Format retrieved SenseMem 2.0 SearchHits for assistant-surface generation."""
+    lines: list[str] = []
+    for hit in hits:
+        timestamp = (hit.occurred_at or hit.created_at).isoformat()
+        qualifier = hit.event_level.value
+        if hit.stream_id is not None:
+            qualifier = f"{qualifier}, stream={hit.stream_id}"
+        if hit.is_live:
+            qualifier = f"{qualifier}, live"
+        lines.append(f"[{timestamp}] ({qualifier}) {hit.content}")
+    return "\n".join(lines)
+
+
+def _render_progressive_context(
+    timeline: Sequence[TimelineEntry],
+    hits: Sequence[SearchHit],
+    zoom_notes: Sequence[tuple[str, str]],
+) -> str:
+    sections: list[str] = []
+    if timeline:
+        anchors = "\n".join(
+            f"- [{entry.occurred_at.isoformat()}] ({entry.level.value}) {entry.summary}"
+            for entry in timeline
+            if entry.summary
+        )
+        if anchors:
+            sections.append(f"## Timeline\n{anchors}")
+    if hits:
+        sections.append(f"## Events\n{_render_search_hits(hits)}")
+    if zoom_notes:
+        details = "\n".join(f"- [{event_id}] {transcript}" for event_id, transcript in zoom_notes)
+        sections.append(f"## Zoom Details\n{details}")
+    return "\n\n".join(sections)
+
+
+def _require_arm_generator(arm: Arm, task_name: str, surface: str) -> BaselineGenerator:
+    if arm.generator is None:
+        raise RuntimeError(
+            f"answering through {surface} requires a generator ({arm.name} arm, task {task_name})"
+        )
+    return arm.generator
+
+
+def _generated_outcome(
+    prediction: str,
+    hits: Sequence[SearchHit],
+    question: EvalQuestion,
+    *,
+    latency_ms: float,
+    requested_policy: AnswerPolicy,
+    strict_policy_check: bool,
+) -> AnswerOutcome:
+    generated = (
+        AnswerResult(prediction, ())
+        if not strict_policy_check
+        else _answer_result(prediction, (), answer_policy=requested_policy)
+    )
+    final_prediction = generated.answer
+    declined_here = generated.abstained or _declined(final_prediction, question)
+    reason = (
+        generated.abstention_reason.value
+        if generated.abstention_reason is not None
+        else AbstentionReason.INSUFFICIENT_EVIDENCE.value
+        if declined_here
+        else None
+    )
+    evidence = tuple(evidence_from_hit(hit) for hit in hits)
+    return AnswerOutcome(
+        final_prediction,
+        latency_ms,
+        max((hit.score for hit in hits), default=0.0),
+        tuple(hit.id for hit in hits),
+        evidence,
+        abstained=declined_here,
+        abstention_reason=reason,
+        ranked_source_ids=_source_ids(hits),
+        ranked_source_ids_complete=True,
+        generation_evidence=evidence,
+    )
+
+
+async def _zoom_media_hits(
+    memory: AsyncMemory,
+    hits: Sequence[SearchHit],
+    *,
+    max_zooms: int = 3,
+) -> list[tuple[str, str]]:
+    notes: list[tuple[str, str]] = []
+    for hit in hits:
+        if len(notes) >= max_zooms or hit.retention_tier is RetentionTier.COLD:
+            break
+        has_video = any(asset.modality is Modality.VIDEO for asset in hit.assets)
+        has_audio = any(asset.modality is Modality.AUDIO for asset in hit.assets)
+        if not (has_video or has_audio):
+            continue
+        resolution = ZoomResolution.HIGH_FPS_FRAMES if has_video else ZoomResolution.AUDIO
+        zoomed = await memory.zoom_in(hit.id, resolution=resolution, max_frames=4)
+        if zoomed.transcript.strip():
+            notes.append((hit.id, zoomed.transcript.strip()))
+    return notes
+
+
 async def _arm_answer(  # noqa: C901 - baseline and streamed product paths share one clock
     memory: AsyncMemory,
     question: EvalQuestion,
@@ -431,27 +501,18 @@ async def _arm_answer(  # noqa: C901 - baseline and streamed product paths share
     ranked: tuple[SearchHit, ...] = ()
     ranked_complete = False
     generation_evidence: tuple[EvidenceInterval, ...] | None = None
-    excerpt_evidence: tuple[EvidenceInterval, ...] = ()
-    projection_evidence: tuple[EvidenceInterval, ...] = ()
     requested_policy = task_answer_policy(task_name, options.answer_policy)
+    question_assets = tuple(atom for atom in question.content if isinstance(atom, Path))
 
     async def attempt(operation: Callable[[], Awaitable[Retried]]) -> Retried:
         # Only the attempt that answered is timed: a retry's backoff is outage time, not latency.
         async def timed() -> Retried:
             async def admitted() -> Retried:
-                nonlocal \
-                    latency_started, \
-                    ranked, \
-                    ranked_complete, \
-                    generation_evidence, \
-                    excerpt_evidence, \
-                    projection_evidence
+                nonlocal latency_started, ranked, ranked_complete, generation_evidence
                 if systemic_stop is not None:
                     _require_active_embedding_service(systemic_stop)
                 latency_started = time.perf_counter()
                 ranked, ranked_complete, generation_evidence = (), False, None
-                excerpt_evidence = ()
-                projection_evidence = ()
                 return await operation()
 
             return await model_operation(model_semaphore, admitted)
@@ -495,84 +556,79 @@ async def _arm_answer(  # noqa: C901 - baseline and streamed product paths share
                 ranked_source_ids=_source_ids(order),
                 ranked_source_ids_complete=True,
             )
-        # The product arm answers through the surface the task calls for: Memory.ask for a
-        # question with an answer in memory, Memory.compile plus the host generator for a task
-        # that wants an assistant's response. task_answer_surface owns the mapping and its
-        # measurements.
-        compile_surface = arm.name == DEFAULT_ARM and not answers_through_ask(arm, task_name)
-        if arm.name == "compile" or compile_surface:
-            bundle = await attempt(
-                lambda: memory.compile(
-                    content,
-                    budget=options.compile_budget,
-                    reference_at=question.reference_at,
-                    allow_partial_sources=arm.allow_partial_sources,
+        if arm.name == "progressive":
+            prog_generator = _require_arm_generator(arm, task_name, "progressive recall")
+            timeline = await attempt(
+                lambda: memory.browse_timeline(
+                    end=question.reference_at,
+                    limit=min(options.recall_limit, 20),
                 )
             )
-            with _compile_span(tracer, bundle):
-                rendered = bundle.render()
-            compile_generator = arm.generator
-            if compile_generator is None:
-                raise RuntimeError(
-                    f"answering through Memory.compile requires a generator ({arm.name} arm, "
-                    f"task {task_name})"
+            ranked = (
+                await attempt(
+                    lambda: memory.search_events(
+                        content,
+                        limit=options.recall_limit,
+                        occurred_until=question.reference_at,
+                    )
                 )
-
-            async def answer_compiled() -> str:
-                nonlocal generation_evidence, excerpt_evidence, projection_evidence
-                generation_evidence = tuple(evidence_from_hit(hit) for hit in bundle.hits)
-                excerpt_evidence = tuple(limited_source_evidence(item) for item in bundle.excerpts)
-                projection_evidence = tuple(
-                    limited_source_evidence(item) for item in bundle.projections
-                )
-                return await compile_generator.answer(
+            ).hits
+            ranked_complete = True
+            zoom_notes = await attempt(lambda: _zoom_media_hits(memory, ranked))
+            rendered = _render_progressive_context(timeline, ranked, zoom_notes)
+            generation_evidence = tuple(evidence_from_hit(hit) for hit in ranked)
+            prediction = await attempt(
+                lambda: prog_generator.answer(
                     _question_text(question),
                     rendered,
-                    question_assets=tuple(
-                        atom for atom in question.content if isinstance(atom, Path)
-                    ),
-                    evidence_hits=bundle.hits,
-                    system_prompt=COMPILE_SURFACE_SYSTEM_PROMPT if compile_surface else None,
+                    question_assets=question_assets,
+                    evidence_hits=ranked,
+                    system_prompt=ASSISTANT_SURFACE_SYSTEM_PROMPT,
                     answer_policy=requested_policy,
                 )
-
-            prediction = await attempt(answer_compiled)
-            generated = (
-                AnswerResult(prediction, ())
-                if compile_surface
-                else _answer_result(prediction, (), answer_policy=requested_policy)
             )
-            prediction = generated.answer
-            declined_here = generated.abstained or _declined(prediction, question)
-            return AnswerOutcome(
+            return _generated_outcome(
                 prediction,
-                (time.perf_counter() - latency_started) * 1_000,
-                0.0,
-                tuple(hit.id for hit in bundle.hits),
-                tuple(evidence_from_hit(hit) for hit in bundle.hits),
-                abstained=declined_here,
-                abstention_reason=(
-                    generated.abstention_reason.value
-                    if generated.abstention_reason is not None
-                    else AbstentionReason.INSUFFICIENT_EVIDENCE.value
-                    if declined_here
-                    else None
-                ),
-                ranked_source_ids=_source_ids(ranked),
-                compiled_chars=bundle.chars,
-                compiled_items=(
-                    len(bundle.hits)
-                    + len(bundle.excerpts)
-                    + len(bundle.projections)
-                    + len(bundle.supplements)
-                ),
-                excerpt_source_ids=tuple(excerpt.source_memory_id for excerpt in bundle.excerpts),
-                excerpt_evidence=tuple(limited_source_evidence(item) for item in bundle.excerpts),
-                projection_source_ids=tuple(item.source_memory_id for item in bundle.projections),
-                projection_evidence=tuple(
-                    limited_source_evidence(item) for item in bundle.projections
-                ),
-                generation_evidence=tuple(evidence_from_hit(hit) for hit in bundle.hits),
+                ranked,
+                question,
+                latency_ms=(time.perf_counter() - latency_started) * 1_000,
+                requested_policy=requested_policy,
+                strict_policy_check=True,
+            )
+        # The product arm answers through Memory.ask for factual QA, or Memory.search plus the
+        # host-assistant generator for assistant-surface tasks (e.g. personamem-v3).
+        assistant_surface = arm.name == DEFAULT_ARM and not answers_through_ask(arm, task_name)
+        if assistant_surface:
+            assistant_generator = _require_arm_generator(arm, task_name, "Memory.search")
+            ranked = (
+                await attempt(
+                    lambda: memory.search(
+                        content,
+                        limit=options.recall_limit,
+                        reference_at=question.reference_at,
+                    )
+                )
+            ).hits
+            ranked_complete = True
+            rendered = _render_search_hits(ranked)
+            generation_evidence = tuple(evidence_from_hit(hit) for hit in ranked)
+            prediction = await attempt(
+                lambda: assistant_generator.answer(
+                    _question_text(question),
+                    rendered,
+                    question_assets=question_assets,
+                    evidence_hits=ranked,
+                    system_prompt=ASSISTANT_SURFACE_SYSTEM_PROMPT,
+                    answer_policy=requested_policy,
+                )
+            )
+            return _generated_outcome(
+                prediction,
+                ranked,
+                question,
+                latency_ms=(time.perf_counter() - latency_started) * 1_000,
+                requested_policy=requested_policy,
+                strict_policy_check=False,
             )
         generator = arm.generator
         if generator is not None and arm.name != DEFAULT_ARM:
@@ -580,9 +636,7 @@ async def _arm_answer(  # noqa: C901 - baseline and streamed product paths share
                 lambda: generator.answer(
                     _question_text(question),
                     context if arm.name == "full-context" else None,
-                    question_assets=tuple(
-                        atom for atom in question.content if isinstance(atom, Path)
-                    ),
+                    question_assets=question_assets,
                     answer_policy=requested_policy,
                 )
             )
@@ -656,10 +710,6 @@ async def _arm_answer(  # noqa: C901 - baseline and streamed product paths share
             ranked_source_ids=_source_ids(ranked),
             ranked_source_ids_complete=ranked_complete,
             generation_evidence=generation_evidence,
-            excerpt_evidence=excerpt_evidence,
-            excerpt_source_ids=tuple(item.memory_id for item in excerpt_evidence),
-            projection_evidence=projection_evidence,
-            projection_source_ids=tuple(item.memory_id for item in projection_evidence),
         )
     # Count task-worded refusals on every generating arm, alongside the reader's own signal.
     declined = _declined(result.answer, question)
@@ -866,18 +916,6 @@ def build_sample_result(
         ),
         answer_failed=error_code is not None,
     )
-    if (
-        not isinstance(outcome, BaseException)
-        and outcome.compiled_chars is not None
-        and outcome.compiled_items is not None
-    ):
-        metrics = {
-            **metrics,
-            "compile_bundle_chars": float(outcome.compiled_chars),
-            "compile_bundle_items": float(outcome.compiled_items),
-            "compile_bundle_excerpts": float(len(outcome.excerpt_source_ids)),
-            "compile_bundle_projections": float(len(outcome.projection_source_ids)),
-        }
     labelled_sources = set(retrieval_gold_ids(question.metadata))
     return SampleResult(
         task=task.spec.name,

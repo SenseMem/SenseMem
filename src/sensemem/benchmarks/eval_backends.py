@@ -309,10 +309,7 @@ class BackendPool:
             transcriber=transcriber,
             vision_describer=vision_describer,
         )
-        # Answer-time reinforcement is a product behaviour, not a measured one: it makes a
-        # question's retrieval depend on which earlier questions ran, and under concurrency on
-        # the order their updates committed, so a run stops being reproducible from its seed.
-        self._settings = replace(composition.settings, reinforce_on_answer=False)
+        self._settings = composition.settings
         self._plugins.embedder.embed(
             (ModelInput(text="SenseMem benchmark warmup"),),
             task=EmbedTask.QUERY,

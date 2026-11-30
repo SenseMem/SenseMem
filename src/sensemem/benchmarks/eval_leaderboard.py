@@ -32,7 +32,6 @@ from sensemem import (
     AsyncMemory,
     Blob,
     ContentInput,
-    IdentityNotFoundError,
     MemoryNotFoundError,
     MemoryRecord,
     MemorySpec,
@@ -238,7 +237,7 @@ def _register_error_handlers(app: FastAPI) -> None:
     async def sensemem_error(_request: Request, error: SenseMemError) -> JSONResponse:
         if isinstance(error, ValidationError):
             code = status.HTTP_422_UNPROCESSABLE_CONTENT
-        elif isinstance(error, (MemoryNotFoundError, IdentityNotFoundError)):
+        elif isinstance(error, MemoryNotFoundError):
             code = status.HTTP_404_NOT_FOUND
         elif isinstance(error, ModelError):
             code = status.HTTP_502_BAD_GATEWAY

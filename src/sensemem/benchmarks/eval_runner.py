@@ -41,7 +41,6 @@ from sensemem.benchmarks.eval_console import (
 from sensemem.benchmarks.eval_ingest import (
     IngestCheckpoint,
     IngestRunState,
-    deliberate_after_ingest,
     ingest,
     ingest_observer,
 )
@@ -62,7 +61,6 @@ from sensemem.benchmarks.eval_results import (
     SampleResult,
     SearchReplay,
     SystemicEmbeddingFailure,
-    model_operation,
 )
 from sensemem.benchmarks.eval_telemetry import (
     BENCHMARK_ARM,
@@ -474,11 +472,6 @@ async def _run_unit(  # noqa: C901 - causal ingest and store-readiness share one
                         run_state=run_state,
                     )
                     ingested = end
-                    if options.deliberate:
-                        notify_activity("deliberating")
-                        run_state.operations_applied += await model_operation(
-                            model_semaphore, lambda: deliberate_after_ingest(memory)
-                        )
                 pending = end
                 context = (
                     full_context(memories[:pending], options.full_context_chars)

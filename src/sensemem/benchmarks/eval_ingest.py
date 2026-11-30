@@ -249,17 +249,6 @@ async def _capture_chunk(
     return failures
 
 
-async def deliberate_after_ingest(memory: AsyncMemory) -> int:
-    """Run the slow loop over what was just ingested, before the cutoff's questions are asked.
-
-    Between ingest and questions rather than after the whole unit: that is where a real
-    deployment's loop would have run, and a consolidation applied after the questions could not
-    change an answer it was meant to improve.
-    """
-    report = await memory.consolidate_pending()
-    return report.applied
-
-
 async def ingest(  # noqa: C901 - bisection, systemic-outage abort, and transient retry share one chunk path
     memory: AsyncMemory,
     items: Sequence[MemoryItem],
@@ -463,7 +452,6 @@ class IngestRunState:
     """Mutable measurements owned by one evaluation run, shared by its isolated units."""
 
     first_failure_announced: bool = False
-    operations_applied: int = 0
 
 
 def _announce_first_ingest_failure(
