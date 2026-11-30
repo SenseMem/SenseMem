@@ -61,7 +61,8 @@ Documentation changes must pass the same pinned tools and arguments as CI:
 docker run --rm -v "$PWD:/workdir:ro" davidanson/markdownlint-cli2:v0.23.0 \
   "**/*.md" "!.git/**" "!**/.venv/**" "!.pytest_cache/**" "!.benchmarks/**"
 docker run --rm -v "$PWD:/input:ro" -w /input lycheeverse/lychee:0.23.0 \
-  --no-progress --host-concurrency 1 --host-request-interval 500ms \
+  --no-progress --host-concurrency 1 --host-request-interval 1s \
+  --max-retries 3 --retry-wait-time 2 \
   --root-dir /input \
   --exclude-path 'docs/research/' \
   './*.md' './docs/**/*.md' './.github/**/*.md'
@@ -74,7 +75,8 @@ Without Docker, use Node.js/npm and the [lychee 0.23.0 release](https://github.c
 ```bash
 npm exec --yes --package markdownlint-cli2@0.23.0 -- markdownlint-cli2 \
   "**/*.md" "!.git/**" "!**/.venv/**" "!.pytest_cache/**" "!.benchmarks/**"
-lychee --no-progress --host-concurrency 1 --host-request-interval 500ms \
+lychee --no-progress --host-concurrency 1 --host-request-interval 1s \
+  --max-retries 3 --retry-wait-time 2 \
   --root-dir "$PWD" \
   --exclude-path 'docs/research/' \
   './*.md' './docs/**/*.md' './.github/**/*.md'

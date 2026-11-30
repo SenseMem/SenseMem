@@ -197,7 +197,9 @@ jobs:
           args: >-
             --no-progress
             --host-concurrency 1
-            --host-request-interval 500ms
+            --host-request-interval 1s
+            --max-retries 3
+            --retry-wait-time 2
             --root-dir "${{ github.workspace }}"
             --exclude-path 'docs/research/'
             './*.md'

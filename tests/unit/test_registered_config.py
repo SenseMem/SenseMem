@@ -275,11 +275,35 @@ def test_invalid_memory_assembly_closes_the_factory_resource_once(
         "embedding": {"factory": "encoder"},
     }
     if invalid == "settings":
-        config["settings"] = {"evidence_expansion_max_rows": 1_000_000}
+        # RABITQ is valid in MemorySpec on its own, then fails assembly against dimension 4.
+        config["settings"] = {"index_quantization": "rabitq"}
     with pytest.raises(ValidationError):
         Memory.from_config(
             config,
             factories={"encoder": lambda _options: embedder},
         )
     assert embedder.closed == 1
+    assert not (tmp_path / "unopened").exists()
+
+
+def test_invalid_settings_spec_fails_before_invoking_factories(tmp_path: Path) -> None:
+    embedder = ExternalEmbedder()
+    calls = 0
+
+    def build_encoder(_options: Mapping[str, object]) -> ExternalEmbedder:
+        nonlocal calls
+        calls += 1
+        return embedder
+
+    with pytest.raises(ValidationError):
+        Memory.from_config(
+            {
+                "data_dir": str(tmp_path / "unopened"),
+                "embedding": {"factory": "encoder"},
+                "settings": {"evidence_expansion_max_rows": 1_000_000},
+            },
+            factories={"encoder": build_encoder},
+        )
+    assert calls == 0
+    assert embedder.closed == 0
     assert not (tmp_path / "unopened").exists()
