@@ -3,6 +3,7 @@
 from collections.abc import Generator, Sequence
 from datetime import datetime
 from functools import partial
+from typing import Protocol
 
 from sensemem._resources import unique_resources
 from sensemem.exceptions import ModelError, ValidationError
@@ -19,6 +20,21 @@ from sensemem.models.base import (
 )
 from sensemem.records import AnswerResult, SearchHit
 from sensemem.types import AnswerPolicy, Modality
+
+
+class _Closable(Protocol):
+    def close(self) -> None: ...
+
+
+def _close_routes(backends: Sequence[_Closable], message: str) -> None:
+    failures: list[Exception] = []
+    for backend in unique_resources(backends):
+        try:
+            backend.close()
+        except Exception as error:
+            failures.append(error)
+    if failures:
+        raise ModelError(message) from failures[0]
 
 
 class GenerationRouter:
@@ -150,14 +166,7 @@ class GenerationRouter:
         return self.backends
 
     def close(self) -> None:
-        failures = []
-        for backend in unique_resources(self.backends):
-            try:
-                backend.close()
-            except Exception as error:
-                failures.append(error)
-        if failures:
-            raise ModelError("failed to close generation routes") from failures[0]
+        _close_routes(self.backends, "failed to close generation routes")
 
 
 class EmbeddingRouter:
@@ -235,11 +244,4 @@ class EmbeddingRouter:
         return self.backends
 
     def close(self) -> None:
-        failures = []
-        for backend in unique_resources(self.backends):
-            try:
-                backend.close()
-            except Exception as error:
-                failures.append(error)
-        if failures:
-            raise ModelError("failed to close embedding routes") from failures[0]
+        _close_routes(self.backends, "failed to close embedding routes")

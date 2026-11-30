@@ -6,13 +6,13 @@ and the host-assistant compile contract differ here.
 
 from typing import Literal
 
+from sensemem import AnswerPolicy
 from sensemem.prompts.generation import (
-    _ABSTENTION_MARKER,
-    _BEST_EFFORT_SYSTEM_PROMPT,
-    _GROUNDED_SYSTEM_PROMPT,
-    _styled_answer_prompt,
+    ABSTENTION_MARKER,
+    BEST_EFFORT_SYSTEM_PROMPT,
+    GROUNDED_SYSTEM_PROMPT,
+    styled_answer_prompt,
 )
-from sensemem.types import AnswerPolicy
 
 # Baseline transport belongs to the harness. Evidence readers reuse the product's policy;
 # blind changes only the permitted source to the model's prior. Version the changed protocol.
@@ -36,15 +36,15 @@ _BLIND_PREAMBLE = (
 )
 _BLIND_SYSTEM_PROMPT = (
     _BLIND_PREAMBLE + "If you do not have enough evidence, reply with exactly "
-    f"{_ABSTENTION_MARKER} and nothing else, whatever language the question uses."
+    f"{ABSTENTION_MARKER} and nothing else, whatever language the question uses."
 )
 _BLIND_BEST_EFFORT_SYSTEM_PROMPT = (
     _BLIND_PREAMBLE + "If you do not have enough evidence, do not decline: still give the single "
     "most likely answer, and for a multiple-choice question always pick one of the offered "
-    f"options. Whenever you do that, write {_ABSTENTION_MARKER} on a line of its own before the "
+    f"options. Whenever you do that, write {ABSTENTION_MARKER} on a line of its own before the "
     "answer, whatever language the question uses, and never anywhere else."
 )
-_FULL_CONTEXT_SYSTEM_PROMPT = _GROUNDED_SYSTEM_PROMPT
+_FULL_CONTEXT_SYSTEM_PROMPT = GROUNDED_SYSTEM_PROMPT
 
 
 # The product arm on a task `task_answer_surface` maps to `compile` is a different request: the
@@ -76,9 +76,9 @@ def baseline_system_prompt(
         )
     else:
         system = (
-            _FULL_CONTEXT_SYSTEM_PROMPT if answer_policy == "strict" else _BEST_EFFORT_SYSTEM_PROMPT
+            _FULL_CONTEXT_SYSTEM_PROMPT if answer_policy == "strict" else BEST_EFFORT_SYSTEM_PROMPT
         )
-    system = _styled_answer_prompt(system, answer_style)
+    system = styled_answer_prompt(system, answer_style)
     if has_context:
         system += _CONTEXT_INPUT_PROMPT
     return system

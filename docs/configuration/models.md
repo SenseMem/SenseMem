@@ -106,9 +106,11 @@ revision and validate numerical parity before treating local/served embeddings a
 ## Semantic reranking
 
 Reranking is off unless configured. It runs after authoritative hydration, scope/type/time
-filters, relevance gating, and ambiguity checks, before the final result limit. It changes order,
-not stored embeddings or bounded `SearchHit.score`. Original rank breaks ties;
-`search(explain=True)` exposes the separate `reranking_score`.
+filters, and relevance gating, before the final result limit. It can resolve a close top-one
+pair when it scores both leading candidates and strictly prefers the first. If either
+candidate is unscored or the reranker ties them, the original ambiguity decision stands.
+Original rank breaks reranking ties for ordinary ordering. `SearchHit.score` retains the
+bounded base score, and `search(explain=True)` exposes the separate `reranking_score`.
 
 ### Remote vLLM service
 

@@ -27,18 +27,19 @@ from _api_support import (
     _hit,
     _record,
 )
+from fastapi import FastAPI
 from fastapi.routing import APIRoute, iter_route_contexts
 from fastapi.testclient import TestClient
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.trace import StatusCode
+from opentelemetry.trace import StatusCode, Tracer
 from starlette.requests import Request
 from starlette.types import Message, Scope
 
 import sensemem
 from sensemem.api import streaming as streaming_module
-from sensemem.api.app import create_app
+from sensemem.api.app import create_app as _create_app
 from sensemem.api.schemas import AnswerRequest
 from sensemem.capabilities import MemoryCapabilities
 from sensemem.content import AssetRef, Blob, ContentInput
@@ -68,9 +69,28 @@ from sensemem.identity import (
     PerceptionKind,
     PerceptionResult,
 )
+from sensemem.memory import Memory
 from sensemem.records import AnswerChunk, AnswerResult, MemoryRecord, Page, PendingCapture
 from sensemem.spatial import ObservationContext, RetrievalScope
 from sensemem.types import AnswerPolicy, MemoryCategory, Modality
+
+
+def create_app(
+    *,
+    memory: Memory | MemoryStub,
+    identity_operations: bool = False,
+    embodied_operations: bool = False,
+    tracer: Tracer | None = None,
+    deliberate_every: float | None = None,
+) -> FastAPI:
+    return _create_app(
+        memory=cast(Memory, memory),
+        identity_operations=identity_operations,
+        embodied_operations=embodied_operations,
+        tracer=tracer,
+        deliberate_every=deliberate_every,
+    )
+
 
 # Atomic modalities and native combinations must serialize deterministically.
 CAPABILITIES = MemoryCapabilities(

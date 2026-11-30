@@ -7,12 +7,12 @@ import importlib
 import json
 import subprocess
 import sys
+import tomllib
 from dataclasses import dataclass
 from importlib.metadata import distribution, distributions
 from pathlib import Path
 from typing import cast
 
-import tomllib
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
 

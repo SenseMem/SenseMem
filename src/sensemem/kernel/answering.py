@@ -6,8 +6,9 @@ answer attempts and sends their evidence through the selected generation backend
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Generator, Sequence
-from contextlib import closing, suppress
+from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import partial
@@ -43,20 +44,20 @@ from sensemem.exceptions import ModelError, SenseMemError, StorageError, Validat
 from sensemem.kernel import grounding
 from sensemem.kernel.content import PreparedContent, memory_modality, prepared_modalities
 from sensemem.kernel.contracts import Backends
-from sensemem.kernel.derived import has_stream_description, has_stream_transcript
+from sensemem.kernel.derived import (
+    OperationAssets,
+    derived_modalities,
+    has_stream_description,
+    has_stream_transcript,
+    route_input,
+)
 from sensemem.kernel.execution import ASYNC_QUEUE_TIME_MS, Execution
 from sensemem.kernel.hydration import Hydrator
 from sensemem.kernel.identity import Identities
-from sensemem.kernel.lifecycle import Lifecycle, OperationAssets
+from sensemem.kernel.lifecycle import Lifecycle
 from sensemem.kernel.materialization import Materializer
 from sensemem.kernel.recall import Recall, RecallReads, RecallRequest
 from sensemem.kernel.retrieval import RERANK_CANDIDATES, Retrieval
-from sensemem.kernel.routing import (
-    derived_modalities,
-    has_derived_text,
-    route_input,
-    with_descriptions,
-)
 from sensemem.kernel.runtime import Storage, translate_storage_errors
 from sensemem.kernel.settings import ResolvedSettings
 from sensemem.kernel.speech import Speech
@@ -81,12 +82,12 @@ from sensemem.models.base import (
     StreamingGenerationBackend,
 )
 from sensemem.prompts import recall as recall_prompts
-from sensemem.recall import (
-    RecallResult,
-)
+from sensemem.recall import RecallResult, fallback_recall_program
 from sensemem.records import AnswerChunk, AnswerResult, SearchHit
 from sensemem.spatial import RetrievalScope
 from sensemem.types import AnswerPolicy, MemoryCategory, Modality
+
+_LOGGER = logging.getLogger(__name__)
 
 # How many media rows an exhaustive plan may ground on, as a multiple of the window the caller
 # asked for. Media is the one kind of evidence whose grounding costs writes -- face and speech
@@ -236,8 +237,9 @@ class Answering(Traced):
         operation_ttft_recorded = False
         with (
             self._trace("sensemem.ask", kind="operation") as span,
-            self._lifecycle.operation(model_work=True) as assets,
+            self._lifecycle.operation(model_work=True) as lease,
         ):
+            assets = OperationAssets(lease)
             queue_time_ms = ASYNC_QUEUE_TIME_MS.get()
             if queue_time_ms is not None:
                 span.set_attribute(ASYNC_QUEUE_TIME, queue_time_ms)
@@ -246,7 +248,7 @@ class Answering(Traced):
             # hits so the reported leg matches what answering actually waits for.
             with self._trace("sensemem.retrieve", kind="stage"):
                 with self._trace("sensemem.content.prepare", kind="stage"):
-                    prepared = self._materializer.materialize_content(question, assets)
+                    prepared = self._materializer.materialize_content(question, assets.lease)
                 explicit_reference = resolved_reference_at(reference_at)
                 reference, temporal_text = temporal_context(
                     prepared.text,
@@ -391,23 +393,8 @@ class Answering(Traced):
             and not has_stream_description(prepared.text, (asset,))
         )
         if visuals:
-            self._vision.query_descriptions(
-                replace(prepared, assets=visuals),
-                operation,
-                required=frozenset(
-                    asset.asset_id
-                    for asset in visuals
-                    if not has_derived_text(prepared.text, asset.asset_id, Modality(asset.modality))
-                ),
-            )
-            identifiers = {asset.asset_id for asset in visuals}
-            prepared = with_descriptions(
-                prepared,
-                {
-                    key: value
-                    for key, value in operation.query_descriptions.items()
-                    if key in identifiers
-                },
+            prepared, _ = self._vision.with_query_descriptions(
+                prepared, operation, required_visuals=visuals
             )
         return route_input(prepared, self._hydrator.model_input(prepared), supported, "generation")
 
@@ -467,7 +454,7 @@ class Answering(Traced):
         self,
         context: AnswerContext,
     ) -> Generator[str, None, tuple[AnswerResult, tuple[SearchHit, ...]]]:
-        """Answer this question, replanning once when the first round's own answer asked for it.
+        """Answer this question, replanning after abstention while attempts remain.
 
         A round another round may replace is held rather than streamed. Two complete answers on
         one wire with no boundary between them is not something a caller can render, and the
@@ -479,8 +466,13 @@ class Answering(Traced):
         reads = self._recall.reads(context)
         for attempt in range(self._settings.recall_rounds if self._settings.recall_planning else 1):
             held: list[str] = []
-            replannable = self._replan_possible(context, attempt=attempt)
-            with closing(self._recall_round(context, reads, attempted=attempted)) as deltas:
+            program = self._recall.execute(context, reads, attempted=attempted)
+            replannable = (
+                program is not None
+                and attempt + 1 < self._settings.recall_rounds
+                and program.plan != fallback_recall_program(context.prepared.text, k=context.limit)
+            )
+            with closing(self._recall_round(context, reads, program)) as deltas:
                 while True:
                     try:
                         delta = next(deltas)
@@ -503,8 +495,7 @@ class Answering(Traced):
         self,
         context: AnswerContext,
         reads: RecallReads,
-        *,
-        attempted: str,
+        program: RecallResult | None,
     ) -> Generator[str, None, tuple[AnswerResult, tuple[SearchHit, ...]]]:
         """Ground one attempt at this question and yield its answer deltas.
 
@@ -512,7 +503,6 @@ class Answering(Traced):
         has always run: the ranking's own grounding window, the routed question with the
         reference clock last, then the answer.
         """
-        program = self._recall.execute(context, reads, attempted=attempted)
         semantic = (
             program is not None
             and self._settings.recall_query_expansion
@@ -625,15 +615,12 @@ class Answering(Traced):
                 reference_at=context.reference,
                 scope=context.scope,
             )
-            budget = self._settings.evidence_budget
-            if program is not None and (
-                program.plan.exhaustive or self._settings.recall_query_expansion
-            ):
-                budget = (
-                    self._settings.recall_set_budget
-                    if budget is None
-                    else min(budget, self._settings.recall_set_budget)
-                )
+            budget = grounding.effective_budget(
+                self._settings.evidence_budget,
+                self._settings.recall_set_budget,
+                use_recall_budget=program is not None
+                and (program.plan.exhaustive or self._settings.recall_query_expansion),
+            )
             closed = grounding.close_grounding(
                 hits, closures, grounding.grounding_hits(context.ranked, context.limit), budget
             )
@@ -699,6 +686,53 @@ class Answering(Traced):
             )
             return tuple(by_id.values())
 
+    def _append_expansion(
+        self,
+        hits: tuple[SearchHit, ...],
+        note: str | None,
+        context: AnswerContext,
+        program: RecallResult | None,
+        *,
+        budget: int | None,
+        media_limit: int,
+        ranked: Sequence[SearchHit] = (),
+        max_added: int | None = None,
+        excluded: frozenset[str] = frozenset(),
+        filter_memory_type: bool = False,
+    ) -> tuple[tuple[SearchHit, ...], str | None]:
+        """Expand linked rows for `hits`, pack them inside the remaining budget, and annotate."""
+        expansion = self._recall.expand(hits, context)
+        candidates = (
+            tuple(
+                hit
+                for hit in expansion.hits
+                if hit.id not in excluded
+                and (
+                    not filter_memory_type
+                    or context.memory_type is None
+                    or hit.memory_type is context.memory_type
+                )
+            )
+            if excluded or filter_memory_type
+            else expansion.hits
+        )
+        packed, linked = grounding.pack_grounding(
+            hits,
+            candidates,
+            ranked,
+            budget,
+            media_limit=media_limit,
+            max_added=max_added,
+        )
+        if not linked:
+            return packed, note
+        linked_note = recall_prompts.expansion_note(
+            linked,
+            expansion.edges,
+            chronological=program is not None and program.plan.shape == "sequence",
+        )
+        return packed, recall_prompts.append_note(note, linked_note)
+
     def _ground_query_media_recall(
         self,
         program: RecallResult | None,
@@ -711,13 +745,11 @@ class Answering(Traced):
         floor_ids = {hit.id for hit in floor}
         routes = reads.semantic_routes() if self._settings.recall_query_expansion else ()
         exhaustive = program is not None and program.plan.exhaustive
-        budget = self._settings.evidence_budget
-        if exhaustive or any(routes):
-            budget = (
-                self._settings.recall_set_budget
-                if budget is None
-                else min(budget, self._settings.recall_set_budget)
-            )
+        budget = grounding.effective_budget(
+            self._settings.evidence_budget,
+            self._settings.recall_set_budget,
+            use_recall_budget=exhaustive or any(routes),
+        )
         note = None
         if program is not None and exhaustive:
             assert budget is not None
@@ -751,9 +783,7 @@ class Answering(Traced):
         if not native_added:
             return None
         media_limit -= sum(bool(hit.assets) for hit in hits if hit.id not in required_ids)
-        if native_added:
-            native_note = recall_prompts.query_media_note(native_added)
-            note = recall_prompts.append_note(note, native_note)
+        note = recall_prompts.append_note(note, recall_prompts.query_media_note(native_added))
         offered = grounding.semantic_hits(routes, {hit.id for hit in hits} | matched, context.limit)
         before_semantic = {hit.id for hit in hits}
         hits, semantic_added = grounding.pack_grounding(
@@ -761,42 +791,29 @@ class Answering(Traced):
         )
         media_limit -= sum(bool(hit.assets) for hit in hits if hit.id not in before_semantic)
         if semantic_added:
-            semantic_note = recall_prompts.semantic_evidence_note(semantic_added, included=True)
-            note = recall_prompts.append_note(note, semantic_note)
-        tail = context.ranked
-        if program is not None and exhaustive:
-            tail = grounding.recall_ranked_tail(
-                program, tail, budgeted=self._settings.evidence_budget is not None
+            note = recall_prompts.append_note(
+                note, recall_prompts.semantic_evidence_note(semantic_added, included=True)
             )
-        if budget is not None and (self._settings.evidence_budget is not None or exhaustive):
-            hits = (*hits, *grounding.budgeted_hits(tail, hits, budget))
+        hits = grounding.append_ranked_tail(
+            hits,
+            context.ranked,
+            program,
+            evidence_budget=self._settings.evidence_budget,
+            budget=budget,
+        )
         remaining = self._settings.evidence_expansion_max_rows - native_added
         if remaining:
-            expansion = self._recall.expand(hits, context)
-            expansion = replace(
-                expansion,
-                hits=tuple(
-                    hit
-                    for hit in expansion.hits
-                    if hit.id not in matched
-                    and (context.memory_type is None or hit.memory_type is context.memory_type)
-                ),
-            )
-            hits, linked = grounding.pack_grounding(
+            hits, note = self._append_expansion(
                 hits,
-                expansion.hits,
-                (),
-                budget,
+                note,
+                context,
+                program,
+                budget=budget,
                 media_limit=media_limit,
                 max_added=remaining,
+                excluded=frozenset(matched),
+                filter_memory_type=True,
             )
-            if linked:
-                linked_note = recall_prompts.expansion_note(
-                    linked,
-                    expansion.edges,
-                    chronological=program is not None and program.plan.shape == "sequence",
-                )
-                note = recall_prompts.append_note(note, linked_note)
         return hits, note
 
     def _ground_semantic_recall(
@@ -820,9 +837,12 @@ class Answering(Traced):
         offered = grounding.semantic_hits(
             routes, {hit.id for hit in required} | matched, context.limit
         )
-        budget = self._settings.recall_set_budget
-        if self._settings.evidence_budget is not None:
-            budget = min(budget, self._settings.evidence_budget)
+        budget = grounding.effective_budget(
+            self._settings.evidence_budget,
+            self._settings.recall_set_budget,
+            use_recall_budget=True,
+        )
+        assert budget is not None
         with self._trace("sensemem.recall.ground", kind="stage") as span:
             hits, added = grounding.pack_grounding(
                 required, offered, (), budget, media_limit=_RECALL_MEDIA_FACTOR * context.limit
@@ -848,27 +868,26 @@ class Answering(Traced):
             )
         if not added:
             return self._grounded_recall(program, context)
-        semantic_note = recall_prompts.semantic_evidence_note(
-            added, included=program.plan.shape == "sequence"
+        note = recall_prompts.append_note(
+            note,
+            recall_prompts.semantic_evidence_note(added, included=program.plan.shape == "sequence"),
         )
-        note = recall_prompts.append_note(note, semantic_note)
-        tail = context.ranked
-        if program.plan.exhaustive:
-            tail = grounding.recall_ranked_tail(
-                program, tail, budgeted=self._settings.evidence_budget is not None
-            )
-        if program.plan.exhaustive or self._settings.evidence_budget is not None:
-            hits = (*hits, *grounding.budgeted_hits(tail, hits, budget))
+        hits = grounding.append_ranked_tail(
+            hits,
+            context.ranked,
+            program,
+            evidence_budget=self._settings.evidence_budget,
+            budget=budget,
+        )
         if self._settings.evidence_expansion:
-            expansion = self._recall.expand(hits, context)
-            hits, linked = grounding.pack_grounding(
-                hits, expansion.hits, (), budget, media_limit=_RECALL_MEDIA_FACTOR * context.limit
+            hits, note = self._append_expansion(
+                hits,
+                note,
+                context,
+                program,
+                budget=budget,
+                media_limit=_RECALL_MEDIA_FACTOR * context.limit,
             )
-            if linked:
-                linked_note = recall_prompts.expansion_note(
-                    linked, expansion.edges, chronological=program.plan.shape == "sequence"
-                )
-                note = recall_prompts.append_note(note, linked_note)
         return hits, note
 
     def _grounded_recall(
@@ -915,31 +934,24 @@ class Answering(Traced):
                     context.ranked, context.limit, budget_chars=budget
                 ), None
             required = grounding.grounding_hits(context.ranked, context.limit)
-            expansion = self._recall.expand(required, context)
-            hits, added = grounding.pack_grounding(
+            return self._append_expansion(
                 required,
-                expansion.hits,
-                context.ranked,
-                budget,
+                None,
+                context,
+                program,
+                budget=budget,
                 media_limit=_RECALL_MEDIA_FACTOR * context.limit,
-            )
-            return hits, (
-                recall_prompts.expansion_note(
-                    added,
-                    expansion.edges,
-                    chronological=program is not None and program.plan.shape == "sequence",
-                )
-                if added
-                else None
+                ranked=context.ranked,
             )
         # Both settings constrain supplemental packing, after charging the mandatory ranked
         # window. A set plan may narrow that allowance, never widen it. Neither setting trims
         # the mandatory window or promises a provider input limit.
-        budget = (
-            self._settings.recall_set_budget
-            if self._settings.evidence_budget is None
-            else min(self._settings.recall_set_budget, self._settings.evidence_budget)
+        budget = grounding.effective_budget(
+            self._settings.evidence_budget,
+            self._settings.recall_set_budget,
+            use_recall_budget=True,
         )
+        assert budget is not None
         hits, omitted = grounding.budget_recall(
             program,
             budget,
@@ -954,32 +966,15 @@ class Answering(Traced):
             # competing with it: the rows go after everything the plan grounded, on whatever the
             # budget has left. Planning and expansion are separate mechanisms and this is the
             # only place they meet.
-            expansion = self._recall.expand(hits, context)
-            packed, added = grounding.pack_grounding(
+            return self._append_expansion(
                 hits,
-                expansion.hits,
-                (),
-                budget,
+                note,
+                context,
+                program,
+                budget=budget,
                 media_limit=_RECALL_MEDIA_FACTOR * context.limit,
             )
-            if added:
-                linked_note = recall_prompts.expansion_note(
-                    added, expansion.edges, chronological=program.plan.shape == "sequence"
-                )
-                return packed, recall_prompts.append_note(note, linked_note)
         return hits, note
-
-    def _replan_possible(self, context: AnswerContext, *, attempt: int) -> bool:
-        """Whether a later round could replace this one, which is what makes it unstreamable.
-
-        Another round needs an abstention. Experimental semantic recall may also investigate a
-        strict refusal before releasing it; ordinary planning retains its best-effort-only rule.
-        """
-        return (
-            self._settings.recall_planning
-            and (context.answer_policy == "best_effort" or self._settings.recall_query_expansion)
-            and attempt + 1 < self._settings.recall_rounds
-        )
 
     def _answer_chunks(  # noqa: C901 - streaming and non-streaming validation share one span
         self,
@@ -1081,8 +1076,11 @@ class Answering(Traced):
         """
         if not hits or not self._settings.reinforce_on_answer:
             return
-        with suppress(Exception), self._write_lock:
-            self._store.records.reinforce_memories(
-                tuple(hit.id for hit in hits),
-                accessed_at=datetime.now(timezone.utc),
-            )
+        try:
+            with self._write_lock, translate_storage_errors("reinforce answered memories"):
+                self._store.records.reinforce_memories(
+                    tuple(hit.id for hit in hits),
+                    accessed_at=datetime.now(timezone.utc),
+                )
+        except SenseMemError as error:
+            _LOGGER.debug("skipping answer reinforcement: %s", error.reason)

@@ -14,11 +14,13 @@ from pathlib import Path
 from typing import Protocol, TypedDict, cast
 
 from sensemem._telemetry import mark_model_requests, record_unmetered_model_usage
-from sensemem._validation import commit_revision, nonempty_text, optional_text, positive_int
+from sensemem._validation import nonempty_text, optional_text, positive_int
 from sensemem.content import AssetRef
 from sensemem.exceptions import ModelError, ValidationError
+from sensemem.models._concurrency import LifecycleGate
 from sensemem.models.base import ModelInput
 from sensemem.models.reranking import reranking_inputs, reranking_scores
+from sensemem.models.sentence_transformers import resolve_hf_revision
 from sensemem.prompts import reranking as reranking_prompts
 from sensemem.types import Modality
 
@@ -380,14 +382,9 @@ class Qwen3VLReranker:
             or not 0 < gpu_memory_utilization <= 1
         ):
             raise ValidationError("gpu_memory_utilization must be greater than 0 and at most 1")
-        if revision is None:
-            try:
-                revision = import_module("huggingface_hub").model_info(self._model_id).sha
-            except Exception:
-                raise ModelError(
-                    "failed to resolve an immutable reranking model revision", stage="reranking"
-                ) from None
-        self._revision = commit_revision(revision)
+        self._revision = resolve_hf_revision(
+            self._model_id, revision, kind="reranking", stage="reranking"
+        )
         self._score_lock = threading.RLock() if engine is not None else nullcontext()
         self._native_engine = engine is None
         if engine is None:
@@ -409,9 +406,7 @@ class Qwen3VLReranker:
             except Exception:
                 raise ModelError("failed to load the reranking model", stage="reranking") from None
         self._engine: _ScoringEngine | None = engine
-        self._lock = threading.Condition()
-        self._active_calls = 0
-        self._closing = False
+        self._gate = LifecycleGate()
 
     @classmethod
     def load(
@@ -457,14 +452,13 @@ class Qwen3VLReranker:
 
     def rerank(self, query: ModelInput, documents: Sequence[ModelInput]) -> tuple[float, ...]:
         batch = reranking_inputs(query, documents, self.reranking_capabilities)
-        with self._lock:
-            if self._engine is None:
-                raise ModelError("reranking backend is closed", stage="reranking")
-            if not batch:
-                return ()
+        if not batch:
+            self._gate.require_open("reranking backend is closed", stage="reranking")
+            mark_model_requests(0, token_usage_expected=0)
+            return ()
+        with self._gate.enter("reranking backend is closed", stage="reranking"):
             engine = self._engine
-            self._active_calls += 1
-        try:
+            assert engine is not None
             try:
                 with self._score_lock:
                     if not self._native_engine:
@@ -502,25 +496,15 @@ class Qwen3VLReranker:
             if not self._native_engine:
                 record_unmetered_model_usage()
             return scores
-        finally:
-            with self._lock:
-                self._active_calls -= 1
-                self._lock.notify_all()
 
     def close(self) -> None:
-        with self._lock:
-            self._lock.wait_for(lambda: not self._closing)
+        def shutdown() -> None:
             engine = self._engine
-            if engine is None:
-                return
-            self._closing = True
             self._engine = None
-            self._lock.notify_all()
-            self._lock.wait_for(lambda: self._active_calls == 0)
-            try:
-                engine.close()
-            except Exception:
-                raise ModelError("failed to close reranking model", stage="reranking") from None
-            finally:
-                self._closing = False
-                self._lock.notify_all()
+            if engine is not None:
+                try:
+                    engine.close()
+                except Exception:
+                    raise ModelError("failed to close reranking model", stage="reranking") from None
+
+        self._gate.close(shutdown)

@@ -9,18 +9,43 @@ from datetime import datetime
 from enum import Enum
 from typing import Literal
 
-from sensemem._validation import encode_page_cursor, positive_int
-from sensemem._value_validation import (
-    _metadata,
-    _require_aware,
-    _require_interval,
-    _text,
-    _trace_number,
+from sensemem._validation import (
+    encode_page_cursor,
+    nonempty_text,
+    positive_int,
+    require_aware,
+    require_interval,
+    strict_bool,
+    trace_number,
+    trimmed_text,
+    unit_interval,
 )
 from sensemem.content import AssetRef, ContentPart, _assets
 from sensemem.exceptions import ValidationError
 from sensemem.semantics import RecordSemantics
 from sensemem.types import AbstentionReason, MemoryCategory, Modality
+
+
+def _validate_memory_fields(record: MemoryRecord | SearchHit) -> None:
+    nonempty_text(record.id, "id")
+    require_aware(record.created_at, "created_at")
+    require_interval(record.occurred_at, record.occurred_end)
+    require_aware(record.forgotten_at, "forgotten_at")
+    if record.place_id is not None:
+        trimmed_text(record.place_id, "place_id")
+    if not isinstance(record.modality, Modality):
+        raise ValidationError("memory modality is invalid")
+    if not isinstance(record.memory_type, MemoryCategory):
+        raise ValidationError("memory_type is invalid")
+    assets = _assets(record.assets, record.modality)
+    if not isinstance(record.content, str) or (not record.content.strip() and not assets):
+        raise ValidationError("memory must contain content or media assets")
+    object.__setattr__(record, "metadata", dict(record.metadata))
+    object.__setattr__(record, "assets", assets)
+    if any(not isinstance(part, ContentPart) for part in record.parts):
+        raise ValidationError("parts must contain ContentPart values")
+    if record.context is not None and not isinstance(record.context, RecordSemantics):
+        raise ValidationError("memory context is invalid")
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,27 +81,7 @@ class MemoryRecord:
     parts: tuple[ContentPart, ...] = ()
 
     def __post_init__(self) -> None:
-        _text(self.id, "id")
-        _require_aware(self.created_at, "created_at")
-        _require_interval(self.occurred_at, self.occurred_end)
-        _require_aware(self.forgotten_at, "forgotten_at")
-        if self.place_id is not None:
-            place = self.place_id
-            if not isinstance(place, str) or not place.strip() or place != place.strip():
-                raise ValidationError("place_id must be non-empty and trimmed")
-        if not isinstance(self.modality, Modality):
-            raise ValidationError("memory modality is invalid")
-        if not isinstance(self.memory_type, MemoryCategory):
-            raise ValidationError("memory_type is invalid")
-        assets = _assets(self.assets, self.modality)
-        if not isinstance(self.content, str) or (not self.content.strip() and not assets):
-            raise ValidationError("memory must contain content or media assets")
-        object.__setattr__(self, "metadata", _metadata(self.metadata))
-        object.__setattr__(self, "assets", assets)
-        if any(not isinstance(part, ContentPart) for part in self.parts):
-            raise ValidationError("parts must contain ContentPart values")
-        if self.context is not None and not isinstance(self.context, RecordSemantics):
-            raise ValidationError("memory context is invalid")
+        _validate_memory_fields(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,9 +95,9 @@ class VisualRetrievalMatch:
     cosine_similarity: float
 
     def __post_init__(self) -> None:
-        _text(self.query_asset_id, "query asset id")
-        _text(self.memory_id, "memory id")
-        _text(self.source_asset_id, "source asset id")
+        nonempty_text(self.query_asset_id, "query asset id")
+        nonempty_text(self.memory_id, "memory id")
+        nonempty_text(self.source_asset_id, "source asset id")
         positive_int(self.rank, "visual retrieval rank")
         value = self.cosine_similarity
         if (
@@ -125,25 +130,8 @@ class SearchHit:
     parts: tuple[ContentPart, ...] = ()
 
     def __post_init__(self) -> None:
-        _text(self.id, "id")
-        _require_aware(self.created_at, "created_at")
-        _require_interval(self.occurred_at, self.occurred_end)
-        _require_aware(self.forgotten_at, "forgotten_at")
-        if not math.isfinite(self.score) or not 0.0 <= self.score <= 1.0:
-            raise ValidationError("score must be between zero and one")
-        if not isinstance(self.modality, Modality):
-            raise ValidationError("memory modality is invalid")
-        if not isinstance(self.memory_type, MemoryCategory):
-            raise ValidationError("memory_type is invalid")
-        assets = _assets(self.assets, self.modality)
-        if not isinstance(self.content, str) or (not self.content.strip() and not assets):
-            raise ValidationError("memory must contain content or media assets")
-        object.__setattr__(self, "metadata", _metadata(self.metadata))
-        object.__setattr__(self, "assets", assets)
-        if any(not isinstance(part, ContentPart) for part in self.parts):
-            raise ValidationError("parts must contain ContentPart values")
-        if self.context is not None and not isinstance(self.context, RecordSemantics):
-            raise ValidationError("memory context is invalid")
+        unit_interval(self.score, "score")
+        _validate_memory_fields(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,10 +158,10 @@ class PendingCapture:
         return encode_page_cursor(self.enqueued_at, self.memory_id)
 
     def __post_init__(self) -> None:
-        _text(self.memory_id, "memory_id")
-        _require_aware(self.enqueued_at, "enqueued_at")
+        nonempty_text(self.memory_id, "memory_id")
         if self.enqueued_at is None:
             raise ValidationError("enqueued_at must include a timezone")
+        require_aware(self.enqueued_at, "enqueued_at")
         if self.awaiting not in {"enrichment", "formation"}:
             raise ValidationError("awaiting must be enrichment or formation")
         if isinstance(self.attempts, bool) or not isinstance(self.attempts, int):
@@ -226,25 +214,14 @@ class RetrievalCandidateTrace:
 
     def __post_init__(self) -> None:
         if self.memory_id is not None:
-            _text(self.memory_id, "trace memory_id")
+            nonempty_text(self.memory_id, "trace memory_id")
         index_ids = tuple(self.index_ids)
         if not index_ids or len(set(index_ids)) != len(index_ids):
             raise ValidationError("trace index_ids must be non-empty and unique")
         for index_id in index_ids:
-            _text(index_id, "trace index_id")
-        for name in (
-            "dense_relevance",
-            "dense_confidence",
-            "lexical_relevance",
-            "lexical_rerank_bonus",
-            "gate_relevance",
-            "base_relevance",
-            "reinforcement_factor",
-            "temporal_factor",
-            "retention_factor",
-            "final_score",
-        ):
-            _trace_number(getattr(self, name), name)
+            nonempty_text(index_id, "trace index_id")
+        for name in ("reinforcement_factor", "temporal_factor", "retention_factor"):
+            trace_number(getattr(self, name), name)
         for name in (
             "dense_relevance",
             "dense_confidence",
@@ -254,19 +231,16 @@ class RetrievalCandidateTrace:
             "base_relevance",
             "final_score",
         ):
-            _trace_number(getattr(self, name), name, maximum=1.0)
+            trace_number(getattr(self, name), name, maximum=1.0)
         if self.reranking_score is not None and (
             isinstance(self.reranking_score, bool)
             or not isinstance(self.reranking_score, int | float)
             or not math.isfinite(self.reranking_score)
         ):
             raise ValidationError("trace reranking_score must be a finite number")
-        if not isinstance(self.lexical_match, bool):
-            raise ValidationError("trace lexical_match must be a boolean")
-        if self.rank is not None and (
-            isinstance(self.rank, bool) or not isinstance(self.rank, int) or self.rank <= 0
-        ):
-            raise ValidationError("trace rank must be a positive integer")
+        strict_bool(self.lexical_match, "trace lexical_match")
+        if self.rank is not None:
+            positive_int(self.rank, "trace rank")
         if self.rejected_by is not None and not isinstance(self.rejected_by, RetrievalRejection):
             raise ValidationError("trace rejected_by is invalid")
         object.__setattr__(self, "index_ids", index_ids)
@@ -285,12 +259,7 @@ class RetrievalTrace:
         candidates = tuple(self.candidates)
         if any(not isinstance(candidate, RetrievalCandidateTrace) for candidate in candidates):
             raise ValidationError("trace candidates are invalid")
-        if (
-            isinstance(self.candidate_limit, bool)
-            or not isinstance(self.candidate_limit, int)
-            or self.candidate_limit <= 0
-        ):
-            raise ValidationError("trace candidate_limit must be a positive integer")
+        positive_int(self.candidate_limit, "trace candidate_limit")
         if not isinstance(self.exhaustive, bool) or not isinstance(self.ambiguous, bool):
             raise ValidationError("trace exhaustive and ambiguous must be booleans")
         object.__setattr__(self, "candidates", candidates)
@@ -322,7 +291,7 @@ class AnswerResult:
     abstention_reason: AbstentionReason | None = None
 
     def __post_init__(self) -> None:
-        _text(self.answer, "answer")
+        nonempty_text(self.answer, "answer")
         try:
             hits = tuple(self.hits)
         except TypeError:
@@ -330,8 +299,7 @@ class AnswerResult:
         if any(not isinstance(hit, SearchHit) for hit in hits):
             raise ValidationError("answer hits must contain SearchHit values")
         object.__setattr__(self, "hits", hits)
-        if not isinstance(self.abstained, bool):
-            raise ValidationError("abstained must be a boolean")
+        strict_bool(self.abstained, "abstained")
         if self.abstention_reason is not None and not isinstance(
             self.abstention_reason, AbstentionReason
         ):
@@ -371,4 +339,4 @@ class Page:
 
     def __post_init__(self) -> None:
         if self.next_cursor is not None:
-            _text(self.next_cursor, "next_cursor")
+            nonempty_text(self.next_cursor, "next_cursor")

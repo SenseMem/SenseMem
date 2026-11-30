@@ -16,7 +16,7 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import fields, replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
-from inspect import getattr_static, signature
+from inspect import signature
 from pathlib import Path
 from threading import Event as ThreadEvent
 from types import SimpleNamespace
@@ -46,8 +46,6 @@ from sensemem import (
     DefaultContextSelector,
     DefaultQueryPolicy,
     DefaultRankingPolicy,
-    FaceAnalysis,
-    FaceBackend,
     IndexUnavailableError,
     Memory,
     MemoryCategory,
@@ -73,7 +71,6 @@ from sensemem import (
 from sensemem._telemetry import _record_retrieval_results
 from sensemem.benchmarks import eval_answers as eval_answers_module
 from sensemem.benchmarks import eval_arms as eval_arms_module
-from sensemem.benchmarks import eval_artifacts as eval_artifacts_module
 from sensemem.benchmarks import eval_backends as eval_backends_module
 from sensemem.benchmarks import eval_config as eval_config_module
 from sensemem.benchmarks import eval_console as eval_console_module
@@ -84,8 +81,6 @@ from sensemem.benchmarks import eval_metrics as eval_metrics_module
 from sensemem.benchmarks import eval_report as eval_report_module
 from sensemem.benchmarks import eval_results as eval_results_module
 from sensemem.benchmarks import eval_runner as eval_runner_module
-from sensemem.benchmarks import eval_runtime as eval_runtime_module
-from sensemem.benchmarks import eval_samples as eval_samples_module
 from sensemem.benchmarks.eval import _with_fallback_reference, main
 from sensemem.benchmarks.eval_adapters import (
     EvalQuestion,
@@ -99,10 +94,11 @@ from sensemem.benchmarks.eval_adapters import (
     load_task,
     parse_media_manifest,
 )
-from sensemem.benchmarks.eval_answers import _answer_many
-from sensemem.benchmarks.eval_backends import _BorrowedFaceBackend, _BorrowedSpeechBackend
+from sensemem.benchmarks.eval_answers import _answer_many, _ref_at_n
+from sensemem.benchmarks.eval_backends import _BorrowedSpeechBackend
 from sensemem.benchmarks.eval_cache import CachedAnswer, ResponseCache
 from sensemem.benchmarks.eval_config import (
+    EvaluationOptions,
     _fallback_reference_at,
     _generation_kwargs,
     _load_memory_config,
@@ -112,11 +108,8 @@ from sensemem.benchmarks.eval_config import (
 )
 from sensemem.benchmarks.eval_ingest import _ingest
 from sensemem.benchmarks.eval_inputs import _cache_namespace
-from sensemem.benchmarks.eval_options import EvaluationOptions
-from sensemem.benchmarks.eval_results import SampleResult
+from sensemem.benchmarks.eval_results import MemoryFactory, SampleResult
 from sensemem.benchmarks.eval_runner import run_loaded_task
-from sensemem.benchmarks.eval_runtime import MemoryFactory
-from sensemem.benchmarks.eval_samples import _ref_at_n
 from sensemem.benchmarks.eval_statistics import (
     ScoredValue,
     paired_comparison,
@@ -596,7 +589,7 @@ def test_write_artifacts_persists_the_effective_config_beside_the_results(tmp_pa
     )
     config_bytes = b"generation:\n  provider: openai\n"
 
-    eval_artifacts_module._write_artifacts(
+    eval_report_module.write_artifacts(
         arguments, (_sample_fixture(1),), {}, config_bytes=config_bytes
     )
 
@@ -898,7 +891,7 @@ def test_response_cache_namespace_changes_with_runner_recipe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert eval_results_module.EVAL_SCHEMA_VERSION == 25
-    assert eval_runtime_module.EVAL_RUNNER_VERSION == "sensemem_eval_official_v28"
+    assert eval_results_module.EVAL_RUNNER_VERSION == "sensemem_eval_official_v28"
     arguments = _namespace_arguments()
     before = _cache_namespace(arguments, ModelConfig(), {"text": 1})
 
@@ -1418,98 +1411,6 @@ def test_backend_pool_borrows_every_configured_plugin_slot(
     assert registry.closed and tool.closed
 
 
-def test_borrowed_reranker_preserves_protocol_scores_and_ownership(tmp_path: Path) -> None:
-    calls: list[tuple[base_module.ModelInput, Sequence[base_module.ModelInput]]] = []
-
-    class Reranker:
-        reranking_model = "fixed-reranker-revision"
-        reranking_capabilities = frozenset({Modality.TEXT, Modality.IMAGE, Modality.VIDEO})
-
-        def rerank(
-            self, query: base_module.ModelInput, documents: Sequence[base_module.ModelInput]
-        ) -> tuple[float, ...]:
-            calls.append((query, documents))
-            return (3.5, -1.0)
-
-        def close(self) -> None:
-            pytest.fail("a borrowed reranker cannot close its owner")
-
-    borrowed = eval_backends_module._BorrowedRerankingBackend(Reranker())
-    assert isinstance(borrowed, base_module.RerankingBackend)
-    assert borrowed.reranking_model == "fixed-reranker-revision"
-    image = AssetRef(
-        id="image",
-        path=tmp_path / "image.png",
-        media_type="image/png",
-        modality=Modality.IMAGE,
-        sha256="a" * 64,
-        size_bytes=1,
-    )
-    query = base_module.ModelInput(text="requested fact", assets=(image,))
-    documents = (base_module.ModelInput(assets=(image,)), base_module.ModelInput(text="source b"))
-    assert borrowed.reranking_capabilities == Reranker.reranking_capabilities
-    assert borrowed.rerank(query, documents) == (3.5, -1.0)
-    assert calls == [(query, documents)]
-    borrowed.close()
-
-
-def test_borrowed_face_backend_preserves_the_runtime_protocol() -> None:
-    class Analyzer:
-        face_capabilities = frozenset({Modality.IMAGE})
-        face_model = "face"
-        face_space = "face-space"
-        face_analysis_space = "analysis-space"
-
-        def analyze(self, _assets: Sequence[AssetRef]) -> tuple[FaceAnalysis, ...]:
-            return (FaceAnalysis(()),)
-
-        def close(self) -> None:
-            raise AssertionError("a borrowed plugin must not close its owner")
-
-    borrowed = _BorrowedFaceBackend(Analyzer())
-
-    assert getattr_static(borrowed, "analyze") is not None
-    assert isinstance(borrowed, FaceBackend)
-    assert borrowed.analyze(()) == (FaceAnalysis(()),)
-    borrowed.close()
-
-
-def _protocol_members(protocol: type) -> set[str]:
-    return {name for name in dir(protocol) if not name.startswith("_")}
-
-
-def test_every_lent_backend_declares_each_method_only_capability_its_pool_has() -> None:
-    """A `runtime_checkable` protocol with no properties is an optional capability that `Memory`
-    probes with `isinstance`, and the proxies have now hidden one of those twice. The expected
-    set is derived from `sensemem.models.base`, so the next capability protocol, or a method
-    added to one, fails here instead of measuring the default policy under the harness. A
-    protocol with properties describes a slot and needs its own explicit proxy, as above."""
-    optional = [
-        protocol
-        for protocol in vars(base_module).values()
-        if isinstance(protocol, type)
-        and getattr(protocol, "_is_runtime_protocol", False)
-        and all(callable(getattr(protocol, name)) for name in _protocol_members(protocol))
-    ]
-    assert {protocol.__name__ for protocol in optional} >= {"RecallPlanningBackend"}
-    proxies = (
-        eval_backends_module._BorrowedBackend,
-        eval_backends_module._BorrowedGenerationBackend,
-        _BorrowedFaceBackend,
-        _BorrowedSpeechBackend,
-    )
-    for protocol in optional:
-        able = type(
-            "Able",
-            (),
-            {name: lambda self, *args, **kwargs: None for name in _protocol_members(protocol)},
-        )()
-        assert isinstance(able, protocol)
-        for proxy in proxies:
-            assert isinstance(proxy(able), protocol), (proxy.__name__, protocol.__name__)
-            assert not isinstance(proxy(object()), protocol), (proxy.__name__, protocol.__name__)
-
-
 @pytest.mark.parametrize("key", ("temperature", "seed", "max_tokens", "do_sample"))
 def test_eval_config_rejects_benchmark_controls_in_extra_body(
     key: str,
@@ -1811,7 +1712,7 @@ async def test_answer_failure_preserves_the_product_retrieval_ranking(tmp_path: 
         "1" * 64,
         (unit,),
     )
-    sample = eval_samples_module._sample(
+    sample = eval_answers_module.build_sample(
         task,
         unit,
         question,
@@ -1862,7 +1763,7 @@ def test_a_provider_error_scores_the_answer_zero_and_keeps_retrieval(tmp_path: P
         ranked_source_ids_complete=True,
     )
 
-    sample = eval_samples_module._sample(
+    sample = eval_answers_module.build_sample(
         task, unit, question, outcome, ingest_failures=0, predict_only=False, log_samples=False
     )
 
@@ -4624,7 +4525,7 @@ benchmark:
         device=arguments.device,
     )
 
-    artifact = eval_artifacts_module._config_artifact(
+    artifact = eval_report_module.config_artifact(
         arguments,
         model,
         judge,
@@ -5892,7 +5793,7 @@ def test_the_crash_copy_is_removed_once_the_real_artifacts_land(tmp_path: Path) 
     partial.write_bytes(b'{"sample_id": "atm-bench/unit/q"}\n')
     _, sample = _streaming_task("atm-bench")
 
-    eval_artifacts_module._write_artifacts(
+    eval_report_module.write_artifacts(
         _streaming_arguments(output, overwrite=True),
         (sample,),
         {"run_id": "run", "tasks": []},

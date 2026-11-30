@@ -1,25 +1,27 @@
-"""Context values values and pure operations for the public SDK."""
+"""Context values and pure operations for the public SDK."""
 
 from __future__ import annotations
 
 import hashlib
-import math
 import re
-from collections.abc import Container, Sequence
+from collections.abc import Container, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
 from typing import Literal, TypeAlias
 
 from sensemem._naming_conditions import experience_footprint
-from sensemem._validation import positive_int, unit_interval
-from sensemem._value_validation import (
-    _SHA256,
-    _memory_ids,
-    _optional_text,
-    _require_aware,
-    _require_interval,
-    _text,
+from sensemem._validation import (
+    SHA256_PATTERN,
+    memory_ids,
+    non_negative_int,
+    nonempty_text,
+    optional_text,
+    positive_int,
+    require_aware,
+    require_interval,
+    strict_bool,
+    unit_interval,
 )
 from sensemem.content import AssetRef, ContentPart
 from sensemem.exceptions import ValidationError
@@ -84,10 +86,10 @@ class ContextSupplement:
     expires_at: datetime | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "content", _text(self.content, "supplement content"))
-        object.__setattr__(self, "source", _text(self.source, "supplement source"))
-        _require_aware(self.observed_at, "supplement observed_at")
-        _require_aware(self.expires_at, "supplement expires_at")
+        object.__setattr__(self, "content", nonempty_text(self.content, "supplement content"))
+        object.__setattr__(self, "source", nonempty_text(self.source, "supplement source"))
+        require_aware(self.observed_at, "supplement observed_at")
+        require_aware(self.expires_at, "supplement expires_at")
         if (
             self.observed_at is not None
             and self.expires_at is not None
@@ -136,15 +138,11 @@ class ContextBudget:
     selected_proofs: bool = False
 
     def __post_init__(self) -> None:
-        if not isinstance(self.selected_proofs, bool):
-            raise ValidationError("budget selected_proofs must be a boolean")
+        strict_bool(self.selected_proofs, "budget selected_proofs")
         object.__setattr__(self, "max_chars", positive_int(self.max_chars, "budget max_chars"))
         object.__setattr__(self, "max_items", positive_int(self.max_items, "budget max_items"))
         if self.max_media_items is not None:
-            if isinstance(self.max_media_items, bool) or not isinstance(self.max_media_items, int):
-                raise ValidationError("budget max_media_items must be a non-negative integer")
-            if self.max_media_items < 0:
-                raise ValidationError("budget max_media_items must be a non-negative integer")
+            non_negative_int(self.max_media_items, "budget max_media_items")
         if self.max_latency_ms is not None:
             object.__setattr__(
                 self,
@@ -226,13 +224,13 @@ class ProvisionalActor:
     memory_ids: tuple[str, ...]
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "identity_id", _text(self.identity_id, "identity_id"))
+        object.__setattr__(self, "identity_id", nonempty_text(self.identity_id, "identity_id"))
         if not self.memory_ids:
             raise ValidationError("a provisional actor names at least one observing memory")
         object.__setattr__(
             self,
             "memory_ids",
-            tuple(_text(value, "memory id") for value in self.memory_ids),
+            tuple(nonempty_text(value, "memory id") for value in self.memory_ids),
         )
 
 
@@ -258,19 +256,19 @@ class NamedActor:
     naming_assertion_id: str | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "identity_id", _text(self.identity_id, "identity_id"))
-        object.__setattr__(self, "name", _text(self.name, "name"))
+        object.__setattr__(self, "identity_id", nonempty_text(self.identity_id, "identity_id"))
+        object.__setattr__(self, "name", nonempty_text(self.name, "name"))
         if not self.memory_ids:
             raise ValidationError("a named actor names at least one observing memory")
         object.__setattr__(
             self,
             "memory_ids",
-            tuple(_text(value, "memory id") for value in self.memory_ids),
+            tuple(nonempty_text(value, "memory id") for value in self.memory_ids),
         )
         object.__setattr__(
             self,
             "naming_assertion_id",
-            _optional_text(self.naming_assertion_id, "naming_assertion_id"),
+            optional_text(self.naming_assertion_id, "naming_assertion_id"),
         )
 
 
@@ -290,7 +288,7 @@ class ContextUnknown:
     def __post_init__(self) -> None:
         if not isinstance(self.kind, ContextUnknownKind):
             raise ValidationError("unknown kind is invalid")
-        object.__setattr__(self, "detail", _text(self.detail, "unknown detail"))
+        object.__setattr__(self, "detail", nonempty_text(self.detail, "unknown detail"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -323,7 +321,11 @@ class AffectCue(SearchHit):
         object.__setattr__(
             self,
             "event_ids",
-            tuple(dict.fromkeys(_text(value, "affect cue event_ids") for value in self.event_ids)),
+            tuple(
+                dict.fromkeys(
+                    nonempty_text(value, "affect cue event_ids") for value in self.event_ids
+                )
+            ),
         )
 
 
@@ -351,7 +353,7 @@ class TextSpanPiece:
             raise ValidationError("text span offsets must be a non-empty half-open interval")
         if not isinstance(self.source_text, str) or not self.source_text:
             raise ValidationError("text span source_text must not be empty")
-        if not isinstance(self.sha256, str) or _SHA256.fullmatch(self.sha256) is None:
+        if not isinstance(self.sha256, str) or SHA256_PATTERN.fullmatch(self.sha256) is None:
             raise ValidationError("text span sha256 must be 64 lowercase hexadecimal characters")
         if hashlib.sha256(self.source_text.encode("utf-8")).hexdigest() != self.sha256:
             raise ValidationError("text span source_text does not match its sha256")
@@ -369,12 +371,12 @@ class TextSpanSelector:
     def __post_init__(self) -> None:
         for name in ("parent_content_sha256", "embedding_input_sha256"):
             value = getattr(self, name)
-            if not isinstance(value, str) or _SHA256.fullmatch(value) is None:
+            if not isinstance(value, str) or SHA256_PATTERN.fullmatch(value) is None:
                 raise ValidationError(f"text selector {name} must be a SHA-256 identifier")
         object.__setattr__(
             self,
             "recipe_version",
-            _text(self.recipe_version, "text selector recipe_version"),
+            nonempty_text(self.recipe_version, "text selector recipe_version"),
         )
         if not self.pieces or any(not isinstance(piece, TextSpanPiece) for piece in self.pieces):
             raise ValidationError("text selector pieces must contain TextSpanPiece values")
@@ -398,29 +400,23 @@ class ContextExcerpt:
 
     def __post_init__(self) -> None:
         object.__setattr__(
-            self, "source_memory_id", _text(self.source_memory_id, "source_memory_id")
+            self, "source_memory_id", nonempty_text(self.source_memory_id, "source_memory_id")
         )
         object.__setattr__(
-            self, "matched_index_id", _text(self.matched_index_id, "matched_index_id")
+            self, "matched_index_id", nonempty_text(self.matched_index_id, "matched_index_id")
         )
         if not isinstance(self.content, str) or not self.content:
             raise ValidationError("context excerpt content must not be empty")
         if not isinstance(self.selector, TextSpanSelector):
             raise ValidationError("context excerpt selector must be a TextSpanSelector")
-        if (
-            isinstance(self.score, bool)
-            or not isinstance(self.score, int | float)
-            or not math.isfinite(self.score)
-            or not 0.0 <= self.score <= 1.0
-        ):
-            raise ValidationError("context excerpt score must be between zero and one")
-        _require_aware(self.created_at, "created_at")
-        _require_interval(self.occurred_at, self.occurred_end)
+        unit_interval(self.score, "context excerpt score")
+        require_aware(self.created_at, "created_at")
+        require_interval(self.occurred_at, self.occurred_end)
         if not isinstance(self.memory_type, MemoryCategory):
             raise ValidationError("context excerpt memory_type is invalid")
         if self.context is not None and not isinstance(self.context, RecordSemantics):
             raise ValidationError("context excerpt context is invalid")
-        object.__setattr__(self, "place_id", _optional_text(self.place_id, "place_id"))
+        object.__setattr__(self, "place_id", optional_text(self.place_id, "place_id"))
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -445,7 +441,7 @@ class ContextProjection:
 
     def __post_init__(self) -> None:
         object.__setattr__(
-            self, "source_memory_id", _text(self.source_memory_id, "source_memory_id")
+            self, "source_memory_id", nonempty_text(self.source_memory_id, "source_memory_id")
         )
         parts = tuple(self.parts)
         assets = tuple(self.omitted_assets)
@@ -465,8 +461,8 @@ class ContextProjection:
         object.__setattr__(self, "parts", parts)
         object.__setattr__(self, "omitted_assets", assets)
         object.__setattr__(self, "score", unit_interval(self.score, "context projection score"))
-        _require_aware(self.created_at, "created_at")
-        _require_interval(self.occurred_at, self.occurred_end)
+        require_aware(self.created_at, "created_at")
+        require_interval(self.occurred_at, self.occurred_end)
         if not isinstance(self.memory_type, MemoryCategory):
             raise ValidationError("context projection memory_type is invalid")
         if self.context is not None and (
@@ -475,7 +471,7 @@ class ContextProjection:
             or self.context.evidence_ids
         ):
             raise ValidationError("context projections require a raw observation")
-        object.__setattr__(self, "place_id", _optional_text(self.place_id, "place_id"))
+        object.__setattr__(self, "place_id", optional_text(self.place_id, "place_id"))
         if self.coverage != "text_only":
             raise ValidationError("context projection coverage must be text_only")
 
@@ -497,7 +493,9 @@ class ContextSymbol:
         expected_prefix = "m" if self.namespace is ContextSymbolNamespace.MEMORY else "i"
         if not re.fullmatch(rf"{expected_prefix}[1-9][0-9]*", self.symbol):
             raise ValidationError("context symbol is invalid for its namespace")
-        object.__setattr__(self, "stable_id", _text(self.stable_id, "context symbol stable_id"))
+        object.__setattr__(
+            self, "stable_id", nonempty_text(self.stable_id, "context symbol stable_id")
+        )
         if not isinstance(self.coverage, ContextSymbolCoverage):
             raise ValidationError("context symbol coverage is invalid")
         if not self.roles or any(not isinstance(role, ContextSymbolRole) for role in self.roles):
@@ -532,7 +530,9 @@ class ContextCitation:
     selector: TextSpanSelector | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "memory_id", _text(self.memory_id, "context citation memory_id"))
+        object.__setattr__(
+            self, "memory_id", nonempty_text(self.memory_id, "context citation memory_id")
+        )
         if not isinstance(self.coverage, ContextSymbolCoverage) or self.coverage not in {
             ContextSymbolCoverage.FULL,
             ContextSymbolCoverage.PARTIAL,
@@ -560,7 +560,7 @@ class ContextPresentation:
     chars: int
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "text", _text(self.text, "context presentation text"))
+        object.__setattr__(self, "text", nonempty_text(self.text, "context presentation text"))
         if self.chars != len(self.text):
             raise ValidationError("context presentation chars must equal the text length")
         if any(not isinstance(symbol, ContextSymbol) for symbol in self.symbols):
@@ -615,14 +615,14 @@ class ContextProofNode:
     source_group_id: str | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "memory_id", _text(self.memory_id, "proof memory_id"))
-        object.__setattr__(self, "sources", _memory_ids(self.sources, "proof sources"))
+        object.__setattr__(self, "memory_id", nonempty_text(self.memory_id, "proof memory_id"))
+        object.__setattr__(self, "sources", memory_ids(self.sources, "proof sources"))
         object.__setattr__(self, "confidence", unit_interval(self.confidence, "proof confidence"))
-        object.__setattr__(self, "capture_id", _optional_text(self.capture_id, "proof capture_id"))
+        object.__setattr__(self, "capture_id", optional_text(self.capture_id, "proof capture_id"))
         object.__setattr__(
             self,
             "source_group_id",
-            _optional_text(self.source_group_id, "proof source_group_id"),
+            optional_text(self.source_group_id, "proof source_group_id"),
         )
         if bool(self.sources) == (self.capture_id is not None) or self.confidence == 0.0:
             raise ValidationError(
@@ -644,7 +644,7 @@ class ContextProof:
     nodes: tuple[ContextProofNode, ...]
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "anchor_id", _text(self.anchor_id, "proof anchor_id"))
+        object.__setattr__(self, "anchor_id", nonempty_text(self.anchor_id, "proof anchor_id"))
         nodes = tuple(self.nodes)
         if not nodes or any(not isinstance(node, ContextProofNode) for node in nodes):
             raise ValidationError("proof nodes must contain ContextProofNode values")
@@ -702,11 +702,26 @@ class ContextProof:
             conditions,
         )
 
-    def render(self, *, symbols: Sequence[ContextSymbol] = ()) -> str:
-        def identifier(memory_id: str) -> str:
-            return (
-                _symbol(memory_id, ContextSymbolNamespace.MEMORY, symbols) if symbols else memory_id
+    def render(
+        self,
+        *,
+        symbols: Sequence[ContextSymbol] = (),
+        symbol_map: Mapping[tuple[ContextSymbolNamespace, str], str] | None = None,
+    ) -> str:
+        lookup = (
+            symbol_map
+            if symbol_map is not None
+            else (
+                {(entry.namespace, entry.stable_id): entry.symbol for entry in symbols}
+                if symbols
+                else None
             )
+        )
+
+        def identifier(memory_id: str) -> str:
+            if lookup is None:
+                return memory_id
+            return _lookup_symbol(memory_id, ContextSymbolNamespace.MEMORY, lookup)
 
         return context_prompts.proof_line(
             identifier(self.anchor_id),
@@ -721,6 +736,17 @@ class ContextProof:
                 for node in self.nodes
             ),
         )
+
+
+def _lookup_symbol(
+    stable_id: str,
+    namespace: ContextSymbolNamespace,
+    symbol_map: Mapping[tuple[ContextSymbolNamespace, str], str],
+) -> str:
+    symbol = symbol_map.get((namespace, stable_id))
+    if symbol is None:
+        raise RuntimeError("compact context formatter omitted a structural identifier")
+    return symbol
 
 
 def _symbol(

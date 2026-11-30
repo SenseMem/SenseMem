@@ -7,16 +7,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, TypeAlias
 
-from sensemem._value_validation import (
-    _SHA256,
-    _media_type,
-    _optional_media_type,
-    _optional_text,
-    _require_matching_media_type,
-    _text,
+from sensemem._validation import (
+    SHA256_PATTERN,
+    media_type,
+    non_negative_int,
+    nonempty_text,
+    optional_media_type,
+    optional_text,
+    require_matching_media_type,
 )
 from sensemem.exceptions import ValidationError
 from sensemem.types import Modality
+
+MAX_CONTENT_PARTS = 128
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,8 +33,8 @@ class Blob:
     def __post_init__(self) -> None:
         if not isinstance(self.data, bytes) or not self.data:
             raise ValidationError("Blob data must be non-empty bytes")
-        object.__setattr__(self, "media_type", _media_type(self.media_type))
-        object.__setattr__(self, "name", _optional_text(self.name, "Blob name"))
+        object.__setattr__(self, "media_type", media_type(self.media_type))
+        object.__setattr__(self, "name", optional_text(self.name, "Blob name"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,7 +50,7 @@ class AssetRef:
     path: Path | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "id", _text(self.id, "asset id"))
+        object.__setattr__(self, "id", nonempty_text(self.id, "asset id"))
         modality = self.modality
         if modality is not None and not isinstance(modality, Modality):
             try:
@@ -56,17 +59,13 @@ class AssetRef:
                 raise ValidationError("asset modality is invalid") from None
         if modality in {Modality.TEXT, Modality.OMNI}:
             raise ValidationError("asset modality must be image, video, or audio")
-        media_type = _optional_media_type(self.media_type)
-        if modality is not None and media_type is not None:
-            _require_matching_media_type(modality, media_type)
-        if self.size_bytes is not None and (
-            isinstance(self.size_bytes, bool)
-            or not isinstance(self.size_bytes, int)
-            or self.size_bytes < 0
-        ):
-            raise ValidationError("asset size_bytes must be a non-negative integer")
+        resolved_media_type = optional_media_type(self.media_type)
+        if modality is not None and resolved_media_type is not None:
+            require_matching_media_type(modality, resolved_media_type)
+        if self.size_bytes is not None:
+            non_negative_int(self.size_bytes, "asset size_bytes")
         if self.sha256 is not None and (
-            not isinstance(self.sha256, str) or _SHA256.fullmatch(self.sha256) is None
+            not isinstance(self.sha256, str) or SHA256_PATTERN.fullmatch(self.sha256) is None
         ):
             raise ValidationError("asset sha256 must be 64 lowercase hexadecimal characters")
         path = self.path
@@ -76,8 +75,8 @@ class AssetRef:
             except TypeError:
                 raise ValidationError("asset path must be a filesystem path") from None
         object.__setattr__(self, "modality", modality)
-        object.__setattr__(self, "media_type", media_type)
-        object.__setattr__(self, "name", _optional_text(self.name, "asset name"))
+        object.__setattr__(self, "media_type", resolved_media_type)
+        object.__setattr__(self, "name", optional_text(self.name, "asset name"))
         object.__setattr__(self, "path", path)
 
     @property
@@ -98,25 +97,42 @@ ContentAtom: TypeAlias = str | Path | Blob | AssetRef
 ContentInput: TypeAlias = ContentAtom | Sequence[ContentAtom]
 
 
-def _stream_content(value: object) -> ContentInput:
-    if isinstance(value, str):
-        return _text(value, "stream content")
-    if isinstance(value, (Path, Blob, AssetRef)):
-        return value
-    if isinstance(value, bytes) or not isinstance(value, Sequence):
-        raise ValidationError("stream content must be text, media, or an ordered sequence of them")
-    atoms = tuple(value)
+def content_atoms(content: object, *, name: str = "content") -> tuple[ContentAtom, ...]:
+    if isinstance(content, (str, Path, Blob, AssetRef)):
+        return (content,)
+    if isinstance(content, bytes) or not isinstance(content, Sequence):
+        raise ValidationError(f"{name} must be text, media, or an ordered sequence of them")
+    atoms = tuple(content)
     if not atoms:
-        raise ValidationError("stream content must not be empty")
-    normalized: list[ContentAtom] = []
-    for atom in atoms:
-        if isinstance(atom, str):
-            normalized.append(_text(atom, "stream text"))
-        elif isinstance(atom, (Path, Blob, AssetRef)):
-            normalized.append(atom)
-        else:
-            raise ValidationError("stream content contains an unsupported value")
-    return tuple(normalized)
+        raise ValidationError(f"{name} must not be empty")
+    if len(atoms) > MAX_CONTENT_PARTS:
+        raise ValidationError(f"{name} must not exceed {MAX_CONTENT_PARTS} parts")
+    if any(not isinstance(atom, (str, Path, Blob, AssetRef)) for atom in atoms):
+        raise ValidationError(f"{name} contains an unsupported input value")
+    return atoms
+
+
+def normalize_content_input(
+    value: object, *, strip_text: bool = False, name: str = "content"
+) -> ContentInput:
+    atoms = content_atoms(value, name=name)
+    if strip_text:
+        text_name = "stream text" if len(atoms) > 1 and name == "stream content" else name
+        atoms = tuple(
+            nonempty_text(atom, text_name) if isinstance(atom, str) else atom for atom in atoms
+        )
+    return atoms[0] if len(atoms) == 1 else atoms
+
+
+def snapshot_content(content: ContentInput) -> ContentInput:
+    atoms = content_atoms(content)
+    if any(isinstance(atom, Path) for atom in atoms):
+        raise ValidationError("prefetch paths are mutable; use Blob or AssetRef")
+    return atoms[0] if len(atoms) == 1 else atoms
+
+
+def _stream_content(value: object) -> ContentInput:
+    return normalize_content_input(value, strip_text=True, name="stream content")
 
 
 def _assets(value: Sequence[AssetRef], modality: Modality) -> tuple[AssetRef, ...]:
@@ -151,4 +167,4 @@ class ContentPart:
             "model_interpretation",
         }:
             raise ValidationError("content part kind is invalid")
-        _text(self.value, "content part value")
+        nonempty_text(self.value, "content part value")

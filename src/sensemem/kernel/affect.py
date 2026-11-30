@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from dataclasses import replace
 
-from sensemem.kernel.predicates import normalize_label
-from sensemem.kernel.temporal import intervals_overlap
+from sensemem._intervals import intervals_overlap
+from sensemem._predicates import normalize_label
+from sensemem.kernel.formation_rules import (
+    contains_label_word,
+    formation_evidence_active,
+    standing_entity_identities,
+)
 from sensemem.records import MemoryRecord
 from sensemem.semantics import AffectObjectRef, FormationProposal
 from sensemem.types import EvidenceBasis, RecordKind
@@ -32,25 +36,13 @@ def resolve_affect_proposal(
     affect = records.get(affect_id)
     if (
         affect is None
+        or not formation_evidence_active(affect)
         or affect.context is None
         or affect.context.kind is not RecordKind.AFFECT
-        or not affect.context.visible
-        or affect.context.retired_at is not None
-        or affect.forgotten_at is not None
     ):
         return None
     subject = normalize_label(proposal.subject)
-    named_identities = {
-        record.context.identity_id
-        for record in records.values()
-        if record.context is not None
-        and record.context.kind is RecordKind.ENTITY
-        and record.context.identity_id is not None
-        and normalize_label(record.context.subject) == subject
-        and record.context.visible
-        and record.context.retired_at is None
-        and record.forgotten_at is None
-    }
+    named_identities = standing_entity_identities(records.values(), subject)
     if (
         affect.context.identity_id is not None
         and named_identities
@@ -69,12 +61,10 @@ def resolve_affect_proposal(
         target = records.get(object_id)
         if (
             target is None
+            or not formation_evidence_active(target)
             or target.context is None
             or target.context.kind not in {RecordKind.ENTITY, RecordKind.EVENT}
             or (link.role == "elicitor" and target.context.kind is not RecordKind.EVENT)
-            or not target.context.visible
-            or target.context.retired_at is not None
-            or target.forgotten_at is not None
         ):
             return None
         if target.context.kind is RecordKind.ENTITY and target.context.identity_id is not None:
@@ -92,12 +82,10 @@ def resolve_affect_proposal(
             (
                 record
                 for record in records.values()
-                if record.context is not None
+                if formation_evidence_active(record)
+                and record.context is not None
                 and record.context.identity_id == object_ref.identity_id
                 and record.context.kind is RecordKind.ENTITY
-                and record.context.visible
-                and record.context.retired_at is None
-                and record.forgotten_at is None
             ),
             None,
         )
@@ -152,12 +140,7 @@ def affect_witness_refusal(
         return not host_authored or not any(
             normalize_label(witness.reporter) == normalize_label(proposal.subject)
             and proposal.content == witness.quote
-            and re.search(
-                rf"(?<![A-Za-z0-9_]){re.escape(witness.reporter)}(?![A-Za-z0-9_])",
-                witness.quote,
-                re.IGNORECASE,
-            )
-            is not None
+            and contains_label_word(witness.quote, witness.reporter, ignore_case=True)
             and (source := records[witness.source_id]).context is not None
             and source.context.basis is EvidenceBasis.USER_STATEMENT
             for witness in proposal.affect_witnesses

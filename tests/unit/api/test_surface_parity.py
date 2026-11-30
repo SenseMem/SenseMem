@@ -126,10 +126,6 @@ UNEXPOSED_OPERATIONS: dict[str, str] = {
 # Not operations: construction, lifecycle, and the capability declaration REST reports in
 # `/healthz`.
 NON_OPERATIONS = frozenset({"capabilities", "tools", "close", "from_config", "from_plugins"})
-# Every routed operation uses the SDK signature, including optional diagnostics.
-PROTOCOL_OPERATIONS = (
-    *(operation for operation, (route, _tool) in SHARED_OPERATIONS.items() if route is not None),
-)
 # One declared composition, so the capability view an MCP server publishes at construction is
 # built from a real value rather than a stub.
 CAPABILITIES = MemoryCapabilities(
@@ -178,7 +174,7 @@ def _sdk_parameters(operation: str) -> set[str]:
 
 def _rest_route(operation_id: str) -> APIRoute:
     app = rest.create_app(
-        memory=cast(rest._Memory, _UnusedMemory()),
+        memory=cast(Memory, _UnusedMemory()),
         identity_operations=True,
         embodied_operations=True,
     )
@@ -252,6 +248,13 @@ def test_transport_defaults_match_the_sdk(operation: str) -> None:
             assert defaults[name] == expected[name], f"{surface}.{operation}.{name}"
 
 
+def _mcp_tool_parameters(tool: str) -> set[str]:
+    server = mcp_adapter.build_mcp_server(cast(Memory, _UnusedMemory()))
+    tools = {published.name: published for published in server._tool_manager.list_tools()}
+    assert tool in tools, tool
+    return set(inspect.signature(tools[tool].fn).parameters)
+
+
 @pytest.mark.parametrize("operation", sorted(SHARED_OPERATIONS))
 def test_transport_fields_name_sdk_arguments(operation: str) -> None:
     operation_id, tool = SHARED_OPERATIONS[operation]
@@ -260,12 +263,12 @@ def test_transport_fields_name_sdk_arguments(operation: str) -> None:
     if operation_id is not None:
         assert _rest_fields(operation_id) <= allowed, operation
     if tool is not None:
-        assert mcp_adapter._TOOL_ARGUMENTS[tool] <= allowed, operation
+        assert _mcp_tool_parameters(tool) <= allowed, operation
 
 
 def test_every_transport_operation_is_covered() -> None:
     app = rest.create_app(
-        memory=cast(rest._Memory, _UnusedMemory()),
+        memory=cast(Memory, _UnusedMemory()),
         identity_operations=True,
         embodied_operations=True,
     )
@@ -274,14 +277,13 @@ def test_every_transport_operation_is_covered() -> None:
         for route in iter_route_contexts(app.routes)
         if isinstance(route.original_route, APIRoute) and (route.path or "").startswith("/v1")
     }
-    server = mcp_adapter.build_mcp_server(_UnusedMemory())  # type: ignore[arg-type]
+    server = mcp_adapter.build_mcp_server(cast(Memory, _UnusedMemory()))
     tools = {published.name for published in server._tool_manager.list_tools()}
 
     assert routes == {
         operation_id for operation_id, _tool in SHARED_OPERATIONS.values() if operation_id
     }
     assert tools == {tool for _id, tool in SHARED_OPERATIONS.values() if tool is not None}
-    assert tools == set(mcp_adapter._TOOL_ARGUMENTS)
 
 
 def test_every_sdk_operation_is_exposed_or_documented_as_a_gap() -> None:
@@ -329,16 +331,6 @@ def test_tool_descriptions_are_normalized_whatever_the_interpreter_did() -> None
     assert mcp_adapter._stable_errors(operation).__doc__ == (
         "Summary line.\n\nAn indented continuation."
     )
-
-
-def test_the_rest_adapter_protocol_matches_the_sdk_it_dispatches_to() -> None:
-    """D3: mypy does not compare defaults across a structural protocol, so this does."""
-    for operation in PROTOCOL_OPERATIONS:
-        declared = inspect.signature(getattr(rest._Memory, operation))
-        real = inspect.signature(getattr(Memory, operation))
-        assert set(declared.parameters) == set(real.parameters), operation
-        for name, parameter in declared.parameters.items():
-            assert parameter.default == real.parameters[name].default, f"{operation}.{name}"
 
 
 def _public_exceptions(root: type[SenseMemError]) -> list[type[SenseMemError]]:
@@ -404,7 +396,7 @@ def test_every_retryable_reason_says_503_and_nothing_else_does() -> None:
 
 
 def test_the_error_envelope_has_one_shape() -> None:
-    assert set(ErrorEnvelope.model_fields) == mcp_adapter._ERROR_FIELDS
+    assert set(ErrorEnvelope.model_fields) == errors.ERROR_ENVELOPE_FIELDS
     assert set(ErrorEnvelope.model_fields) == {
         "code",
         "reason",

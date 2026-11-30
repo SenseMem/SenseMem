@@ -8,7 +8,6 @@ from pydantic import (
     AwareDatetime,
     Field,
     JsonValue,
-    StringConstraints,
     model_validator,
 )
 
@@ -16,6 +15,7 @@ from sensemem.api.content import (
     Content,
     ContextBudgetInput,
     ContextSupplementInput,
+    Identifier,
     Limit,
     StrictModel,
 )
@@ -28,12 +28,12 @@ from sensemem.types import AnswerPolicy, MemoryCategory
 
 # The same identifier inside a request body, where `PathParameter` does not apply. Constrained
 # here rather than only in the SDK so a malformed ID fails validation on every route alike.
-_BodyMemoryId = Annotated[str, StringConstraints(min_length=1, pattern=r"^\S(?:.*\S)?$")]
+_BodyMemoryId = Identifier
 # A bounded plain string for person-facing text -- a name or relationship label -- the same shape
 # the MCP `register_identity` tool's `name`/`relationship` arguments use. Named separately from
 # `_BodyMemoryId` so a future ID-specific tightening of that type cannot silently start rejecting
 # names too.
-_PersonText = _BodyMemoryId
+_PersonText = Identifier
 
 
 class MemoryCreate(StrictModel):

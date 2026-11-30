@@ -47,15 +47,12 @@ class LocalStore:
         )
         self.semantics = Semantics(
             connections=self._connections,
-            records=self.records,
         )
         self.identities = IdentityRegistry(
             connections=self._connections,
-            records=self.records,
         )
         self.recall = RecallReads(
             connections=self._connections,
-            records=self.records,
         )
         self.control = OperationLog(
             connections=self._connections,

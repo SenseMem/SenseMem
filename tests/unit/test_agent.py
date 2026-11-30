@@ -8,9 +8,8 @@ from traceback import format_exception
 import pytest
 from pydantic import BaseModel, ConfigDict
 
-from sensemem.agents import AgentStep, AgentTurn
+from sensemem.agents import AgentRunner, AgentStep, AgentTurn
 from sensemem.exceptions import ModelError
-from sensemem.kernel.agent import AgentRunner
 from sensemem.models.base import ModelInput
 from sensemem.tools import Tool, ToolCall, ToolDefinition, ToolRegistry
 

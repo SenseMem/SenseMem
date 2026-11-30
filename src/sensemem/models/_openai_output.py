@@ -117,25 +117,48 @@ def _record_finish_reason(finish_reason: object) -> None:
         trace.get_current_span().set_attribute(GEN_AI_FINISH_REASONS, (finish_reason,))
 
 
-def _json_completion_text(response: object, *, subject: str, stage: str) -> str:
-    """Return the single JSON-object completion's text, or fail the way its caller reports."""
+def _invalid_response(subject: str, stage: str, *, retryable: bool) -> ModelError:
+    if retryable:
+        return _invalid_json_response(subject, stage)
+    return ModelError(f"{subject} response was invalid", reason="response_invalid", stage=stage)
+
+
+def _single_choice(
+    response: object,
+    *,
+    subject: str,
+    stage: str,
+    retryable: bool = False,
+    truncated_message: str | None = None,
+) -> tuple[object, object, object]:
+    """Validate single-choice envelope, record finish reason, and map refusal/truncation."""
     choices = getattr(response, "choices", None)
     if (
         not isinstance(choices, list)
         or len(choices) != 1
         or getattr(choices[0], "index", None) != 0
     ):
-        raise _invalid_json_response(subject, stage)
-    finish_reason = getattr(choices[0], "finish_reason", None)
+        raise _invalid_response(subject, stage, retryable=retryable)
+    choice = choices[0]
+    finish_reason = getattr(choice, "finish_reason", None)
     _record_finish_reason(finish_reason)
-    message = getattr(choices[0], "message", None)
+    message = getattr(choice, "message", None)
     if getattr(message, "refusal", None) or finish_reason == "content_filter":
         raise _model_refused(subject, stage)
     if finish_reason == "length":
         raise ModelOutputTruncatedError(
-            f"{subject} stopped at the output token limit; raise generation_max_tokens",
+            truncated_message
+            or f"{subject} stopped at the output token limit; raise generation_max_tokens",
             stage=stage,
         )
+    return choice, message, finish_reason
+
+
+def _json_completion_text(response: object, *, subject: str, stage: str) -> str:
+    """Return the single JSON-object completion's text, or fail the way its caller reports."""
+    _choice, message, finish_reason = _single_choice(
+        response, subject=subject, stage=stage, retryable=True
+    )
     content = getattr(message, "content", None)
     if finish_reason != "stop" or not isinstance(content, str) or not content.strip():
         raise _invalid_json_response(subject, stage)
@@ -143,24 +166,14 @@ def _json_completion_text(response: object, *, subject: str, stage: str) -> str:
 
 
 def _answer_text(response: object) -> str:
-    choices = getattr(response, "choices", None)
-    if (
-        not isinstance(choices, list)
-        or len(choices) != 1
-        or getattr(choices[0], "index", None) != 0
-    ):
-        raise ModelError(
-            "generation response was invalid", reason="response_invalid", stage="generate"
-        )
-    finish_reason = getattr(choices[0], "finish_reason", None)
-    _record_finish_reason(finish_reason)
-    if getattr(getattr(choices[0], "message", None), "refusal", None):
-        raise _model_refused("generation", "generate")
-    if finish_reason == "length":
-        raise ModelOutputTruncatedError(_TRUNCATED_ANSWER_ERROR, stage="generate")
-    if finish_reason == "content_filter":
-        raise _model_refused("generation", "generate")
-    answer = getattr(getattr(choices[0], "message", None), "content", None)
+    _choice, message, finish_reason = _single_choice(
+        response,
+        subject="generation",
+        stage="generate",
+        retryable=False,
+        truncated_message=_TRUNCATED_ANSWER_ERROR,
+    )
+    answer = getattr(message, "content", None)
     if finish_reason != "stop" or not isinstance(answer, str) or not answer.strip():
         raise ModelError(
             "generation response was invalid", reason="response_invalid", stage="generate"
@@ -867,17 +880,16 @@ def _forced_abstention(
 
 def _without_marker(answer: str) -> str:
     """Drop the low-confidence marker from a committed answer, wherever the model put it."""
-    committed = answer.replace(prompts._ABSTENTION_MARKER, "").strip()
+    committed = answer.replace(prompts.ABSTENTION_MARKER, "").strip()
     return (
-        "" if _normalized_answer(committed) == prompts._ABSTENTION_MARKER.strip("[]") else committed
+        "" if _normalized_answer(committed) == prompts.ABSTENTION_MARKER.strip("[]") else committed
     )
 
 
 def _marker_in(answer: str) -> bool:
     normalized = _normalized_answer(answer)
-    return (
-        prompts._ABSTENTION_MARKER in normalized
-        or normalized == prompts._ABSTENTION_MARKER.strip("[]")
+    return prompts.ABSTENTION_MARKER in normalized or normalized == prompts.ABSTENTION_MARKER.strip(
+        "[]"
     )
 
 
@@ -893,8 +905,8 @@ def _abstention_reason(answer: str) -> AbstentionReason | None:
     replaces.
     """
     normalized = _normalized_answer(answer)
-    bare = prompts._ABSTENTION_MARKER.strip("[]")
-    if prompts._ABSTENTION_MARKER in normalized or normalized == bare:
+    bare = prompts.ABSTENTION_MARKER.strip("[]")
+    if prompts.ABSTENTION_MARKER in normalized or normalized == bare:
         return AbstentionReason.INSUFFICIENT_EVIDENCE
     unknown = _normalized_answer(prompts.UNKNOWN_ANSWER).rstrip(".")
     return AbstentionReason.INSUFFICIENT_EVIDENCE if normalized.startswith(unknown) else None

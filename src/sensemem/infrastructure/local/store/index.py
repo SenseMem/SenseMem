@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 from collections.abc import Generator, Sequence
 from contextlib import closing
@@ -10,17 +11,22 @@ from datetime import datetime, timezone
 from sensemem.infrastructure.local.store._cache import ReadCache
 from sensemem.infrastructure.local.store._codec import (
     SQLITE_PARAMETER_BATCH,
+    batched_ids,
     datetime_text,
     embedding_from_row,
     index_action,
     index_document_from_row,
     optional_datetime_from_row,
+    pack_vector,
+    require_storable_vector,
     row_text,
     unpack_vector,
 )
 from sensemem.infrastructure.local.store._connections import Connections
-from sensemem.infrastructure.local.store._embeddings import write_embedding
-from sensemem.infrastructure.local.store._membership import identity_projections
+from sensemem.infrastructure.local.store._membership import (
+    IDENTITY_MEMORIES_SQL,
+    identity_projections,
+)
 from sensemem.infrastructure.local.store.errors import StoredDataError
 from sensemem.infrastructure.local.store.rows import (
     IndexCandidate,
@@ -31,6 +37,202 @@ from sensemem.infrastructure.local.store.rows import (
     StoredTextSpanPiece,
     require_identifier,
 )
+
+
+def write_embedding(
+    connection: sqlite3.Connection,
+    embedding: StoredEmbedding,
+) -> None:
+    _write_embedding(connection, embedding, parent_content=None)
+
+
+def write_embeddings(
+    connection: sqlite3.Connection,
+    embeddings: Sequence[StoredEmbedding],
+) -> None:
+    """Reuse one parent's selector source across its consecutive keys in this transaction."""
+    parent_id: str | None = None
+    parent_content: tuple[str, str] | None = None
+    for embedding in embeddings:
+        if embedding.memory_id != parent_id:
+            parent_content = None
+        parent_content = _write_embedding(connection, embedding, parent_content=parent_content)
+        parent_id = embedding.memory_id
+
+
+def _write_embedding(
+    connection: sqlite3.Connection,
+    embedding: StoredEmbedding,
+    *,
+    parent_content: tuple[str, str] | None,
+) -> tuple[str, str] | None:
+    # The only place a caller-supplied vector reaches the authoritative table, and so the only
+    # place its content is checked. See StoredEmbedding for why hydration does not repeat this.
+    require_storable_vector(embedding.values, normalized=embedding.normalized)
+    connection.execute(
+        """
+        INSERT INTO embeddings (
+            embedding_id, memory_id, object_part, model_id, space_id, task,
+            dimension, normalized, vector, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (embedding_id) DO UPDATE SET
+            memory_id = excluded.memory_id,
+            object_part = excluded.object_part,
+            model_id = excluded.model_id,
+            space_id = excluded.space_id,
+            task = excluded.task,
+            dimension = excluded.dimension,
+            normalized = excluded.normalized,
+            vector = excluded.vector,
+            created_at = excluded.created_at
+        """,
+        (
+            embedding.embedding_id,
+            embedding.memory_id,
+            embedding.object_part,
+            embedding.model_id,
+            embedding.space_id,
+            embedding.task,
+            len(embedding.values),
+            int(embedding.normalized),
+            pack_vector(embedding.values),
+            datetime_text(embedding.created_at),
+        ),
+    )
+    connection.execute(
+        "DELETE FROM embedding_text_selectors WHERE embedding_id = ?",
+        (embedding.embedding_id,),
+    )
+    if not embedding.text_selectors:
+        return parent_content
+    if parent_content is None:
+        row = connection.execute(
+            "SELECT content FROM memory_records WHERE memory_id = ?",
+            (embedding.memory_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError("text selectors require an existing parent memory")
+        content = row_text(row, "content")
+        parent_content = (content, hashlib.sha256(content.encode("utf-8")).hexdigest())
+    content, parent_digest = parent_content
+    for selector_position, selector in enumerate(embedding.text_selectors):
+        if selector.parent_content_sha256 != parent_digest:
+            raise ValueError("text selector parent digest does not match stored content")
+        source_pieces = tuple(
+            content[piece.start_codepoint : piece.end_codepoint] for piece in selector.pieces
+        )
+        for piece, source_text in zip(selector.pieces, source_pieces, strict=True):
+            if hashlib.sha256(source_text.encode("utf-8")).hexdigest() != piece.piece_sha256:
+                raise ValueError("text selector piece does not match stored content")
+        embedding_input = (
+            source_pieces[0]
+            if len(source_pieces) == 1
+            else f"{source_pieces[0]}\n\n{source_pieces[1]}"
+        )
+        if (
+            hashlib.sha256(embedding_input.encode("utf-8")).hexdigest()
+            != selector.embedding_input_sha256
+        ):
+            raise ValueError("text selector does not reconstruct its embedding input")
+        connection.execute(
+            """
+            INSERT INTO embedding_text_selectors (
+                embedding_id, selector_position, parent_content_sha256,
+                embedding_input_sha256, recipe_version
+            ) VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                embedding.embedding_id,
+                selector_position,
+                selector.parent_content_sha256,
+                selector.embedding_input_sha256,
+                selector.recipe_version,
+            ),
+        )
+        for piece_position, piece in enumerate(selector.pieces):
+            connection.execute(
+                """
+                INSERT INTO embedding_text_span_pieces (
+                    embedding_id, selector_position, piece_position, role,
+                    start_codepoint, end_codepoint, piece_sha256
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    embedding.embedding_id,
+                    selector_position,
+                    piece_position,
+                    piece.role,
+                    piece.start_codepoint,
+                    piece.end_codepoint,
+                    piece.piece_sha256,
+                ),
+            )
+    return parent_content
+
+
+def queue_asset_identity_projection(connection: sqlite3.Connection, asset_id: str) -> None:
+    """Re-enqueue the memories that already reference an asset whose people just became known.
+
+    Speech and face analysis usually run while the memory is being written, but a caller can also
+    ask for either after the fact, and then the indexed identity projection of an already-indexed
+    memory is out of date the moment the observations land.
+    """
+    connection.execute(
+        """
+        INSERT INTO search_index_queue (embedding_id, action, enqueued_at)
+        SELECT e.embedding_id, 'upsert', ?
+        FROM embeddings AS e
+        WHERE EXISTS (
+            SELECT 1 FROM memory_assets AS ma
+            WHERE ma.memory_id = e.memory_id AND ma.asset_id = ?
+        )
+        ORDER BY e.embedding_id
+        """,
+        (datetime_text(datetime.now(timezone.utc)), asset_id),
+    )
+
+
+def queue_identity_projection(connection: sqlite3.Connection, identity_id: str) -> None:
+    """Re-enqueue every memory whose indexed identity projection this identity appears in.
+
+    Merging, splitting and erasing an identity all re-point the rows the projection reads, and
+    none of them touches the embeddings, so nothing else would tell the index its filter field
+    is now wrong. Called before the re-pointing, while the rows still name this identity.
+    """
+    connection.execute(
+        f"""
+        INSERT INTO search_index_queue (embedding_id, action, enqueued_at)
+        SELECT e.embedding_id, 'upsert', ?
+        FROM embeddings AS e
+        WHERE e.memory_id IN ({IDENTITY_MEMORIES_SQL})
+        ORDER BY e.embedding_id
+        """,
+        (datetime_text(datetime.now(timezone.utc)), identity_id, identity_id, identity_id),
+    )
+
+
+def queue_memory_embeddings(
+    connection: sqlite3.Connection,
+    memory_id: str,
+    *,
+    exclude: set[str],
+) -> None:
+    embedding_ids = connection.execute(
+        "SELECT embedding_id FROM embeddings WHERE memory_id = ? ORDER BY embedding_id",
+        (memory_id,),
+    ).fetchall()
+    now = datetime_text(datetime.now(timezone.utc))
+    connection.executemany(
+        """
+        INSERT INTO search_index_queue (embedding_id, action, enqueued_at)
+        VALUES (?, 'upsert', ?)
+        """,
+        (
+            (row_text(row, "embedding_id"), now)
+            for row in embedding_ids
+            if row_text(row, "embedding_id") not in exclude
+        ),
+    )
 
 
 class IndexOutbox:
@@ -84,9 +286,9 @@ class IndexOutbox:
         selector_rows: list[sqlite3.Row] = []
         piece_rows: list[sqlite3.Row] = []
         with self._connections.connection() as connection:
-            for offset in range(0, len(embedding_ids), SQLITE_PARAMETER_BATCH):
-                batch = embedding_ids[offset : offset + SQLITE_PARAMETER_BATCH]
-                placeholders = ", ".join("?" for _embedding_id in batch)
+            for batch, placeholders in batched_ids(
+                embedding_ids, batch_size=SQLITE_PARAMETER_BATCH
+            ):
                 selector_rows.extend(
                     connection.execute(
                         f"""
@@ -152,9 +354,9 @@ class IndexOutbox:
             require_identifier(embedding_id, "embedding_id")
         rows = []
         with self._connections.connection() as connection:
-            for offset in range(0, len(embedding_ids), SQLITE_PARAMETER_BATCH):
-                batch = embedding_ids[offset : offset + SQLITE_PARAMETER_BATCH]
-                placeholders = ", ".join("?" for _embedding_id in batch)
+            for batch, placeholders in batched_ids(
+                embedding_ids, batch_size=SQLITE_PARAMETER_BATCH
+            ):
                 rows.extend(
                     connection.execute(
                         f"""
@@ -196,9 +398,9 @@ class IndexOutbox:
                 return cached
         rows: list[sqlite3.Row] = []
         with self._connections.connection() as connection:
-            for offset in range(0, len(embedding_ids), SQLITE_PARAMETER_BATCH):
-                batch = embedding_ids[offset : offset + SQLITE_PARAMETER_BATCH]
-                placeholders = ", ".join("?" for _embedding_id in batch)
+            for batch, placeholders in batched_ids(
+                embedding_ids, batch_size=SQLITE_PARAMETER_BATCH
+            ):
                 rows.extend(
                     connection.execute(
                         f"""
@@ -241,9 +443,7 @@ class IndexOutbox:
             require_identifier(memory_id, "memory_id")
         rows = []
         with self._connections.connection() as connection:
-            for offset in range(0, len(memory_ids), SQLITE_PARAMETER_BATCH):
-                batch = memory_ids[offset : offset + SQLITE_PARAMETER_BATCH]
-                placeholders = ", ".join("?" for _memory_id in batch)
+            for batch, placeholders in batched_ids(memory_ids, batch_size=SQLITE_PARAMETER_BATCH):
                 rows.extend(
                     connection.execute(
                         f"""
@@ -302,9 +502,7 @@ class IndexOutbox:
         require_identifier(space_id, "space_id")
         require_identifier(task, "task")
         with self._connections.read_transaction() as connection:
-            for offset in range(0, len(memory_ids), SQLITE_PARAMETER_BATCH):
-                batch = memory_ids[offset : offset + SQLITE_PARAMETER_BATCH]
-                placeholders = ", ".join("?" for _memory_id in batch)
+            for batch, placeholders in batched_ids(memory_ids, batch_size=SQLITE_PARAMETER_BATCH):
                 rows = connection.execute(
                     f"""
                     SELECT memory_id, embedding_id, dimension, vector

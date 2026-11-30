@@ -29,7 +29,7 @@ from sensemem import (
     RecordSemantics,
     ValidationError,
 )
-from sensemem.kernel.formation_identity import claim_identity, history_identity_refusal
+from sensemem.kernel.formation_rules import claim_identity, history_identity_refusal
 
 NOW = datetime(2026, 11, 16, tzinfo=timezone.utc)
 

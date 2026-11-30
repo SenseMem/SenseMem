@@ -25,9 +25,9 @@ from PIL.TiffImagePlugin import IFDRational
 import sensemem.models._openai_media as media
 import sensemem.models._openai_requests as requests
 from sensemem import AssetRef, Modality, ModelInput, SearchHit
+from sensemem._media_metadata import _capture_fields, image_capture_metadata
 from sensemem.evidence import answer_evidence_payloads
 from sensemem.exceptions import ModelError
-from sensemem.infrastructure.local.media_metadata import _capture_fields, image_capture_metadata
 from sensemem.models._openai_requests import _answer_text_parts
 from sensemem.models.openai_completion import OpenAICompletion
 

@@ -3,8 +3,7 @@
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from sensemem._validation import nonempty_text, positive_int
-from sensemem._value_validation import _require_interval
+from sensemem._validation import nonempty_text, positive_int, require_interval
 from sensemem.content import Blob
 from sensemem.exceptions import ValidationError
 from sensemem.spatial import ObservationContext
@@ -42,7 +41,7 @@ class EventChunk:
             )
         if self.occurred_at is None or self.occurred_end is None:
             raise ValidationError("event chunk requires both capture timestamps")
-        _require_interval(self.occurred_at, self.occurred_end)
+        require_interval(self.occurred_at, self.occurred_end)
         if self.context is not None and not isinstance(self.context, ObservationContext):
             raise ValidationError("event chunk context must be an ObservationContext")
         object.__setattr__(self, "stream_id", nonempty_text(self.stream_id, "stream_id"))

@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import re
-import unicodedata
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, closing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
 from itertools import chain
@@ -17,18 +15,22 @@ from opentelemetry.trace import Tracer
 from sensemem._telemetry import mark_model_requests
 from sensemem.candidate_sources import CandidateRequest
 from sensemem.content import ContentInput
-from sensemem.control import dump_query_failure, query_failure_key
+from sensemem.control import (
+    dump_query_failure,
+    normalize_query_failure_text,
+    query_failure_key,
+)
 from sensemem.control_values import QueryFailure
 from sensemem.exceptions import ModelError, SenseMemError
 from sensemem.infrastructure.local.scoring import max_cosine_part_scores, max_cosine_scores
 from sensemem.infrastructure.local.store import IndexCandidate, StoredEmbedding, StoredMemory
 from sensemem.kernel.candidates import Candidates
-from sensemem.kernel.content import PreparedContent
+from sensemem.kernel.content import PreparedContent, text_content
 from sensemem.kernel.contracts import Backends
+from sensemem.kernel.derived import OperationAssets
 from sensemem.kernel.embedding import DOCUMENT_TASK, MAX_RETRIEVAL_KEYS, Embedding
-from sensemem.kernel.evidence_windows import query_evidence_windows
 from sensemem.kernel.hydration import Hydrator
-from sensemem.kernel.lifecycle import Lifecycle, OperationAssets
+from sensemem.kernel.lifecycle import Lifecycle
 from sensemem.kernel.materialization import Materializer
 from sensemem.kernel.projection import Projection
 from sensemem.kernel.querying import Querying
@@ -42,11 +44,11 @@ from sensemem.kernel.ranking import (
     parent_index_ids,
     parent_index_signals,
     qualified_candidates,
+    query_evidence_windows,
     rank_memories,
     retrieval_is_ambiguous,
     search_outcome,
 )
-from sensemem.kernel.routing import has_derived_text, with_descriptions
 from sensemem.kernel.runtime import Storage, translate_storage_errors
 from sensemem.kernel.settings import ResolvedSettings
 from sensemem.kernel.speech import Speech
@@ -76,16 +78,6 @@ from sensemem.spatial import RetrievalScope
 from sensemem.types import IndexQuantization, MemoryCategory, Modality, RetrievalMode
 
 RERANK_CANDIDATES = 100
-
-# Everything a recall query's normalization drops before two of them are called near-equal:
-# case, accents, punctuation, and whitespace runs. Deliberately lexical -- an embedding-based
-# near-duplicate check would make the trigger depend on the model, so "did the user ask this
-# again" would change meaning when the embedder was replaced.
-_QUERY_NOISE = re.compile(r"[^\w\s]+", re.UNICODE)
-
-
-_QUERY_SPACE = re.compile(r"\s+")
-
 
 # Depth of every index route, deliberately not a function of the requested `limit`. Each route
 # is truncated to it and a memory's dense relevance is the maximum over the routes that reached
@@ -177,8 +169,9 @@ class Retrieval(Traced):
     ) -> SearchResult:
         with (
             self._trace("sensemem.search", kind="operation"),
-            self._lifecycle.operation(model_work=True) as assets,
+            self._lifecycle.operation(model_work=True) as lease,
         ):
+            assets = OperationAssets(lease)
             validate_limit(limit, maximum=100)
             explain = strict_bool(explain, "explain")
             occurred_from, occurred_until = search_occurrence_range(
@@ -188,7 +181,7 @@ class Retrieval(Traced):
             scope = validated_retrieval_scope(scope)
             memory_types = pushed_memory_types(optional_memory_type(memory_type))
             with self._trace("sensemem.content.prepare", kind="stage"):
-                prepared = self._materializer.materialize_content(query, assets)
+                prepared = self._materializer.materialize_content(query, assets.lease)
             explicit_reference = resolved_reference_at(reference_at)
             reference, temporal_text = temporal_context(
                 prepared.text,
@@ -450,8 +443,13 @@ class Retrieval(Traced):
                     margin=self._settings.ambiguity_margin,
                     temporal_range=temporal_range,
                 )
-                if not ambiguous:
-                    ranked = self._rerank_candidates(focused_text, prepared, ranked, ranked_traces)
+                ranked, reranking_scores_by_id = self._rerank_candidates(
+                    focused_text, prepared, ranked, ranked_traces
+                )
+                if ambiguous:
+                    first, second = (row[0].memory_id for row in ranked[:2])
+                    if first in reranking_scores_by_id and second in reranking_scores_by_id:
+                        ambiguous = reranking_scores_by_id[first] <= reranking_scores_by_id[second]
                 extend_ranked_traces(
                     trace_candidates,
                     ranked_traces,
@@ -513,50 +511,28 @@ class Retrieval(Traced):
                 or Modality(asset.modality) not in self._backends.embedding_capabilities
             )
         )
-        descriptions = (
-            self._vision.query_descriptions(
-                prepared
-                if self._settings.query_vision
-                else replace(prepared, assets=required_visuals),
-                operation,
-                required=frozenset(
-                    asset.asset_id
-                    for asset in required_visuals
-                    if not has_derived_text(prepared.text, asset.asset_id, Modality(asset.modality))
-                ),
-            )
-            if self._settings.query_vision or required_visuals
-            else ()
+        prepared, descriptions = self._vision.with_query_descriptions(
+            prepared,
+            operation,
+            required_visuals=required_visuals,
+            describe_all=self._settings.query_vision,
         )
-        if descriptions and required_visuals:
-            required_ids = {asset.asset_id for asset in required_visuals}
-            prepared = with_descriptions(
-                prepared,
-                {
-                    key: value
-                    for key, value in operation.query_descriptions.items()
-                    if key in required_ids
-                },
-            )
         text_parts = tuple(value for kind, value in prepared.canonical_parts if kind == "text")
         focused_text = text_parts[0] if len(text_parts) > 1 else prepared.text
         complete: tuple[ModelInput, ...] = ()
         focused_inputs: tuple[ModelInput, ...] = ()
         aggregate: ModelInput | None = None
         if self._query_mode is not RetrievalMode.LEXICAL:
-            focused = replace(
-                prepared,
-                text=focused_text,
-                canonical_parts=(("text", focused_text),) if focused_text else (),
-            )
             complete = self._embedding.build_retrieval_inputs(
                 prepared, maximum_keys=_MAX_QUERY_RETRIEVAL_KEYS
             )
             aggregate = self._embedding.route_input(prepared)
-            focused_inputs = self._embedding.build_retrieval_inputs(
-                focused,
-                maximum_keys=_MAX_QUERY_RETRIEVAL_KEYS,
-            )
+            if len(text_parts) > 1:
+                focused_inputs = self._embedding.build_retrieval_inputs(
+                    text_content(focused_text), maximum_keys=_MAX_QUERY_RETRIEVAL_KEYS
+                )
+            else:
+                focused_inputs = complete
         encoded = self._querying.encode(
             QueryRequest(
                 content=self._hydrator.model_input(prepared),
@@ -698,18 +674,18 @@ class Retrieval(Traced):
         prepared: PreparedContent,
         ranked: list[tuple[StoredMemory, float, float, bool]],
         traces: dict[str, partial[RetrievalCandidateTrace]] | None,
-    ) -> list[tuple[StoredMemory, float, float, bool]]:
-        """Score authoritative candidates in supported modalities without changing gates."""
+    ) -> tuple[list[tuple[StoredMemory, float, float, bool]], dict[str, float]]:
+        """Order authoritative candidates and return comparable scores for supported inputs."""
         reranker = self._backends.reranker
         if reranker is None:
-            return ranked
+            return ranked, {}
         capabilities = self._backends.reranking_capabilities
         query_text = query if Modality.TEXT in capabilities else ""
         query_assets = tuple(
             asset for asset in prepared.assets if Modality(asset.modality) in capabilities
         )
         if not query_text.strip() and not query_assets:
-            return ranked
+            return ranked, {}
         candidates = [
             (index, row)
             for index, row in enumerate(ranked)
@@ -717,7 +693,7 @@ class Retrieval(Traced):
             or any(Modality(asset.modality) in capabilities for asset in row[0].assets)
         ]
         if not candidates:
-            return ranked
+            return ranked, {}
         assets = tuple(
             asset
             for _index, row in candidates
@@ -775,7 +751,7 @@ class Retrieval(Traced):
         if traces is not None:
             for memory_id, score in by_id.items():
                 traces[memory_id] = partial(traces[memory_id], reranking_score=score)
-        return result
+        return result, by_id
 
     def _image_matches(
         self,
@@ -900,11 +876,7 @@ class Retrieval(Traced):
         growing query log. A non-text query records nothing: there is nothing to compare two of
         them by.
         """
-        if not failed:
-            return
-        folded = unicodedata.normalize("NFKC", text).casefold()
-        normalized = _QUERY_SPACE.sub(" ", _QUERY_NOISE.sub(" ", folded)).strip()
-        if not normalized:
+        if not failed or not normalize_query_failure_text(text):
             return
         failure = QueryFailure(
             query=text,

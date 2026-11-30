@@ -1,6 +1,6 @@
 """A unified context and memory layer for agents."""
 
-from sensemem.agents import AgentBackend, AgentResult, AgentStep, AgentTurn
+from sensemem.agents import AgentBackend, AgentResult, AgentRunner, AgentStep, AgentTurn
 from sensemem.candidate_sources import (
     CandidateBatch,
     CandidateHit,
@@ -92,7 +92,6 @@ from sensemem.identity import (
 )
 from sensemem.infrastructure.local.gazetteer import OfflineGazetteer
 from sensemem.infrastructure.local.source_metadata import GazetteerEnricher
-from sensemem.kernel.agent import AgentRunner
 from sensemem.kernel.answer_evidence import EvidenceGeneration
 from sensemem.memory import AsyncMemory, Memory
 from sensemem.models.base import (

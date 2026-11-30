@@ -28,8 +28,8 @@ from sensemem.exceptions import ModelError
 from sensemem.infrastructure.local.store import LocalStore, RecallRead, datetime_text
 from sensemem.kernel import grounding
 from sensemem.kernel.content import PreparedContent
+from sensemem.kernel.derived import OperationAssets
 from sensemem.kernel.hydration import Hydrator
-from sensemem.kernel.lifecycle import OperationAssets
 from sensemem.kernel.retrieval import RERANK_CANDIDATES, Retrieval
 from sensemem.kernel.settings import ResolvedSettings
 from sensemem.kernel.temporal import (

@@ -1,14 +1,22 @@
-"""Control values values and pure operations for the public SDK."""
+"""Control values and pure operations for the public SDK."""
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from typing import Literal
 
-from sensemem._value_validation import _memory_ids, _optional_text, _require_aware, _text
+from sensemem._validation import (
+    memory_ids,
+    non_negative_int,
+    nonempty_text,
+    optional_text,
+    positive_finite,
+    positive_int,
+    require_aware,
+    strict_bool,
+)
 from sensemem.exceptions import ValidationError
 from sensemem.identity import ConsentClaim, IdentityChange, IdentityClaim, IdentityProfile
 from sensemem.records import MemoryRecord
@@ -86,12 +94,12 @@ class MemoryOperation:
                 object.__setattr__(self, "intent", MemoryIntent(self.intent))
             except (TypeError, ValueError):
                 raise ValidationError("memory operation intent is invalid") from None
-        object.__setattr__(self, "evidence_ids", _memory_ids(self.evidence_ids, "evidence_ids"))
-        object.__setattr__(self, "target_ids", _memory_ids(self.target_ids, "target_ids"))
+        object.__setattr__(self, "evidence_ids", memory_ids(self.evidence_ids, "evidence_ids"))
+        object.__setattr__(self, "target_ids", memory_ids(self.target_ids, "target_ids"))
         object.__setattr__(
             self,
             "rationale",
-            _optional_text(self.rationale, "operation rationale"),
+            optional_text(self.rationale, "operation rationale"),
         )
         if self.proposal is not None and not isinstance(self.proposal, FormationProposal):
             raise ValidationError("memory operation proposal is invalid")
@@ -196,39 +204,33 @@ class MemoryOperationRecord:
     outcome_note: str | None = None
 
     def __post_init__(self) -> None:
-        if (
-            isinstance(self.operation_id, bool)
-            or not isinstance(self.operation_id, int)
-            or self.operation_id <= 0
-        ):
-            raise ValidationError("operation_id must be a positive integer")
+        positive_int(self.operation_id, "operation_id")
         if not isinstance(self.operation, MemoryOperation):
             raise ValidationError("operation must be a MemoryOperation")
         if not isinstance(self.trigger, MemoryTrigger):
             raise ValidationError("operation trigger is invalid")
-        _require_aware(self.applied_at, "applied_at")
-        _require_aware(self.rolled_back_at, "rolled_back_at")
+        require_aware(self.applied_at, "applied_at")
+        require_aware(self.rolled_back_at, "rolled_back_at")
         for name in ("model_id", "recipe"):
             object.__setattr__(
                 self,
                 name,
-                _optional_text(getattr(self, name), f"operation {name}"),
+                optional_text(getattr(self, name), f"operation {name}"),
             )
-        object.__setattr__(self, "created_ids", _memory_ids(self.created_ids, "created_ids"))
-        object.__setattr__(self, "changed_ids", _memory_ids(self.changed_ids, "changed_ids"))
-        object.__setattr__(self, "forgotten_ids", _memory_ids(self.forgotten_ids, "forgotten_ids"))
+        object.__setattr__(self, "created_ids", memory_ids(self.created_ids, "created_ids"))
+        object.__setattr__(self, "changed_ids", memory_ids(self.changed_ids, "changed_ids"))
+        object.__setattr__(self, "forgotten_ids", memory_ids(self.forgotten_ids, "forgotten_ids"))
         superseded = tuple(self.superseded)
         for memory_id, version in superseded:
-            _memory_ids((memory_id,), "superseded")
-            if isinstance(version, bool) or not isinstance(version, int) or version <= 0:
-                raise ValidationError("superseded version must be a positive integer")
+            memory_ids((memory_id,), "superseded")
+            positive_int(version, "superseded version")
         object.__setattr__(self, "superseded", superseded)
         if self.outcome is not None and not isinstance(self.outcome, MemoryOutcome):
             raise ValidationError("operation outcome is invalid")
         object.__setattr__(
             self,
             "outcome_note",
-            _optional_text(self.outcome_note, "operation outcome_note"),
+            optional_text(self.outcome_note, "operation outcome_note"),
         )
         if self.outcome is None and self.outcome_note is not None:
             raise ValidationError("an outcome note requires an outcome")
@@ -247,7 +249,7 @@ class QueryFailure:
     occurred_until: datetime | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "query", _text(self.query, "failed query"))
+        object.__setattr__(self, "query", nonempty_text(self.query, "failed query"))
         if not isinstance(self.operation, str) or self.operation not in {
             "search",
             "compile",
@@ -264,7 +266,7 @@ class QueryFailure:
         if self.scope is not None and not isinstance(self.scope, RetrievalScope):
             raise ValidationError("failed query scope must be a RetrievalScope")
         for name in ("reference_at", "occurred_from", "occurred_until"):
-            _require_aware(getattr(self, name), f"failed query {name}")
+            require_aware(getattr(self, name), f"failed query {name}")
         if (
             self.occurred_from is not None
             and self.occurred_until is not None
@@ -292,7 +294,7 @@ class ConsolidationCandidate:
     def __post_init__(self) -> None:
         if not isinstance(self.trigger, MemoryTrigger):
             raise ValidationError("candidate trigger is invalid")
-        object.__setattr__(self, "memory_ids", _memory_ids(self.memory_ids, "memory_ids"))
+        object.__setattr__(self, "memory_ids", memory_ids(self.memory_ids, "memory_ids"))
         if not self.memory_ids and self.query_failure is None:
             raise ValidationError("a consolidation candidate must name at least one memory")
         if self.query_failure is not None and (
@@ -300,12 +302,7 @@ class ConsolidationCandidate:
             or not isinstance(self.query_failure, QueryFailure)
         ):
             raise ValidationError("query failure context requires its matching trigger")
-        if (
-            isinstance(self.evidence_count, bool)
-            or not isinstance(self.evidence_count, int)
-            or self.evidence_count <= 0
-        ):
-            raise ValidationError("evidence_count must be a positive integer")
+        positive_int(self.evidence_count, "evidence_count")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -332,9 +329,7 @@ class ConsolidationReport:
 
     def __post_init__(self) -> None:
         for name in ("weighed", "rounds", "skipped", "model_calls"):
-            value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-                raise ValidationError(f"consolidation {name} must be a non-negative integer")
+            non_negative_int(getattr(self, name), f"consolidation {name}")
         operations = tuple(self.operations)
         if any(not isinstance(value, MemoryOperationRecord) for value in operations):
             raise ValidationError("consolidation operations are invalid")
@@ -376,11 +371,11 @@ class ExportBundle:
     operations: tuple[MemoryOperationRecord, ...]
 
     def __post_init__(self) -> None:
-        _require_aware(self.exported_at, "exported_at")
+        require_aware(self.exported_at, "exported_at")
         object.__setattr__(
             self,
             "identity_id",
-            _optional_text(self.identity_id, "identity_id"),
+            optional_text(self.identity_id, "identity_id"),
         )
 
 
@@ -407,16 +402,8 @@ class RetentionPolicy:
     def __post_init__(self) -> None:
         for name in ("media_days", "forgotten_days", "capture_failure_days"):
             value = getattr(self, name)
-            if value is None:
-                continue
-            if (
-                isinstance(value, bool)
-                or not isinstance(value, (int, float))
-                or not math.isfinite(float(value))
-                or value <= 0
-            ):
-                raise ValidationError(f"retention {name} must be a positive number of days")
-            object.__setattr__(self, name, float(value))
+            if value is not None:
+                object.__setattr__(self, name, positive_finite(value, f"retention {name}"))
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -441,8 +428,7 @@ class RetentionReport:
     capture_memory_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if not isinstance(self.dry_run, bool):
-            raise ValidationError("dry_run must be a boolean")
+        strict_bool(self.dry_run, "dry_run")
         for name in (
             "media_memory_ids",
             "forgotten_memory_ids",
@@ -450,7 +436,7 @@ class RetentionReport:
             "asset_ids",
             "capture_memory_ids",
         ):
-            object.__setattr__(self, name, _memory_ids(getattr(self, name), name))
+            object.__setattr__(self, name, memory_ids(getattr(self, name), name))
 
     @property
     def deleted(self) -> int:

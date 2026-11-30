@@ -5,7 +5,7 @@ from itertools import pairwise
 import pytest
 
 from sensemem.exceptions import ValidationError
-from sensemem.kernel.evidence_windows import query_evidence_windows
+from sensemem.kernel.ranking import query_evidence_windows
 
 
 def test_windows_preserve_unicode_offsets_and_find_a_late_fact() -> None:

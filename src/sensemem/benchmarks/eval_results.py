@@ -1,26 +1,111 @@
-"""Per-sample result records and the failure classification that decides retries and error codes."""
+"""Per-sample result records, evidence, diagnostics, runtime limits, and failure classification."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import math
+import statistics
 import time
 from collections.abc import (
     Awaitable,
     Callable,
     Mapping,
+    Sequence,
 )
 from dataclasses import dataclass, field
-from typing import TypeVar
+from pathlib import Path
+from typing import Protocol, TypeVar, cast
 
 from sensemem import (
     AnswerPolicy,
+    AsyncMemory,
+    ContextExcerpt,
+    ContextProjection,
+    SearchHit,
     SenseMemError,
 )
-from sensemem.benchmarks.eval_evidence import EvidenceInterval
+from sensemem.benchmarks.official_scorers import GOLD_SOURCE_KEYS, gold_source_groups
 
 EVAL_SCHEMA_VERSION = 25
+EVAL_RUNNER_VERSION = "sensemem_eval_official_v28"
 DEFAULT_ARM = "sensemem"
+SDK_STREAM_LIMIT = 8
+SDK_OPERATION_LIMIT = 28
+LAYERS = ("input", "retrieval", "organization", "reader_input", "answer")
+
+
+class MemoryContext(Protocol):
+    async def __aenter__(self) -> AsyncMemory: ...
+
+    async def __aexit__(self, *_error: object) -> None: ...
+
+
+MemoryFactory = Callable[[Path], MemoryContext]
+SearchReplay = Callable[[], Awaitable[None]]
+
+
+@dataclass(frozen=True, slots=True)
+class EvidenceInterval:
+    """One retrieved benchmark memory and its original source interval."""
+
+    memory_id: str
+    source_id: str | None
+    start_seconds: float | None
+    end_seconds: float | None
+
+    def __post_init__(self) -> None:
+        if not self.memory_id:
+            raise ValueError("evidence memory_id must not be empty")
+        if self.source_id is not None and not self.source_id:
+            raise ValueError("evidence source_id must not be empty")
+        for value in (self.start_seconds, self.end_seconds):
+            if value is not None and (
+                isinstance(value, bool) or not math.isfinite(value) or value < 0
+            ):
+                raise ValueError("evidence interval values must be finite and non-negative")
+        if self.end_seconds is not None and (
+            self.start_seconds is None or self.end_seconds <= self.start_seconds
+        ):
+            raise ValueError("evidence end_seconds must be later than start_seconds")
+
+    def json(self) -> dict[str, object]:
+        return {
+            "memory_id": self.memory_id,
+            "source_id": self.source_id,
+            "start_seconds": self.start_seconds,
+            "end_seconds": self.end_seconds,
+        }
+
+
+def evidence_from_hit(hit: SearchHit) -> EvidenceInterval:
+    source_id = hit.metadata.get("source_id")
+    start = hit.metadata.get("start_seconds")
+    end = hit.metadata.get("end_seconds")
+    return EvidenceInterval(
+        hit.id,
+        source_id if isinstance(source_id, str) else None,
+        _optional_seconds(start),
+        _optional_seconds(end),
+    )
+
+
+def limited_source_evidence(source: ContextExcerpt | ContextProjection) -> EvidenceInterval:
+    """Record limited delivery without certifying original media, complete spans, or support."""
+    context = source.context
+    return EvidenceInterval(
+        source.source_memory_id,
+        None if context is None else context.source_id,
+        None,
+        None,
+    )
+
+
+def _optional_seconds(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) and number >= 0 else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,8 +327,6 @@ class SampleResult:
         return identity if self.arm == DEFAULT_ARM else f"{self.arm}:{identity}"
 
     def json(self) -> dict[str, object]:
-        from sensemem.benchmarks.eval_diagnostics import quality_diagnostics
-
         payload: dict[str, object] = {
             "schema_version": EVAL_SCHEMA_VERSION,
             "sample_id": self.sample_id,
@@ -395,3 +478,185 @@ def _failure_message(error: BaseException) -> str | None:
             return " ".join(message.split())[:_FAILURE_MESSAGE_CHARS]
     text = " ".join(str(error).split())
     return text[:_FAILURE_MESSAGE_CHARS] or None
+
+
+async def model_operation(
+    semaphore: asyncio.Semaphore | None, operation: Callable[[], Awaitable[_Retried]]
+) -> _Retried:
+    if semaphore is None:
+        return await operation()
+    async with semaphore:
+        pending = asyncio.ensure_future(operation())
+        try:
+            return await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            # Cancelling the waiter cannot stop synchronous SDK work or release its slot early.
+            while not pending.done():
+                try:
+                    await asyncio.shield(pending)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not pending.cancelled():
+                pending.exception()
+            raise
+
+
+def quality_diagnostics(sample: SampleResult) -> dict[str, object]:
+    """Join observed boundaries without inferring missing spans or assigning causal blame."""
+    key = next((key for key in GOLD_SOURCE_KEYS if gold_source_groups(sample.metadata, key)), None)
+    groups = () if key is None else gold_source_groups(sample.metadata, key)
+    unresolved = sample.metadata.get("unresolved_evidence_ids", ())
+
+    def coverage(sources: Sequence[str] | None) -> dict[str, object] | None:
+        if sources is None or not groups or unresolved or any(not item.strip() for item in sources):
+            return None
+        present = set(sources)
+        matched = [index for index, group in enumerate(groups) if present.intersection(group)]
+        return {
+            "matched_groups": matched,
+            "group_count": len(groups),
+            "recall": len(matched) / len(groups),
+            "all_present": len(matched) == len(groups),
+        }
+
+    def layer(sources: Sequence[str] | None, measurement: str) -> dict[str, object]:
+        return {
+            "observed": sources is not None,
+            "measurement": measurement,
+            "source_ids": None if sources is None else list(dict.fromkeys(sources)),
+            "source_coverage": coverage(sources),
+        }
+
+    organized = _diagnostic_sources(sample.generation_evidence)
+    layers = {
+        "input": layer(sample.input_source_ids, "eligible_labelled_input_sources"),
+        "retrieval": layer(
+            sample.ranked_source_ids if sample.ranked_source_ids_complete else None,
+            "ranked_candidates_before_recall_and_generation",
+        ),
+        "organization": layer(organized, "last_observed_answerer_input"),
+    }
+    layers["input"].update(
+        eligible_source_count=sample.candidate_count,
+        ingest_failure_count=sample.ingest_failure_count,
+        representation_quality=None,
+        index_quality=None,
+    )
+    layers["organization"].update(
+        observed=sample.generation_evidence is not None,
+        partial_source_ids=list(
+            dict.fromkeys(item.source_id for item in sample.excerpt_evidence if item.source_id)
+        ),
+        text_only_source_ids=list(
+            dict.fromkeys(item.source_id for item in sample.projection_evidence if item.source_id)
+        ),
+    )
+    request = sample.grounding_request
+    record_ids = None if request is None else _diagnostic_ids(request.get("record_ids"))
+    # Returned hits cannot map records removed by backend packing. The independently observed
+    # answerer input includes those records, and can also include recall-plan additions.
+    by_id = {
+        item.memory_id: item.source_id
+        for item in sample.generation_evidence or ()
+        if item.source_id is not None
+    }
+    unmapped = [] if record_ids is None else [item for item in record_ids if item not in by_id]
+    delivered = (
+        None if record_ids is None or unmapped else tuple(by_id[item] for item in record_ids)
+    )
+    layers["reader_input"] = {
+        **layer(delivered, "last_prepared_generation_request"),
+        "observed": record_ids is not None,
+        "record_ids": record_ids,
+        "unmapped_record_ids": unmapped,
+        "asset_ids": None if request is None else request.get("asset_ids"),
+        "text_bytes": None if request is None else request.get("text_bytes"),
+        "media_fallback": None if request is None else request.get("media_fallback"),
+        "successful": None if request is None else request.get("successful"),
+        "perception_quality": None,
+    }
+    layers["answer"] = {
+        "observed": bool(sample.prediction) or sample.error_code is not None,
+        "score": sample.score,
+        "abstained": sample.abstained,
+        "error_code": sample.error_code,
+        "scorer_error": sample.scorer_error,
+        "reader_quality": None,
+    }
+    return {
+        "trace_id": sample.trace_id,
+        "answer_span_id": sample.answer_span_id,
+        "observation_origin": "response_cache" if sample.cached else "execution",
+        "gold_source_key": key,
+        "label_granularity": None if key is None else "source_group",
+        "fact_span_coverage": None,
+        "causal_attribution": None,
+        "layers": layers,
+    }
+
+
+def _diagnostic_sources(evidence: Sequence[EvidenceInterval] | None) -> tuple[str, ...] | None:
+    if evidence is None or any(item.source_id is None for item in evidence):
+        return None
+    return tuple(cast(str, item.source_id) for item in evidence)
+
+
+def _diagnostic_ids(value: object) -> list[str] | None:
+    if not isinstance(value, list | tuple) or any(not isinstance(item, str) for item in value):
+        return None
+    return list(value)
+
+
+def summarize_diagnostics(samples: Sequence[SampleResult]) -> dict[str, object]:
+    """Report separate observation, label and score denominators for every boundary."""
+    diagnostics = [quality_diagnostics(sample) for sample in samples]
+    layers: dict[str, object] = {}
+    for name in LAYERS[:-1]:
+        rows = [
+            cast(dict[str, dict[str, object]], diagnostic["layers"])[name]
+            for diagnostic in diagnostics
+        ]
+        measured = [row for row in rows if row["source_coverage"] is not None]
+        complete = [
+            (sample, row)
+            for sample, row in zip(samples, rows, strict=True)
+            if row["source_coverage"] is not None
+            and cast(dict[str, object], row["source_coverage"])["all_present"] is True
+        ]
+        scores = [sample.score for sample, _ in complete if sample.score is not None]
+        layers[name] = {
+            "observed_count": sum(row["observed"] is True for row in rows),
+            "coverage_measured_count": len(measured),
+            "all_labelled_sources_present_count": len(complete),
+            "scored_with_all_labelled_sources_count": len(scores),
+            "mean_score_with_all_labelled_sources": statistics.fmean(scores) if scores else None,
+            "abstained_with_all_labelled_sources_count": sum(
+                sample.abstained for sample, _ in complete
+            ),
+            "errors_with_all_labelled_sources_count": sum(
+                sample.error_code is not None or sample.scorer_error is not None
+                for sample, _ in complete
+            ),
+        }
+    scores = [sample.score for sample in samples if sample.score is not None]
+    layers["answer"] = {
+        "observed_count": sum(
+            bool(sample.prediction) or sample.error_code is not None for sample in samples
+        ),
+        "scored_count": len(scores),
+        "mean_score": statistics.fmean(scores) if scores else None,
+        "error_count": sum(sample.error_code is not None for sample in samples),
+        "scorer_error_count": sum(sample.scorer_error is not None for sample in samples),
+        "abstained_count": sum(sample.abstained for sample in samples),
+    }
+    return {
+        "question_count": len(samples),
+        "source_labelled_question_count": sum(
+            diagnostic["gold_source_key"] is not None for diagnostic in diagnostics
+        ),
+        "fact_span_labelled_question_count": 0,
+        "causal_attribution": None,
+        "layers": layers,
+    }

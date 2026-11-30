@@ -33,13 +33,13 @@ from sensemem import (
     MemoryOperation,
     MemorySettings,
     Modality,
+    OpenAICompletion,
     RecordKind,
     SenseMemError,
     VisionDescriptionBackend,
 )
 from sensemem.benchmarks.control_plane import _PreferenceFormer, evaluate_scenario
 from sensemem.benchmarks.quality_support import CaseResult, QualityReport, _FixtureEmbedder
-from sensemem.models.openai_completion import OpenAICompletion
 
 FIXTURE_VERSION = "sensemem-workflow-quality-v3"
 _REFERENCE = datetime(2026, 3, 2, 12, tzinfo=timezone.utc)

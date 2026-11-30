@@ -4,13 +4,13 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Generator, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum
 from typing import Protocol, cast, runtime_checkable
 
 import sensemem.perception as perception
-from sensemem._value_validation import _require_aware, _require_interval
+from sensemem._validation import require_aware, require_interval
 from sensemem.capabilities import EmbeddingRoute
 from sensemem.content import AssetRef, ContentPart
 from sensemem.control_values import MemoryOperation, MemoryTrigger, QueryFailure
@@ -130,6 +130,23 @@ class ModelInput:
         return tuple(result)
 
 
+def prefix_model_input_text(value: ModelInput, prefix: str) -> ModelInput:
+    """Prepend ``prefix`` to text content only, leaving bare media inputs unchanged."""
+    if not value.text:
+        return value
+    return replace(
+        value,
+        text=prefix + value.text,
+        parts=tuple(
+            replace(part, value=prefix + part.value)
+            if part.kind != "asset"
+            and all(earlier.kind == "asset" for earlier in value.parts[:position])
+            else part
+            for position, part in enumerate(value.parts)
+        ),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class EventObservation:
     """One ordered source chunk, retaining its capture interval and native evidence."""
@@ -145,7 +162,7 @@ class EventObservation:
             self.occurred_end, datetime
         ):
             raise ValidationError("event observation requires occurred_at and occurred_end")
-        _require_interval(self.occurred_at, self.occurred_end)
+        require_interval(self.occurred_at, self.occurred_end)
 
 
 @runtime_checkable
@@ -198,8 +215,8 @@ class FormationInput:
             raise ValidationError("formation input content must be a ModelInput")
         if not isinstance(self.context, ObservationContext):
             raise ValidationError("formation input context must be an ObservationContext")
-        _require_interval(self.occurred_at, self.occurred_end)
-        _require_aware(self.created_at, "formation input created_at")
+        require_interval(self.occurred_at, self.occurred_end)
+        require_aware(self.created_at, "formation input created_at")
         try:
             history = tuple(self.history)
         except TypeError:

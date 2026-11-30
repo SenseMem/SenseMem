@@ -28,6 +28,7 @@ from sensemem.infrastructure.local.store._lineage import (
     active_evidence_dependent_closure,
     current_evidence_ids,
 )
+from sensemem.infrastructure.local.store._membership import IDENTITY_MEMORY_SQL
 from sensemem.infrastructure.local.store.rows import validated_identity_modality
 from sensemem.types import EvidenceBasis, RecordKind
 
@@ -282,24 +283,8 @@ def merge_named_identity_links(
     naming assertion's own row -- is skipped, because it already renders as its own actors hit.
     """
     placeholders = ", ".join("?" for _memory_id in batch)
-    rows = connection.execute(
-        f"""
-        SELECT ma.memory_id AS memory_id, sp.speaker_id AS identity_id
-        FROM memory_assets AS ma
-        JOIN speech_segments AS sp ON sp.asset_id = ma.asset_id
-        WHERE ma.memory_id IN ({placeholders}) AND sp.speaker_id IS NOT NULL
-        UNION
-        SELECT ma.memory_id AS memory_id, f.identity_id AS identity_id
-        FROM memory_assets AS ma
-        JOIN face_observations AS f ON f.asset_id = ma.asset_id
-        WHERE ma.memory_id IN ({placeholders})
-        UNION
-        SELECT s.memory_id AS memory_id, s.identity_id AS identity_id
-        FROM memory_semantics AS s
-        WHERE s.memory_id IN ({placeholders}) AND s.identity_id IS NOT NULL
-        """,
-        (*batch, *batch, *batch),
-    ).fetchall()
+    statement = IDENTITY_MEMORY_SQL.format(predicate=f"memory_id IN ({placeholders})")
+    rows = connection.execute(statement, (*batch, *batch, *batch)).fetchall()
     for row in rows:
         identity_id = row_text(row, "identity_id")
         entry = named.get(identity_id)

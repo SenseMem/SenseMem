@@ -12,16 +12,25 @@ from typing import TYPE_CHECKING, Literal, cast
 from opentelemetry import trace
 from opentelemetry.trace import Tracer
 
-from sensemem import AbstentionReason, AnswerPolicy, AssetRef, MemorySpec, Modality, SearchHit
+from sensemem import (
+    AbstentionReason,
+    AnswerPolicy,
+    AssetRef,
+    MemorySpec,
+    Modality,
+    ModelInput,
+    OpenAICompletion,
+    SearchHit,
+)
 from sensemem._telemetry import (
     MODEL_MODULE,
     SPAN_KIND,
     mark_model_requests,
     model_span,
 )
+from sensemem.benchmarks._contracts import MODALITY_BY_SUFFIX
 from sensemem.benchmarks.baseline_prompts import baseline_system_prompt
 from sensemem.benchmarks.eval_config import (
-    _MODALITY_BY_SUFFIX,
     BASELINE_ARMS,
     _generation_temperature,
 )
@@ -39,8 +48,6 @@ from sensemem.models._openai_telemetry import (
     _record_openai_provenance,
     _record_usage_batch,
 )
-from sensemem.models.base import ModelInput
-from sensemem.models.openai_completion import OpenAICompletion
 
 if TYPE_CHECKING:
     from openai.types.chat import ChatCompletion
@@ -231,7 +238,7 @@ class _BaselineGenerator:
         cached = self._query_asset_cache.get(resolved)
         if cached is not None:
             return cached
-        modality = _MODALITY_BY_SUFFIX.get(resolved.suffix.casefold())
+        modality = MODALITY_BY_SUFFIX.get(resolved.suffix.casefold())
         if modality is None:
             raise ValueError(f"benchmark query media has unsupported suffix: {resolved}")
         asset = _media_asset_ref(resolved, modality)

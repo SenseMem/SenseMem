@@ -7,8 +7,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
-from sensemem._content import content_atoms
-from sensemem.content import AssetRef, Blob, ContentInput
+from sensemem.content import AssetRef, Blob, ContentInput, content_atoms
 from sensemem.exceptions import SenseMemError, StorageError, ValidationError
 from sensemem.infrastructure.local.assets import AssetStoreError, AssetTooLargeError
 from sensemem.infrastructure.local.store import StoredAsset
@@ -20,7 +19,7 @@ from sensemem.kernel.content import (
     prepare_memory,
 )
 from sensemem.kernel.hydration import Hydrator
-from sensemem.kernel.lifecycle import Lifecycle, OperationAssets
+from sensemem.kernel.lifecycle import Lifecycle, OperationLease
 from sensemem.kernel.runtime import Storage, translate_storage_errors
 from sensemem.kernel.validation import MAX_TEXT_CHARACTERS, validated_text
 from sensemem.models.base import ModelInput
@@ -53,7 +52,7 @@ class Materializer:
     def materialize_content(
         self,
         content: ContentInput,
-        operation: OperationAssets,
+        operation: OperationLease,
     ) -> PreparedContent:
         """Validate atoms, persist supplied media and lease every referenced asset."""
         atoms = content_atoms(content)
@@ -85,7 +84,7 @@ class Materializer:
         content: ContentInput,
         *,
         index: int,
-        operation: OperationAssets,
+        operation: OperationLease,
         occurred_at: datetime | None,
         occurred_end: datetime | None,
         metadata: Mapping[str, object] | None,
@@ -110,7 +109,7 @@ class Materializer:
     def _materialize_atom(
         self,
         atom: Path | Blob | AssetRef,
-        operation: OperationAssets,
+        operation: OperationLease,
     ) -> StoredAsset:
         try:
             if isinstance(atom, Path):
@@ -154,7 +153,7 @@ class Materializer:
     def _resolve_asset_reference(
         self,
         reference: AssetRef,
-        operation: OperationAssets,
+        operation: OperationLease,
     ) -> StoredAsset:
         try:
             with self._write_lock, translate_storage_errors("resolve media reference"):

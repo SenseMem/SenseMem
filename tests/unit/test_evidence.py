@@ -354,8 +354,15 @@ def test_large_omitted_fanout_is_counted_with_bounded_shared_overlap() -> None:
     rendered = json.dumps(payloads)
     assert "private-source-" not in rendered
     assert len(rendered) - len(json.dumps(_large_payload(100)[1])) < 10
-    assert prompts._answer_system_prompt(hits, {}, payloads) == (
-        prompts._GROUNDED_SYSTEM_PROMPT
-        + prompts._QUALIFIED_EVIDENCE_PROMPT
-        + prompts._COMPACT_PROVENANCE_PROMPT
+    assert prompts.answer_system_prompt(
+        has_qualified_evidence=any(hit.context is not None for hit in hits),
+        has_compact_provenance=any(
+            isinstance(context := payload.get("context"), dict)
+            and "sources_not_in_context_count" in context
+            for payload in payloads
+        ),
+    ) == (
+        prompts.GROUNDED_SYSTEM_PROMPT
+        + prompts.QUALIFIED_EVIDENCE_PROMPT
+        + prompts.COMPACT_PROVENANCE_PROMPT
     )

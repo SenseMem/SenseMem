@@ -16,18 +16,42 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Literal, TypeAlias
 
-from fastapi import Depends, FastAPI, HTTPException, Request
-from pydantic import Field, StringConstraints, field_validator, model_validator
+from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi.responses import JSONResponse
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
-from sensemem import AsyncMemory, Blob, MemoryRecord, MemorySpec, SearchHit
-from sensemem.api.content import StrictModel
-from sensemem.api.errors import register_error_handlers
+from sensemem import (
+    AsyncMemory,
+    Blob,
+    ContentInput,
+    IdentityNotFoundError,
+    MemoryNotFoundError,
+    MemoryRecord,
+    MemorySpec,
+    ModelError,
+    SearchHit,
+    SenseMemError,
+    StorageError,
+    ValidationError,
+)
 from sensemem.benchmarks.artifact_io import encode_json_bytes, replace_artifact_files
 from sensemem.benchmarks.eval_config import _read_config_document
-from sensemem.content import ContentInput
-from sensemem.infrastructure.local._lock import DataDirectoryLock
+from sensemem.benchmarks.isolation import DirectoryLock
 
 _Text = Annotated[str, StringConstraints(strict=True, min_length=1, pattern=r"\S")]
+
+
+class _StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
 _IMAGE_BYTES = 10 * 1024 * 1024
 _TOTAL_IMAGE_BYTES = 30 * 1024 * 1024
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -52,12 +76,12 @@ def _image(url: str) -> Blob:
     return Blob(data=data, media_type=header[5:-7])
 
 
-class _TextPart(StrictModel):
+class _TextPart(_StrictModel):
     type: Literal["text"]
     text: _Text
 
 
-class _ImageURL(StrictModel):
+class _ImageURL(_StrictModel):
     url: _Text
 
     @field_validator("url")
@@ -67,7 +91,7 @@ class _ImageURL(StrictModel):
         return value
 
 
-class _ImagePart(StrictModel):
+class _ImagePart(_StrictModel):
     type: Literal["image_url"]
     image_url: _ImageURL
 
@@ -98,7 +122,7 @@ def _timestamp(value: int | None) -> datetime | None:
     return None if value is None else _EPOCH + timedelta(milliseconds=value)
 
 
-class _Message(StrictModel):
+class _Message(_StrictModel):
     role: Literal["user", "assistant"]
     content: _Content
     timestamp: Annotated[int, Field(strict=True)] | None = None
@@ -113,7 +137,7 @@ class _Message(StrictModel):
         return value
 
 
-class AddRequest(StrictModel):
+class AddRequest(_StrictModel):
     request_id: _Text
     messages: Annotated[list[_Message], Field(min_length=1)]
     user_id: _Text
@@ -126,7 +150,7 @@ class AddRequest(StrictModel):
         return self
 
 
-class SearchRequest(StrictModel):
+class SearchRequest(_StrictModel):
     query: _Content
     options: list[_Text] | None = None
     user_id: _Text
@@ -206,12 +230,31 @@ def _fallback_content(hit: SearchHit) -> object:
     return parts
 
 
+def _register_error_handlers(app: FastAPI) -> None:
+    @app.exception_handler(SenseMemError)
+    async def sensemem_error(_request: Request, error: SenseMemError) -> JSONResponse:
+        if isinstance(error, ValidationError):
+            code = status.HTTP_422_UNPROCESSABLE_CONTENT
+        elif isinstance(error, (MemoryNotFoundError, IdentityNotFoundError)):
+            code = status.HTTP_404_NOT_FOUND
+        elif isinstance(error, ModelError):
+            code = status.HTTP_502_BAD_GATEWAY
+        elif isinstance(error, StorageError):
+            code = status.HTTP_503_SERVICE_UNAVAILABLE
+        else:
+            code = status.HTTP_500_INTERNAL_SERVER_ERROR
+        return JSONResponse(
+            status_code=code,
+            content={"code": error.code, "reason": error.reason, "message": str(error)},
+        )
+
+
 def create_app(  # noqa: C901 - Add and Search share authorization and per-user ownership
     *,
     data_root: Path,
     memory_factory: Callable[[Path], AsyncMemory],
     api_key: str | None,
-    data_root_lock: DataDirectoryLock | None = None,
+    data_root_lock: DirectoryLock | None = None,
 ) -> FastAPI:
     """Serve the benchmark contract using one physically isolated store per user ID."""
     root = data_root.expanduser().resolve()
@@ -219,14 +262,14 @@ def create_app(  # noqa: C901 - Add and Search share authorization and per-user 
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        owner = DataDirectoryLock(root) if data_root_lock is None else data_root_lock
+        owner = DirectoryLock(root) if data_root_lock is None else data_root_lock
         try:
             yield
         finally:
             owner.close()
 
     app = FastAPI(title="SenseMem Agent Memory Leaderboard adapter", lifespan=lifespan)
-    register_error_handlers(app)
+    _register_error_handlers(app)
 
     def authorize(request: Request) -> None:
         if api_key is None:
@@ -352,7 +395,7 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> int:
 
     with ExitStack() as cleanup:
         root = arguments.data_root.expanduser().resolve()
-        owner = DataDirectoryLock(root)
+        owner = DirectoryLock(root)
         cleanup.callback(owner.close)
         pool = _BackendPool(ModelConfig(), memory_config=config)
         cleanup.callback(pool.close)

@@ -36,13 +36,12 @@ from sensemem.benchmarks.download import acquire_inputs
 from sensemem.benchmarks.eval_adapters import (
     load_task,
 )
+from sensemem.benchmarks.eval_answers import _score
 from sensemem.benchmarks.eval_arms import _Arm
-from sensemem.benchmarks.eval_config import _Arguments, _JudgeConfig
+from sensemem.benchmarks.eval_config import EvaluationOptions, _Arguments, _JudgeConfig
 from sensemem.benchmarks.eval_metrics import _comparisons, _in_run_blind_rows, _metrics
-from sensemem.benchmarks.eval_options import EvaluationOptions
 from sensemem.benchmarks.eval_results import SampleResult
 from sensemem.benchmarks.eval_runner import run_loaded_task
-from sensemem.benchmarks.eval_samples import _score
 from sensemem.benchmarks.isolation import BenchmarkRun
 from sensemem.benchmarks.mosaic import (
     MOSAIC_DATA_SHA256,

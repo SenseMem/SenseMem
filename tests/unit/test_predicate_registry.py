@@ -5,8 +5,8 @@ from datetime import datetime, timezone
 import pytest
 
 from sensemem import EvidenceBasis, FormationProposal, RecordKind, SpatialAnchor, SpatialContext
+from sensemem._predicates import PREDICATES, PredicateDefinition, resolve_predicate
 from sensemem.kernel.formation_rules import formation_context, formation_memory_id
-from sensemem.kernel.predicates import PREDICATES, PredicateDefinition, resolve_predicate
 
 
 def _lineage(

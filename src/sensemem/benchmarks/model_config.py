@@ -11,10 +11,11 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from sensemem._validation import absolute_http_url
+from sensemem import AnswerPolicy, Modality
+from sensemem.benchmarks._contracts import absolute_http_url
 from sensemem.benchmarks.eval_regression import PERFORMANCE_BUDGET_NAMES
-from sensemem.models._openai_defaults import DEFAULT_GENERATION_MODEL
-from sensemem.types import AnswerPolicy, Modality
+
+DEFAULT_GENERATION_MODEL = "gpt-5-mini-2025-08-07"
 
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 # An hour bounds nothing a benchmark run cares about: a request the server never answers

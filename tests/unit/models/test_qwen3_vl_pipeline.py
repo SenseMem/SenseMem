@@ -152,8 +152,8 @@ def test_other_requests_prepare_while_inference_is_locked_and_close_waits(
             try:
                 assert other_ready.wait(5)
                 closing = executor.submit(model.close)
-                with model._lock:
-                    assert model._lock.wait_for(lambda: model._engine is None, timeout=5)
+                with model._gate.condition:
+                    assert model._gate.condition.wait_for(lambda: model._gate.closed, timeout=5)
                 assert not closing.done()
                 assert not runtime.shutdown.is_set()
                 with pytest.raises(ModelError, match="closed"):

@@ -6,14 +6,17 @@ import hashlib
 import json
 import math
 import os
+import re
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from functools import cache
 from pathlib import Path
 from typing import Literal, TypeAlias, TypeVar, cast
 
+from sensemem import ValidationError
+from sensemem.benchmarks._contracts import MODALITY_BY_SUFFIX
 from sensemem.benchmarks.egotempo import EgoTempoQuestion
 from sensemem.benchmarks.mem_gallery import (
     MemGalleryQuestion,
@@ -25,7 +28,6 @@ from sensemem.benchmarks.personamem_v3 import PersonaMemQuery
 from sensemem.benchmarks.prompts import _choice_prompt, _free_text_parts, _free_text_prompt
 from sensemem.benchmarks.supermemory_vqa import SuperMemoryQuestion
 from sensemem.benchmarks.task_catalog import TaskSpec
-from sensemem.kernel.temporal import temporal_context
 
 ScoreKind = Literal["choice", "text", "submission"]
 Limit: TypeAlias = int | float | None
@@ -33,22 +35,49 @@ _T = TypeVar("_T")
 # ponytail: eight readers saturate the benchmark NVMe without unbounded file descriptors; expose
 # this only if supported storage profiles demonstrate a materially different optimum.
 _DIGEST_WORKERS = min(8, os.cpu_count() or 1)
-_MEDIA_SUFFIXES = frozenset(
-    {
-        ".aac",
-        ".flac",
-        ".jpeg",
-        ".jpg",
-        ".m4a",
-        ".mkv",
-        ".mov",
-        ".mp3",
-        ".mp4",
-        ".png",
-        ".wav",
-        ".webm",
-    }
+_MEDIA_SUFFIXES = frozenset(MODALITY_BY_SUFFIX)
+_TODAY_ISO_DATE = re.compile(r"\btoday\s+is\s+(\d{4}-\d{2}-\d{2})", re.IGNORECASE)
+_MONTH_NAME = (
+    r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?"
 )
+_TODAY_NAMED_DATE = re.compile(
+    r"\btoday\s+is\s+(?:the\s+)?(?:"
+    rf"(?P<month>{_MONTH_NAME})\b\.?\s*,?\s*(?P<day>\d{{1,2}})(?!\d)(?:st|nd|rd|th)?"
+    rf"|(?P<day_first>\d{{1,2}})(?:st|nd|rd|th)?\s+(?:of\s+)?(?P<month_second>{_MONTH_NAME})\b\.?"
+    r")(?:\s*,?\s*(?P<year>\d{4})\b)?",
+    re.IGNORECASE,
+)
+_MONTHS = {
+    name: index
+    for index, name in enumerate(
+        ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"),
+        start=1,
+    )
+}
+
+
+def _infer_reference_at(text: str, latest: datetime) -> datetime:
+    """Resolve an explicit 'Today is ...' question anchor against the corpus clock."""
+    match = _TODAY_ISO_DATE.search(text)
+    try:
+        if match is not None:
+            anchored = date.fromisoformat(match.group(1))
+        else:
+            match = _TODAY_NAMED_DATE.search(text)
+            if match is None:
+                return latest
+            month_name = match.group("month") or match.group("month_second")
+            day = match.group("day") or match.group("day_first")
+            month = _MONTHS[month_name[:3].casefold()]
+            anchored = date(
+                int(match.group("year")) if match.group("year") is not None else latest.year,
+                month,
+                int(day),
+            )
+    except ValueError:
+        raise ValidationError("today reference date is invalid") from None
+    return datetime.combine(anchored, time.min, tzinfo=latest.tzinfo)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1749,12 +1778,11 @@ def _with_corpus_reference(unit: EvalUnit) -> EvalUnit:
             if question.reference_at is not None
             else replace(
                 question,
-                reference_at=temporal_context(
+                reference_at=_infer_reference_at(
                     question.source_question
                     or "\n".join(part for part in question.content if isinstance(part, str)),
                     latest,
-                    infer_reference=True,
-                )[0],
+                ),
             )
             for question in unit.questions
         ),

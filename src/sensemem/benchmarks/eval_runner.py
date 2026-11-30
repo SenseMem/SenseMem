@@ -17,22 +17,24 @@ from opentelemetry.trace import StatusCode, Tracer
 from sensemem import (
     AsyncMemory,
 )
-from sensemem._telemetry import (
-    SPAN_KIND,
-    traced_span,
-)
 from sensemem.benchmarks.eval_adapters import (
     EvalQuestion,
     EvalUnit,
     LoadedTask,
     MemoryItem,
 )
-from sensemem.benchmarks.eval_answers import _answer_many
+from sensemem.benchmarks.eval_answers import (
+    _answer_many,
+    build_sample,
+    cache_outcome,
+    cached_results,
+)
 from sensemem.benchmarks.eval_arms import (
     PRODUCT_ARM,
     _Arm,
 )
 from sensemem.benchmarks.eval_cache import ResponseCache
+from sensemem.benchmarks.eval_config import EvaluationOptions
 from sensemem.benchmarks.eval_console import (
     _ignore_progress,
 )
@@ -51,21 +53,17 @@ from sensemem.benchmarks.eval_inputs import (
     _planned_ingest_count,
     _prefix_end,
 )
-from sensemem.benchmarks.eval_options import EvaluationOptions
 from sensemem.benchmarks.eval_results import (
     DEFAULT_ARM,
+    SDK_OPERATION_LIMIT,
     FailureDetail,
+    MemoryFactory,
     SampleResult,
+    SearchReplay,
     _AnswerOutcome,
     _SystemicEmbeddingFailure,
+    model_operation,
 )
-from sensemem.benchmarks.eval_runtime import (
-    _SDK_OPERATION_LIMIT,
-    MemoryFactory,
-    _model_operation,
-    _SearchReplay,
-)
-from sensemem.benchmarks.eval_samples import _cache_outcome, _cached_results, _sample
 from sensemem.benchmarks.eval_telemetry import (
     BENCHMARK_ARM,
     BENCHMARK_DIAGNOSTIC_SPAN,
@@ -74,6 +72,8 @@ from sensemem.benchmarks.eval_telemetry import (
     BENCHMARK_TASK,
     DIAGNOSTIC_PURPOSE,
     SHARED_BENCHMARK_ARM,
+    SPAN_KIND,
+    benchmark_span,
 )
 from sensemem.benchmarks.isolation import BenchmarkRun
 from sensemem.benchmarks.personamem_v3_results import complete_lifecycle
@@ -94,7 +94,7 @@ async def run_loaded_task(  # noqa: C901 - bounded workers also own one isolated
     on_progress: Callable[[int, int], None] | None = None,
     on_ingest_progress: Callable[[int, int], None] | None = None,
     on_activity: Callable[[str], None] | None = None,
-    on_search_replay_ready: Callable[[_SearchReplay], None] | None = None,
+    on_search_replay_ready: Callable[[SearchReplay], None] | None = None,
     prefetch_speech: Callable[[Sequence[MemoryItem]], None] | None = None,
     run_state: IngestRunState | None = None,
 ) -> tuple[SampleResult, ...]:
@@ -109,7 +109,7 @@ async def run_loaded_task(  # noqa: C901 - bounded workers also own one isolated
     worker_count = min(options.unit_concurrency, 16, len(task.units))
     request_semaphore = asyncio.Semaphore(options.request_concurrency)
     # Ingest and answers borrow the same process budget only while doing work.
-    model_semaphore = asyncio.Semaphore(_SDK_OPERATION_LIMIT)
+    model_semaphore = asyncio.Semaphore(SDK_OPERATION_LIMIT)
     completed = 0
     total = sum(len(unit.questions) for unit in task.units) * len(arms)
     notify_progress = on_progress or _ignore_progress
@@ -223,7 +223,7 @@ async def run_loaded_task(  # noqa: C901 - bounded workers also own one isolated
             memory_factory=memory_factory,
             unit_concurrency=options.unit_concurrency,
             request_semaphore=asyncio.Semaphore(
-                min(options.request_concurrency, _SDK_OPERATION_LIMIT)
+                min(options.request_concurrency, SDK_OPERATION_LIMIT)
             ),
             recall_limit=options.recall_limit,
             arms=arms,
@@ -278,7 +278,7 @@ async def _measure_standalone_searches(  # noqa: C901 - setup failures need per-
         instance_semaphore: asyncio.Semaphore,
     ) -> None:
         try:
-            with traced_span(
+            with benchmark_span(
                 selected_tracer,
                 BENCHMARK_DIAGNOSTIC_SPAN,
                 attributes=span_attributes(sample),
@@ -315,7 +315,7 @@ async def _measure_standalone_searches(  # noqa: C901 - setup failures need per-
         async with store_semaphore:
             opened = False
             try:
-                with traced_span(
+                with benchmark_span(
                     selected_tracer,
                     _BENCHMARK_SEARCH_REPLAY_SETUP_SPAN,
                     attributes={
@@ -327,7 +327,7 @@ async def _measure_standalone_searches(  # noqa: C901 - setup failures need per-
                 ):
                     async with memory_factory(path) as memory:
                         opened = True
-                        instance_semaphore = asyncio.Semaphore(_SDK_OPERATION_LIMIT)
+                        instance_semaphore = asyncio.Semaphore(SDK_OPERATION_LIMIT)
                         await asyncio.gather(
                             *(
                                 measure_one(memory, question, sample, instance_semaphore)
@@ -340,7 +340,7 @@ async def _measure_standalone_searches(  # noqa: C901 - setup failures need per-
                     # zero-work error attempt per planned question so missing measurements cannot
                     # masquerade as a complete successful distribution.
                     for _question, sample in questions:
-                        with traced_span(
+                        with benchmark_span(
                             selected_tracer,
                             BENCHMARK_DIAGNOSTIC_SPAN,
                             attributes=span_attributes(sample),
@@ -372,7 +372,7 @@ async def _run_unit(  # noqa: C901 - causal ingest and store-readiness share one
     run_state: IngestRunState | None = None,
 ) -> tuple[SampleResult, ...]:
     run_state = run_state or IngestRunState()
-    model_semaphore = model_semaphore or asyncio.Semaphore(_SDK_OPERATION_LIMIT)
+    model_semaphore = model_semaphore or asyncio.Semaphore(SDK_OPERATION_LIMIT)
     ordered = tuple((arm, question) for arm in arms for question in unit.questions)
     notify_store_ready = on_store_ready or _ignore_store_ready
     notify_ingested = on_ingested or _ignore_ingested
@@ -380,7 +380,7 @@ async def _run_unit(  # noqa: C901 - causal ingest and store-readiness share one
     results: dict[tuple[str, str], SampleResult] = {}
     for arm in arms:
         results.update(
-            _cached_results(
+            cached_results(
                 response_cache,
                 task,
                 unit,
@@ -478,7 +478,7 @@ async def _run_unit(  # noqa: C901 - causal ingest and store-readiness share one
                     ingested = end
                     if options.deliberate:
                         notify_activity("deliberating")
-                        run_state.operations_applied += await _model_operation(
+                        run_state.operations_applied += await model_operation(
                             model_semaphore, lambda: _deliberate_after_ingest(memory)
                         )
                 pending = end
@@ -523,7 +523,7 @@ async def _run_unit(  # noqa: C901 - causal ingest and store-readiness share one
         for arm, question in ordered:
             identity = (arm.name, question.question_id)
             if identity not in results:
-                results[identity] = _sample(
+                results[identity] = build_sample(
                     task,
                     unit,
                     question,
@@ -573,7 +573,7 @@ async def _answer_arms(
             request_semaphore=request_semaphore,
             model_semaphore=model_semaphore,
             on_answer=partial(
-                _cache_outcome,
+                cache_outcome,
                 response_cache,
                 task,
                 unit,
@@ -589,7 +589,7 @@ async def _answer_arms(
             cluster_answers=cluster_answers,
         )
         for question, outcome in zip(questions, answered, strict=True):
-            results[(arm.name, question.question_id)] = _sample(
+            results[(arm.name, question.question_id)] = build_sample(
                 task,
                 unit,
                 question,

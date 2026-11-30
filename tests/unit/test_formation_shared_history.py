@@ -292,7 +292,7 @@ def test_shared_history_prompt_changes_both_formation_recipe_identities(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     before = (OpenAICompletion(), OpenAICompletion(generation_response_format="json_schema"))
-    monkeypatch.setattr(prompts, "_FORMATION_SYSTEM_PROMPT", "previous formation presentation")
+    monkeypatch.setattr(prompts, "FORMATION_SYSTEM_PROMPT", "previous formation presentation")
     after = (OpenAICompletion(), OpenAICompletion(generation_response_format="json_schema"))
     for old, new in zip(before, after, strict=True):
         assert old.formation_space != new.formation_space

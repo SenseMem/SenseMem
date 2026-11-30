@@ -5,8 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, fields
 from itertools import combinations
 
-from sensemem._validation import positive_int
-from sensemem._value_validation import _text
+from sensemem._validation import non_negative_int, nonempty_text, positive_int
 from sensemem.exceptions import ValidationError
 from sensemem.types import Modality
 
@@ -85,10 +84,9 @@ class MemoryCapabilities:
     speaker_recognition: bool = False
 
     def __post_init__(self) -> None:
-        _text(self.embedding_model, "embedding_model")
-        _text(self.embedding_space, "embedding_space")
-        if not isinstance(self.embedding_dimension, int) or self.embedding_dimension <= 0:
-            raise ValidationError("embedding_dimension must be a positive integer")
+        nonempty_text(self.embedding_model, "embedding_model")
+        nonempty_text(self.embedding_space, "embedding_space")
+        positive_int(self.embedding_dimension, "embedding_dimension")
         for name in (
             "embedding",
             "generation",
@@ -145,12 +143,7 @@ class MemoryCapabilities:
             raise ValidationError(
                 "modalities must be a non-empty frozenset of atomic Modality values"
             )
-        if (
-            isinstance(assets_per_modality, bool)
-            or not isinstance(assets_per_modality, int)
-            or assets_per_modality < 0
-        ):
-            raise ValidationError("assets_per_modality must be a non-negative integer")
+        non_negative_int(assets_per_modality, "assets_per_modality")
         return any(
             route.supports(modalities, assets_per_modality=assets_per_modality)
             for route in self.embedding_routes

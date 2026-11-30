@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import pytest
 
-from sensemem.kernel.corroboration import (
+from sensemem._corroboration import (
     Assessment,
     EvidenceNode,
     SupportSummary,

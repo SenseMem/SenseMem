@@ -173,12 +173,12 @@ def test_configured_final_view_preserves_other_sources_metadata_and_original_hit
     ]
     if policy == "context_when_supplied":
         assert memories[0]["auxiliary_source_text"] == hits[0].content
-        assert prompts._IMAGE_SOURCE_CONTEXT_PROMPT in cast(
+        assert prompts.IMAGE_SOURCE_CONTEXT_PROMPT in cast(
             str, cast(list[dict[str, object]], sent[0]["messages"])[0]["content"]
         )
     else:
         assert "auxiliary_source_text" not in memories[0]
-        assert prompts._IMAGE_SOURCE_CONTEXT_PROMPT not in cast(
+        assert prompts.IMAGE_SOURCE_CONTEXT_PROMPT not in cast(
             str, cast(list[dict[str, object]], sent[0]["messages"])[0]["content"]
         )
     assert all("auxiliary_source_text" not in memory for memory in memories[1:])
@@ -292,14 +292,14 @@ def test_provider_image_rejection_falls_back_to_original_text(
         if len(sent) == 1:
             assert _memories(sent[0])[0]["content"] == ""
             assert _memories(sent[0])[0]["auxiliary_source_text"] == hit.content
-            assert prompts._IMAGE_SOURCE_CONTEXT_PROMPT in cast(
+            assert prompts.IMAGE_SOURCE_CONTEXT_PROMPT in cast(
                 str, cast(list[dict[str, object]], sent[0]["messages"])[0]["content"]
             )
             return httpx.Response(400, json={"error": {"message": "The image is too short."}})
         assert _memories(sent[1])[0]["content"] == hit.content
         assert _memories(sent[1])[0]["media_omitted"] == {"image": 1}
         assert "auxiliary_source_text" not in _memories(sent[1])[0]
-        assert prompts._IMAGE_SOURCE_CONTEXT_PROMPT not in cast(
+        assert prompts.IMAGE_SOURCE_CONTEXT_PROMPT not in cast(
             str, cast(list[dict[str, object]], sent[1]["messages"])[0]["content"]
         )
         return _reply(request)
@@ -353,7 +353,7 @@ def test_partially_supplied_multi_image_source_keeps_full_prose(
     assert memory["media_omitted"] == {"image": 1}
     assert memory["content"] == hit.content
     assert "auxiliary_source_text" not in memory
-    assert prompts._IMAGE_SOURCE_CONTEXT_PROMPT not in cast(
+    assert prompts.IMAGE_SOURCE_CONTEXT_PROMPT not in cast(
         str, cast(list[dict[str, object]], sent[0]["messages"])[0]["content"]
     )
     assert hit.assets == images and question.evidence_sources == (hit,)
@@ -408,7 +408,7 @@ def test_blank_image_prose_keeps_the_complete_ordinary_request(
     assert len(sent) == 2 and sent[0] == sent[1]
     assert _memories(sent[1])[0]["content"] == content
     assert "auxiliary_source_text" not in _memories(sent[1])[0]
-    assert prompts._IMAGE_SOURCE_CONTEXT_PROMPT not in cast(
+    assert prompts.IMAGE_SOURCE_CONTEXT_PROMPT not in cast(
         str, cast(list[dict[str, object]], sent[1]["messages"])[0]["content"]
     )
     assert question.evidence_sources == (hit,)
@@ -491,7 +491,7 @@ def test_context_overhead_falls_back_to_the_complete_fitted_request(
     assert len(sent) == 3 and sent[2] == sent[0]
     assert _memories(sent[2])[0]["content"] == hit.content
     assert "auxiliary_source_text" not in _memories(sent[2])[0]
-    assert prompts._IMAGE_SOURCE_CONTEXT_PROMPT not in cast(
+    assert prompts.IMAGE_SOURCE_CONTEXT_PROMPT not in cast(
         str, cast(list[dict[str, object]], sent[2]["messages"])[0]["content"]
     )
     assert hit.assets[0].path is not None and hit.assets[0].path.exists()

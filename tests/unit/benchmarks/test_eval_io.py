@@ -22,11 +22,11 @@ import pytest
 import sensemem.benchmarks.eval_adapters as eval_adapters
 from sensemem import EmbeddingBackend, MemoryPlugins, MemorySettings, MemorySpec, Modality
 from sensemem._telemetry import MODEL_MODULE, SPAN_KIND, mark_model_requests, model_span
+from sensemem.benchmarks import eval_answers as eval_answers_module
 from sensemem.benchmarks import eval_arms as eval_arms_module
 from sensemem.benchmarks import eval_backends as eval_backends_module
 from sensemem.benchmarks import eval_config as eval_config_module
 from sensemem.benchmarks import eval_results as eval_results_module
-from sensemem.benchmarks import eval_samples as eval_samples_module
 from sensemem.benchmarks.atm_bench import ATM_BENCH_ADAPTER_VERSION
 from sensemem.benchmarks.download import _snapshot, acquire_media
 from sensemem.benchmarks.eval_adapters import (
@@ -37,8 +37,8 @@ from sensemem.benchmarks.eval_adapters import (
     load_task,
 )
 from sensemem.benchmarks.eval_cache import CachedAnswer, DescriptionCache, ResponseCache, _answer
-from sensemem.benchmarks.eval_evidence import EvidenceInterval
 from sensemem.benchmarks.eval_inputs import _cache_task
+from sensemem.benchmarks.eval_results import EvidenceInterval
 from sensemem.benchmarks.eval_telemetry import (
     BENCHMARK_TASK,
     BENCHMARK_TASK_SPAN,
@@ -479,7 +479,7 @@ def test_response_cache_write_uses_the_selected_arm_namespace() -> None:
     )
     outcome = eval_results_module._AnswerOutcome("Answer", 1.0, 0.5, (), ())
 
-    eval_samples_module._cache_outcome(
+    eval_answers_module.cache_outcome(
         cast(Any, cache),
         task,
         unit,

@@ -31,10 +31,7 @@ from sensemem import (
     MemorySpec,
     Modality,
 )
-from sensemem._telemetry import (
-    SPAN_KIND,
-    traced_span,
-)
+from sensemem.benchmarks._contracts import MODALITY_BY_SUFFIX
 from sensemem.benchmarks.artifact_io import encode_jsonl_bytes, replace_artifact_files
 from sensemem.benchmarks.download import acquire_inputs
 from sensemem.benchmarks.eval_adapters import (
@@ -50,13 +47,12 @@ from sensemem.benchmarks.eval_arms import (
     _BaselineGenerator,
     _generator_arms,
 )
-from sensemem.benchmarks.eval_artifacts import _config_artifact, _merged_manifest, _write_artifacts
 from sensemem.benchmarks.eval_backends import _BackendPool
 from sensemem.benchmarks.eval_cache import ResponseCache
 from sensemem.benchmarks.eval_config import (
     _MEDIA_MANIFEST_FILE,
-    _MODALITY_BY_SUFFIX,
     _PARTIAL_SAMPLES_FILE,
+    EvaluationOptions,
     _Arguments,
     _arguments,
     _batch_size,
@@ -94,7 +90,6 @@ from sensemem.benchmarks.eval_judge import _apply_judges
 from sensemem.benchmarks.eval_metrics import (
     _comparisons,
 )
-from sensemem.benchmarks.eval_options import EvaluationOptions
 from sensemem.benchmarks.eval_regression import (
     load_result,
     performance_comparisons,
@@ -106,13 +101,18 @@ from sensemem.benchmarks.eval_report import (
     _task_performance,
     _task_rows,
     _with_grounding_loss,
+    config_artifact,
+    merged_manifest,
+    write_artifacts,
 )
 from sensemem.benchmarks.eval_results import (
     DEFAULT_ARM,
+    MemoryContext,
+    MemoryFactory,
     SampleResult,
+    SearchReplay,
 )
 from sensemem.benchmarks.eval_runner import run_loaded_task
-from sensemem.benchmarks.eval_runtime import MemoryFactory, _MemoryContext, _SearchReplay
 from sensemem.benchmarks.eval_server_metrics import (
     MetricsSnapshot,
     capture_metrics,
@@ -124,10 +124,12 @@ from sensemem.benchmarks.eval_telemetry import (
     BENCHMARK_TASK,
     BENCHMARK_TASK_SPAN,
     SHARED_BENCHMARK_ARM,
+    SPAN_KIND,
     EvaluationTelemetry,
     ResourceSampler,
+    benchmark_span,
 )
-from sensemem.benchmarks.isolation import BenchmarkRun
+from sensemem.benchmarks.isolation import BenchmarkRun, DirectoryInUseError, DirectoryLock
 from sensemem.benchmarks.model_config import (
     DownloadSettings,
     ModelConfig,
@@ -143,7 +145,6 @@ from sensemem.configuration import (
     OpenAIEmbeddingConfig,
     SentenceTransformersEmbeddingConfig,
 )
-from sensemem.infrastructure.local._lock import DataDirectoryInUseError, DataDirectoryLock
 
 # Called once per task, the moment that task has answered every question, and returns the samples
 # to keep. It is what lets a run persist and report a finished task without waiting for the rest.
@@ -265,7 +266,7 @@ def main(  # noqa: C901 - offline gates and evaluation share one CLI entry point
         if prepared is not None:
             generated_manifest[name] = prepared
     if generated_manifest:
-        merged = _merged_manifest(manifest, manifest_directory, generated_manifest)
+        merged = merged_manifest(manifest, manifest_directory, generated_manifest)
         manifest = parse_media_manifest(merged)
         effective_manifest = arguments.output_path / _MEDIA_MANIFEST_FILE
         effective_manifest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -323,11 +324,11 @@ def main(  # noqa: C901 - offline gates and evaluation share one CLI entry point
     )
     if performance_rows:
         results["performance_comparisons"] = performance_rows
-    _write_artifacts(
+    write_artifacts(
         arguments,
         samples,
         results,
-        config_bytes=_config_artifact(
+        config_bytes=config_artifact(
             arguments,
             config,
             judge_config,
@@ -444,9 +445,9 @@ def _benchmark_device_lock(
     announced = False
     while True:
         try:
-            lock = DataDirectoryLock(lock_root / f"cuda-{device_key}")
+            lock = DirectoryLock(lock_root / f"cuda-{device_key}")
             break
-        except DataDirectoryInUseError:
+        except DirectoryInUseError:
             if not quiet and not announced:
                 _announce(f"waiting for local CUDA device {index}")
                 announced = True
@@ -577,7 +578,7 @@ def _execute(
     run_state = run_state or IngestRunState()
     needs_speech = any(
         isinstance(atom, Path)
-        and _MODALITY_BY_SUFFIX.get(atom.suffix.casefold()) in {Modality.AUDIO, Modality.VIDEO}
+        and MODALITY_BY_SUFFIX.get(atom.suffix.casefold()) in {Modality.AUDIO, Modality.VIDEO}
         for task in loaded
         for unit in task.units
         for item in unit.memories
@@ -895,7 +896,7 @@ async def _run_arms(
         max_chars=arguments.compile_max_chars,
     )
     results: list[SampleResult] = []
-    deferred_searches: list[_SearchReplay] = []
+    deferred_searches: list[SearchReplay] = []
     for task in tasks:
         sample_count = sum(len(unit.questions) for unit in task.units) * len(arms)
         if not arguments.quiet:
@@ -915,7 +916,7 @@ async def _run_arms(
             _deferred_progress(
                 f"ingesting {task.spec.name}", "item", enabled=not arguments.quiet
             ) as ingest_progress,
-            traced_span(
+            benchmark_span(
                 tracer,
                 BENCHMARK_TASK_SPAN,
                 attributes={
@@ -997,7 +998,7 @@ def _evaluation_devices(
     return tuple(devices[identity] for identity in sorted(devices))
 
 
-def _cache_only_memory(_path: Path) -> _MemoryContext:
+def _cache_only_memory(_path: Path) -> MemoryContext:
     raise RuntimeError("response cache was incomplete after the cache-only preflight")
 
 

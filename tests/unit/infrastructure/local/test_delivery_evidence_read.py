@@ -7,9 +7,9 @@ from pathlib import Path
 import pytest
 
 import sensemem.infrastructure.local.store.semantics as semantics_module
+from sensemem._corroboration import EvidenceNode
 from sensemem.infrastructure.local import LocalStore, StoredMemory
 from sensemem.infrastructure.local.store._corroboration import _load_nodes
-from sensemem.kernel.corroboration import EvidenceNode
 
 
 def test_delivery_evidence_keeps_snapshot_during_concurrent_delete(

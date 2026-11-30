@@ -34,7 +34,7 @@ from sensemem.exceptions import ValidationError
 from sensemem.infrastructure.local.gazetteer import OfflineGazetteer
 from sensemem.infrastructure.local.source_metadata import GazetteerEnricher
 from sensemem.kernel.answer_evidence import EvidenceGeneration
-from sensemem.models._openai_defaults import (
+from sensemem.models._openai_protocol import (
     DEFAULT_EMBEDDING_DIMENSION,
     DEFAULT_EMBEDDING_MODEL,
     DEFAULT_GENERATION_MODEL,
@@ -81,6 +81,8 @@ _UnitInterval = Annotated[float, Field(strict=True, ge=0, le=1)]
 _DISCRIMINATED_SLOTS = frozenset({"embedding", "reranking", "speech"})
 PluginFactory = Callable[[Mapping[str, object]], Closable]
 _ConfigT = TypeVar("_ConfigT", bound=BaseModel)
+_ProviderT = TypeVar("_ProviderT")
+_CapabilityT = TypeVar("_CapabilityT")
 
 
 class _ConfigModel(BaseModel):
@@ -415,25 +417,10 @@ class MemoryComposition:
 
     def close(self) -> None:
         """Release constructed plugins, including resources shared across slots."""
-        close_quietly(
-            self.plugins.tools,
-            self.plugins.query_policy,
-            self.plugins.candidate_source,
-            self.plugins.ranking_policy,
-            self.plugins.context_selector,
-            *self.plugins.ingestion_stages,
-            self.plugins.face_analyzer,
-            self.plugins.vision_describer,
-            self.plugins.transcriber,
-            self.plugins.consolidator,
-            self.plugins.former,
-            self.plugins.answerer,
-            self.plugins.reranker,
-            self.plugins.embedder,
-        )
+        close_quietly(self.plugins)
 
 
-def build_memory_composition(  # noqa: C901 - each optional capability is wired explicitly
+def build_memory_composition(
     spec: MemorySpec | Mapping[str, object],
     *,
     factories: Mapping[str, PluginFactory] | None = None,
@@ -460,95 +447,51 @@ def build_memory_composition(  # noqa: C901 - each optional capability is wired 
                 _registered_plugin(config.embedding, catalog, (EmbeddingBackend,), resources),
             )
             if isinstance(config.embedding, PluginConfig)
-            else _build_embedding(config.embedding)
+            else _track(_build_embedding(config.embedding), resources)
         )
-        resources.append(embedder)
-        answerer = None
-        if config.generation is not None:
-            answerer = (
-                cast(
-                    GenerationBackend,
-                    _registered_plugin(config.generation, catalog, (GenerationBackend,), resources),
-                )
-                if isinstance(config.generation, PluginConfig)
-                else _build_generation(config.generation)
-            )
-            resources.append(answerer)
+        answerer = _resolve_slot(
+            _build_generation, config.generation, catalog, (GenerationBackend,), resources
+        )
         if isinstance(config.generation, OpenAIGenerationConfig) and answerer is not None:
             completions.append((config.generation, answerer))
-        former = None
-        if config.formation is not None:
-            former = (
-                cast(
-                    FormationBackend,
-                    _registered_plugin(config.formation, catalog, (FormationBackend,), resources),
-                )
-                if isinstance(config.formation, PluginConfig)
-                else _build_formation(config.formation)
-            )
-            resources.append(former)
+        former = _resolve_slot(
+            _build_formation, config.formation, catalog, (FormationBackend,), resources
+        )
         if isinstance(config.formation, OpenAIFormationConfig) and former is not None:
             completions.append((config.formation, former))
-        consolidator = None
-        if config.consolidation is not None:
-            consolidator = (
-                cast(
-                    ConsolidationBackend,
-                    _registered_plugin(
-                        config.consolidation, catalog, (ConsolidationBackend,), resources
-                    ),
-                )
-                if isinstance(config.consolidation, PluginConfig)
-                else _build_consolidation(config.consolidation, completions=completions)
+        consolidator = _resolve_slot(
+            lambda declared: _build_consolidation(declared, completions=completions),
+            config.consolidation,
+            catalog,
+            (ConsolidationBackend,),
+            resources,
+        )
+        transcriber = (
+            None
+            if config.speech is None
+            else cast(
+                SpeechBackend | TranscriptionBackend,
+                _registered_plugin(
+                    config.speech, catalog, (SpeechBackend, TranscriptionBackend), resources
+                ),
             )
-            resources.append(consolidator)
-        transcriber = None
-        if config.speech is not None:
-            transcriber = (
-                cast(
-                    SpeechBackend | TranscriptionBackend,
-                    _registered_plugin(
-                        config.speech, catalog, (SpeechBackend, TranscriptionBackend), resources
-                    ),
-                )
-                if isinstance(config.speech, PluginConfig)
-                else _build_speech(config.speech)
+            if isinstance(config.speech, PluginConfig)
+            else _track(_build_speech(config.speech), resources)
+        )
+        vision = _resolve_slot(
+            _build_vision, config.vision, catalog, (VisionDescriptionBackend,), resources
+        )
+        face = _resolve_slot(_build_face, config.face, catalog, (FaceBackend,), resources)
+        reranker = (
+            None
+            if config.reranking is None
+            else cast(
+                RerankingBackend,
+                _registered_plugin(config.reranking, catalog, (RerankingBackend,), resources),
             )
-            resources.append(transcriber)
-        vision = None
-        if config.vision is not None:
-            vision = (
-                cast(
-                    VisionDescriptionBackend,
-                    _registered_plugin(
-                        config.vision, catalog, (VisionDescriptionBackend,), resources
-                    ),
-                )
-                if isinstance(config.vision, PluginConfig)
-                else _build_vision(config.vision)
-            )
-            resources.append(vision)
-        face = None
-        if config.face is not None:
-            face = (
-                cast(
-                    FaceBackend, _registered_plugin(config.face, catalog, (FaceBackend,), resources)
-                )
-                if isinstance(config.face, PluginConfig)
-                else _build_face(config.face)
-            )
-            resources.append(face)
-        reranker = None
-        if config.reranking is not None:
-            reranker = (
-                cast(
-                    RerankingBackend,
-                    _registered_plugin(config.reranking, catalog, (RerankingBackend,), resources),
-                )
-                if isinstance(config.reranking, PluginConfig)
-                else _build_reranking(config.reranking)
-            )
-            resources.append(reranker)
+            if isinstance(config.reranking, PluginConfig)
+            else _track(_build_reranking(config.reranking), resources)
+        )
         stages = tuple(
             cast(IngestionStage, _registered_plugin(stage, catalog, (IngestionStage,), resources))
             for stage in config.ingestion_stages
@@ -563,35 +506,57 @@ def build_memory_composition(  # noqa: C901 - each optional capability is wired 
             former=former,
             consolidator=consolidator,
             reranker=reranker,
-            query_policy=None
-            if config.query_policy is None
-            else cast(
-                QueryPolicy,
-                _registered_plugin(config.query_policy, catalog, (QueryPolicy,), resources),
+            query_policy=cast(
+                QueryPolicy | None,
+                _resolve_factory(config.query_policy, catalog, (QueryPolicy,), resources),
             ),
-            candidate_source=None
-            if config.candidate_source is None
-            else cast(
-                CandidateSource,
-                _registered_plugin(config.candidate_source, catalog, (CandidateSource,), resources),
+            candidate_source=cast(
+                CandidateSource | None,
+                _resolve_factory(config.candidate_source, catalog, (CandidateSource,), resources),
             ),
-            ranking_policy=None
-            if config.ranking_policy is None
-            else cast(
-                RankingPolicy,
-                _registered_plugin(config.ranking_policy, catalog, (RankingPolicy,), resources),
+            ranking_policy=cast(
+                RankingPolicy | None,
+                _resolve_factory(config.ranking_policy, catalog, (RankingPolicy,), resources),
             ),
-            context_selector=None
-            if config.context_selector is None
-            else cast(
-                ContextSelector,
-                _registered_plugin(config.context_selector, catalog, (ContextSelector,), resources),
+            context_selector=cast(
+                ContextSelector | None,
+                _resolve_factory(config.context_selector, catalog, (ContextSelector,), resources),
             ),
             ingestion_stages=stages,
             tools=tools,
         )
         cleanup.pop_all()
     return MemoryComposition(config.data_dir, plugins, settings)
+
+
+def _track(plugin: _CapabilityT, resources: list[Closable]) -> _CapabilityT:
+    resources.append(cast(Closable, plugin))
+    return plugin
+
+
+def _resolve_slot(
+    build: Callable[[_ProviderT], _CapabilityT],
+    declared: _ProviderT | PluginConfig | None,
+    catalog: Mapping[str, PluginFactory],
+    expected: tuple[type[object], ...],
+    resources: list[Closable],
+) -> _CapabilityT | None:
+    if declared is None:
+        return None
+    if isinstance(declared, PluginConfig):
+        return cast(_CapabilityT, _registered_plugin(declared, catalog, expected, resources))
+    return _track(build(declared), resources)
+
+
+def _resolve_factory(
+    declared: PluginConfig | None,
+    catalog: Mapping[str, PluginFactory],
+    expected: tuple[type[object], ...],
+    resources: list[Closable],
+) -> Closable | None:
+    if declared is None:
+        return None
+    return _registered_plugin(declared, catalog, expected, resources)
 
 
 def _registered_plugin(
@@ -832,25 +797,35 @@ def _build_generation(
     return _build_native_generation(config)
 
 
+_GENERATION_CONTROLS: tuple[tuple[str, str], ...] = (
+    ("generation_request_max_bytes", "request_max_bytes"),
+    ("generation_answer_format", "answer_format"),
+    ("generation_image_source_prose", "image_source_prose"),
+    ("generation_evidence_operation_tool", "evidence_operation_tool"),
+    ("generation_source_metadata_key", "source_metadata_key"),
+    ("generation_answer_style", "answer_style"),
+    ("generation_media_max_tokens", "media_max_tokens"),
+    ("image_max_pixels", "image_max_pixels"),
+    ("generation_video_limit", "video_limit"),
+    ("generation_min_video_seconds", "min_video_seconds"),
+)
+
+
+def _non_default_controls(
+    config: _ConfigModel,
+    mapping: Sequence[tuple[str, str]],
+) -> dict[str, object]:
+    declared_fields = type(config).model_fields
+    return {
+        control: value
+        for control, field_name in mapping
+        if (value := getattr(config, field_name)) != declared_fields[field_name].default
+    }
+
+
 def _build_native_generation(config: OpenAIGenerationConfig) -> GenerationBackend:
     values = _completion_values(config)
-    for name, value, default in (
-        ("generation_request_max_bytes", config.request_max_bytes, None),
-        ("generation_answer_format", config.answer_format, "text"),
-        ("generation_image_source_prose", config.image_source_prose, "include"),
-        ("generation_evidence_operation_tool", config.evidence_operation_tool, False),
-        ("generation_source_metadata_key", config.source_metadata_key, "source_id"),
-        ("generation_answer_style", config.answer_style, "default"),
-        ("generation_media_max_tokens", config.media_max_tokens, 8192),
-    ):
-        if value != default:
-            values[name] = value
-    if config.image_max_pixels is not None:
-        values["image_max_pixels"] = config.image_max_pixels
-    if config.video_limit != 8:
-        values["generation_video_limit"] = config.video_limit
-    if config.min_video_seconds is not None:
-        values["generation_min_video_seconds"] = config.min_video_seconds
+    values.update(_non_default_controls(config, _GENERATION_CONTROLS))
     backend = recipes._owned_openai(OpenAICompletion, **values)
     if config.media_policy == "all" and config.offline_gazetteer is None:
         return backend
@@ -871,18 +846,22 @@ def _build_native_generation(config: OpenAIGenerationConfig) -> GenerationBacken
 def _build_formation(config: OpenAIFormationConfig) -> FormationBackend:
     # The bundled adapter reads the generation controls for `form`; `video_limit` is answer-only.
     values = _completion_values(config)
-    if config.image_max_pixels is not None:
-        values["image_max_pixels"] = config.image_max_pixels
+    values.update(_non_default_controls(config, (("image_max_pixels", "image_max_pixels"),)))
     return recipes._owned_openai(OpenAICompletion, **values)
 
 
 def _build_vision(config: OpenAIVisionConfig) -> VisionDescriptionBackend:
     # `describe` reads the same generation controls; its capability set is the visual one.
     values = _completion_values(config)
-    if config.video_frames != 4:
-        values["vision_video_frames"] = config.video_frames
-    if config.image_max_pixels is not None:
-        values["image_max_pixels"] = config.image_max_pixels
+    values.update(
+        _non_default_controls(
+            config,
+            (
+                ("vision_video_frames", "video_frames"),
+                ("image_max_pixels", "image_max_pixels"),
+            ),
+        )
+    )
     return recipes._owned_openai(OpenAICompletion, **values)
 
 

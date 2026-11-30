@@ -15,7 +15,6 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
-from openai import OpenAI
 from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan
 from opentelemetry.util.types import AttributeValue
@@ -30,6 +29,7 @@ from sensemem import (
     ContextBudget,
     EmbedTask,
     Memory,
+    MemoryPlugins,
     MemorySettings,
     MemorySpec,
     Modality,
@@ -52,30 +52,26 @@ from sensemem._telemetry import (
 from sensemem.benchmarks import baseline_prompts
 from sensemem.benchmarks import eval_answers as eval_answers_module
 from sensemem.benchmarks import eval_arms as eval_arms_module
-from sensemem.benchmarks import eval_backends as eval_backends_module
 from sensemem.benchmarks import eval_config as eval_config_module
 from sensemem.benchmarks import eval_console as eval_console_module
 from sensemem.benchmarks import eval_metrics as eval_metrics_module
 from sensemem.benchmarks import eval_report as eval_report_module
 from sensemem.benchmarks import eval_results as eval_results_module
 from sensemem.benchmarks import eval_runner as eval_runner_module
-from sensemem.benchmarks import eval_samples as eval_samples_module
 from sensemem.benchmarks.eval_adapters import EvalQuestion, EvalUnit, LoadedTask, MemoryItem
 from sensemem.benchmarks.eval_answers import _answer_many
+from sensemem.benchmarks.eval_answers import build_sample as _sample
 from sensemem.benchmarks.eval_arms import (
     PRODUCT_ARM,
     _Arm,
 )
 from sensemem.benchmarks.eval_cache import CachedAnswer, ResponseCache
-from sensemem.benchmarks.eval_config import RETRIEVAL_CANDIDATE_LIMIT
+from sensemem.benchmarks.eval_config import RETRIEVAL_CANDIDATE_LIMIT, EvaluationOptions
 from sensemem.benchmarks.eval_inputs import _full_context
 from sensemem.benchmarks.eval_metrics import _metrics
-from sensemem.benchmarks.eval_options import EvaluationOptions
 from sensemem.benchmarks.eval_report import _with_grounding_loss
-from sensemem.benchmarks.eval_results import DEFAULT_ARM, SampleResult
+from sensemem.benchmarks.eval_results import DEFAULT_ARM, MemoryFactory, SampleResult
 from sensemem.benchmarks.eval_runner import run_loaded_task
-from sensemem.benchmarks.eval_runtime import MemoryFactory
-from sensemem.benchmarks.eval_samples import _sample
 from sensemem.benchmarks.eval_telemetry import (
     BENCHMARK_ANSWER_SPAN,
     BENCHMARK_SAMPLE,
@@ -92,10 +88,7 @@ from sensemem.benchmarks.task_catalog import TaskSpec
 from sensemem.configuration import OpenAIEmbeddingConfig
 from sensemem.models.base import (
     GenerationBackend,
-    RecallPlanningBackend,
-    StreamingGenerationBackend,
 )
-from sensemem.models.openai_completion import OpenAICompletion
 
 _ATOMIC_MODALITIES = frozenset({Modality.TEXT, Modality.IMAGE, Modality.AUDIO, Modality.VIDEO})
 
@@ -1846,11 +1839,11 @@ def test_baseline_generator_uses_the_configured_generation_model(
         "question": "who signed it?",
     }
     assert requests[3] == requests[2]
-    from sensemem.prompts.generation import _BEST_EFFORT_SYSTEM_PROMPT, _styled_answer_prompt
+    from sensemem.prompts.generation import BEST_EFFORT_SYSTEM_PROMPT, styled_answer_prompt
 
     best_effort_messages = cast(list[dict[str, str]], requests[4]["messages"])
     assert best_effort_messages[0]["content"] == (
-        _BEST_EFFORT_SYSTEM_PROMPT + baseline_prompts._CONTEXT_INPUT_PROMPT
+        BEST_EFFORT_SYSTEM_PROMPT + baseline_prompts._CONTEXT_INPUT_PROMPT
     )
     compiled_messages = cast(list[dict[str, str]], requests[5]["messages"])
     assert compiled_messages[0]["content"] == (
@@ -1862,7 +1855,7 @@ def test_baseline_generator_uses_the_configured_generation_model(
     }
     concise_messages = cast(list[dict[str, str]], requests[6]["messages"])
     assert concise_messages[0]["content"] == (
-        _styled_answer_prompt(baseline_prompts._FULL_CONTEXT_SYSTEM_PROMPT, "concise")
+        styled_answer_prompt(baseline_prompts._FULL_CONTEXT_SYSTEM_PROMPT, "concise")
         + baseline_prompts._CONTEXT_INPUT_PROMPT
     )
 
@@ -1971,8 +1964,8 @@ def test_a_replayed_answer_still_carries_the_ranked_list_it_was_scored_from(
 
     cache = ResponseCache(tmp_path / "responses", "run-a", "namespace")
     try:
-        eval_samples_module._cache_outcome(cache, task, unit, question, outcome, 0)
-        replayed = eval_samples_module._cached_results(
+        eval_answers_module.cache_outcome(cache, task, unit, question, outcome, 0)
+        replayed = eval_answers_module.cached_results(
             cache, task, unit, predict_only=False, log_samples=False
         )
     finally:
@@ -2005,15 +1998,9 @@ def test_a_replayed_answer_still_carries_the_ranked_list_it_was_scored_from(
 def test_the_task_policy_reaches_the_lent_answerer_through_the_real_harness_path(
     tmp_path: Path, task_name: str, override: str | None, expected: str
 ) -> None:
-    """The whole chain: `_arm_answer` -> `AsyncMemory.ask_stream` -> `_BorrowedGenerationBackend`.
-
-    The harness lends one answerer to every per-unit memory, so the borrowed wrapper is the last
-    hop before the provider. It once declared the keyword and dropped it, which made the whole
-    arm a silent no-op that no fake-`ask` test could see. The same wrapper forwards `exhaustive`,
-    which is why this answerer accepts it: a wrapper that dropped an argument the protocol
-    declares would fail the call instead of the arm.
-    """
+    """The whole chain: `_arm_answer` -> `AsyncMemory.ask_stream` -> pooled answerer."""
     recorded: list[str] = []
+    closed: list[bool] = []
 
     class Answerer:
         generation_capabilities = _ATOMIC_MODALITIES
@@ -2045,19 +2032,20 @@ def test_the_task_policy_reaches_the_lent_answerer_through_the_real_harness_path
             return AnswerResult(answer="Ada.", hits=tuple(hits))
 
         def close(self) -> None:
-            return None
+            closed.append(True)
 
-    borrowed = eval_backends_module._BorrowedGenerationBackend(Answerer())
+    answerer = Answerer()
     _, _, question = _task()
 
     async def run() -> eval_results_module._AnswerOutcome | BaseException:
-        async with AsyncMemory(
-            Memory(
-                tmp_path,
+        async with AsyncMemory.from_plugins(
+            tmp_path,
+            plugins=MemoryPlugins(
                 embedder=_TinyEmbedder(),
-                answerer=cast(GenerationBackend, borrowed),
-                settings=MemorySettings(minimum_relevance=0),
-            )
+                answerer=cast(GenerationBackend, answerer),
+            ),
+            settings=MemorySettings(minimum_relevance=0),
+            close_plugins=False,
         ) as memory:
             await memory.add("Ada signed the contract")
             answered = await _answer_many(
@@ -2078,63 +2066,16 @@ def test_the_task_policy_reaches_the_lent_answerer_through_the_real_harness_path
     assert not isinstance(outcome, BaseException)
     assert outcome.prediction == "Ada."
     assert recorded == [expected]
-
-    # The buffered half of the same wrapper, which a non-streaming provider takes.
-    recorded.clear()
-    borrowed.answer(ModelInput("who signed it?"), (), answer_policy="best_effort")
-    assert recorded == ["best_effort"]
-
-
-def test_the_lent_answerer_declares_the_planning_capability_its_pool_actually_has() -> None:
-    """`isinstance` against a `runtime_checkable` protocol reads attributes statically.
-
-    So a `plan_recall` reachable only through the proxy's `__getattr__` was invisible to
-    `Answering._recall_plan`, which fell back to the point plan for every question under the
-    harness: measured, one generation call per question and the baseline's own hits. The
-    declaration has to follow the pooled backend both ways -- absent when the pool cannot plan,
-    or route-by-capability would claim a capability no one has.
-    """
-    pooled = OpenAICompletion(OpenAI(api_key="test-key", base_url="http://127.0.0.1:1/v1"))
-    lent = eval_backends_module._BorrowedGenerationBackend(pooled)
-
-    assert isinstance(lent, RecallPlanningBackend)
-    assert isinstance(lent, StreamingGenerationBackend)
-
-    class Unplanned:
-        generation_capabilities = _ATOMIC_MODALITIES
-
-        def answer(
-            self,
-            question: ModelInput,
-            hits: Sequence[SearchHit],
-            *,
-            answer_policy: str = "strict",
-            exhaustive: bool = False,
-        ) -> AnswerResult:
-            del question, answer_policy, exhaustive
-            return AnswerResult("Ada.", tuple(hits))
-
-        def close(self) -> None:
-            return None
-
-    bare = eval_backends_module._BorrowedGenerationBackend(Unplanned())
-    assert isinstance(bare, GenerationBackend)
-    assert not isinstance(bare, RecallPlanningBackend)
-    assert not isinstance(bare, StreamingGenerationBackend)
+    assert closed == []
 
 
 def test_the_planner_runs_once_per_question_through_the_real_harness_path(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The whole chain: `_arm_answer` -> `AsyncMemory.ask_stream` -> the borrowed proxy.
-
-    `recall_planning` is only observable through the plan call, and the fallback is silent by
-    design, so a hidden capability reads exactly like a planner that chose a point plan. This
-    asserts the call happened, and the trace attribute says it was the planner's plan rather
-    than the fallback.
-    """
+    """The whole chain: `_arm_answer` -> `AsyncMemory.ask_stream` -> pooled planner."""
     planned: list[str] = []
+    closed: list[bool] = []
 
     class Planner:
         generation_capabilities = _ATOMIC_MODALITIES
@@ -2164,21 +2105,22 @@ def test_the_planner_runs_once_per_question_through_the_real_harness_path(
             return AnswerResult("Ada.", tuple(hits))
 
         def close(self) -> None:
-            return None
+            closed.append(True)
 
-    borrowed = eval_backends_module._BorrowedGenerationBackend(Planner())
+    planner = Planner()
     _, _, question = _task()
     telemetry = EvaluationTelemetry()
 
     async def run() -> eval_results_module._AnswerOutcome | BaseException:
-        async with AsyncMemory(
-            Memory(
-                tmp_path,
+        async with AsyncMemory.from_plugins(
+            tmp_path,
+            plugins=MemoryPlugins(
                 embedder=_TinyEmbedder(),
-                answerer=cast(GenerationBackend, borrowed),
-                settings=MemorySettings(minimum_relevance=0, recall_planning=True),
-                tracer=telemetry.tracer,
-            )
+                answerer=cast(GenerationBackend, planner),
+            ),
+            settings=MemorySettings(minimum_relevance=0, recall_planning=True),
+            tracer=telemetry.tracer,
+            close_plugins=False,
         ) as memory:
             await memory.add("Ada signed the contract")
             answered = await _answer_many(

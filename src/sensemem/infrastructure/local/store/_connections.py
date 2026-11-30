@@ -18,14 +18,14 @@ from sensemem.infrastructure.local._capacity import (
     file_descriptor_usage,
 )
 from sensemem.infrastructure.local._lock import DataDirectoryLock
-from sensemem.infrastructure.local.store._predicates import validate_predicate_provenance
-from sensemem.infrastructure.local.store._recall import RECALL_FOLD_FUNCTION, recall_fold
+from sensemem.infrastructure.local.store._codec import RECALL_FOLD_FUNCTION, recall_fold
 from sensemem.infrastructure.local.store._schema import (
     REQUIRED_TABLES,
     SCHEMA_VERSION,
     create_schema,
     table_names,
     user_version,
+    validate_predicate_provenance,
 )
 from sensemem.infrastructure.local.store.errors import (
     LocalStoreCapacityError,
@@ -108,10 +108,9 @@ class Connections:
         self._pool_lock = self._idle.condition
         self._active_connections = 0
         self._closing_connections = 0
-        # Every commit invalidates the corpus digest. Counting it here rather than in the caller
-        # keeps the cache where writes are observable: one data directory has one live owner, so
-        # a commit this process did not make cannot exist.
-        self._write_generation = 0
+        # Every commit invalidates read caches. Tracking `(generation, active_writers)` here keeps
+        # cache reuse where writes are observable: one data directory has one live owner, so a
+        # commit this process did not make cannot exist.
         self._read_state = (0, 0)
         self._directory_lock = DataDirectoryLock(self.data_dir)
         if not _PROCESS_INSTANCES.acquire():
@@ -128,11 +127,6 @@ class Connections:
             self._directory_lock.close()
             self._closed = True
             raise
-
-    @property
-    def write_generation(self) -> int:
-        """How many transactions have committed; a reader's cache key over the whole store."""
-        return self._write_generation
 
     @property
     def read_generation(self) -> int | None:
@@ -330,7 +324,6 @@ class Connections:
                 raise
             else:
                 connection.commit()
-                self._write_generation += 1
             finally:
                 # Keep caches unavailable through commit/rollback, including the gap between
                 # SQLite returning and Python updating its counters. A failed transaction also

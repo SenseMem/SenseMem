@@ -34,7 +34,7 @@ from sensemem.benchmarks import eval_inputs as eval_inputs_module
 from sensemem.benchmarks import eval_runner as eval_runner_module
 from sensemem.benchmarks.eval_adapters import EvalQuestion, EvalUnit, LoadedTask, MemoryItem
 from sensemem.benchmarks.eval_cache import DescriptionCache
-from sensemem.benchmarks.eval_options import EvaluationOptions
+from sensemem.benchmarks.eval_config import EvaluationOptions
 from sensemem.benchmarks.eval_results import FailureDetail
 from sensemem.benchmarks.isolation import BenchmarkRun
 from sensemem.benchmarks.model_config import HarnessOverrides, ModelConfig

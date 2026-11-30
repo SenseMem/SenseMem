@@ -3,18 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import (
-    AsyncIterator,
-    Callable,
-    Generator,
-    Mapping,
-    Sequence,
-)
-from contextlib import asynccontextmanager, suppress
-from contextvars import copy_context
-from datetime import datetime
+from collections.abc import Sequence
+from contextlib import suppress
+from importlib.metadata import version
 from time import monotonic, perf_counter_ns
-from typing import Annotated, Protocol
+from typing import Annotated
 
 from fastapi import APIRouter, FastAPI, Query, Request, Response, status
 from fastapi import Path as PathParameter
@@ -76,36 +69,9 @@ from sensemem.api.schemas import (
     RetentionRequest,
     SettleRequest,
 )
-from sensemem.api.streaming import (
-    _STREAM_EXHAUSTED,
-    _AnswerStreamingResponse,
-    _first_chunk_or_disconnect,
-)
-from sensemem.capabilities import MemoryCapabilities
-from sensemem.content import Blob, ContentInput
-from sensemem.context_bundle import ContextBundle
-from sensemem.context_values import ContextBudget, ContextSupplement
-from sensemem.control_values import ExportBundle, MemoryOperationRecord, RetentionReport
+from sensemem.api.streaming import StreamWorkerPool, stream_answer_response
 from sensemem.exceptions import StorageError
-from sensemem.identity import (
-    ConsentState,
-    IdentityErasure,
-    IdentityProfile,
-    PerceptionKind,
-    PerceptionResult,
-)
-from sensemem.kernel.execution import StreamWorkers
 from sensemem.memory import Memory
-from sensemem.records import (
-    AnswerChunk,
-    AnswerResult,
-    MemoryRecord,
-    Page,
-    PendingCapture,
-    SearchResult,
-)
-from sensemem.spatial import ObservationContext, RetrievalScope
-from sensemem.types import AnswerPolicy, MemoryCategory
 
 _MAX_REQUEST_BODY_BYTES = 8 * 1024 * 1024
 _REQUEST_BODY_TIMEOUT_SECONDS = 30.0
@@ -114,153 +80,6 @@ _MemoryId = Annotated[str, PathParameter(min_length=1)]
 _HTTP_TTFH = "sensemem.transport.server_time_to_headers_ms"
 _HTTP_TTFB = "sensemem.transport.server_time_to_first_body_byte_ms"
 _HTTP_TOTAL = "sensemem.transport.server_total_ms"
-
-
-class _Memory(Protocol):
-    @property
-    def capabilities(self) -> MemoryCapabilities: ...
-
-    def add(
-        self,
-        content: ContentInput,
-        *,
-        occurred_at: datetime | None = None,
-        occurred_end: datetime | None = None,
-        metadata: Mapping[str, object] | None = None,
-        memory_type: MemoryCategory = MemoryCategory.SEMANTIC,
-        context: ObservationContext | None = None,
-    ) -> MemoryRecord: ...
-
-    def add_many(
-        self,
-        contents: Sequence[ContentInput],
-        *,
-        occurred_at: Sequence[datetime | None] | None = None,
-        occurred_end: Sequence[datetime | None] | None = None,
-        metadata: Sequence[Mapping[str, object] | None] | None = None,
-        memory_type: MemoryCategory = MemoryCategory.SEMANTIC,
-        context: Sequence[ObservationContext | None] | None = None,
-    ) -> tuple[MemoryRecord, ...]: ...
-
-    def search(
-        self,
-        query: ContentInput,
-        *,
-        limit: int = 10,
-        memory_type: MemoryCategory | None = None,
-        reference_at: datetime | None = None,
-        occurred_from: datetime | None = None,
-        occurred_until: datetime | None = None,
-        scope: RetrievalScope | None = None,
-        explain: bool = False,
-    ) -> SearchResult: ...
-
-    def ask(
-        self,
-        question: ContentInput,
-        *,
-        limit: int = 5,
-        memory_type: MemoryCategory | None = None,
-        reference_at: datetime | None = None,
-        scope: RetrievalScope | None = None,
-        answer_policy: AnswerPolicy = "strict",
-    ) -> AnswerResult: ...
-
-    def ask_stream(
-        self,
-        question: ContentInput,
-        *,
-        limit: int = 5,
-        memory_type: MemoryCategory | None = None,
-        reference_at: datetime | None = None,
-        scope: RetrievalScope | None = None,
-        answer_policy: AnswerPolicy = "strict",
-    ) -> Generator[AnswerChunk, None, AnswerResult]: ...
-
-    def compile(
-        self,
-        goal: ContentInput,
-        *,
-        budget: ContextBudget | None = None,
-        reference_at: datetime | None = None,
-        scope: RetrievalScope | None = None,
-        allow_partial_sources: bool = False,
-        supplements: Sequence[ContextSupplement] = (),
-    ) -> ContextBundle: ...
-
-    def reinforce(self, memory_ids: Sequence[str]) -> int: ...
-
-    def get(self, memory_id: str) -> MemoryRecord: ...
-
-    def read_asset(self, memory_id: str, asset_id: str) -> Blob: ...
-
-    def list(self, *, limit: int = 100, cursor: str | None = None) -> Page: ...
-
-    def delete(self, memory_id: str) -> bool: ...
-
-    def capture(
-        self,
-        content: ContentInput,
-        *,
-        occurred_at: datetime | None = None,
-        occurred_end: datetime | None = None,
-        metadata: Mapping[str, object] | None = None,
-        memory_type: MemoryCategory = MemoryCategory.SEMANTIC,
-        context: ObservationContext | None = None,
-    ) -> MemoryRecord: ...
-
-    def settle(
-        self,
-        *,
-        limit: int = 100,
-        max_attempts: int = 3,
-        memory_ids: Sequence[str] | None = None,
-    ) -> int: ...
-
-    def pending_captures(
-        self,
-        *,
-        limit: int = 100,
-        memory_ids: Sequence[str] | None = None,
-        cursor: str | None = None,
-    ) -> tuple[PendingCapture, ...]: ...
-
-    def perceive(
-        self, memory_id: str, *, kinds: frozenset[PerceptionKind] | None = None
-    ) -> PerceptionResult: ...
-
-    def register_identity(
-        self,
-        identity_id: str,
-        name: str,
-        *,
-        relationship: str | None = None,
-    ) -> None: ...
-
-    def identity(self, identity_id: str) -> IdentityProfile | None: ...
-
-    def unlink_identity(self, alias_id: str) -> str | None: ...
-
-    def forget_identity(self, identity_id: str) -> IdentityErasure: ...
-
-    def record_consent(
-        self,
-        identity_id: str,
-        state: ConsentState,
-        *,
-        note: str | None = None,
-    ) -> MemoryOperationRecord | None: ...
-
-    def consent(self, identity_id: str) -> ConsentState | None: ...
-
-    def export(
-        self,
-        *,
-        identity_id: str | None = None,
-        memory_ids: Sequence[str] | None = None,
-    ) -> ExportBundle: ...
-
-    def apply_retention(self, *, dry_run: bool = False) -> RetentionReport: ...
 
 
 class _ResponseSendTimeout(Exception):
@@ -423,15 +242,16 @@ class _RequestTelemetry:
 
 # Which of `MemoryCapabilities.operations` a `/v1` route can actually reach. Consolidation --
 # like cognitive forgetting and operation rollback, which are not derived capabilities at all --
-# has no route by design (`docs/context-os.md`), so `/healthz` must not advertise it; `perceive` reaches `perceiveMemory` only when the host opts in. An operation
-# added to the derivation stays unadvertised here until it is given a route.
+# has no route by design (`docs/context-os.md`), so `/healthz` must not advertise it; `perceive`
+# reaches `perceiveMemory` only when the host opts in. An operation added to the derivation stays
+# unadvertised here until it is given a route.
 _ROUTED_OPERATIONS = frozenset({"ask", "transcribe", "describe_vision", "formation"})
 _EMBODIED_ROUTED_OPERATIONS = frozenset({"perceive"})
 
 
 def create_app(
     *,
-    memory: _Memory,
+    memory: Memory,
     identity_operations: bool = False,
     embodied_operations: bool = False,
     tracer: Tracer | None = None,
@@ -456,34 +276,19 @@ def create_app(
     served = _ROUTED_OPERATIONS | (
         _EMBODIED_ROUTED_OPERATIONS if embodied_operations else frozenset()
     )
-    execution = memory._execution if isinstance(memory, Memory) else None
-    stream_workers = execution.streams if execution is not None else StreamWorkers()
-    background_lifespan = (
-        None if deliberate_every is None else deliberation_lifespan(memory, deliberate_every)
-    )
-
-    @asynccontextmanager
-    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        try:
-            if background_lifespan is None:
-                yield
-            else:
-                async with background_lifespan(app):
-                    yield
-        finally:
-            if execution is None:
-                await asyncio.to_thread(stream_workers.close)
-
+    stream_workers = memory._stream_workers() if isinstance(memory, Memory) else None
     app = FastAPI(
         title="SenseMem",
-        version="0.3.0",
-        lifespan=lifespan,
+        version=version("sensemem"),
+        lifespan=(
+            None if deliberate_every is None else deliberation_lifespan(memory, deliberate_every)
+        ),
     )
     register_error_handlers(app)
     app.add_middleware(_RequestBodyLimit)
     app.add_middleware(
         _RequestCapacity,
-        capacity=execution.requests if execution is not None else Capacity(32),
+        capacity=memory._request_capacity() if isinstance(memory, Memory) else Capacity(32),
     )
     app.add_middleware(
         _RequestTelemetry,
@@ -515,17 +320,13 @@ def create_app(
 
 
 def _v1_router(  # noqa: C901 - one literal public route registry
-    memory: _Memory,
+    memory: Memory,
     *,
     identity_operations: bool,
     embodied_operations: bool,
-    stream_workers: StreamWorkers,
+    stream_workers: StreamWorkerPool | None,
 ) -> APIRouter:
     """Register every `/v1` route against one caller-owned memory instance."""
-
-    def current_service() -> _Memory:
-        return memory
-
     router = APIRouter(prefix="/v1")
     standard_statuses = (
         status.HTTP_413_CONTENT_TOO_LARGE,
@@ -556,7 +357,7 @@ def _v1_router(  # noqa: C901 - one literal public route registry
         responses=model_errors,
     )
     def create_memory(request: MemoryCreate) -> MemoryResponse:
-        record = current_service().add(
+        record = memory.add(
             content_input(request.content),
             occurred_at=request.occurred_at,
             occurred_end=request.occurred_end,
@@ -576,7 +377,7 @@ def _v1_router(  # noqa: C901 - one literal public route registry
     def create_memories(request: MemoryBatchCreate) -> MemoryBatchResponse:
         return MemoryBatchResponse.model_validate(
             {
-                "memories": current_service().add_many(
+                "memories": memory.add_many(
                     tuple(content_input(content) for content in request.contents),
                     occurred_at=request.occurred_at,
                     occurred_end=request.occurred_end,
@@ -597,7 +398,7 @@ def _v1_router(  # noqa: C901 - one literal public route registry
         limit: Annotated[int, Query(ge=1, le=100)] = 100,
         cursor: Annotated[str | None, Query(min_length=1)] = None,
     ) -> PageResponse:
-        return PageResponse.model_validate(current_service().list(limit=limit, cursor=cursor))
+        return PageResponse.model_validate(memory.list(limit=limit, cursor=cursor))
 
     @router.post(
         "/memories/search",
@@ -606,7 +407,17 @@ def _v1_router(  # noqa: C901 - one literal public route registry
         responses=model_errors,
     )
     def search_memories(request: QueryRequest) -> SearchResponse:
-        return _search(current_service(), request)
+        result = memory.search(
+            content_input(request.query),
+            limit=request.limit,
+            memory_type=request.memory_type,
+            reference_at=request.reference_at,
+            occurred_from=request.occurred_from,
+            occurred_until=request.occurred_until,
+            scope=request.scope,
+            explain=request.explain,
+        )
+        return SearchResponse.model_validate(result)
 
     @router.post(
         "/memories/reinforce",
@@ -615,7 +426,7 @@ def _v1_router(  # noqa: C901 - one literal public route registry
         responses=standard_errors,
     )
     def reinforce_memories(request: ReinforceRequest) -> ReinforceResponse:
-        return ReinforceResponse(reinforced=current_service().reinforce(request.memory_ids))
+        return ReinforceResponse(reinforced=memory.reinforce(request.memory_ids))
 
     @router.get(
         "/memories/{memory_id}",
@@ -624,7 +435,7 @@ def _v1_router(  # noqa: C901 - one literal public route registry
         responses=not_found_errors,
     )
     def get_memory(memory_id: _MemoryId) -> MemoryResponse:
-        return MemoryResponse.model_validate(current_service().get(memory_id))
+        return MemoryResponse.model_validate(memory.get(memory_id))
 
     @router.get(
         "/memories/{memory_id}/assets/{asset_id}",
@@ -633,7 +444,7 @@ def _v1_router(  # noqa: C901 - one literal public route registry
         responses=not_found_errors,
     )
     def read_asset(memory_id: _MemoryId, asset_id: _MemoryId) -> Response:
-        blob = current_service().read_asset(memory_id, asset_id)
+        blob = memory.read_asset(memory_id, asset_id)
         return Response(content=blob.data, media_type=blob.media_type)
 
     @router.delete(
@@ -643,7 +454,7 @@ def _v1_router(  # noqa: C901 - one literal public route registry
         responses=standard_errors,
     )
     def delete_memory(memory_id: _MemoryId) -> DeleteResponse:
-        return DeleteResponse(deleted=current_service().delete(memory_id))
+        return DeleteResponse(deleted=memory.delete(memory_id))
 
     @router.post(
         "/answers",
@@ -653,7 +464,7 @@ def _v1_router(  # noqa: C901 - one literal public route registry
     )
     def answer(request: AnswerRequest) -> AnswerResponse:
         return AnswerResponse.model_validate(
-            current_service().ask(
+            memory.ask(
                 content_input(request.question),
                 limit=request.limit,
                 memory_type=request.memory_type,
@@ -670,69 +481,44 @@ def _v1_router(  # noqa: C901 - one literal public route registry
         response_class=StreamingResponse,
     )
     async def answer_stream(request: AnswerRequest, connection: Request) -> StreamingResponse:
-        chunks = iter(
-            current_service().ask_stream(
-                content_input(request.question),
-                limit=request.limit,
-                memory_type=request.memory_type,
+        chunks = memory.ask_stream(
+            content_input(request.question),
+            limit=request.limit,
+            memory_type=request.memory_type,
+            reference_at=request.reference_at,
+            scope=request.scope,
+            answer_policy=request.answer_policy,
+        )
+        return await stream_answer_response(
+            chunks,
+            connection=connection,
+            stream_workers=stream_workers,
+        )
+
+    @router.post(
+        "/context",
+        response_model=ContextBundleResponse,
+        operation_id="compileContext",
+        responses=model_errors,
+    )
+    def compile_context(request: ContextRequest) -> ContextBundleResponse:
+        return _bundle_response(
+            memory.compile(
+                content_input(request.goal),
+                budget=context_budget(request.budget),
                 reference_at=request.reference_at,
                 scope=request.scope,
-                answer_policy=request.answer_policy,
+                allow_partial_sources=request.allow_partial_sources,
+                supplements=context_supplements(request.supplements),
             )
         )
-        worker = stream_workers.borrow()
-        context = copy_context()
 
-        try:
-            first = await _first_chunk_or_disconnect(
-                chunks,
-                connection=connection,
-                worker=worker,
-                context=context,
-            )
-        except BaseException:
-            worker.shutdown(wait=False)
-            raise
-        if first is _STREAM_EXHAUSTED:
-            worker.shutdown(wait=False)
-            raise RuntimeError("answer stream ended without a terminal result")
-        return _AnswerStreamingResponse(
-            first,
-            chunks,
-            worker=worker,
-            context=context,
-        )
-
-    _add_context_route(router, current_service, responses=model_errors)
     _add_capture_routes(
         router,
-        current_service,
+        memory,
         model_errors=model_errors,
         standard_errors=standard_errors,
     )
-    _add_gated_routes(
-        router,
-        current_service,
-        identity_operations=identity_operations,
-        embodied_operations=embodied_operations,
-        standard_statuses=standard_statuses,
-        standard_errors=standard_errors,
-        not_found_errors=not_found_errors,
-    )
-    return router
-
-
-def _add_gated_routes(
-    router: APIRouter,
-    current_service: Callable[[], _Memory],
-    *,
-    identity_operations: bool,
-    embodied_operations: bool,
-    standard_statuses: tuple[int, ...],
-    standard_errors: dict[int | str, dict[str, object]],
-    not_found_errors: dict[int | str, dict[str, object]],
-) -> None:
-    """Register the opt-in identity and embodied routes, split out to keep `_v1_router` readable."""
     if embodied_operations:
         embodied_errors = error_responses(
             *standard_statuses,
@@ -740,19 +526,20 @@ def _add_gated_routes(
             status.HTTP_501_NOT_IMPLEMENTED,
             status.HTTP_502_BAD_GATEWAY,
         )
-        _add_embodied_routes(router, current_service, responses=embodied_errors)
+        _add_embodied_routes(router, memory, responses=embodied_errors)
     if identity_operations:
         _add_identity_routes(
             router,
-            current_service,
+            memory,
             not_found_errors=not_found_errors,
             standard_errors=standard_errors,
         )
+    return router
 
 
 def _add_capture_routes(
     router: APIRouter,
-    current_service: Callable[[], _Memory],
+    memory: Memory,
     *,
     model_errors: dict[int | str, dict[str, object]],
     standard_errors: dict[int | str, dict[str, object]],
@@ -772,7 +559,7 @@ def _add_capture_routes(
         responses=model_errors,
     )
     def capture_memory(request: MemoryCreate) -> MemoryResponse:
-        record = current_service().capture(
+        record = memory.capture(
             content_input(request.content),
             occurred_at=request.occurred_at,
             occurred_end=request.occurred_end,
@@ -790,7 +577,7 @@ def _add_capture_routes(
     )
     def settle_captures(request: SettleRequest) -> SettleResponse:
         return SettleResponse(
-            settled=current_service().settle(
+            settled=memory.settle(
                 limit=request.limit,
                 max_attempts=request.max_attempts,
                 memory_ids=request.memory_ids,
@@ -808,9 +595,7 @@ def _add_capture_routes(
         memory_ids: Annotated[list[str] | None, Query(min_length=1, max_length=100)] = None,
         cursor: str | None = None,
     ) -> PendingCapturesResponse:
-        items = current_service().pending_captures(
-            limit=limit, memory_ids=memory_ids, cursor=cursor
-        )
+        items = memory.pending_captures(limit=limit, memory_ids=memory_ids, cursor=cursor)
         return PendingCapturesResponse.model_validate(
             {"items": items, "next_cursor": items[-1].cursor if len(items) == limit else None}
         )
@@ -818,7 +603,7 @@ def _add_capture_routes(
 
 def _add_embodied_routes(
     router: APIRouter,
-    current_service: Callable[[], _Memory],
+    memory: Memory,
     *,
     responses: dict[int | str, dict[str, object]],
 ) -> None:
@@ -831,13 +616,13 @@ def _add_embodied_routes(
         responses=responses,
     )
     def perceive_memory(request: PerceptionRequest) -> PerceptionResponse:
-        result = current_service().perceive(request.memory_id, kinds=request.kinds)
+        result = memory.perceive(request.memory_id, kinds=request.kinds)
         return PerceptionResponse.model_validate(result)
 
 
 def _add_identity_routes(
     router: APIRouter,
-    current_service: Callable[[], _Memory],
+    memory: Memory,
     *,
     not_found_errors: dict[int | str, dict[str, object]],
     standard_errors: dict[int | str, dict[str, object]],
@@ -855,7 +640,7 @@ def _add_identity_routes(
         responses=not_found_errors,
     )
     def register_identity(request: IdentityRegisterRequest) -> RegisterResponse:
-        current_service().register_identity(
+        memory.register_identity(
             request.identity_id,
             request.name,
             relationship=request.relationship,
@@ -869,7 +654,7 @@ def _add_identity_routes(
         responses=standard_errors,
     )
     def get_identity(identity_id: _MemoryId) -> IdentityResponse:
-        return IdentityResponse(identity=current_service().identity(identity_id))
+        return IdentityResponse(identity=memory.identity(identity_id))
 
     @router.post(
         "/identities/{alias_id}/unlink",
@@ -878,7 +663,7 @@ def _add_identity_routes(
         responses=standard_errors,
     )
     def unlink_identity(alias_id: _MemoryId) -> UnlinkResponse:
-        return UnlinkResponse(restored_identity_id=current_service().unlink_identity(alias_id))
+        return UnlinkResponse(restored_identity_id=memory.unlink_identity(alias_id))
 
     @router.delete(
         "/identities/{identity_id}",
@@ -887,7 +672,7 @@ def _add_identity_routes(
         responses=not_found_errors,
     )
     def forget_identity(identity_id: _MemoryId) -> ForgetResponse:
-        return ForgetResponse(erasure=current_service().forget_identity(identity_id))
+        return ForgetResponse(erasure=memory.forget_identity(identity_id))
 
     @router.post(
         "/identities/{identity_id}/consent",
@@ -896,7 +681,7 @@ def _add_identity_routes(
         responses=not_found_errors,
     )
     def record_consent(identity_id: _MemoryId, request: ConsentRequest) -> RecordConsentResponse:
-        record = current_service().record_consent(
+        record = memory.record_consent(
             identity_id,
             request.state,
             note=request.note,
@@ -912,7 +697,7 @@ def _add_identity_routes(
         responses=standard_errors,
     )
     def get_consent(identity_id: _MemoryId) -> ConsentResponse:
-        return ConsentResponse(consent=current_service().consent(identity_id))
+        return ConsentResponse(consent=memory.consent(identity_id))
 
     @router.get(
         "/export",
@@ -924,9 +709,7 @@ def _add_identity_routes(
         identity_id: Annotated[str | None, Query(min_length=1)] = None,
         memory_ids: Annotated[list[str] | None, Query(min_length=1, max_length=100)] = None,
     ) -> ExportResponse:
-        return _export_response(
-            current_service().export(identity_id=identity_id, memory_ids=memory_ids)
-        )
+        return _export_response(memory.export(identity_id=identity_id, memory_ids=memory_ids))
 
     @router.post(
         "/retention",
@@ -935,50 +718,7 @@ def _add_identity_routes(
         responses=standard_errors,
     )
     def apply_retention(request: RetentionRequest) -> RetentionResponse:
-        return RetentionResponse.model_validate(
-            current_service().apply_retention(dry_run=request.dry_run)
-        )
-
-
-def _add_context_route(
-    router: APIRouter,
-    current_service: Callable[[], _Memory],
-    *,
-    responses: dict[int | str, dict[str, object]],
-) -> None:
-    """Register the compiler route, split out only to keep `_v1_router` readable."""
-
-    @router.post(
-        "/context",
-        response_model=ContextBundleResponse,
-        operation_id="compileContext",
-        responses=responses,
-    )
-    def compile_context(request: ContextRequest) -> ContextBundleResponse:
-        return _bundle_response(
-            current_service().compile(
-                content_input(request.goal),
-                budget=context_budget(request.budget),
-                reference_at=request.reference_at,
-                scope=request.scope,
-                allow_partial_sources=request.allow_partial_sources,
-                supplements=context_supplements(request.supplements),
-            )
-        )
-
-
-def _search(service: _Memory, request: QueryRequest) -> SearchResponse:
-    result = service.search(
-        content_input(request.query),
-        limit=request.limit,
-        memory_type=request.memory_type,
-        reference_at=request.reference_at,
-        occurred_from=request.occurred_from,
-        occurred_until=request.occurred_until,
-        scope=request.scope,
-        explain=request.explain,
-    )
-    return SearchResponse.model_validate(result)
+        return RetentionResponse.model_validate(memory.apply_retention(dry_run=request.dry_run))
 
 
 def _content_length(headers: Sequence[tuple[bytes, bytes]]) -> int | None:

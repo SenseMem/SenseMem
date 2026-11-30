@@ -23,8 +23,7 @@ from sensemem.models._concurrency import ordered_calls
 from sensemem.models._media import (
     resolved_asset,
 )
-from sensemem.models._openai_client import OpenAIClient
-from sensemem.models._openai_defaults import DEFAULT_TRANSCRIPTION_MODEL
+from sensemem.models._openai_protocol import DEFAULT_TRANSCRIPTION_MODEL, OpenAIClient
 from sensemem.models.base import (
     _modalities,
 )

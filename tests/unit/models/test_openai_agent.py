@@ -12,9 +12,9 @@ import pytest
 from openai import OpenAI
 from pydantic import BaseModel, ConfigDict, Field
 
+from sensemem.agents import AgentRunner
 from sensemem.content import AssetRef, ContentPart
 from sensemem.exceptions import ModelError, ModelOutputTruncatedError
-from sensemem.kernel.agent import AgentRunner
 from sensemem.models.base import ModelInput
 from sensemem.models.openai_agent import OpenAIAgent
 from sensemem.prompts.agent import DEFAULT_AGENT_INSTRUCTIONS

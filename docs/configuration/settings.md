@@ -13,7 +13,7 @@ Tracing uses the separate `tracer=` argument. [Configuration](../configuration.m
 | `retrieval_mode` | `hybrid` | Dense+lexical, dense only, or lexical only |
 | `index_quantization` | `none` | none/fp16/unrotated int8/rabitq; rebuilds from stored vectors on change |
 | `minimum_relevance` | `0.10` | Query-relevance gate before reinforcement/decay |
-| `ambiguity_margin` | `0.01` | Reject unresolved top-two ties at limit 1 |
+| `ambiguity_margin` | `0.01` | Minimum base margin for top-one retrieval; a reranker can resolve a close pair |
 | `evidence_budget_chars` | `24000` | Soft answer-grounding expansion allowance; `None` disables ranked-tail expansion |
 | `query_vision` | `False` | Temporary query description/OCR routes using the vision slot |
 | `index_speech` | `True` | Optional persisted speech-identity analysis when using a SpeechBackend |
@@ -70,9 +70,10 @@ The first planner receives question and corpus digest with `attempted=""`, witho
 After abstention, a later plan can receive a bounded previous-attempt note and, with expansion,
 evidence excerpts as untrusted data. Plans have no keep/unresolved controls.
 
-A best-effort abstention can replan; strict abstention can replan when query expansion is enabled.
-A non-abstained answer stops. Empty/unusable plans fall back without requesting another round.
-Replaceable answers buffer instead of leaking intermediate streamed text.
+Either answer policy can replan after abstention when an earlier plan was usable and attempts
+remain. With query expansion disabled, follow-up plans can still change predicate reads.
+A non-abstained answer or fallback to ordinary ranking ends the operation. Streaming delivers
+only the selected answer.
 
 ### Matched reads and completeness
 

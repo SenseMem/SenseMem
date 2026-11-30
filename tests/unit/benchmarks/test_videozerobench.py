@@ -22,9 +22,9 @@ from sensemem import (
 )
 from sensemem.benchmarks import prepare_media
 from sensemem.benchmarks.eval_adapters import LoadedTask, load_task
+from sensemem.benchmarks.eval_config import EvaluationOptions
 from sensemem.benchmarks.eval_console import _table
 from sensemem.benchmarks.eval_metrics import _comparisons, _metrics, _videozerobench_metrics
-from sensemem.benchmarks.eval_options import EvaluationOptions
 from sensemem.benchmarks.eval_report import _regressed
 from sensemem.benchmarks.eval_results import SampleResult
 from sensemem.benchmarks.eval_runner import run_loaded_task

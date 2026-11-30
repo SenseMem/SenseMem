@@ -18,12 +18,12 @@ from importlib import import_module
 from typing import TYPE_CHECKING, Literal, TypeVar, cast
 
 from sensemem.exceptions import ValidationError
-from sensemem.models._openai_client import OpenAIClient
-from sensemem.models._openai_defaults import (
+from sensemem.models._openai_protocol import (
     DEFAULT_EMBEDDING_DIMENSION,
     DEFAULT_EMBEDDING_MODEL,
     DEFAULT_GENERATION_MODEL,
     DEFAULT_TRANSCRIPTION_MODEL,
+    OpenAIClient,
 )
 from sensemem.models.base import (
     ConsolidationBackend,

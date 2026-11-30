@@ -69,14 +69,14 @@ def _matches_object(value: object, schema: Mapping[str, object]) -> bool:
 @pytest.mark.parametrize(
     ("schema_name", "prompt"),
     [
-        ("event_segmentation", prompts._EVENT_SEGMENTATION_SYSTEM_PROMPT),
-        ("answer", prompts._STRUCTURED_ANSWER_PROMPT),
-        ("recall_plan", prompts._RECALL_PLAN_SYSTEM_PROMPT),
-        ("recall_plan", prompts._RECALL_SEMANTIC_SYSTEM_PROMPT),
-        ("formation", prompts._FORMATION_SYSTEM_PROMPT),
-        ("media_selection", prompts._MEDIA_DIAGNOSTIC_PROMPT),
-        ("vision", prompts._VISION_SYSTEM_PROMPT),
-        ("consolidation", prompts._CONSOLIDATION_SYSTEM_PROMPT),
+        ("event_segmentation", prompts.EVENT_SEGMENTATION_SYSTEM_PROMPT),
+        ("answer", prompts.STRUCTURED_ANSWER_PROMPT),
+        ("recall_plan", prompts.RECALL_PLAN_SYSTEM_PROMPT),
+        ("recall_plan", prompts.RECALL_SEMANTIC_SYSTEM_PROMPT),
+        ("formation", prompts.FORMATION_SYSTEM_PROMPT),
+        ("media_selection", prompts.MEDIA_DIAGNOSTIC_PROMPT),
+        ("vision", prompts.VISION_SYSTEM_PROMPT),
+        ("consolidation", prompts.CONSOLIDATION_SYSTEM_PROMPT),
     ],
     ids=("events", "answers", "recall", "semantic-recall", "formation", "media", "vision", "merge"),
 )

@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from sensemem.benchmarks.eval_evidence import EvidenceInterval
+from sensemem.benchmarks.eval_results import EvidenceInterval
 
 
 @dataclass(frozen=True, slots=True)

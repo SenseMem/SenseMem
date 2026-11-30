@@ -5,16 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import timedelta
 
-from sensemem._validation import positive_int, unit_interval
 from sensemem.control_values import RetentionPolicy
 from sensemem.exceptions import ValidationError
-from sensemem.kernel.metadata import index_recipe_for, validated_index_quantization
-from sensemem.kernel.validation import (
-    positive_seconds,
-    strict_bool,
-    validated_decay_half_life,
-    validated_retrieval_mode,
-)
+from sensemem.infrastructure.local.zvec_index import index_recipe_for
 from sensemem.recall import RECALL_MAX_ROWS
 from sensemem.settings import MemorySettings
 from sensemem.types import IndexQuantization, RetrievalMode
@@ -55,70 +48,46 @@ class ResolvedSettings:
     retention: RetentionPolicy
 
 
-def _expansion_max_rows(value: object) -> int:
-    """Validate the expansion limit against the recall contract at assembly."""
-    rows = positive_int(value, "evidence_expansion_max_rows")
-    if rows > RECALL_MAX_ROWS:
-        raise ValidationError(f"evidence_expansion_max_rows must be at most {RECALL_MAX_ROWS}")
-    return rows
-
-
 def resolve_settings(config: MemorySettings | None) -> ResolvedSettings:
-    """Validate every `MemorySettings` field once, at wiring, and fail before storage opens."""
+    """Convert validated `MemorySettings` into the units and recipes the kernel planes consume."""
     if config is None:
         config = MemorySettings()
     elif not isinstance(config, MemorySettings):
         raise ValidationError("settings must be a MemorySettings value")
-    quantization = validated_index_quantization(config.index_quantization)
-    settings = ResolvedSettings(
-        index_quantization=quantization,
-        index_recipe=index_recipe_for(quantization),
-        retrieval_mode=validated_retrieval_mode(config.retrieval_mode),
-        speaker_similarity=unit_interval(config.speaker_similarity, "speaker_similarity"),
-        speaker_margin=unit_interval(config.speaker_margin, "speaker_margin"),
-        face_similarity=unit_interval(config.face_similarity, "face_similarity"),
-        face_margin=unit_interval(config.face_margin, "face_margin"),
-        index_speech=strict_bool(config.index_speech, "index_speech"),
-        independent_evidence=strict_bool(config.independent_evidence, "independent_evidence"),
-        formation_history_max_rows=_history_max_rows(config.formation_history_max_rows),
-        formation_history_budget=positive_int(
-            config.formation_history_budget_chars, "formation_history_budget_chars"
-        ),
-        minimum_relevance=unit_interval(config.minimum_relevance, "minimum_relevance"),
-        ambiguity_margin=unit_interval(config.ambiguity_margin, "ambiguity_margin"),
-        evidence_budget=None
-        if config.evidence_budget_chars is None
-        else positive_int(config.evidence_budget_chars, "evidence_budget_chars"),
-        recall_planning=strict_bool(config.recall_planning, "recall_planning"),
-        recall_query_expansion=strict_bool(config.recall_query_expansion, "recall_query_expansion"),
-        query_vision=strict_bool(config.query_vision, "query_vision"),
-        recall_set_budget=positive_int(config.recall_set_budget_chars, "recall_set_budget_chars"),
-        recall_set_max_rows=positive_int(config.recall_set_max_rows, "recall_set_max_rows"),
-        recall_rounds=positive_int(config.recall_rounds, "recall_rounds"),
-        recall_max_queries=positive_int(config.recall_max_queries, "recall_max_queries"),
-        evidence_expansion=strict_bool(config.evidence_expansion, "evidence_expansion"),
-        evidence_expansion_max_rows=_expansion_max_rows(config.evidence_expansion_max_rows),
-        decay_half_life=validated_decay_half_life(config.decay_half_life_days),
-        reinforce_on_answer=strict_bool(config.reinforce_on_answer, "reinforce_on_answer"),
-        memory_budget_records=(
+    if config.evidence_expansion_max_rows > RECALL_MAX_ROWS:
+        raise ValidationError(f"evidence_expansion_max_rows must be at most {RECALL_MAX_ROWS}")
+    return ResolvedSettings(
+        index_quantization=config.index_quantization,
+        index_recipe=index_recipe_for(config.index_quantization),
+        retrieval_mode=config.retrieval_mode,
+        speaker_similarity=config.speaker_similarity,
+        speaker_margin=config.speaker_margin,
+        face_similarity=config.face_similarity,
+        face_margin=config.face_margin,
+        index_speech=config.index_speech,
+        independent_evidence=config.independent_evidence,
+        formation_history_max_rows=config.formation_history_max_rows,
+        formation_history_budget=config.formation_history_budget_chars,
+        minimum_relevance=config.minimum_relevance,
+        ambiguity_margin=config.ambiguity_margin,
+        evidence_budget=config.evidence_budget_chars,
+        recall_planning=config.recall_planning,
+        recall_query_expansion=config.recall_query_expansion,
+        recall_max_queries=config.recall_max_queries,
+        query_vision=config.query_vision,
+        recall_set_budget=config.recall_set_budget_chars,
+        recall_set_max_rows=config.recall_set_max_rows,
+        recall_rounds=config.recall_rounds,
+        evidence_expansion=config.evidence_expansion,
+        evidence_expansion_max_rows=config.evidence_expansion_max_rows,
+        decay_half_life=(
             None
-            if config.memory_budget_records is None
-            else positive_int(config.memory_budget_records, "memory_budget_records")
+            if config.decay_half_life_days is None
+            else timedelta(days=config.decay_half_life_days)
         ),
-        query_failure_window=positive_seconds(
-            config.query_failure_window_seconds, "query_failure_window_seconds"
-        ),
-        query_failure_history=positive_int(config.query_failure_history, "query_failure_history"),
+        reinforce_on_answer=config.reinforce_on_answer,
+        memory_budget_records=config.memory_budget_records,
+        query_failure_window=timedelta(seconds=config.query_failure_window_seconds),
+        query_failure_history=config.query_failure_history,
         retention=config.retention,
     )
-    if not isinstance(settings.retention, RetentionPolicy):
-        raise ValidationError("retention must be a RetentionPolicy value")
-    if settings.recall_max_queries > 32:
-        raise ValidationError("recall_max_queries must be at most 32")
-    return settings
-
-
-def _history_max_rows(value: object) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 128:
-        raise ValidationError("formation_history_max_rows must be between 0 and 128")
-    return value

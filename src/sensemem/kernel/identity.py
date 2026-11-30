@@ -25,7 +25,6 @@ from sensemem.exceptions import (
     IdentityNotFoundError,
     MemoryNotFoundError,
     ModelError,
-    StorageError,
     ValidationError,
 )
 from sensemem.identity import (
@@ -41,7 +40,6 @@ from sensemem.identity import (
     PerceptionSkipReason,
 )
 from sensemem.infrastructure.local.store import (
-    StaleOperationError,
     StoredAsset,
     StoredEmbedding,
     StoredMemory,
@@ -50,6 +48,7 @@ from sensemem.infrastructure.local.store import (
 from sensemem.kernel.content import prepare_memory
 from sensemem.kernel.contracts import Backends
 from sensemem.kernel.derived import (
+    OperationAssets,
     has_indexed_speech,
     speaker_labels,
 )
@@ -66,10 +65,10 @@ from sensemem.kernel.formation_rules import (
     naming_proposal,
 )
 from sensemem.kernel.hydration import operation_record
-from sensemem.kernel.lifecycle import Lifecycle, OperationAssets
+from sensemem.kernel.lifecycle import Lifecycle
 from sensemem.kernel.materialization import Materializer
 from sensemem.kernel.projection import Projection
-from sensemem.kernel.runtime import Storage, translate_storage_errors
+from sensemem.kernel.runtime import Storage, retry_stale_operation, translate_storage_errors
 from sensemem.kernel.settings import ResolvedSettings
 from sensemem.kernel.speech import Speech
 from sensemem.kernel.tracing import Traced
@@ -159,8 +158,9 @@ class Identities(Traced):
                 selected |= {"faces"}
         with (
             self._trace("sensemem.perceive", kind="operation"),
-            self._lifecycle.operation(model_work=True) as operation,
+            self._lifecycle.operation(model_work=True) as lease,
         ):
+            operation = OperationAssets(lease)
             normalized_id = validated_identifier(memory_id, "memory_id")
             with self._write_lock, translate_storage_errors("read perception memory"):
                 memory = self._store.records.read_memory(normalized_id)
@@ -247,11 +247,12 @@ class Identities(Traced):
         claim = ConsentClaim(identity_id=requested_id, state=state, note=note)
         with (
             self._trace("sensemem.record_consent", kind="operation"),
-            self._lifecycle.operation(model_work=True) as operation,
+            self._lifecycle.operation(model_work=True) as lease,
             # Serialize identity policy changes; formation takes the write lock only after
             # preparing model output, in the same lock order as consolidation.
             self._formation_lock,
         ):
+            operation = OperationAssets(lease)
             with translate_storage_errors("read identity memories"):
                 normalized_id = self._store.identities.resolve_identity_id(requested_id)
                 known = normalized_id is not None and (
@@ -307,7 +308,7 @@ class Identities(Traced):
         )
         prepared = replace(
             prepare_memory(
-                self._materializer.materialize_content(proposal.content, operation),
+                self._materializer.materialize_content(proposal.content, operation.lease),
                 occurred_at=None,
                 occurred_end=None,
                 metadata=None,
@@ -350,24 +351,25 @@ class Identities(Traced):
     def unlink_identity(self, alias_id: str) -> str | None:
         with (
             self._trace("sensemem.unlink_identity", kind="operation"),
-            self._lifecycle.operation(model_work=True) as operation,
+            self._lifecycle.operation(model_work=True) as lease,
             # `_formation_lock` before `_write_lock`, the same order `consolidate()`'s apply
             # phase and `add()`'s formation use: a split must not land while a consolidate apply
             # pass is in progress, and taking the two locks in a different order here would
-            # deadlock against that path.
+            # deadlock against that path. Re-embedding runs outside `_write_lock`.
             self._formation_lock,
-            self._write_lock,
         ):
+            operation = OperationAssets(lease)
             requested_id = validated_identifier(alias_id, "alias_id")
             memories, embeddings = self._unlinked_speaker_index(requested_id, operation)
-            with translate_storage_errors("unlink identity"):
-                restored = self._store.identities.unlink_identity(
-                    requested_id,
-                    memories=memories,
-                    embeddings=embeddings,
-                    operation=self._identity_split_operation(requested_id),
-                )
-            self._projection.drain()
+            with self._write_lock:
+                with translate_storage_errors("unlink identity"):
+                    restored = self._store.identities.unlink_identity(
+                        requested_id,
+                        memories=memories,
+                        embeddings=embeddings,
+                        operation=self._identity_split_operation(requested_id),
+                    )
+                self._projection.drain()
             return restored
 
     def _identity_split_operation(self, alias_id: str) -> StoredOperation | None:
@@ -437,10 +439,10 @@ class Identities(Traced):
         Deleting a memory an assertion cites as its only evidence takes the assertion with it,
         so the store answers for those too rather than only for the assertion itself.
         """
-        with translate_storage_errors("read identity naming assertion"):
+        with self._write_lock, translate_storage_errors("read identity naming assertion"):
             removed, projection = self._store.identities.naming_projection_after_delete(memory_id)
         if self._settings.independent_evidence:
-            with translate_storage_errors("read affected speech memories"):
+            with self._write_lock, translate_storage_errors("read affected speech memories"):
                 memory_ids = sorted(
                     {
                         memory_id
@@ -451,11 +453,15 @@ class Identities(Traced):
                     - set(removed)
                 )
                 affected = self._store.records.read_memories(memory_ids)
+                indexed = tuple(memory for memory in affected if has_indexed_speech(memory))
+                self._lifecycle.lease_assets(
+                    tuple(asset for memory in indexed for asset in memory.assets), operation.leased
+                )
+            if not indexed:
+                return (), ()
             # All previewed names travel together: two people may share one
             # document, which must be embedded once with both resulting names.
-            return self._embedding.refresh_naming_memories(
-                dict(projection), affected, operation=operation
-            )
+            return self.refresh_naming_memories(dict(projection), indexed, operation=operation)
         memories: tuple[StoredMemory, ...] = ()
         embeddings: tuple[StoredEmbedding, ...] = ()
         for identity_id, projected in projection:
@@ -471,6 +477,47 @@ class Identities(Traced):
                 embedding for embedding in revectored if embedding.memory_id not in removed
             )
         return memories, embeddings
+
+    def refresh_speaker_memories(
+        self,
+        memories: Sequence[StoredMemory],
+        *,
+        speaker_id: str,
+        speaker_name: str | None,
+        operation: OperationAssets,
+        previous_speaker_id: str | None = None,
+        update_operation: bool = True,
+    ) -> tuple[tuple[StoredMemory, ...], tuple[StoredEmbedding, ...]]:
+        refreshed = self._speech.refresh_speech_contents(
+            memories,
+            speakers={
+                speaker_id: (speaker_id, speaker_name),
+                **(
+                    {previous_speaker_id: (speaker_id, speaker_name)}
+                    if previous_speaker_id is not None
+                    else {}
+                ),
+            },
+            operation=operation,
+            update_operation=update_operation,
+        )
+        return self._embedding.embed_refreshed_memories(refreshed, operation)
+
+    def refresh_naming_memories(
+        self,
+        names: Mapping[str, str | None],
+        memories: Sequence[StoredMemory],
+        *,
+        operation: OperationAssets,
+    ) -> tuple[tuple[StoredMemory, ...], tuple[StoredEmbedding, ...]]:
+        """Repaint all changed names together, including shared speech documents."""
+        refreshed = self._speech.refresh_speech_contents(
+            tuple(memory for memory in memories if has_indexed_speech(memory)),
+            speakers={identity_id: (identity_id, name) for identity_id, name in names.items()},
+            operation=operation,
+            update_operation=True,
+        )
+        return self._embedding.embed_refreshed_memories(refreshed, operation)
 
     def projected_identity(self, identity_id: str) -> tuple[str | None, str | None]:
         with translate_storage_errors("read identity naming assertion"):
@@ -505,7 +552,7 @@ class Identities(Traced):
             expected.extend(indexed)
         if not indexed:
             return (), ()
-        return self._embedding.refresh_speaker_memories(
+        return self.refresh_speaker_memories(
             indexed,
             speaker_id=identity_id,
             speaker_name=speaker_name,
@@ -530,11 +577,12 @@ class Identities(Traced):
         )
         with (
             self._trace("sensemem.register_identity", kind="operation"),
-            self._lifecycle.operation(model_work=True) as operation,
+            self._lifecycle.operation(model_work=True) as lease,
             # Naming shares the policy lock with consolidation. Its model preparation runs
             # before formation acquires the write lock for the atomic commit.
             self._formation_lock,
         ):
+            operation = OperationAssets(lease)
             with translate_storage_errors("read identity memories"):
                 normalized_id = self._store.identities.resolve_identity_id(requested_id)
                 if normalized_id is None:
@@ -613,7 +661,7 @@ class Identities(Traced):
         )
         prepared = replace(
             prepare_memory(
-                self._materializer.materialize_content(proposal.content, operation),
+                self._materializer.materialize_content(proposal.content, operation.lease),
                 occurred_at=None,
                 occurred_end=None,
                 metadata=None,
@@ -642,60 +690,52 @@ class Identities(Traced):
         # `add()`'s automatic formation holds across its own `_commit_formation`, see
         # `_form_sources`), so this IDENTIFY commit cannot land while a consolidate apply pass
         # is in progress either.
-        for attempt in range(4):
-            try:
-                self._formation.commit(
-                    tuple((prepared, source, proposal.confidence) for source in sources)
-                    if inferred
-                    else ((prepared, None, proposal.confidence),),
-                    (),
-                    assets=operation,
-                    completed_at=now,
-                    recipe=recipe,
-                    # Re-asserting a standing name changes nothing, so it logs nothing: the operation
-                    # key is already active and the log's unique index would refuse it anyway.
-                    operation=(
-                        None
-                        if key is None
-                        else StoredOperation(
-                            operation_key=key,
-                            intent=proposed.intent.value,
-                            trigger=MemoryTrigger.EVIDENCE.value
-                            if inferred
-                            else MemoryTrigger.MANUAL.value,
-                            model_id=model_id,
-                            recipe=recipe,
-                            operation_json=dump_operation(proposed),
-                            applied_at=now,
-                        )
-                    ),
-                    require_visible=context.evidence_ids,
-                    projection_identity_id=identity_id,
-                )
-            except StaleOperationError:
-                if attempt == 3:
-                    raise StorageError(
-                        "identity projection is busy; retry the update",
-                        reason="capacity_exceeded",
-                        stage="admission",
-                    ) from None
-            else:
-                break
+        retry_stale_operation(
+            lambda: self._formation.commit(
+                tuple((prepared, source, proposal.confidence) for source in sources)
+                if inferred
+                else ((prepared, None, proposal.confidence),),
+                (),
+                assets=operation,
+                completed_at=now,
+                recipe=recipe,
+                # Re-asserting a standing name changes nothing, so it logs nothing: the operation
+                # key is already active and the log's unique index would refuse it anyway.
+                operation=(
+                    None
+                    if key is None
+                    else StoredOperation(
+                        operation_key=key,
+                        intent=proposed.intent.value,
+                        trigger=MemoryTrigger.EVIDENCE.value
+                        if inferred
+                        else MemoryTrigger.MANUAL.value,
+                        model_id=model_id,
+                        recipe=recipe,
+                        operation_json=dump_operation(proposed),
+                        applied_at=now,
+                    )
+                ),
+                require_visible=context.evidence_ids,
+                projection_identity_id=identity_id,
+            ),
+            busy_message="identity projection is busy; retry the update",
+        )
         return prepared.memory_id
 
     def forget_identity(self, identity_id: str) -> IdentityErasure:
         requested_id = validated_identifier(identity_id, "identity_id")
         with (
             self._trace("sensemem.forget_identity", kind="operation"),
-            self._lifecycle.operation(model_work=True) as operation,
+            self._lifecycle.operation(model_work=True) as lease,
             # `_formation_lock` before `_write_lock`, the same order `consolidate()`'s apply
             # phase and `add()`'s formation use: an irreversible erasure must not land while a
             # consolidate apply pass is in progress, and taking the two locks in a different
-            # order here would deadlock against that path.
+            # order here would deadlock against that path. Re-embedding runs outside `_write_lock`.
             self._formation_lock,
-            self._write_lock,
         ):
-            with translate_storage_errors("read identity memories"):
+            operation = OperationAssets(lease)
+            with self._write_lock, translate_storage_errors("read identity memories"):
                 normalized_id = self._store.identities.resolve_identity_id(requested_id)
                 known = normalized_id is not None and (
                     self._store.identities.identity_memory_ids(normalized_id) is not None
@@ -711,18 +751,19 @@ class Identities(Traced):
                 speaker_name=None,
                 operation=operation,
             )
-            with translate_storage_errors("forget identity"):
-                erased = self._store.identities.forget_identity(
-                    normalized_id,
-                    memories=memories,
-                    embeddings=embeddings,
-                    operation=self._identity_erasure_operation(normalized_id),
-                )
-            if erased is None:
-                raise IdentityNotFoundError(f"identity does not exist: {requested_id}")
-            erasure, orphaned = erased
-            self._lifecycle.queue_asset_cleanup(orphaned)
-            self._projection.drain()
+            with self._write_lock:
+                with translate_storage_errors("forget identity"):
+                    erased = self._store.identities.forget_identity(
+                        normalized_id,
+                        memories=memories,
+                        embeddings=embeddings,
+                        operation=self._identity_erasure_operation(normalized_id),
+                    )
+                if erased is None:
+                    raise IdentityNotFoundError(f"identity does not exist: {requested_id}")
+                erasure, orphaned = erased
+                self._lifecycle.queue_asset_cleanup(orphaned)
+                self._projection.drain()
             return erasure
 
     def _identity_erasure_operation(self, identity_id: str) -> StoredOperation:

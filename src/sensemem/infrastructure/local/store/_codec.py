@@ -5,11 +5,12 @@ from __future__ import annotations
 import math
 import sqlite3
 import struct
-from collections.abc import Iterable, Mapping, Sequence
+import unicodedata
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from functools import lru_cache
 from operator import mul
-from typing import Literal
+from typing import Literal, TypeVar
 
 from pydantic import TypeAdapter
 
@@ -28,6 +29,29 @@ _CONTENT_PARTS = TypeAdapter(tuple[ContentPart, ...])
 _AFFECT_WITNESSES = TypeAdapter(tuple[AffectWitness, ...])
 
 SQLITE_PARAMETER_BATCH = 900
+
+# NFKC casefold as a SQL function, so a substring predicate folds both sides the same way.
+# SQLite's own `lower()` is ASCII-only, and a term that differs from the content only by an
+# accent or a full-width digit would silently match nothing.
+RECALL_FOLD_FUNCTION = "sensemem_fold"
+
+_T = TypeVar("_T")
+
+
+def recall_fold(value: str) -> str:
+    """Fold text the one way the recall primitives compare it: NFKC, case-folded."""
+    return unicodedata.normalize("NFKC", value).casefold()
+
+
+def batched_ids(
+    values: Sequence[_T], *, batch_size: int | None = None
+) -> Iterator[tuple[Sequence[_T], str]]:
+    """Yield `(slice, placeholders)` chunks within SQLite's bind-parameter budget."""
+    size = SQLITE_PARAMETER_BATCH if batch_size is None else batch_size
+    for offset in range(0, len(values), size):
+        batch = values[offset : offset + size]
+        if batch:
+            yield batch, ", ".join("?" for _item in batch)
 
 
 def affect_witnesses_json(witnesses: tuple[AffectWitness, ...]) -> str:

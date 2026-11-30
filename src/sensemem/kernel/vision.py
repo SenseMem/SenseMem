@@ -9,7 +9,6 @@ from typing import cast
 
 from opentelemetry.trace import Tracer
 
-from sensemem._perception_codec import decode_description, encode_description
 from sensemem._telemetry import (
     VISION_BATCHES_FAILED,
     mark_model_requests,
@@ -22,22 +21,29 @@ from sensemem.infrastructure.local.store import (
 from sensemem.kernel.content import PreparedContent, asset_content
 from sensemem.kernel.contracts import Backends
 from sensemem.kernel.derived import (
+    OperationAssets,
     face_identity_text,
+    has_derived_text,
     has_stream_description,
     speaker_prose,
     truncated_describe_context,
     validated_descriptions,
+    with_descriptions,
 )
 from sensemem.kernel.hydration import Hydrator
-from sensemem.kernel.lifecycle import Lifecycle, OperationAssets
+from sensemem.kernel.lifecycle import Lifecycle
 from sensemem.kernel.materialization import Materializer
-from sensemem.kernel.routing import has_derived_text
 from sensemem.kernel.runtime import Storage, translate_storage_errors
 from sensemem.kernel.settings import ResolvedSettings
 from sensemem.kernel.tracing import Traced, record_identity_yield
 from sensemem.kernel.validation import MAX_TEXT_CHARACTERS
 from sensemem.models.base import ModelInput, VisionAnalysisBackend
-from sensemem.perception import FaceAnalysis, VisualDescription
+from sensemem.perception import (
+    FaceAnalysis,
+    VisualDescription,
+    decode_description,
+    encode_description,
+)
 from sensemem.types import Modality
 
 _LOGGER = logging.getLogger(__name__)
@@ -187,6 +193,39 @@ class Vision(Traced):
                 if separator and label.strip().casefold() == "text" and value.strip():
                     anchors[value.strip()] = None
         return tuple(anchors)
+
+    def with_query_descriptions(
+        self,
+        prepared: PreparedContent,
+        operation: OperationAssets,
+        *,
+        required_visuals: Sequence[StoredAsset],
+        describe_all: bool = False,
+    ) -> tuple[PreparedContent, tuple[str, ...]]:
+        """Describe query visuals and attach descriptions for assets that need text fallback."""
+        required_visuals = tuple(required_visuals)
+        if not describe_all and not required_visuals:
+            return prepared, ()
+        descriptions = self.query_descriptions(
+            prepared if describe_all else replace(prepared, assets=required_visuals),
+            operation,
+            required=frozenset(
+                asset.asset_id
+                for asset in required_visuals
+                if not has_derived_text(prepared.text, asset.asset_id, Modality(asset.modality))
+            ),
+        )
+        if required_visuals:
+            required_ids = {asset.asset_id for asset in required_visuals}
+            prepared = with_descriptions(
+                prepared,
+                {
+                    key: value
+                    for key, value in operation.query_descriptions.items()
+                    if key in required_ids
+                },
+            )
+        return prepared, descriptions
 
     def _described_batch(
         self,

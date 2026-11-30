@@ -34,8 +34,8 @@ RUNNERS: dict[str, tuple[str, str]] = {
         "Export stratified questions for human evidence review",
     ),
     "locomo-refined": (
-        "sensemem.benchmarks.locomo_refined_cli",
-        "Run official LoCoMo-Refined",
+        "sensemem.benchmarks.locomo_refined",
+        "Export official LoCoMo-Refined predictions from eval samples",
     ),
 }
 

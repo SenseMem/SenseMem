@@ -14,6 +14,7 @@ from opentelemetry import trace
 
 if TYPE_CHECKING:
     from openai import OpenAI
+    from openai.types import CompletionUsage
     from openai.types.chat import ChatCompletionChunk, ParsedChatCompletion
 
 from sensemem._telemetry import (
@@ -32,7 +33,6 @@ from sensemem.evidence import (
     retain_source_complete_hits,
 )
 from sensemem.exceptions import ModelError, ModelOutputTruncatedError, ValidationError
-from sensemem.models import _openai_completion as completion
 from sensemem.models import _openai_media as media
 from sensemem.models import _openai_output as output
 from sensemem.models import _openai_protocol as protocol
@@ -43,11 +43,9 @@ from sensemem.models._evidence_operations import (
     InvalidEvidenceOperation,
     execute_evidence_operation,
 )
-from sensemem.models._openai_client import OpenAIClient
-from sensemem.models._openai_defaults import (
-    DEFAULT_GENERATION_MODEL,
-)
 from sensemem.models._openai_protocol import (
+    DEFAULT_GENERATION_MODEL,
+    OpenAIClient,
     output_limit_parameter,
     reasoning_model,
     sampling_supported,
@@ -68,6 +66,176 @@ from sensemem.semantics import FormationProposal
 from sensemem.types import AbstentionReason, AnswerPolicy, Modality
 
 _JsonResult = TypeVar("_JsonResult")
+
+
+def _iter_streamed_completion(  # noqa: C901 - one response lifecycle and admission boundary.
+    responses: object,
+    *,
+    subject: str,
+    stage: str,
+    on_failure: Callable[[object], None] | None = None,
+    allow_tool_calls: bool = False,
+    require_usage: bool = True,
+    record_timing: bool = False,
+    yield_text: bool = False,
+    retryable_invalid: bool = True,
+) -> Generator[str, None, tuple[ParsedChatCompletion[object], Exception | None]]:
+    """Use the SDK accumulator; keep completion, accounting and cleanup policy local."""
+    from openai.lib.streaming.chat import ChatCompletionStreamState
+
+    def invalid_error() -> ModelError:
+        return output._invalid_response(subject, stage, retryable=retryable_invalid)
+
+    # Rich parsing may raise on a terminal chunk before the trailing usage arrives. The local
+    # output boundary maps finish reasons after collection, so accumulate without a parser.
+    state: ChatCompletionStreamState[object] = ChatCompletionStreamState()
+    snapshot: ParsedChatCompletion[object] | None = None
+    latest: ChatCompletionChunk | None = None
+    usage: CompletionUsage | None = None
+    model: str | None = None
+    fingerprint: str | None = None
+    finish_reason: str | None = None
+    refused = False
+    completed = False
+    cleanup_error: Exception | None = None
+    invalid: output._InvalidStructuredResponse | None = None
+    started = time.perf_counter()
+    first_chunk = first_text = True
+
+    def partial_response() -> object:
+        if snapshot is None:
+            return latest
+        # The SDK overwrites usage/fingerprint with None on later chunks and retains the first
+        # model. Preserve the latest reported accounting and provenance instead.
+        snapshot.usage = usage
+        if model is not None:
+            snapshot.model = model
+        snapshot.system_fingerprint = fingerprint
+        return snapshot
+
+    telemetry._record_openai_provenance(responses)
+    try:
+        for response in cast("Iterable[ChatCompletionChunk]", responses):
+            latest = response
+            elapsed = time.perf_counter() - started
+            telemetry._record_openai_provenance(response)
+            if record_timing and first_chunk:
+                trace.get_current_span().set_attribute(GEN_AI_TTFC, elapsed)
+                first_chunk = False
+            if (
+                isinstance(response_model := getattr(response, "model", None), str)
+                and response_model
+            ):
+                model = response_model
+            if (
+                isinstance(response_fingerprint := response.system_fingerprint, str)
+                and response_fingerprint
+            ):
+                fingerprint = response_fingerprint
+            if response.usage is not None:
+                usage = response.usage
+            choices = getattr(response, "choices", None)
+            if not isinstance(choices, list):
+                raise invalid_error()
+            content: str | None = None
+            if choices:
+                if len(choices) != 1 or choices[0].index != 0:
+                    raise invalid_error()
+                choice = choices[0]
+                finish_reason = choice.finish_reason or finish_reason
+                delta = choice.delta
+                refused = refused or bool(delta.refusal)
+                if delta.content is not None and not isinstance(delta.content, str):
+                    raise invalid_error()
+                content = delta.content
+                if allow_tool_calls and delta.tool_calls is not None:
+                    if not isinstance(delta.tool_calls, list):
+                        raise invalid_error()
+                    for fragment in delta.tool_calls:
+                        if (
+                            isinstance(fragment.index, bool)
+                            or not isinstance(fragment.index, int)
+                            or fragment.index != 0
+                        ):
+                            raise invalid_error()
+                        if fragment.type is not None and fragment.type != "function":
+                            raise invalid_error()
+                        if fragment.function is not None and any(
+                            value is not None and not isinstance(value, str)
+                            for value in (fragment.function.name, fragment.function.arguments)
+                        ):
+                            raise invalid_error()
+            try:
+                state.handle_chunk(response)
+            except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+                raise invalid_error() from None
+            snapshot = state.current_completion_snapshot
+            if content and not refused:
+                if record_timing and first_text:
+                    trace.get_current_span().set_attribute(MODEL_TTFT, elapsed)
+                    first_text = False
+                if yield_text:
+                    yield content
+        completed = True
+    except BaseException as error:
+        if isinstance(error, output._InvalidStructuredResponse):
+            invalid = error
+        if on_failure is not None:
+            on_failure(partial_response())
+        if isinstance(error, Exception) and (refused or finish_reason == "content_filter"):
+            raise output._model_refused(subject, stage) from None
+        raise
+    finally:
+        close = getattr(responses, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception as error:
+                if completed:
+                    cleanup_error = error
+                if invalid is not None:
+                    invalid._cleanup_failed = True
+    if (
+        snapshot is None
+        or (require_usage and usage is None and not refused and finish_reason != "content_filter")
+        or (finish_reason is None and not refused)
+    ):
+        if on_failure is not None:
+            on_failure(partial_response())
+        failure = invalid_error()
+        if isinstance(failure, output._InvalidStructuredResponse):
+            failure._cleanup_failed = cleanup_error is not None
+        raise failure
+    partial_response()
+    return snapshot, cleanup_error
+
+
+def _collect_streamed_completion(
+    responses: object,
+    *,
+    subject: str,
+    stage: str,
+    on_failure: Callable[[object], None] | None = None,
+    allow_tool_calls: bool = False,
+    require_usage: bool = True,
+) -> tuple[ParsedChatCompletion[object], Exception | None]:
+    """Drain one streamed chat completion into a single SDK snapshot."""
+    collector = _iter_streamed_completion(
+        responses,
+        subject=subject,
+        stage=stage,
+        on_failure=on_failure,
+        allow_tool_calls=allow_tool_calls,
+        require_usage=require_usage,
+        record_timing=allow_tool_calls,
+        yield_text=False,
+        retryable_invalid=True,
+    )
+    try:
+        next(collector)
+    except StopIteration as done:
+        return cast("tuple[ParsedChatCompletion[object], Exception | None]", done.value)
+    raise AssertionError("non-yielding completion collector yielded unexpectedly")
 
 
 class OpenAICompletion(OpenAIClient):
@@ -264,7 +432,7 @@ class OpenAICompletion(OpenAIClient):
         )
         self._consolidation_recipe = protocol._default_reasoning_recipe(
             generation_model,
-            prompt=prompts._CONSOLIDATION_SYSTEM_PROMPT,
+            prompt=prompts.CONSOLIDATION_SYSTEM_PROMPT,
             label="consolidation",
             capabilities=self._generation_capabilities,
             seed=generation_seed,
@@ -277,7 +445,7 @@ class OpenAICompletion(OpenAIClient):
         )
         self._event_recipe = protocol._default_reasoning_recipe(
             generation_model,
-            prompt=prompts._EVENT_SEGMENTATION_SYSTEM_PROMPT,
+            prompt=prompts.EVENT_SEGMENTATION_SYSTEM_PROMPT,
             label="event-segmentation",
             capabilities=self._generation_capabilities,
             seed=generation_seed,
@@ -394,10 +562,10 @@ class OpenAICompletion(OpenAIClient):
             batch,
             end_of_stream=end_of_stream,
             image_max_pixels=self._image_max_pixels,
-            audio_data_url=self._generation_model.rsplit("/", 1)[-1] == "qwen3.8-omni-flash",
+            audio_data_url=protocol.uses_audio_data_url(self._generation_model),
         )
         request = self._requests.json_request(
-            prompts._EVENT_SEGMENTATION_SYSTEM_PROMPT, parts, schema="event_segmentation"
+            prompts.EVENT_SEGMENTATION_SYSTEM_PROMPT, parts, schema="event_segmentation"
         )
         return self._json_completion(
             request,
@@ -432,12 +600,12 @@ class OpenAICompletion(OpenAIClient):
         content = requests._formation_content(
             batch,
             image_parts=image_parts,
-            audio_data_url=self._generation_model.rsplit("/", 1)[-1] == "qwen3.8-omni-flash",
+            audio_data_url=protocol.uses_audio_data_url(self._generation_model),
         )
         if not isinstance(content, str):
             media._require_inline_media_parts(content)
         request = self._requests.json_request(
-            prompts._FORMATION_SYSTEM_PROMPT,
+            prompts.FORMATION_SYSTEM_PROMPT,
             content,
             schema="formation",
             formation_count=len(batch),
@@ -450,7 +618,7 @@ class OpenAICompletion(OpenAIClient):
             parse=lambda content: output._formation_results(
                 content, batch, source_aliases=requests._formation_aliases(batch)
             ),
-            retry_instruction=lambda _content: prompts._FORMATION_RETRY_INSTRUCTION,
+            retry_instruction=lambda _content: prompts.FORMATION_RETRY_INSTRUCTION,
         )
 
     def describe(self, inputs: Sequence[ModelInput]) -> tuple[str, ...]:
@@ -521,7 +689,7 @@ class OpenAICompletion(OpenAIClient):
         )
         media._require_inline_media_parts(content)
         request = self._requests.json_request(
-            prompts._VISION_SYSTEM_PROMPT, content, schema="vision"
+            prompts.VISION_SYSTEM_PROMPT, content, schema="vision"
         )
         if sampling_supported(self._generation_model, self._generation_extra_body):
             request.setdefault("temperature", 0.0)
@@ -533,9 +701,7 @@ class OpenAICompletion(OpenAIClient):
             stage="describe",
             input_modalities=modalities,
             parse=lambda content: output._vision_captions(content, len(batch)),
-            retry_instruction=lambda content: prompts._vision_retry_instruction(
-                content, len(batch)
-            ),
+            retry_instruction=lambda content: prompts.vision_retry_instruction(content, len(batch)),
         )
 
     def describe_analysis(self, inputs: Sequence[ModelInput]) -> tuple[VisualDescription, ...]:
@@ -592,7 +758,7 @@ class OpenAICompletion(OpenAIClient):
                     ),
                 )
                 if self._generation_stream:
-                    response, cleanup_error = completion._collect_streamed_completion(
+                    response, cleanup_error = _collect_streamed_completion(
                         response, subject=subject, stage=stage, on_failure=remember_usage
                     )
             except ModelError:
@@ -666,10 +832,10 @@ class OpenAICompletion(OpenAIClient):
             trigger=trigger,
             query_failure=query_failure,
             capabilities=self._generation_capabilities,
-            audio_data_url=self._generation_model.rsplit("/", 1)[-1] == "qwen3.8-omni-flash",
+            audio_data_url=protocol.uses_audio_data_url(self._generation_model),
         )
         request = self._requests.json_request(
-            prompts._CONSOLIDATION_SYSTEM_PROMPT, content, schema="consolidation"
+            prompts.CONSOLIDATION_SYSTEM_PROMPT, content, schema="consolidation"
         )
         return self._json_completion(
             request,
@@ -712,7 +878,7 @@ class OpenAICompletion(OpenAIClient):
             }
         )
         budget = recall_prompts.semantic_query_budget(corpus_digest)
-        system = prompts._recall_system_prompt(
+        system = prompts.recall_system_prompt(
             semantic=SEMANTIC_QUERY_CAPABILITY in corpus_digest.splitlines(),
             additional_queries=budget,
         )
@@ -739,21 +905,21 @@ class OpenAICompletion(OpenAIClient):
     ) -> AnswerResult:
         """Answer only from supplied hits, preserving native media content parts."""
         mark_model_requests(0, token_usage_expected=0)
-        prepared = self._requests.answer_request(
+        planned = self._requests.prepare_answer(
             question,
             hits,
             answer_policy=answer_policy,
             exhaustive=exhaustive,
             image_source_context=self._generation_image_source_prose == "context_when_supplied",
         )
-        if isinstance(prepared, AbstentionReason):
+        if isinstance(planned, AbstentionReason):
             mark_model_requests(0, token_usage_expected=0)
             return AnswerResult(
                 answer=prompts.UNKNOWN_ANSWER,
                 abstained=True,
-                abstention_reason=prepared,
+                abstention_reason=planned,
             )
-        operation_request = self._requests.evidence_operation_request(prepared, stream=False)
+        prepared, operation_request = planned
         if operation_request is not None:
             return self._answer_with_evidence_operation(
                 question,
@@ -786,7 +952,7 @@ class OpenAICompletion(OpenAIClient):
             source_metadata_key=self._generation_source_metadata_key,
         )
 
-    def stream_answer(  # noqa: C901 - stream validation and usage share one response lifecycle
+    def stream_answer(
         self,
         question: ModelInput,
         hits: Sequence[SearchHit],
@@ -801,7 +967,7 @@ class OpenAICompletion(OpenAIClient):
         is what a buffering caller reports.
         """
         mark_model_requests(0, token_usage_expected=0)
-        prepared = self._requests.answer_request(
+        planned = self._requests.prepare_answer(
             question,
             hits,
             answer_policy=answer_policy,
@@ -809,13 +975,13 @@ class OpenAICompletion(OpenAIClient):
             stream=True,
             image_source_context=self._generation_image_source_prose == "context_when_supplied",
         )
-        if isinstance(prepared, AbstentionReason):
+        if isinstance(planned, AbstentionReason):
             mark_model_requests(0, token_usage_expected=0)
             yield prompts.UNKNOWN_ANSWER
             return AnswerResult(
-                answer=prompts.UNKNOWN_ANSWER, hits=(), abstained=True, abstention_reason=prepared
+                answer=prompts.UNKNOWN_ANSWER, hits=(), abstained=True, abstention_reason=planned
             )
-        operation_request = self._requests.evidence_operation_request(prepared, stream=True)
+        prepared, operation_request = planned
         if operation_request is not None:
             result = self._answer_with_evidence_operation(
                 question,
@@ -828,10 +994,6 @@ class OpenAICompletion(OpenAIClient):
             )
             yield result.answer
             return result
-        from openai.lib.streaming.chat import ChatCompletionStreamState
-
-        started = time.perf_counter()
-        usage_response: object | None = None
         responses, grounded, modalities, request_count, _request = self._create_answer(
             question,
             hits,
@@ -840,69 +1002,34 @@ class OpenAICompletion(OpenAIClient):
             stream=True,
             exhaustive=exhaustive,
         )
-        stream_completed = False
-        telemetry._record_openai_provenance(responses)
-        try:
-            finish_reason: object = None
-            refused = False
-            emitted = False
-            state: ChatCompletionStreamState[object] = ChatCompletionStreamState()
-            snapshot: ParsedChatCompletion[object] | None = None
-            first_chunk = False
-            for response in cast("Iterable[ChatCompletionChunk]", responses):
-                elapsed = time.perf_counter() - started
-                span = trace.get_current_span()
-                telemetry._record_openai_provenance(response)
-                if not first_chunk:
-                    span.set_attribute(GEN_AI_TTFC, elapsed)
-                    first_chunk = True
-                if getattr(response, "usage", None) is not None:
-                    usage_response = response
-                choices = getattr(response, "choices", None)
-                if not choices:
-                    continue
-                if (
-                    not isinstance(choices, list)
-                    or len(choices) != 1
-                    or getattr(choices[0], "index", None) != 0
-                ):
-                    raise ModelError(
-                        "generation response was invalid",
-                        reason="response_invalid",
-                        stage="generate",
-                    )
-                chunk_finish_reason = getattr(choices[0], "finish_reason", None)
-                if chunk_finish_reason is not None:
-                    finish_reason = chunk_finish_reason
-                delta = getattr(choices[0], "delta", None)
-                refused = refused or bool(getattr(delta, "refusal", None))
-                if refused:
-                    continue
-                content = getattr(delta, "content", None)
-                if content is not None and not isinstance(content, str):
-                    raise ModelError(
-                        "generation response was invalid",
-                        reason="response_invalid",
-                        stage="generate",
-                    )
-                state.handle_chunk(response)
-                snapshot = state.current_completion_snapshot
-                if content:
-                    if not emitted:
-                        span.set_attribute(MODEL_TTFT, elapsed)
-                    emitted = True
-                    if self._generation_answer_format == "text":
-                        yield content
-            output._record_finish_reason(finish_reason)
-            if refused or finish_reason == "content_filter":
-                raise output._model_refused("generation", "generate")
-            if finish_reason == "length":
-                raise ModelOutputTruncatedError(output._TRUNCATED_ANSWER_ERROR, stage="generate")
-            streamed = (snapshot.choices[0].message.content or "") if snapshot is not None else ""
-            if finish_reason != "stop" or not streamed.strip():
-                raise ModelError(
-                    "generation response was invalid", reason="response_invalid", stage="generate"
+        usage_recorded = False
+
+        def record_usage(response: object) -> None:
+            nonlocal usage_recorded
+            if not usage_recorded and getattr(response, "usage", None) is not None:
+                usage_recorded = True
+                telemetry._record_openai_usage(
+                    response,
+                    input_modalities=modalities,
+                    output_modalities=frozenset({Modality.TEXT}),
+                    request_count=request_count,
                 )
+
+        try:
+            snapshot, cleanup_error = yield from _iter_streamed_completion(
+                responses,
+                subject="generation",
+                stage="generate",
+                on_failure=record_usage,
+                allow_tool_calls=False,
+                require_usage=False,
+                record_timing=True,
+                yield_text=self._generation_answer_format == "text",
+                retryable_invalid=False,
+            )
+            record_usage(snapshot)
+            output._answer_text(snapshot)
+            streamed = snapshot.choices[0].message.content or ""
             result = output._finish_answer(
                 streamed,
                 question.evidence_sources or hits,
@@ -911,7 +1038,12 @@ class OpenAICompletion(OpenAIClient):
                 answer_format=self._generation_answer_format,
                 source_metadata_key=self._generation_source_metadata_key,
             )
-            stream_completed = True
+            if cleanup_error is not None:
+                raise ModelError(
+                    "generation response cleanup failed",
+                    reason=protocol._provider_reason(cleanup_error),
+                    stage="generate",
+                ) from cleanup_error
         except ModelError:
             raise
         except Exception as error:
@@ -920,26 +1052,6 @@ class OpenAICompletion(OpenAIClient):
                 reason=protocol._provider_reason(error),
                 stage="generate",
             ) from error
-        finally:
-            try:
-                close = getattr(responses, "close", None)
-                if callable(close):
-                    close()
-            except Exception as error:
-                if stream_completed:
-                    raise ModelError(
-                        "generation response cleanup failed",
-                        reason=protocol._provider_reason(error),
-                        stage="generate",
-                    ) from error
-            finally:
-                if usage_response is not None:
-                    telemetry._record_openai_usage(
-                        usage_response,
-                        input_modalities=modalities,
-                        output_modalities=frozenset({Modality.TEXT}),
-                        request_count=request_count,
-                    )
         # Strict streams report the deltas, including a refusal marker. Best-effort results
         # carry the cleaned prose while preserving the marker's structured abstention status.
         if self._generation_answer_format == "structured":
@@ -1008,7 +1120,7 @@ class OpenAICompletion(OpenAIClient):
             cleanup_error: Exception | None = None
             try:
                 if stream:
-                    response, cleanup_error = completion._collect_streamed_completion(
+                    response, cleanup_error = _collect_streamed_completion(
                         response,
                         subject="generation",
                         stage="generate",
@@ -1234,7 +1346,7 @@ class OpenAICompletion(OpenAIClient):
         chosen: tuple[int, ...] = ()
         text = protocol._json_text(payload)
         if (
-            len(prompts._MEDIA_DIAGNOSTIC_PROMPT.encode("utf-8")) + len(text.encode("utf-8"))
+            len(prompts.MEDIA_DIAGNOSTIC_PROMPT.encode("utf-8")) + len(text.encode("utf-8"))
             > requests._MAX_GROUNDED_TEXT_BYTES
         ):
             raise ModelError(
@@ -1254,7 +1366,7 @@ class OpenAICompletion(OpenAIClient):
             },
         ) as span:
             request = self._requests.json_request(
-                prompts._MEDIA_DIAGNOSTIC_PROMPT, text, schema="media_selection"
+                prompts.MEDIA_DIAGNOSTIC_PROMPT, text, schema="media_selection"
             )
             request[output_limit_parameter(self._generation_model)] = min(
                 self._generation_max_tokens or self._generation_media_max_tokens,

@@ -12,7 +12,7 @@ from sensemem.prompts import generation as prompts
 
 
 def test_formation_prompt_keeps_changed_preferences_in_the_existing_property() -> None:
-    prompt = prompts._FORMATION_SYSTEM_PROMPT
+    prompt = prompts.FORMATION_SYSTEM_PROMPT
     assert "reuse its supported historical kind and predicate" in prompt
     assert all(key in prompt for key in ("preferred_drink", "home_city", "current_location"))
     assert "current single-valued preference\nis a STATE" in prompt

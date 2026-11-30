@@ -6,8 +6,8 @@ import pytest
 from openai.types.chat import ChatCompletionChunk, ParsedChatCompletion
 
 from sensemem import ModelError, ModelOutputTruncatedError
-from sensemem.models._openai_completion import _collect_streamed_completion
 from sensemem.models._openai_output import _InvalidStructuredResponse, _json_completion_text
+from sensemem.models.openai_completion import _collect_streamed_completion
 
 
 def _chunk(payload: dict[str, object]) -> ChatCompletionChunk:

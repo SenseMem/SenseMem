@@ -16,10 +16,10 @@ from typing import cast
 
 from opentelemetry.trace import Tracer
 
+from sensemem._intervals import intervals_overlap
 from sensemem._telemetry import mark_model_requests, record_formation_refusals
 from sensemem.exceptions import ModelError, SenseMemError, ValidationError
 from sensemem.infrastructure.local.store import (
-    NamingPreparationRequired,
     ProtectedMemoryError,
     StaleOperationError,
     StoredEmbedding,
@@ -35,26 +35,23 @@ from sensemem.kernel.content import (
     prepare_memory,
 )
 from sensemem.kernel.contracts import Backends
-from sensemem.kernel.derived import prepared_from_stored
+from sensemem.kernel.derived import OperationAssets, prepared_from_stored, route_input
 from sensemem.kernel.embedding import DOCUMENT_TASK, Embedding
-from sensemem.kernel.formation_identity import claim_identity
-from sensemem.kernel.formation_identity import history_identity_refusal as _history_identity_refusal
 from sensemem.kernel.formation_rules import (
     agreed_inheritance,
+    claim_identity,
     formation_context,
     formation_evidence_active,
     formation_memory_id,
     formation_memory_type,
     formation_refusal,
 )
+from sensemem.kernel.formation_rules import history_identity_refusal as _history_identity_refusal
 from sensemem.kernel.hydration import Hydrator
-from sensemem.kernel.lifecycle import OperationAssets
 from sensemem.kernel.materialization import Materializer
 from sensemem.kernel.projection import Projection
-from sensemem.kernel.routing import route_input
-from sensemem.kernel.runtime import Storage, translate_storage_errors
+from sensemem.kernel.runtime import Storage, commit_with_naming, translate_storage_errors
 from sensemem.kernel.settings import ResolvedSettings
-from sensemem.kernel.temporal import intervals_overlap
 from sensemem.kernel.tracing import Traced
 from sensemem.models.base import EmbedTask, FormationInput, ModelInput
 from sensemem.records import MemoryRecord
@@ -86,11 +83,7 @@ def _proposal_sources(
     if source.memory_id not in evidence or any(
         item not in batch and item not in history_ids for item in evidence
     ):
-        raise ModelError(
-            "formation proposal cited an observation outside its batch",
-            reason="response_invalid",
-            stage="form",
-        )
+        return None
     return evidence if all(formation_evidence_active(records[item]) for item in evidence) else None
 
 
@@ -411,7 +404,7 @@ class Formation(Traced):
                     continue
                 place_id, metadata = agreed_inheritance(cited)
                 prepared = prepare_memory(
-                    self._materializer.materialize_content(proposal.content, operation),
+                    self._materializer.materialize_content(proposal.content, operation.lease),
                     occurred_at=source.occurred_at,
                     occurred_end=source.occurred_end,
                     metadata=metadata,
@@ -511,7 +504,7 @@ class Formation(Traced):
                 )
                 prepared = replace(
                     prepare_memory(
-                        self._materializer.materialize_content(proposal.content, operation),
+                        self._materializer.materialize_content(proposal.content, operation.lease),
                         occurred_at=focal.occurred_at,
                         occurred_end=focal.occurred_end,
                         metadata=metadata,
@@ -720,15 +713,12 @@ class Formation(Traced):
             preserve_response_policies=preserve_response_policies,
             projection_identity_id=projection_identity_id,
         )
-        try:
-            with self._write_lock, translate_storage_errors("commit automatic memory formation"):
-                applied = commit_naming()
-        except NamingPreparationRequired as pending_naming:
-            prepared_naming = self._embedding.prepare_naming_documents(
-                pending_naming.documents, assets
-            )
-            with self._write_lock, translate_storage_errors("commit automatic memory formation"):
-                applied = commit_naming(naming_projection=prepared_naming)
+        applied = commit_with_naming(
+            commit_naming,
+            write_lock=self._write_lock,
+            prepare=lambda documents: self._embedding.prepare_naming_documents(documents, assets),
+            error_action="commit automatic memory formation",
+        )
         with self._write_lock:
             self._projection.drain()
         if operation is None:

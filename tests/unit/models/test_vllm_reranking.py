@@ -377,13 +377,13 @@ def test_close_waits_for_active_request_and_rejects_new_calls(
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as client:
         adapter = VLLMReranker(client, model_id="org/model", base_url="https://fixture.test")
-        wait_for = adapter._condition.wait_for
+        wait_for = adapter._gate.condition.wait_for
 
         def observe_wait(predicate: Callable[[], bool], timeout: float | None = None) -> bool:
             closing.set()
             return wait_for(predicate, timeout)
 
-        monkeypatch.setattr(adapter._condition, "wait_for", observe_wait)
+        monkeypatch.setattr(adapter._gate.condition, "wait_for", observe_wait)
         with ThreadPoolExecutor(max_workers=2) as executor:
             request = executor.submit(
                 adapter.rerank, ModelInput(text="query"), [ModelInput(text="doc")]

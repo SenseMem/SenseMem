@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING
+from typing import Protocol
 
 from opentelemetry.trace import Tracer
 
-from sensemem.content import Blob, ContentAtom
+from sensemem.content import Blob, ContentAtom, ContentInput
 from sensemem.control import operation_touches
 from sensemem.control_values import ExportBundle, MemoryOperationRecord, RetentionReport
 from sensemem.exceptions import (
@@ -20,6 +20,7 @@ from sensemem.exceptions import (
 )
 from sensemem.identity import IdentityProfile
 from sensemem.kernel.content import observation_from_record
+from sensemem.kernel.derived import OperationAssets
 from sensemem.kernel.hydration import Hydrator, operation_record
 from sensemem.kernel.identity import Identities
 from sensemem.kernel.lifecycle import Lifecycle
@@ -32,12 +33,25 @@ from sensemem.kernel.validation import (
     encode_cursor,
     validate_limit,
     validated_identifier,
+    validated_memory_ids,
 )
 from sensemem.records import MemoryRecord, Page
-from sensemem.types import RecordKind
+from sensemem.spatial import ObservationContext
+from sensemem.types import MemoryCategory, RecordKind
 
-if TYPE_CHECKING:
-    from sensemem.memory import Memory
+
+class _ReplaySink(Protocol):
+    def add(
+        self,
+        content: ContentInput,
+        *,
+        occurred_at: datetime | None = None,
+        occurred_end: datetime | None = None,
+        metadata: Mapping[str, object] | None = None,
+        memory_type: MemoryCategory = MemoryCategory.SEMANTIC,
+        context: ObservationContext | None = None,
+    ) -> MemoryRecord: ...
+
 
 # How much one retention pass may delete. Physical deletion is unrecoverable, so a pass is
 # bounded and repeatable rather than unbounded: an operator runs it again until it reports
@@ -112,7 +126,7 @@ class Records(Traced):
                 )
             return Blob(data, asset.mime_type, asset.name)
 
-    def replay_sources(self, destination: Memory) -> Generator[MemoryRecord, None, None]:
+    def replay_sources(self, destination: _ReplaySink) -> Generator[MemoryRecord, None, None]:
         """Re-ingest retained original observations into a separately owned directory."""
         after: tuple[datetime, str] | None = None
         while True:
@@ -160,16 +174,7 @@ class Records(Traced):
             after = (page[-1].created_at, page[-1].memory_id)
 
     def reinforce(self, memory_ids: Sequence[str]) -> int:
-        if isinstance(memory_ids, (str, bytes)):
-            raise ValidationError("memory_ids must be a sequence of memory IDs")
-        try:
-            normalized = tuple(
-                dict.fromkeys(
-                    validated_identifier(memory_id, "memory_id") for memory_id in memory_ids
-                )
-            )
-        except TypeError:
-            raise ValidationError("memory_ids must be a sequence of memory IDs") from None
+        normalized = validated_memory_ids(memory_ids, deduplicate=True)
         if not normalized:
             return 0
         with (
@@ -208,11 +213,14 @@ class Records(Traced):
     def delete(self, memory_id: str) -> bool:
         with (
             self._trace("sensemem.delete", kind="operation"),
-            self._lifecycle.operation(model_work=True) as operation,
-            self._write_lock,
+            self._lifecycle.operation(model_work=True) as lease,
         ):
-            normalized_id = validated_identifier(memory_id, "memory_id")
-            memories, embeddings = self._identities.deleted_naming_index(normalized_id, operation)
+            return self._delete_in_operation(memory_id, OperationAssets(lease))
+
+    def _delete_in_operation(self, memory_id: str, operation: OperationAssets) -> bool:
+        normalized_id = validated_identifier(memory_id, "memory_id")
+        memories, embeddings = self._identities.deleted_naming_index(normalized_id, operation)
+        with self._write_lock:
             with translate_storage_errors("delete memory"):
                 deleted, orphaned = self._store.records.delete_memory_with_assets(
                     normalized_id,
@@ -258,11 +266,7 @@ class Records(Traced):
                 profiles = () if profile is None else (profile,)
             else:
                 assert memory_ids is not None
-                if isinstance(memory_ids, (str, bytes)):
-                    raise ValidationError("memory_ids must be a sequence of memory IDs")
-                selected = tuple(
-                    dict.fromkeys(validated_identifier(value, "memory_id") for value in memory_ids)
-                )
+                selected = validated_memory_ids(memory_ids, deduplicate=True)
                 aliases = ()
             with translate_storage_errors("read exported memories"):
                 stored = self._store.records.read_memories(selected)
@@ -314,46 +318,47 @@ class Records(Traced):
         now = datetime.now(timezone.utc)
         with (
             self._trace("sensemem.apply_retention", kind="operation"),
-            self._lifecycle.operation(),
-            self._write_lock,
+            self._lifecycle.operation(model_work=not dry_run) as lease,
         ):
-            media_ids: tuple[str, ...] = ()
-            aged_assets: tuple[str, ...] = ()
-            if policy.media_days is not None:
-                with translate_storage_errors("list retention candidates"):
-                    candidates = self._store.media.asset_retention_candidates(
-                        created_before=now - timedelta(days=policy.media_days),
-                        limit=_RETENTION_PAGE_SIZE,
-                    )
-                    aged_assets = tuple(asset.asset_id for asset in candidates)
-                    media_ids = self._store.media.asset_memory_ids(aged_assets)
-            forgotten_ids: tuple[str, ...] = ()
-            if policy.forgotten_days is not None:
-                with translate_storage_errors("list forgotten memories"):
-                    forgotten_ids = tuple(
-                        memory_id
-                        for memory_id in self._store.records.forgotten_memory_ids(
-                            forgotten_before=now - timedelta(days=policy.forgotten_days),
+            operation = OperationAssets(lease)
+            with self._write_lock:
+                media_ids: tuple[str, ...] = ()
+                aged_assets: tuple[str, ...] = ()
+                if policy.media_days is not None:
+                    with translate_storage_errors("list retention candidates"):
+                        candidates = self._store.media.asset_retention_candidates(
+                            created_before=now - timedelta(days=policy.media_days),
                             limit=_RETENTION_PAGE_SIZE,
                         )
-                        if memory_id not in set(media_ids)
+                        aged_assets = tuple(asset.asset_id for asset in candidates)
+                        media_ids = self._store.media.asset_memory_ids(aged_assets)
+                forgotten_ids: tuple[str, ...] = ()
+                if policy.forgotten_days is not None:
+                    with translate_storage_errors("list forgotten memories"):
+                        forgotten_ids = tuple(
+                            memory_id
+                            for memory_id in self._store.records.forgotten_memory_ids(
+                                forgotten_before=now - timedelta(days=policy.forgotten_days),
+                                limit=_RETENTION_PAGE_SIZE,
+                            )
+                            if memory_id not in set(media_ids)
+                        )
+                capture_ids: tuple[str, ...] = ()
+                if policy.capture_failure_days is not None:
+                    cutoff = now - timedelta(days=policy.capture_failure_days)
+                    with translate_storage_errors("list failed captures"):
+                        capture_ids = self._store.captures.failed_capture_ids(
+                            enqueued_before=cutoff, limit=_RETENTION_PAGE_SIZE
+                        )
+                direct_ids = (*media_ids, *forgotten_ids)
+                with translate_storage_errors("predict retention cascade"):
+                    deleted_ids = self._store.records.deletion_cascade(direct_ids)
+                    direct_set = set(direct_ids)
+                    cascade_ids = tuple(
+                        memory_id for memory_id in deleted_ids if memory_id not in direct_set
                     )
-            capture_ids: tuple[str, ...] = ()
-            if policy.capture_failure_days is not None:
-                cutoff = now - timedelta(days=policy.capture_failure_days)
-                with translate_storage_errors("list failed captures"):
-                    capture_ids = self._store.captures.failed_capture_ids(
-                        enqueued_before=cutoff, limit=_RETENTION_PAGE_SIZE
-                    )
-            direct_ids = (*media_ids, *forgotten_ids)
-            with translate_storage_errors("predict retention cascade"):
-                deleted_ids = self._store.records.deletion_cascade(direct_ids)
-                direct_set = set(direct_ids)
-                cascade_ids = tuple(
-                    memory_id for memory_id in deleted_ids if memory_id not in direct_set
-                )
-                orphaned_assets = self._store.records.assets_orphaned_by_deletion(deleted_ids)
-            reported_assets = tuple(dict.fromkeys((*aged_assets, *orphaned_assets)))
+                    orphaned_assets = self._store.records.assets_orphaned_by_deletion(deleted_ids)
+                reported_assets = tuple(dict.fromkeys((*aged_assets, *orphaned_assets)))
             if dry_run:
                 return RetentionReport(
                     dry_run=True,
@@ -367,21 +372,22 @@ class Records(Traced):
             # under the stream deferral and drained once: one flush, not one per record.
             with self._projection.deferred(defer=True):
                 for memory_id in direct_ids:
-                    self.delete(memory_id)
-            self._projection.drain(force=True)
-            removed: list[str] = []
-            with translate_storage_errors("delete retained media"):
-                # Whatever the deletions above orphaned is already gone; what is left here is
-                # media no memory referenced in the first place, which nothing else collects
-                # until the next open.
-                self._lifecycle.cleanup_pending_assets()
-                for asset_id in reported_assets:
-                    if self._store.media.read_asset(asset_id) is None or (
-                        self._store.media.delete_asset_if_unreferenced(asset_id)
-                    ):
-                        removed.append(asset_id)
-                if capture_ids:
-                    self._store.captures.complete_captures(capture_ids)
+                    self._delete_in_operation(memory_id, operation)
+            with self._write_lock:
+                self._projection.drain(force=True)
+                removed: list[str] = []
+                with translate_storage_errors("delete retained media"):
+                    # Whatever the deletions above orphaned is already gone; what is left here is
+                    # media no memory referenced in the first place, which nothing else collects
+                    # until the next open.
+                    self._lifecycle.cleanup_pending_assets()
+                    for asset_id in reported_assets:
+                        if self._store.media.read_asset(asset_id) is None or (
+                            self._store.media.delete_asset_if_unreferenced(asset_id)
+                        ):
+                            removed.append(asset_id)
+                    if capture_ids:
+                        self._store.captures.complete_captures(capture_ids)
             return RetentionReport(
                 dry_run=False,
                 media_memory_ids=media_ids,

@@ -13,11 +13,17 @@ official evaluator joins predictions on.
 
 from __future__ import annotations
 
+import argparse
+import hashlib
+import json
+from collections.abc import Sequence
 from datetime import datetime, timezone, tzinfo
 from pathlib import Path
 from typing import Annotated
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, TypeAdapter
+
+from sensemem.benchmarks.artifact_io import encode_jsonl_bytes, replace_artifact_files
 
 LOCOMO_REFINED_ADAPTER_VERSION = "locomo_refined_v1"
 _SESSION_TIME_FORMAT = "%I:%M %p on %d %B, %Y"
@@ -182,3 +188,125 @@ def _session_datetime(value: object, source_timezone: tzinfo) -> datetime:
     if not isinstance(value, str):
         raise ValueError("LoCoMo-Refined session is missing its date_time string")
     return datetime.strptime(value, _SESSION_TIME_FORMAT).replace(tzinfo=source_timezone)
+
+
+_Confidence = Annotated[float, Field(ge=0.0, le=1.0)]
+_FailureCount = Annotated[int, Field(ge=0)]
+
+
+class LoCoMoRefinedPrediction(BaseModel):
+    """One official prediction row plus scorer-ignored diagnostics."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    qa_id: _Identifier
+    predicted_answer: str
+    sensemem_answered: bool
+    sensemem_confidence: _Confidence
+    sensemem_prediction_context: tuple[_Identifier, ...]
+    sensemem_error_code: _Identifier | None = None
+    sensemem_ingest_failure_count: _FailureCount = 0
+
+
+class _ExportEvidence(BaseModel):
+    model_config = ConfigDict(extra="ignore", strict=True)
+    source_id: str | None = None
+
+
+class _ExportSample(BaseModel):
+    model_config = ConfigDict(extra="ignore", strict=True, allow_inf_nan=False)
+    task: str
+    arm: str
+    unit_id: str
+    question_id: str
+    prediction: str
+    confidence: _Confidence
+    dataset_sha256: str
+    evidence: tuple[_ExportEvidence, ...] = ()
+    error_code: str | None = None
+    ingest_failure_count: _FailureCount = 0
+
+
+def export_predictions(
+    dataset: Path,
+    samples: Path,
+    output: Path,
+    *,
+    overwrite: bool = False,
+) -> tuple[LoCoMoRefinedPrediction, ...]:
+    """Export official LoCoMo-Refined predictions from unified `sensemem-bench eval` samples."""
+    if not overwrite and output.exists():
+        raise FileExistsError(f"benchmark artifact already exists: {output}")
+    dataset_sha256 = hashlib.sha256(dataset.read_bytes()).hexdigest()
+    conversations = load_locomo_refined(dataset)
+    selected: dict[tuple[str, str], _ExportSample] = {}
+    with samples.open(encoding="utf-8") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            row = _ExportSample.model_validate_json(line)
+            if row.task != "locomo-refined" or row.arm != "sensemem":
+                continue
+            key = (row.unit_id, row.question_id)
+            if key in selected:
+                raise ValueError("LoCoMo-Refined export contains duplicate predictions")
+            if row.dataset_sha256 != dataset_sha256:
+                raise ValueError("LoCoMo-Refined samples do not match the supplied dataset")
+            selected[key] = row
+    expected = {
+        (conversation.sample_id, question.question_id)
+        for conversation in conversations
+        for question in conversation.questions
+    }
+    if selected.keys() != expected:
+        raise ValueError("LoCoMo-Refined export must cover every conversation and question")
+    predictions = tuple(
+        LoCoMoRefinedPrediction(
+            qa_id=question.question_id,
+            predicted_answer=selected[(conversation.sample_id, question.question_id)].prediction,
+            sensemem_answered=bool(
+                selected[(conversation.sample_id, question.question_id)].prediction
+            ),
+            sensemem_confidence=selected[(conversation.sample_id, question.question_id)].confidence,
+            sensemem_prediction_context=tuple(
+                dict.fromkeys(
+                    item.source_id
+                    for item in selected[(conversation.sample_id, question.question_id)].evidence
+                    if item.source_id
+                )
+            ),
+            sensemem_error_code=selected[(conversation.sample_id, question.question_id)].error_code,
+            sensemem_ingest_failure_count=selected[
+                (conversation.sample_id, question.question_id)
+            ].ingest_failure_count,
+        )
+        for conversation in conversations
+        for question in conversation.questions
+    )
+    rows = encode_jsonl_bytes(prediction.model_dump(mode="json") for prediction in predictions)
+    output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    replace_artifact_files(((output, rows),))
+    return predictions
+
+
+def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> int:
+    """Export official LoCoMo-Refined prediction JSONL from `sensemem-bench eval` samples."""
+    parser = argparse.ArgumentParser(prog=prog, description=__doc__)
+    parser.add_argument("command", choices=("export",))
+    parser.add_argument("--dataset", type=Path, required=True)
+    parser.add_argument("--samples", type=Path, required=True)
+    parser.add_argument("-o", "--output", type=Path, required=True)
+    parser.add_argument("--overwrite", action="store_true")
+    arguments = parser.parse_args(argv)
+    predictions = export_predictions(
+        arguments.dataset,
+        arguments.samples,
+        arguments.output,
+        overwrite=arguments.overwrite,
+    )
+    print(json.dumps({"predictions": str(arguments.output), "count": len(predictions)}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

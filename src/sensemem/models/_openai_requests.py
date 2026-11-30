@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -34,6 +33,7 @@ from sensemem.models._openai_protocol import (
     _json_text,
     _require_capabilities,
     output_limit_parameter,
+    uses_audio_data_url,
 )
 from sensemem.models._openai_schemas import SchemaName, response_schema
 from sensemem.models._openai_telemetry import _record_grounding_fit, _record_grounding_request
@@ -848,6 +848,18 @@ class OpenAIRequestBuilder:
     evidence_operation_tool: bool
     source_metadata_key: str
 
+    def _apply_request_controls(self, request: dict[str, object]) -> dict[str, object]:
+        if self.seed is not None:
+            request["seed"] = self.seed
+        if self.temperature is not None:
+            request["temperature"] = self.temperature
+        # Injected here, not at a call site, so streaming and non-streaming carry the same controls.
+        if self.max_tokens is not None:
+            request[output_limit_parameter(self.model)] = self.max_tokens
+        if self.extra_body is not None:
+            request["extra_body"] = dict(self.extra_body)
+        return request
+
     def json_request(
         self,
         system_prompt: str,
@@ -863,7 +875,7 @@ class OpenAIRequestBuilder:
             "messages": [
                 {
                     "role": "system",
-                    "content": prompts._json_system_prompt(
+                    "content": prompts.json_system_prompt(
                         system_prompt, strict_schema=self.response_format == "json_schema"
                     ),
                 },
@@ -884,15 +896,7 @@ class OpenAIRequestBuilder:
                     ),
                 },
             }
-        if self.seed is not None:
-            request["seed"] = self.seed
-        if self.temperature is not None:
-            request["temperature"] = self.temperature
-        if self.max_tokens is not None:
-            request[output_limit_parameter(self.model)] = self.max_tokens
-        if self.extra_body is not None:
-            request["extra_body"] = dict(self.extra_body)
-        return request
+        return self._apply_request_controls(request)
 
     def evidence_operation_fits(self, request: Mapping[str, object], *, stream: bool) -> bool:
         texts: list[str] = []
@@ -918,54 +922,54 @@ class OpenAIRequestBuilder:
             _answer_wire_size(request, stream=stream) <= self.request_max_bytes
         )
 
-    def evidence_operation_request(
+    def _build_evidence_operation(
         self,
-        prepared: tuple[dict[str, object], tuple[SearchHit, ...], frozenset[Modality]],
+        question: ModelInput,
+        grounded: tuple[SearchHit, ...],
+        source_hits: Sequence[SearchHit],
+        capture_metadata: dict[str, dict[str, object]],
         *,
+        metadata_source_hits: Sequence[SearchHit],
+        image_source_context: bool,
+        request: dict[str, object],
+        text_parts: tuple[str, ...],
         stream: bool,
     ) -> tuple[dict[str, object], EvidenceCatalogue] | None:
         if not self.evidence_operation_tool:
             return None
-        request, grounded, _modalities = prepared
+        _payloads, _omitted, op_text_parts = self._build_answer_text_parts(
+            question,
+            grounded,
+            source_hits,
+            capture_metadata,
+            metadata_source_hits=metadata_source_hits,
+            image_source_context=image_source_context,
+            include_evidence_labels=True,
+        )
         aliases = evidence_aliases(grounded)
-        visible: dict[str, frozenset[str]] = {label: frozenset() for label in aliases.values()}
+        media_labels = media._media_labels(question, grounded)
+        visible_sets: dict[str, set[str]] = {label: set() for label in aliases.values()}
+        for hit in grounded:
+            visible_sets[aliases[hit.id]].update(media_labels[asset.id] for asset in hit.assets)
+        visible = {label: frozenset(items) for label, items in visible_sets.items()}
         messages = [dict(message) for message in cast(list[dict[str, object]], request["messages"])]
         messages[0]["content"] = evidence_prompts.operation_system_prompt(
             cast(str, messages[0]["content"])
         )
         content = messages[-1]["content"]
         if isinstance(content, str):
-            payload = json.loads(content)
-            for hit, memory in zip(grounded, payload["hits"], strict=True):
-                memory["evidence_label"] = aliases[hit.id]
-            messages[-1]["content"] = _json_text(payload)
+            messages[-1]["content"] = op_text_parts[0]
         else:
-            original = cast(list[dict[str, object]], content)
-            supplied: set[str] = set()
-            current: str | None = None
-            for part in original:
-                if part["type"] == "text":
-                    marker = re.fullmatch(
-                        r"(attachment [1-9][0-9]*)(?: \(.*\))?", cast(str, part["text"])
-                    )
-                    current = None if marker is None else marker[1]
-                elif (
-                    part["type"] in media._GENERATION_MODALITY_BY_PART_TYPE and current is not None
-                ):
-                    supplied.add(current)
             parts: list[dict[str, object]] = []
             index = 0
-            for part in original:
-                if part["type"] == "text" and cast(str, part["text"]).startswith('{"memory":'):
-                    payload = json.loads(cast(str, part["text"]))
-                    memory = payload["memory"]
-                    label = aliases[grounded[index].id]
+            for part in cast(list[dict[str, object]], content):
+                if (
+                    index < len(grounded)
+                    and part["type"] == "text"
+                    and part["text"] is text_parts[1 + index]
+                ):
+                    part = {**part, "text": op_text_parts[1 + index]}
                     index += 1
-                    memory["evidence_label"] = label
-                    visible[label] |= frozenset(memory.get("media_modalities", {})).intersection(
-                        supplied
-                    )
-                    part = {**part, "text": _json_text(payload)}
                 parts.append(part)
             messages[-1]["content"] = parts
         candidate = {
@@ -996,7 +1000,7 @@ class OpenAIRequestBuilder:
             source_metadata_key=self.source_metadata_key,
         )
 
-    def answer_request(  # noqa: C901 - preserve fitted evidence when the optional view exceeds bounds
+    def prepare_answer(  # noqa: C901 - preserve fitted evidence when optional views exceed bounds
         self,
         question: ModelInput,
         hits: Sequence[SearchHit],
@@ -1006,7 +1010,13 @@ class OpenAIRequestBuilder:
         exhaustive: bool = False,
         stream: bool = False,
         image_source_context: bool = False,
-    ) -> tuple[dict[str, object], tuple[SearchHit, ...], frozenset[Modality]] | AbstentionReason:
+    ) -> (
+        tuple[
+            tuple[dict[str, object], tuple[SearchHit, ...], frozenset[Modality]],
+            tuple[dict[str, object], EvidenceCatalogue] | None,
+        ]
+        | AbstentionReason
+    ):
         if not isinstance(question, ModelInput):
             raise ValidationError("question must be a ModelInput value")
         if isinstance(hits, (str, bytes)):
@@ -1085,6 +1095,7 @@ class OpenAIRequestBuilder:
                 exhaustive=exhaustive,
                 metadata_source_hits=retrieved,
             )
+        used_image_source_context = False
         if image_source_context:
             # Fit complete original evidence first. The optional view adds field/prompt overhead;
             # preserve that fitted request if the overhead exceeds either text or wire bounds.
@@ -1108,6 +1119,7 @@ class OpenAIRequestBuilder:
                     _answer_wire_size(contextual[0], stream=stream) <= self.request_max_bytes
                 ):
                     rendered = contextual
+                    used_image_source_context = True
         request, modalities, assets, text_parts = rendered
         unique_assets = media._require_consistent_assets(assets)
         for modality, name in (
@@ -1145,7 +1157,42 @@ class OpenAIRequestBuilder:
                     ),
                 )
         _record_grounding_request(grounded, assets, text_parts)
-        return request, grounded, modalities
+        operation = self._build_evidence_operation(
+            question,
+            grounded,
+            source_hits,
+            capture_metadata,
+            metadata_source_hits=retrieved,
+            image_source_context=used_image_source_context,
+            request=request,
+            text_parts=text_parts,
+            stream=stream,
+        )
+        return (request, grounded, modalities), operation
+
+    def answer_request(
+        self,
+        question: ModelInput,
+        hits: Sequence[SearchHit],
+        *,
+        omission_source_hits: Sequence[SearchHit] | None = None,
+        answer_policy: AnswerPolicy = "strict",
+        exhaustive: bool = False,
+        stream: bool = False,
+        image_source_context: bool = False,
+    ) -> tuple[dict[str, object], tuple[SearchHit, ...], frozenset[Modality]] | AbstentionReason:
+        prepared = self.prepare_answer(
+            question,
+            hits,
+            omission_source_hits=omission_source_hits,
+            answer_policy=answer_policy,
+            exhaustive=exhaustive,
+            stream=stream,
+            image_source_context=image_source_context,
+        )
+        if isinstance(prepared, AbstentionReason):
+            return prepared
+        return prepared[0]
 
     def bound_answer_media(  # noqa: C901 - deterministic admission against the complete wire body
         self,
@@ -1297,26 +1344,24 @@ class OpenAIRequestBuilder:
                 admitted.remove(asset.id)
         return current
 
-    def render_answer_request(  # noqa: C901 - keep the fitted media view and its prose together
+    def _build_answer_text_parts(
         self,
         question_input: ModelInput,
         grounded: tuple[SearchHit, ...],
         source_hits: Sequence[SearchHit],
-        sampled_parts: dict[str, tuple[dict[str, object], ...]],
         capture_metadata: dict[str, dict[str, object]],
         *,
-        answer_policy: AnswerPolicy,
-        exhaustive: bool,
         metadata_source_hits: Sequence[SearchHit] | None = None,
         image_source_context: bool = False,
-    ) -> tuple[dict[str, object], frozenset[Modality], tuple[AssetRef, ...], tuple[str, ...]]:
+        include_evidence_labels: bool = False,
+    ) -> tuple[list[dict[str, object]], dict[str, dict[str, int]], tuple[str, ...]]:
         omitted_media = media._omitted_grounding_media(question_input, source_hits, grounded)
         assets = question_input.assets + tuple(asset for hit in grounded for asset in hit.assets)
         evidence_payloads = answer_evidence_payloads(
             grounded,
             omitted_media=omitted_media,
         )
-        if self.answer_format == "structured":
+        if self.answer_format == "structured" or include_evidence_labels:
             aliases = evidence_aliases(grounded)
             for hit, payload in zip(grounded, evidence_payloads, strict=True):
                 payload["evidence_label"] = aliases[hit.id]
@@ -1355,15 +1400,46 @@ class OpenAIRequestBuilder:
                 ),
             )
         )
-        system_prompt = prompts._answer_system_prompt(
+        return evidence_payloads, omitted_media, text_parts
+
+    def render_answer_request(
+        self,
+        question_input: ModelInput,
+        grounded: tuple[SearchHit, ...],
+        source_hits: Sequence[SearchHit],
+        sampled_parts: dict[str, tuple[dict[str, object], ...]],
+        capture_metadata: dict[str, dict[str, object]],
+        *,
+        answer_policy: AnswerPolicy,
+        exhaustive: bool,
+        metadata_source_hits: Sequence[SearchHit] | None = None,
+        image_source_context: bool = False,
+    ) -> tuple[dict[str, object], frozenset[Modality], tuple[AssetRef, ...], tuple[str, ...]]:
+        assets = question_input.assets + tuple(asset for hit in grounded for asset in hit.assets)
+        metadata_only = metadata_source_hits is not None and bool(capture_metadata)
+        evidence_payloads, omitted_media, text_parts = self._build_answer_text_parts(
+            question_input,
             grounded,
-            omitted_media,
-            evidence_payloads,
+            source_hits,
+            capture_metadata,
+            metadata_source_hits=metadata_source_hits,
+            image_source_context=image_source_context,
+        )
+        delivered_ids = {hit.id for hit in grounded}
+        system_prompt = prompts.answer_system_prompt(
             answer_policy=answer_policy,
             exhaustive=exhaustive,
             answer_style=self.answer_style,
             answer_format=self.answer_format,
-            source_hits=source_hits,
+            has_qualified_evidence=any(hit.context is not None for hit in grounded),
+            has_compact_provenance=any(
+                isinstance(context := payload.get("context"), Mapping)
+                and "sources_not_in_context_count" in context
+                for payload in evidence_payloads
+            ),
+            has_omitted_media=any(bool(omitted_media.get(hit.id)) for hit in grounded),
+            has_constraints=bool(answer_constraint_payloads(grounded, evidence_payloads)),
+            has_withheld_sources=any(hit.id not in delivered_ids for hit in source_hits),
             image_source_context=any(
                 "auxiliary_source_text" in payload for payload in evidence_payloads
             ),
@@ -1403,7 +1479,7 @@ class OpenAIRequestBuilder:
                     self.min_video_seconds if Modality.IMAGE in self.capabilities else None
                 ),
                 sampled_parts=sampled_parts,
-                audio_data_url=self.model.rsplit("/", 1)[-1] == "qwen3.8-omni-flash",
+                audio_data_url=uses_audio_data_url(self.model),
             )
             if assets or metadata_only
             else text_parts[0]
@@ -1420,22 +1496,15 @@ class OpenAIRequestBuilder:
         request: dict[str, object] = (
             self.json_request(system_prompt, content, schema="answer")
             if self.answer_format == "structured"
-            else {
-                "model": self.model,
-                "store": self.store,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": content},
-                ],
-            }
+            else self._apply_request_controls(
+                {
+                    "model": self.model,
+                    "store": self.store,
+                    "messages": [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": content},
+                    ],
+                }
+            )
         )
-        if self.seed is not None:
-            request["seed"] = self.seed
-        if self.temperature is not None:
-            request["temperature"] = self.temperature
-        # Injected here, not at a call site, so streaming and non-streaming carry the same controls.
-        if self.max_tokens is not None:
-            request[output_limit_parameter(self.model)] = self.max_tokens
-        if self.extra_body is not None:
-            request["extra_body"] = dict(self.extra_body)
         return request, modalities, assets, text_parts

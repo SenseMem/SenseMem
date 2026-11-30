@@ -11,6 +11,8 @@ from sensemem import (
     FaceAnalysis,
     FaceEmbedding,
     IndexQuantization,
+    MemoryPlugins,
+    MemorySettings,
     ModelInput,
     PrefetchResult,
     SpeakerEmbedding,
@@ -18,7 +20,9 @@ from sensemem import (
     SpeechTurn,
     StreamInput,
     VisualRetrievalMatch,
+    build_memory_composition,
 )
+from sensemem._resources import ResourceGroup, unique_resources
 from sensemem.content import AssetRef, Blob
 from sensemem.context_values import ContextUnknown, ContextUnknownKind
 from sensemem.control_values import (
@@ -458,6 +462,40 @@ def test_operation_record_superseded_names_a_version_per_memory() -> None:
             applied_at=NOW,
             superseded=((" ", 1),),
         )
+
+
+def test_search_hit_validates_place_id() -> None:
+    hit = SearchHit(
+        id="h1", content="keys on counter", score=0.9, created_at=NOW, place_id="kitchen"
+    )
+    assert hit.place_id == "kitchen"
+    for invalid in ("", " ", " kitchen", "kitchen "):
+        with pytest.raises(ValidationError, match="place_id must be non-empty and trimmed"):
+            SearchHit(id="h1", content="keys", score=0.9, created_at=NOW, place_id=invalid)
+
+
+def test_memory_settings_validates_bounds_on_construction() -> None:
+    with pytest.raises(ValidationError, match="evidence_expansion_max_rows must be at most 500"):
+        MemorySettings(evidence_expansion_max_rows=999)
+    with pytest.raises(ValidationError, match="evidence_expansion_max_rows"):
+        build_memory_composition(
+            {
+                "embedding": {"provider": "openai"},
+                "settings": {"evidence_expansion_max_rows": 999},
+            }
+        )
+
+
+def test_memory_plugins_exposes_resource_group() -> None:
+    class _Resource:
+        def close(self) -> None:
+            pass
+
+    embedder = _Resource()
+    answerer = _Resource()
+    plugins = MemoryPlugins(embedder=embedder, answerer=answerer)  # type: ignore[arg-type]
+    assert isinstance(plugins, ResourceGroup)
+    assert unique_resources((plugins,)) == (answerer, embedder)
 
 
 def _asset(

@@ -9,13 +9,19 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 from pydantic import ValidationError as SchemaError
 
 from sensemem.content import Blob
 from sensemem.events import EventChunk
 from sensemem.exceptions import StorageError, ValidationError
 from sensemem.spatial import ObservationContext
+
+
+def _require_digest(digest: str) -> str:
+    if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+        raise ValidationError("event checkpoint media digest is invalid")
+    return digest
 
 
 class CheckpointBlob(BaseModel):
@@ -25,6 +31,14 @@ class CheckpointBlob(BaseModel):
     media_type: str
     name: str | None
     size_bytes: int
+
+    @field_validator("digest")
+    @classmethod
+    def _validate_digest(cls, value: str) -> str:
+        try:
+            return _require_digest(value)
+        except ValidationError as error:
+            raise ValueError(str(error)) from None
 
 
 class CheckpointChunk(BaseModel):
@@ -126,10 +140,7 @@ class EventCheckpoint:
     def unpack(self, chunk: CheckpointChunk) -> EventChunk:
         media = []
         for blob in chunk.media:
-            if len(blob.digest) != 64 or any(
-                char not in "0123456789abcdef" for char in blob.digest
-            ):
-                raise ValidationError("event checkpoint media digest is invalid")
+            _require_digest(blob.digest)
             try:
                 data = (self._media / blob.digest).read_bytes()
             except OSError as error:
@@ -144,6 +155,7 @@ class EventCheckpoint:
     def verify(self, chunk: CheckpointChunk) -> None:
         """Check durable originals on reopen without retaining their bytes in the runtime."""
         for blob in chunk.media:
+            _require_digest(blob.digest)
             digest = hashlib.sha256()
             size = 0
             try:

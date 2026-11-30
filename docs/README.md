@@ -18,6 +18,7 @@ These guides describe SenseMem 0.3.0; the [changelog](../CHANGELOG.md#unreleased
 
 | I want to… | Read |
 | --- | --- |
+| Track what changed across live calls and check the source | [Best practices](best-practices.md) |
 | Replay timed audio/video, form events, and play recalled media | [Best practices notebook](../examples/best_practices.ipynb) |
 | Give an agent useful context within a prompt budget | [Context compilation](context-compilation.md) |
 | Remember events, preferences, and changing facts | [Memory types, time, and decay](memory-types-time-and-decay.md) · [Typed memory](typed-memory.md) |

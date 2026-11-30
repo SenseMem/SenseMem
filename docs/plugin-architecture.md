@@ -168,11 +168,11 @@ It receives a query and ordered documents as `ModelInput` values and returns an 
 tuple of finite relevance scores. The retrieval plane owns
 SQLite hydration and filtering, eligibility, exact source-window selection, candidate identity,
 and final ordering. It automatically includes supported text and original media, protects candidate
-files with temporary leases and preserves captioned originals. Inputs with no supported content
-are unscored; other candidates retain their positions. A reranker cannot introduce records, change source IDs, bypass the relevance or ambiguity
-gate, or rewrite stored content. Invalid results and model failures are explicit errors rather
-than silent fallback. Request-local scores appear separately as `RetrievalCandidateTrace.reranking_score`;
-the existing bounded score keeps its meaning.
+files with temporary leases and preserves captioned originals. Unscored inputs keep their slots.
+The reranker can resolve top-one ambiguity with a strict preference between two scored leaders.
+The kernel retains the original record IDs, content, relevance threshold, and bounded
+scores. Invalid results and model failures raise explicit errors. Request-local scores appear
+separately as `RetrievalCandidateTrace.reranking_score`.
 
 SQLite, the media CAS, the durable outbox, and Zvec are not public plugins. They have one supported
 implementation, and abstracting them now would add indirection without a second product use case.

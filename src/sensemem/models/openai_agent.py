@@ -9,10 +9,11 @@ from typing import TYPE_CHECKING, Literal, cast
 from sensemem._telemetry import mark_model_requests, nested_model_span
 from sensemem._validation import nonempty_text, positive_int
 from sensemem.agents import AgentStep, AgentTurn
-from sensemem.exceptions import ModelError, ModelOutputTruncatedError, ValidationError
+from sensemem.exceptions import ModelError, ValidationError
 from sensemem.models import _openai_media as media
+from sensemem.models import _openai_output as output
 from sensemem.models import _openai_telemetry as telemetry
-from sensemem.models._openai_protocol import _provider_reason, _require_capabilities
+from sensemem.models._openai_protocol import OpenAIClient, _provider_reason, _require_capabilities
 from sensemem.models.base import ModelInput, _modalities
 from sensemem.prompts.agent import DEFAULT_AGENT_INSTRUCTIONS
 from sensemem.tools import ToolCall, ToolDefinition
@@ -23,7 +24,7 @@ if TYPE_CHECKING:
     from openai.types.chat import ChatCompletion
 
 
-class OpenAIAgent:
+class OpenAIAgent(OpenAIClient):
     """Translate neutral agent steps to Chat Completions without executing any tool.
 
     The SDK client owns authentication, endpoints, timeouts and retries, and remains caller-owned.
@@ -45,7 +46,7 @@ class OpenAIAgent:
         strict_tools: bool = False,
         audio_data_url: bool = False,
     ) -> None:
-        self._client = client
+        super().__init__(client, owns_client=False)
         self.agent_model = nonempty_text(model, "agent model")
         self._system_prompt = nonempty_text(system_prompt, "agent system prompt")
         self._capabilities = _modalities(capabilities, "agent")
@@ -143,7 +144,7 @@ class OpenAIAgent:
             mark_model_requests(1)
             try:
                 response = cast(
-                    "Callable[..., ChatCompletion]", self._client.chat.completions.create
+                    "Callable[..., ChatCompletion]", self._client("agent").chat.completions.create
                 )(**request)
             except Exception as error:
                 raise ModelError(
@@ -162,18 +163,19 @@ class OpenAIAgent:
 
     @staticmethod
     def _response(response: ChatCompletion) -> AgentStep:
-        if len(response.choices) != 1 or response.choices[0].index != 0:
-            raise ModelError("agent response was invalid", reason="response_invalid", stage="agent")
-        choice = response.choices[0]
-        message = choice.message
-        if message.refusal or choice.finish_reason == "content_filter":
-            raise ModelError("agent request was refused", reason="model_refused", stage="agent")
-        if choice.finish_reason == "length":
-            raise ModelOutputTruncatedError("agent response was truncated", stage="agent")
+        choice, message, finish_reason = output._single_choice(
+            response,
+            subject="agent",
+            stage="agent",
+            retryable=False,
+            truncated_message="agent response was truncated",
+        )
+        del choice
+        tool_calls = getattr(message, "tool_calls", None)
         try:
-            if choice.finish_reason == "tool_calls" and message.tool_calls:
+            if finish_reason == "tool_calls" and isinstance(tool_calls, list) and tool_calls:
                 calls = []
-                for call in message.tool_calls:
+                for call in tool_calls:
                     if call.type != "function":
                         raise ValueError("unsupported tool call type")
                     arguments: object = json.loads(call.function.arguments)
@@ -181,11 +183,13 @@ class OpenAIAgent:
                         raise ValueError("tool arguments must be an object")
                     calls.append(ToolCall(call.id, call.function.name, arguments))
                 return AgentStep(calls=tuple(calls))
-            if choice.finish_reason == "stop" and not message.tool_calls:
-                return AgentStep(content=message.content)
+            content = getattr(message, "content", None)
+            if (
+                finish_reason == "stop"
+                and not tool_calls
+                and (content is None or isinstance(content, str))
+            ):
+                return AgentStep(content=content)
         except (ValueError, RecursionError):
             pass
         raise ModelError("agent response was invalid", reason="response_invalid", stage="agent")
-
-    def close(self) -> None:
-        """Leave the caller-owned SDK client open."""

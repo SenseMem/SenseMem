@@ -4,7 +4,17 @@ import math
 import re
 from dataclasses import dataclass
 
-from sensemem.exceptions import ValidationError
+from pydantic import TypeAdapter
+from pydantic import ValidationError as SchemaError
+
+from sensemem._validation import (
+    non_negative_int,
+    nonempty_text,
+    normalized_bounding_box,
+    optional_text,
+    require_ms_range,
+)
+from sensemem.exceptions import ModelError, ValidationError
 
 
 @dataclass(frozen=True, slots=True)
@@ -18,9 +28,7 @@ class SpeakerName:
             or re.fullmatch(r"speaker_[1-9][0-9]{0,2}", self.speaker_label) is None
         ):
             raise ValidationError("speaker name must refer to a local speaker_N label")
-        if not isinstance(self.name, str) or not self.name.strip():
-            raise ValidationError("speaker name must not be blank")
-        object.__setattr__(self, "name", self.name.strip())
+        object.__setattr__(self, "name", nonempty_text(self.name, "speaker name"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +57,24 @@ class VisualDescription:
         return "\n".join((self.text, *self.facts)).strip()
 
 
+_VISUAL_DESCRIPTION = TypeAdapter(VisualDescription)
+
+
+def encode_description(value: VisualDescription) -> str:
+    """Serialize one visual description for storage-independent caching."""
+    return _VISUAL_DESCRIPTION.dump_json(value).decode("utf-8")
+
+
+def decode_description(value: str) -> VisualDescription:
+    """Deserialize a cached visual description, rejecting malformed payloads."""
+    try:
+        return _VISUAL_DESCRIPTION.validate_json(value, strict=True)
+    except (SchemaError, ValidationError) as error:
+        raise ModelError(
+            "cached visual description is invalid", reason="response_invalid"
+        ) from error
+
+
 @dataclass(frozen=True, slots=True)
 class SpeechTurn:
     """One timed local-speaker turn returned by a speech backend."""
@@ -59,22 +85,11 @@ class SpeechTurn:
     speaker_label: str | None = None
 
     def __post_init__(self) -> None:
-        if (
-            isinstance(self.start_ms, bool)
-            or not isinstance(self.start_ms, int)
-            or isinstance(self.end_ms, bool)
-            or not isinstance(self.end_ms, int)
-            or self.start_ms < 0
-            or self.end_ms <= self.start_ms
-        ):
-            raise ValidationError("speech turn must have a positive time range")
-        if not isinstance(self.text, str) or not self.text.strip():
-            raise ValidationError("speech turn text must not be blank")
-        object.__setattr__(self, "text", self.text.strip())
-        if self.speaker_label is not None:
-            if not isinstance(self.speaker_label, str) or not self.speaker_label.strip():
-                raise ValidationError("speech turn speaker_label must not be blank")
-            object.__setattr__(self, "speaker_label", self.speaker_label.strip())
+        require_ms_range(self.start_ms, self.end_ms, "speech turn")
+        object.__setattr__(self, "text", nonempty_text(self.text, "speech turn text"))
+        object.__setattr__(
+            self, "speaker_label", optional_text(self.speaker_label, "speech turn speaker_label")
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,12 +100,12 @@ class SpeakerEmbedding:
     values: tuple[float, ...]
 
     def __post_init__(self) -> None:
-        if not isinstance(self.speaker_label, str) or not self.speaker_label.strip():
-            raise ValidationError("speaker embedding label must not be blank")
+        object.__setattr__(
+            self, "speaker_label", nonempty_text(self.speaker_label, "speaker embedding label")
+        )
         values = tuple(self.values)
         if not values or any(not math.isfinite(value) for value in values):
             raise ValidationError("speaker embedding must contain finite values")
-        object.__setattr__(self, "speaker_label", self.speaker_label.strip())
         object.__setattr__(self, "values", values)
 
 
@@ -121,31 +136,15 @@ class FaceEmbedding:
     observed_at_ms: int | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.face_label, str) or not self.face_label.strip():
-            raise ValidationError("face embedding label must not be blank")
+        object.__setattr__(
+            self, "face_label", nonempty_text(self.face_label, "face embedding label")
+        )
         values = tuple(self.values)
         if not values or any(not math.isfinite(value) for value in values):
             raise ValidationError("face embedding must contain finite values")
-        box = tuple(self.bounding_box)
-        if len(box) != 4 or any(not math.isfinite(value) for value in box):
-            raise ValidationError("face bounding_box must contain four finite values")
-        x, y, width, height = box
-        if (
-            x < 0.0
-            or y < 0.0
-            or width <= 0.0
-            or height <= 0.0
-            or x + width > 1.0
-            or y + height > 1.0
-        ):
-            raise ValidationError("face bounding_box must be normalized within the frame")
-        if self.observed_at_ms is not None and (
-            isinstance(self.observed_at_ms, bool)
-            or not isinstance(self.observed_at_ms, int)
-            or self.observed_at_ms < 0
-        ):
-            raise ValidationError("face observed_at_ms must be a non-negative integer")
-        object.__setattr__(self, "face_label", self.face_label.strip())
+        box = normalized_bounding_box(self.bounding_box)
+        if self.observed_at_ms is not None:
+            non_negative_int(self.observed_at_ms, "face observed_at_ms")
         object.__setattr__(self, "values", values)
         object.__setattr__(self, "bounding_box", box)
 

@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
-from concurrent.futures import Executor
+from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from contextlib import suppress
-from contextvars import Context
-from typing import TypeVar, cast
+from contextvars import Context, copy_context
+from typing import Protocol, TypeVar, cast, runtime_checkable
 
 from fastapi import Request
 from fastapi.responses import StreamingResponse
@@ -18,11 +18,53 @@ from starlette.types import Receive, Scope, Send
 
 from sensemem.api.errors import exception_response
 from sensemem.api.responses import AnswerResponse
-from sensemem.kernel.execution import StreamWorker
 from sensemem.records import AnswerChunk, AnswerResult
 
 _STREAM_EXHAUSTED = object()
 _FutureResult = TypeVar("_FutureResult")
+
+
+@runtime_checkable
+class _ReleasableExecutor(Protocol):
+    def release(self) -> Future[None]: ...
+
+
+class StreamWorkerPool(Protocol):
+    def borrow(self) -> Executor: ...
+
+
+async def stream_answer_response(
+    stream: Generator[AnswerChunk, None, AnswerResult],
+    *,
+    connection: Request,
+    stream_workers: StreamWorkerPool | None,
+) -> StreamingResponse:
+    """Borrow one pinned worker, prefetch the first chunk, and return the SSE response."""
+    worker: Executor = (
+        stream_workers.borrow()
+        if stream_workers is not None
+        else ThreadPoolExecutor(max_workers=1, thread_name_prefix="sensemem-stream")
+    )
+    context = copy_context()
+    try:
+        first = await _first_chunk_or_disconnect(
+            stream,
+            connection=connection,
+            worker=worker,
+            context=context,
+        )
+    except BaseException:
+        worker.shutdown(wait=False)
+        raise
+    if first is _STREAM_EXHAUSTED:
+        worker.shutdown(wait=False)
+        raise RuntimeError("answer stream ended without a terminal result")
+    return _AnswerStreamingResponse(
+        first,
+        stream,
+        worker=worker,
+        context=context,
+    )
 
 
 async def _first_chunk_or_disconnect(
@@ -154,7 +196,7 @@ async def _close_answer_stream(
         with suppress(asyncio.CancelledError):
             await asyncio.shield(closing)
     finally:
-        if isinstance(worker, StreamWorker):
+        if isinstance(worker, _ReleasableExecutor):
             with suppress(asyncio.CancelledError):
                 await asyncio.shield(asyncio.wrap_future(worker.release()))
         else:

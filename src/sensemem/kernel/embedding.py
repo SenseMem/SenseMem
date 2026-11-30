@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import (
-    Mapping,
-    Sequence,
-)
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime, timezone
 
@@ -15,7 +12,6 @@ from opentelemetry.trace import Tracer
 
 from sensemem._telemetry import EMBEDDING_PARTS_ELIDED, EMBEDDING_TASK, mark_model_requests
 from sensemem.exceptions import ModelError, SenseMemError
-from sensemem.identity import SpeakerSegment
 from sensemem.infrastructure.local.store import (
     NamingDocuments,
     NamingProjection,
@@ -34,18 +30,15 @@ from sensemem.kernel.content import (
 )
 from sensemem.kernel.contracts import Backends
 from sensemem.kernel.derived import (
+    OperationAssets,
     has_indexed_speech,
-    has_stream_description,
-    has_stream_transcript,
     prepared_from_stored,
     retrieval_content,
-    speech_identity_text,
-    without_speech_identities,
+    route_input,
+    section_marker,
 )
 from sensemem.kernel.hydration import Hydrator
-from sensemem.kernel.lifecycle import OperationAssets
-from sensemem.kernel.routing import route_input
-from sensemem.kernel.runtime import Storage, translate_storage_errors
+from sensemem.kernel.runtime import Storage
 from sensemem.kernel.settings import ResolvedSettings
 from sensemem.kernel.speech import Speech
 from sensemem.kernel.tracing import Traced
@@ -103,7 +96,7 @@ class Embedding(Traced):
         speech: Speech,
     ) -> None:
         super().__init__(tracer)
-        self._store = storage.store
+        del storage
         self._backends = backends
         self._settings = settings
         self._hydrator = hydrator
@@ -248,7 +241,7 @@ class Embedding(Traced):
                 # supersede the asset cache. Reusing that cache would retain an old reading.
                 or (
                     bool(asset.transcript and asset.transcript.strip())
-                    and f"[transcript:{asset.asset_id}]" not in transcript_markers
+                    and section_marker("transcript", asset.asset_id) not in transcript_markers
                 )
             ),
         ]
@@ -306,117 +299,30 @@ class Embedding(Traced):
             content=self.with_transcript_fallback(content, operation),
         )
 
-    def refresh_speaker_memories(
-        self,
-        memories: Sequence[StoredMemory],
-        *,
-        speaker_id: str,
-        speaker_name: str | None,
-        operation: OperationAssets,
-        previous_speaker_id: str | None = None,
-        update_operation: bool = True,
-    ) -> tuple[tuple[StoredMemory, ...], tuple[StoredEmbedding, ...]]:
-        return self._refresh_speech_memories(
-            memories,
-            speakers={
-                speaker_id: (speaker_id, speaker_name),
-                **(
-                    {previous_speaker_id: (speaker_id, speaker_name)}
-                    if previous_speaker_id is not None
-                    else {}
-                ),
-            },
-            operation=operation,
-            update_operation=update_operation,
-        )
-
-    def refresh_naming_memories(
-        self,
-        names: Mapping[str, str | None],
-        memories: Sequence[StoredMemory],
-        speech: Mapping[str, tuple[SpeakerSegment, ...]] | None = None,
-        *,
-        operation: OperationAssets,
-    ) -> tuple[tuple[StoredMemory, ...], tuple[StoredEmbedding, ...]]:
-        """Repaint all changed names together, including shared speech documents."""
-        return self._refresh_speech_memories(
-            tuple(memory for memory in memories if has_indexed_speech(memory)),
-            speakers={identity_id: (identity_id, name) for identity_id, name in names.items()},
-            operation=operation,
-            update_operation=True,
-            candidate_speech=speech,
-        )
-
     def prepare_naming_documents(
         self, documents: NamingDocuments, operation: OperationAssets
     ) -> NamingProjection:
         """Compute a naming update after SQLite has rolled back its candidate mutation."""
-        memories, embeddings = self.refresh_naming_memories(
-            dict(documents.names), documents.memories, dict(documents.speech), operation=operation
+        refreshed = self._speech.refresh_speech_contents(
+            tuple(memory for memory in documents.memories if has_indexed_speech(memory)),
+            speakers={identity_id: (identity_id, name) for identity_id, name in documents.names},
+            operation=operation,
+            update_operation=True,
+            candidate_speech=dict(documents.speech),
         )
+        memories, embeddings = self.embed_refreshed_memories(refreshed, operation)
         return NamingProjection(documents, memories, embeddings)
 
-    def _refresh_speech_memories(
+    def embed_refreshed_memories(
         self,
-        memories: Sequence[StoredMemory],
-        *,
-        speakers: Mapping[str | None, tuple[str, str | None]],
+        memories: Sequence[tuple[StoredMemory, PreparedContent]],
         operation: OperationAssets,
-        update_operation: bool,
-        candidate_speech: Mapping[str, tuple[SpeakerSegment, ...]] | None = None,
     ) -> tuple[tuple[StoredMemory, ...], tuple[StoredEmbedding, ...]]:
-        prepared: list[tuple[StoredMemory, PreparedContent]] = []
-        for memory in memories:
-            segments_by_asset: dict[str, tuple[SpeakerSegment, ...]] = {}
-            speech_assets = tuple(
-                asset for asset in memory.assets if asset.modality in {"audio", "video"}
-            )
-            with translate_storage_errors("read cached speaker recognition"):
-                for asset in speech_assets:
-                    segments = (
-                        candidate_speech.get(asset.asset_id)
-                        if candidate_speech is not None
-                        else self._store.media.read_speech(
-                            asset.asset_id, space_id=self._backends.transcription_space
-                        )
-                    )
-                    if segments is None:
-                        continue
-                    refreshed = tuple(
-                        replace(
-                            segment,
-                            speaker_id=identity[0],
-                            speaker_name=identity[1],
-                        )
-                        if (identity := speakers.get(segment.speaker_id)) is not None
-                        else segment
-                        for segment in segments
-                    )
-                    segments_by_asset[asset.asset_id] = refreshed
-                    if update_operation:
-                        operation.speech_segments[asset.asset_id] = refreshed
-                        operation.transcripts[asset.asset_id] = "\n".join(
-                            segment.text for segment in refreshed
-                        )
-            base = without_speech_identities(memory.content, tuple(segments_by_asset))
-            content = PreparedContent(
-                text=speech_identity_text(
-                    base,
-                    tuple(asset for asset in speech_assets if asset.asset_id in segments_by_asset),
-                    segments_by_asset,
-                ),
-                assets=memory.assets,
-                modality=Modality(memory.modality),
-                # Recovered section by section, not handed over as one string: the derived
-                # sections were embedded as their own atomic keys on the way in, and merging
-                # them here would key 2048-character windows of the whole document instead --
-                # on exactly the memories a stated name reindexes.
-                canonical_parts=tuple((part.kind, part.value) for part in memory.parts),
-                audio_transcript=has_stream_transcript(base, memory.assets),
-                visual_description=has_stream_description(base, memory.assets),
-            )
-            prepared.append((memory, self.with_transcript_fallback(content, operation)))
-
+        """Apply transcript fallback and rebuild embeddings for repainted stored memories."""
+        prepared = tuple(
+            (memory, self.with_transcript_fallback(content, operation))
+            for memory, content in memories
+        )
         parts = tuple(
             (memory, content, object_part, model_input)
             for memory, content in prepared

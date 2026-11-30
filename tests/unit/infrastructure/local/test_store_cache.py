@@ -323,3 +323,37 @@ def test_rollback_releases_read_cache_generation_and_keeps_committed_values(tmp_
             raise RuntimeError("rollback requested")
         assert store._connections.read_generation is not None
         assert store.records.read_memories((original.memory_id,), active_only=True) == (original,)
+
+
+def test_recall_digest_does_not_cache_stale_value_while_commit_is_in_flight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`recall_digest` must use `read_generation` so in-flight commits cannot poison its cache."""
+    pause, committed, release = Event(), Event(), Event()
+
+    class PausedCommit(sqlite3.Connection):
+        def commit(self) -> None:
+            super().commit()
+            if pause.is_set():
+                committed.set()
+                assert release.wait(10)
+
+    monkeypatch.setattr(sqlite3, "connect", partial(sqlite3.connect, factory=PausedCommit))
+    with LocalStore(tmp_path) as store:
+        store.records.write_memory(_memory("first", "initial record"))
+        initial = store.recall.recall_digest()
+        assert initial.records == 1
+        pause.set()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            writer = pool.submit(store.records.write_memory, _memory("second", "added record"))
+            try:
+                assert committed.wait(5)
+                assert store._connections.read_generation is None
+                # Reading during commit sees the committed row without publishing a stale cache.
+                during = store.recall.recall_digest()
+                assert during.records == 2
+            finally:
+                release.set()
+            writer.result(timeout=5)
+        assert store._connections.read_generation is not None
+        assert store.recall.recall_digest().records == 2

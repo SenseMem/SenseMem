@@ -35,18 +35,24 @@ from pydantic import ValidationError as PydanticValidationError
 
 from sensemem.evidence import evidence_aliases
 from sensemem.exceptions import ModelError
+from sensemem.models._grounded_literals import (
+    Label as _Label,
+)
+from sensemem.models._grounded_literals import (
+    NumberLiteral as _Number,
+)
+from sensemem.models._grounded_literals import (
+    decimal_text,
+    number_spans,
+    source_metadata_value,
+    unique_quote_offset,
+    unit_attached,
+)
 from sensemem.records import AnswerResult, SearchHit
 from sensemem.types import AbstentionReason
 
-_Label = Annotated[str, StringConstraints(pattern=r"^E[1-9][0-9]*$")]
 _Text = Annotated[str, StringConstraints(min_length=1)]
 _Quote = Annotated[str, StringConstraints(min_length=1, max_length=1_000)]
-_Number = Annotated[
-    str,
-    StringConstraints(
-        pattern=r"^[+-]?(?:[0-9]{1,64}|[0-9]{1,3}(?:,[0-9]{3}){1,21})(?:\.[0-9]{1,32})?$"
-    ),
-]
 _Labels = Annotated[tuple[_Label, ...], Field(max_length=128)]
 _RequiredLabels = Annotated[tuple[_Label, ...], Field(min_length=1, max_length=128)]
 DateGranularity: TypeAlias = Literal["year", "month", "day", "minute", "second"]
@@ -159,8 +165,8 @@ def _hit(label: str, visible: Mapping[str, SearchHit]) -> SearchHit:
 
 def _quote(label: str, quote: str, visible: Mapping[str, SearchHit]) -> tuple[SearchHit, int]:
     hit = _hit(label, visible)
-    start = hit.content.find(quote)
-    if start < 0 or hit.content.find(quote, start + 1) >= 0:
+    start = unique_quote_offset(hit.content, quote)
+    if start is None:
         raise _invalid("structured answer requires a uniquely located visible evidence quote")
     return hit, start
 
@@ -175,21 +181,6 @@ def _quoted_token(
         start <= match.start() and match.end() <= start + len(quote)
         for match in re.finditer(pattern, hit.content)
     )
-
-
-def _number_spans(value: str, quote: str, unit: str) -> tuple[tuple[int, int], ...]:
-    # A literal unit can touch a number (GBP12.50 or 1280m). Keep the numeric boundary
-    # inside that optional unit too: a model cannot call the last digit or a minus sign a unit.
-    pattern = (
-        r"(?<![\w.,+\-\u2212])(?:"
-        + re.escape(unit)
-        + r"\s*)?(?<![0-9.,+\-\u2212])(?P<value>"
-        + re.escape(value)
-        + r")(?![0-9]|[.,][0-9])(?:\s*"
-        + re.escape(unit)
-        + r")?(?!\w|[.,][0-9])"
-    )
-    return tuple(match.span("value") for match in re.finditer(pattern, quote))
 
 
 def _parsed_date(value: str) -> tuple[date | datetime, int]:
@@ -279,34 +270,18 @@ def _calculate_numeric(draft: NumericDraft, visible: Mapping[str, SearchHit]) ->
     unit = draft.operands[0].unit
     for operand in draft.operands:
         hit, start = _quote(operand.evidence_label, operand.quote, visible)
-        spans = _number_spans(operand.value, operand.quote, operand.unit)
+        spans = number_spans(operand.value, operand.quote, operand.unit)
         if len(spans) != 1 or operand.unit != unit:
             raise _invalid("structured calculation requires unambiguous values and equal units")
         begin, end = spans[0]
         absolute_span = start + begin, start + end
-        if absolute_span not in _number_spans(operand.value, hit.content, operand.unit):
+        if absolute_span not in number_spans(operand.value, hit.content, operand.unit):
             raise _invalid("structured calculation requires a complete visible source value")
         for text, left, right in (
             (operand.quote, begin, end),
             (hit.content, *absolute_span),
         ):
-            before, after = text[:left].rstrip(), text[right:].lstrip()
-            if not (
-                (
-                    after.startswith(unit)
-                    and (
-                        len(after) == len(unit)
-                        or not (after[len(unit)].isalnum() or after[len(unit)] == "_")
-                    )
-                )
-                or (
-                    before.endswith(unit)
-                    and (
-                        len(before) == len(unit)
-                        or not (before[-len(unit) - 1].isalnum() or before[-len(unit) - 1] == "_")
-                    )
-                )
-            ):
+            if not unit_attached(text, left, right, unit):
                 raise _invalid("structured calculation unit is not attached to its quoted value")
         position = (hit.id, absolute_span[0])
         if position in used:
@@ -318,9 +293,7 @@ def _calculate_numeric(draft: NumericDraft, visible: Mapping[str, SearchHit]) ->
         value = (
             values[0] - values[1] if draft.operation == "difference" else sum(values, Decimal(0))
         )
-    number = format(value, "f")
-    if "." in number:
-        number = number.rstrip("0").rstrip(".")
+    number = decimal_text(value)
     return number if draft.format == "number" else f"{number} {unit}"
 
 
@@ -388,8 +361,8 @@ def render_answer_draft(
         selected.extend(draft.evidence_labels)
         source_ids: list[str] = []
         for label in selected:
-            source = _hit(label, visible).metadata.get(source_metadata_key)
-            if not isinstance(source, str) or not source.strip():
+            source = source_metadata_value(_hit(label, visible), source_metadata_key)
+            if source is None:
                 raise _invalid("structured source answer requires application source metadata")
             if source not in source_ids:
                 source_ids.append(source)

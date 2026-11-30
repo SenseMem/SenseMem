@@ -24,7 +24,7 @@ from sensemem import (
     MemorySpec,
     Modality,
 )
-from sensemem._validation import absolute_http_url
+from sensemem.benchmarks._contracts import MODALITY_BY_SUFFIX, absolute_http_url, positive_int
 from sensemem.benchmarks.eval_adapters import LoadedTask
 from sensemem.benchmarks.eval_regression import PERFORMANCE_BUDGET_NAMES
 from sensemem.benchmarks.eval_results import DEFAULT_ARM
@@ -62,6 +62,44 @@ INGEST_MODES = (DEFAULT_INGEST_MODE, "capture")
 DEFAULT_COMPILE_BUDGET = ContextBudget()
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class EvaluationOptions:
+    """Immutable controls shared by one evaluation task and its question workers."""
+
+    batch_size: int = 32
+    unit_concurrency: int = 1
+    request_concurrency: int = 1
+    recall_limit: int = 10
+    predict_only: bool = False
+    log_samples: bool = False
+    full_context_chars: int = DEFAULT_FULL_CONTEXT_CHARS
+    compile_budget: ContextBudget = DEFAULT_COMPILE_BUDGET
+    answer_policy: AnswerPolicy | None = None
+    ingest_mode: str = DEFAULT_INGEST_MODE
+    deliberate: bool = False
+    ingest_concurrency: int = 1
+    stream_answers: bool = True
+
+    def __post_init__(self) -> None:
+        if (
+            min(
+                self.batch_size,
+                self.unit_concurrency,
+                self.request_concurrency,
+                self.recall_limit,
+                self.ingest_concurrency,
+            )
+            <= 0
+        ):
+            raise ValueError("batch size, concurrency, and recall limit must be positive")
+        if self.recall_limit > 100:
+            raise ValueError("recall limit must not exceed 100")
+        if self.ingest_mode not in INGEST_MODES:
+            raise ValueError(f"unknown ingest mode {self.ingest_mode!r}")
+        if self.ingest_concurrency > 1 and (self.ingest_mode != "add" or self.deliberate):
+            raise ValueError("concurrent ingest requires add without deliberation")
+
+
 # The largest ranked window requested by an answer or the random retrieval control.
 RETRIEVAL_CANDIDATE_LIMIT = 100
 
@@ -87,21 +125,7 @@ _PARTIAL_SAMPLES_FILE = "samples.partial.jsonl"
 
 _MEDIA_MANIFEST_FILE = "media-manifest.jsonl"
 
-
-_MODALITY_BY_SUFFIX = {
-    ".aac": Modality.AUDIO,
-    ".flac": Modality.AUDIO,
-    ".jpeg": Modality.IMAGE,
-    ".jpg": Modality.IMAGE,
-    ".m4a": Modality.AUDIO,
-    ".mkv": Modality.VIDEO,
-    ".mov": Modality.VIDEO,
-    ".mp3": Modality.AUDIO,
-    ".mp4": Modality.VIDEO,
-    ".png": Modality.IMAGE,
-    ".wav": Modality.AUDIO,
-    ".webm": Modality.VIDEO,
-}
+_MODALITY_BY_SUFFIX = MODALITY_BY_SUFFIX
 
 
 @dataclass(frozen=True, slots=True)
@@ -1173,11 +1197,7 @@ def _generation_temperature(
     return None
 
 
-def _positive_int(value: str) -> int:
-    parsed = int(value)
-    if parsed <= 0:
-        raise argparse.ArgumentTypeError("value must be a positive integer")
-    return parsed
+_positive_int = positive_int
 
 
 def _nonnegative_float(value: str) -> float:

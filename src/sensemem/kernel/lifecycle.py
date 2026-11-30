@@ -13,13 +13,10 @@ from dataclasses import dataclass, field
 from threading import Condition, Thread
 
 from sensemem._capacity import Capacity
-from sensemem.exceptions import ModelError, StorageError, ValidationError
-from sensemem.identity import FaceObservation, SpeakerSegment
+from sensemem.exceptions import StorageError, ValidationError
 from sensemem.infrastructure.local.assets import AssetStoreError
-from sensemem.infrastructure.local.store import SpeechPlan, StoredAsset
+from sensemem.infrastructure.local.store import StoredAsset
 from sensemem.kernel.runtime import Storage, translate_storage_errors
-from sensemem.perception import SpeechAnalysis, VisualDescription
-from sensemem.processing import StageResult
 
 _PROCESS_OPERATIONS = Capacity(128)
 _PROCESS_MODELS = Capacity(28)
@@ -27,29 +24,13 @@ _PROCESS_PAYLOAD = Capacity(512 * 1024 * 1024)
 
 
 @dataclass(slots=True)
-class OperationAssets:
-    leased: list[StoredAsset]
-    cleanup: list[StoredAsset]
-    persisted: set[str]
-    transcripts: dict[str, str]
-    transcript_updates: dict[str, str]
-    speech_updates: dict[str, SpeechAnalysis]
-    speech_segments: dict[str, tuple[SpeakerSegment, ...]]
-    face_observations: dict[str, tuple[FaceObservation, ...]]
-    descriptions: dict[str, VisualDescription]
-    query_descriptions: dict[str, VisualDescription | ModelError]
-    # Identity ID -> inferred name and the source assets whose captions stated it. Staged rather
-    # than applied on the spot: the naming assertion reindexes every memory that mentions the
-    # person, and this write's own memory does not exist until it commits.
-    speaker_names: dict[str, tuple[str, set[str]]]
-    speech_plans: list[SpeechPlan] = field(default_factory=list)
-    stage_results: dict[tuple[str, str, str], StageResult] = field(default_factory=dict)
+class OperationLease:
+    """Media leases, cleanup queue, persisted markers, and payload budget for one operation."""
+
+    leased: list[StoredAsset] = field(default_factory=list)
+    cleanup: list[StoredAsset] = field(default_factory=list)
+    persisted: set[str] = field(default_factory=set)
     payload_bytes: int = 0
-    # A naming fact that named nobody: a label no recognizer in this clip produced, an identity
-    # that no longer exists by binding time, or a name that failed validation. Counted rather
-    # than only logged, alongside the refusals `_bind_speaker_names` already counts for a name
-    # that conflicts with one a person already carries.
-    speaker_names_refused: int = 0
 
 
 class Lifecycle:
@@ -176,7 +157,7 @@ class Lifecycle:
             future.set_result(None)
 
     @contextmanager
-    def operation(self, *, model_work: bool = False) -> Iterator[OperationAssets]:
+    def operation(self, *, model_work: bool = False) -> Iterator[OperationLease]:
         self.require_owner_process()
         with self._lifecycle:
             if self._closed or self._closing:
@@ -201,29 +182,17 @@ class Lifecycle:
             self._active_operations += 1
             self._model_operations += int(model_work)
         failed = False
-        assets = OperationAssets(
-            leased=[],
-            cleanup=[],
-            persisted=set(),
-            transcripts={},
-            transcript_updates={},
-            speech_updates={},
-            speech_segments={},
-            face_observations={},
-            descriptions={},
-            query_descriptions={},
-            speaker_names={},
-        )
+        lease = OperationLease()
         try:
-            yield assets
+            yield lease
         except BaseException:
             failed = True
             raise
         finally:
             cleanup_error: BaseException | None = None
-            self.queue_asset_cleanup(assets.cleanup)
+            self.queue_asset_cleanup(lease.cleanup)
             try:
-                self._assets.release(assets.leased)
+                self._assets.release(lease.leased)
                 with self._lifecycle:
                     needs_cleanup = bool(self._pending_asset_cleanup)
                 if needs_cleanup:
@@ -238,12 +207,12 @@ class Lifecycle:
                     if model_work:
                         _PROCESS_MODELS.release()
                     _PROCESS_OPERATIONS.release()
-                    _PROCESS_PAYLOAD.release(assets.payload_bytes)
+                    _PROCESS_PAYLOAD.release(lease.payload_bytes)
                     self._lifecycle.notify_all()
             if cleanup_error is not None and not failed:
                 raise cleanup_error
 
-    def reserve_payload(self, operation: OperationAssets, size: int) -> None:
+    def reserve_payload(self, operation: OperationLease, size: int) -> None:
         if operation.payload_bytes + size > _PROCESS_PAYLOAD.limit:
             raise ValidationError(
                 f"operation inputs must not exceed {_PROCESS_PAYLOAD.limit} bytes"

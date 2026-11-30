@@ -1,5 +1,7 @@
 """Bounded, capture-grounded AND/OR evidence proofs."""
 
+from __future__ import annotations
+
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from heapq import heappop, heappush

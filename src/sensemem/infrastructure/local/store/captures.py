@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 
-from sensemem.infrastructure.local.store._capture_queue import enqueue_capture
 from sensemem.infrastructure.local.store._codec import (
     SQLITE_PARAMETER_BATCH,
     datetime_text,
@@ -14,9 +13,9 @@ from sensemem.infrastructure.local.store._codec import (
     row_text,
 )
 from sensemem.infrastructure.local.store._connections import Connections
-from sensemem.infrastructure.local.store._embeddings import write_embeddings
+from sensemem.infrastructure.local.store.index import write_embeddings
 from sensemem.infrastructure.local.store.media import commit_speech_plans
-from sensemem.infrastructure.local.store.records import write_memory
+from sensemem.infrastructure.local.store.records import enqueue_capture, write_memory
 from sensemem.infrastructure.local.store.rows import (
     SpeechPlan,
     StoredEmbedding,

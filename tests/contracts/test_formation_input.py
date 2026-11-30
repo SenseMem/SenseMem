@@ -1,4 +1,4 @@
-"""The public formation input preserves old constructors and validates source timestamps."""
+"""The public formation input validates source timestamps."""
 
 from datetime import datetime, timedelta, timezone
 
@@ -7,14 +7,6 @@ import pytest
 from sensemem import FormationInput, ModelInput, ObservationContext, ValidationError
 
 OBSERVED_AT = datetime(2026, 3, 2, 12, tzinfo=timezone.utc)
-
-
-def test_formation_input_old_positional_constructor_has_no_implicit_clock() -> None:
-    target = FormationInput("source", ModelInput(text="yesterday"), ObservationContext(), (), False)
-
-    assert target.occurred_at is None
-    assert target.occurred_end is None
-    assert target.created_at is None
 
 
 def test_formation_input_preserves_aware_timestamps() -> None:

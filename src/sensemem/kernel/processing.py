@@ -9,8 +9,8 @@ from opentelemetry.trace import Tracer
 
 from sensemem.exceptions import ModelError, SenseMemError, ValidationError
 from sensemem.kernel.content import PreparedContent, PreparedMemory
+from sensemem.kernel.derived import OperationAssets, strip_derived_sections
 from sensemem.kernel.hydration import Hydrator
-from sensemem.kernel.lifecycle import OperationAssets
 from sensemem.kernel.tracing import Traced
 from sensemem.kernel.validation import MAX_TEXT_CHARACTERS
 from sensemem.processing import IngestionStage, StageResult
@@ -126,12 +126,5 @@ class IngestionStages(Traced):
         )
         if not previous:
             return content
-        original = "\n\n".join(value for kind, value in content.canonical_parts if kind == "text")
-        suffix = content.text[len(original) :] if original else f"\n\n{content.text}"
-        for _kind, value in previous:
-            suffix = suffix.replace(f"\n\n{value}", "", 1)
-        return replace(
-            content,
-            text="\n\n".join(value for value in (original, suffix.strip()) if value),
-            canonical_parts=tuple(part for part in content.canonical_parts if part not in previous),
-        )
+        text, remaining_parts = strip_derived_sections(content, previous)
+        return replace(content, text=text, canonical_parts=remaining_parts)

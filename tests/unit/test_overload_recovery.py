@@ -19,8 +19,8 @@ from mcp import Client
 from starlette.types import Message, Scope
 
 import sensemem.api.app as app_module
-import sensemem.infrastructure.local.store._capture_queue as capture_queue_module
 import sensemem.infrastructure.local.store._connections as connections_module
+import sensemem.infrastructure.local.store.records as capture_queue_module
 import sensemem.kernel.lifecycle as lifecycle_module
 from sensemem import AsyncMemory, Memory, StorageError, ValidationError
 from sensemem._capacity import Capacity

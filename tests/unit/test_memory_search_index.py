@@ -44,6 +44,7 @@ from sensemem.infrastructure.local.store.index import IndexOutbox
 from sensemem.infrastructure.local.zvec_index import ZvecIndex
 from sensemem.kernel.derived import (
     MAX_DESCRIBE_CONTEXT_CHARACTERS,
+    OperationAssets,
     speaker_labels,
     speech_evidence,
     speech_retrieval_text,
@@ -1714,7 +1715,8 @@ def test_a_staged_name_rechecks_the_profile_after_a_concurrent_host_registration
 
         def bind() -> None:
             try:
-                with memory._lifecycle.operation() as operation:
+                with memory._lifecycle.operation() as lease:
+                    operation = OperationAssets(lease)
                     operation.speaker_names[identity_id] = ("ModelName", {first.assets[0].id})
                     memory._identities.bind_speaker_names(operation)
             except BaseException as error:

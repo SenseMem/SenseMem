@@ -5,8 +5,8 @@ from itertools import combinations
 
 from sensemem._context_proofs import proof_support as proof_support
 from sensemem._context_proofs import singleton_group
+from sensemem._corroboration import EvidenceNode, SupportSummary
 from sensemem.context_values import ContextProof, ContextProofNode, ContextProofScoring
-from sensemem.kernel.corroboration import EvidenceNode, SupportSummary
 
 
 def certificates(  # noqa: C901 - bounded AND joins keep incomplete prefixes out of certificates

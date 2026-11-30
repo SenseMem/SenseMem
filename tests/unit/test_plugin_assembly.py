@@ -9,6 +9,7 @@ from _feature_support import TinyEmbedder
 
 import sensemem.configuration as configuration
 from sensemem import (
+    AsyncMemory,
     CandidateBatch,
     CandidateReadPort,
     CandidateRequest,
@@ -22,6 +23,7 @@ from sensemem import (
     DefaultRankingPolicy,
     IngestionStage,
     Memory,
+    MemoryPlugins,
     ModelInput,
     QueryPolicy,
     QueryRepresentationPlan,
@@ -276,3 +278,32 @@ def test_invalid_builtin_options_close_prior_application_resources(tmp_path: Pat
         )
     assert shared.closed == 1
     assert not (tmp_path / "unopened").exists()
+
+
+def test_from_plugins_can_leave_caller_owned_plugins_open(tmp_path: Path) -> None:
+    shared = SharedPlugin()
+    plugins = MemoryPlugins(embedder=shared)
+    with Memory.from_plugins(tmp_path / "sync-store", plugins=plugins, close_plugins=False):
+        pass
+    assert shared.closed == 0
+
+    wrong = CloseOnly()
+    with pytest.raises(ValidationError, match=r"plugins\.ranking_policy"):
+        Memory.from_plugins(
+            tmp_path / "unopened-sync",
+            plugins=MemoryPlugins(embedder=shared, ranking_policy=cast(RankingPolicy, wrong)),
+            close_plugins=False,
+        )
+    assert shared.closed == 0
+    assert wrong.closed == 0
+
+
+@pytest.mark.asyncio
+async def test_async_from_plugins_can_leave_caller_owned_plugins_open(tmp_path: Path) -> None:
+    shared = SharedPlugin()
+    plugins = MemoryPlugins(embedder=shared)
+    async with AsyncMemory.from_plugins(
+        tmp_path / "async-store", plugins=plugins, close_plugins=False
+    ):
+        pass
+    assert shared.closed == 0

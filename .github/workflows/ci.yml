@@ -14,29 +14,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  installability:
-    name: Install ${{ matrix.leg }}
+  static:
+    name: Lint and type check
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - leg: base
-            requirement: .
-          - leg: benchmarks
-            requirement: .[benchmarks]
-          - leg: observability
-            requirement: .[observability]
-          - leg: openai
-            requirement: .[openai]
-          - leg: face
-            requirement: .[face]
-          - leg: local
-            requirement: .[local]
-          - leg: server
-            requirement: .[server]
-          - leg: mcp
-            requirement: .[mcp]
     steps:
       - name: Check out repository
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
@@ -45,22 +25,53 @@ jobs:
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           version: "0.12.5"
-          python-version: "3.11"
+          python-version: "3.12"
           enable-cache: true
 
-      - name: Install isolated package
-        run: |
-          uv venv .install-venv
-          uv pip install --python .install-venv/bin/python --strict '${{ matrix.requirement }}'
+      - name: Verify lockfile
+        run: uv lock --check --default-index https://pypi.org/simple
 
-      # Importing is not enough. Every heavy dependency loads through `import_module` inside a
-      # function, so `import sensemem.models.funasr` succeeds with funasr absent. The probe
-      # imports the supported modules and then runs the loader behind them.
-      - name: Import and invoke the supported surface
-        run: .install-venv/bin/python -I .github/scripts/installability_probe.py ${{ matrix.leg }}
+      - name: Install locked dependencies
+        run: uv sync --locked --all-groups --all-extras
 
-  wheel:
-    name: Built artifact
+      - name: Check formatting
+        run: uv run --frozen ruff format --check .
+
+      - name: Lint
+        run: uv run --frozen ruff check .
+
+      - name: Type check
+        run: uv run --frozen mypy
+
+      - name: Check whitespace
+        run: git diff --check
+
+  test:
+    name: Test Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ${{ fromJSON(github.event_name == 'push' && '["3.11","3.12","3.13","3.14"]' || '["3.11","3.14"]') }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+
+      - name: Install uv and Python
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.12.5"
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --locked --all-groups --all-extras
+
+      - name: Test
+        run: uv run --frozen pytest -W error
+
+  packaging:
+    name: Build and installability
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -109,15 +120,59 @@ jobs:
           print(f"wheel and sdist carry {len(WANTED)} data files")
           PY
 
-      - name: Install the built wheel into a clean environment
+      # Importing is not enough. Every heavy dependency loads through `import_module` inside a
+      # function, so `import sensemem.models.funasr` succeeds with funasr absent. The probe
+      # imports the supported modules and then runs the loader behind them.
+      - name: Probe lightweight optional extras in isolated venvs
+        run: |
+          set -euo pipefail
+          for spec in \
+            "base:." \
+            "benchmarks:.[benchmarks]" \
+            "observability:.[observability]" \
+            "openai:.[openai]" \
+            "face:.[face]" \
+            "gazetteer:.[gazetteer]" \
+            "server:.[server]" \
+            "mcp:.[mcp]"
+          do
+            leg="${spec%%:*}"
+            req="${spec#*:}"
+            rm -rf .install-venv
+            uv venv .install-venv
+            uv pip install --python .install-venv/bin/python --strict "$req"
+            .install-venv/bin/python -I .github/scripts/installability_probe.py "$leg"
+          done
+          rm -rf .install-venv
+
+      - name: Smoke-test the built wheel in a clean environment
         run: |
           uv venv .wheel-venv
-          uv pip install --python .wheel-venv/bin/python --strict "$(echo dist/*.whl)[benchmarks]"
-
-      - name: Invoke the loaders against the installed wheel
-        run: |
+          uv pip install --python .wheel-venv/bin/python --strict "$(echo dist/*.whl)"
           .wheel-venv/bin/python -I .github/scripts/installability_probe.py base
-          .wheel-venv/bin/python -I .github/scripts/installability_probe.py benchmarks
+
+  installability-local:
+    name: Install local extra
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+
+      - name: Install uv and Python
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.12.5"
+          python-version: "3.11"
+          enable-cache: true
+
+      - name: Install isolated local extra
+        run: |
+          uv venv .install-venv
+          uv pip install --python .install-venv/bin/python --strict '.[local]'
+
+      - name: Import and invoke local loaders
+        run: .install-venv/bin/python -I .github/scripts/installability_probe.py local
 
   documentation:
     name: Documentation
@@ -135,10 +190,6 @@ jobs:
             !**/.venv/**
             !.pytest_cache/**
             !.benchmarks/**
-            !.superpowers/**
-            !docs/superpowers/**
-            !.claude/worktrees/**
-            !autoresearch/**
 
       - name: Check documentation links
         uses: lycheeverse/lychee-action@8646ba30535128ac92d33dfc9133794bfdd9b411 # v2.8.0
@@ -152,43 +203,3 @@ jobs:
             './.github/**/*.md'
           fail: true
           failIfEmpty: true
-
-  quality:
-    name: Python ${{ matrix.python-version }}
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version:
-          - "3.11"
-          - "3.12"
-          - "3.13"
-          - "3.14"
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
-
-      - name: Install uv and Python
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
-        with:
-          version: "0.12.5"
-          python-version: ${{ matrix.python-version }}
-          enable-cache: true
-
-      - name: Install locked dependencies
-        run: uv sync --locked --all-groups --all-extras
-
-      - name: Check formatting
-        run: uv run --frozen ruff format --check .
-
-      - name: Lint
-        run: uv run --frozen ruff check .
-
-      - name: Type check
-        run: uv run --frozen mypy
-
-      - name: Test
-        run: uv run --frozen pytest -W error
-
-      - name: Check whitespace
-        run: git diff --check

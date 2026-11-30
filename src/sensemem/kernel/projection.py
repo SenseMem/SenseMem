@@ -11,7 +11,7 @@ from opentelemetry.trace import Tracer
 
 from sensemem.exceptions import StorageError
 from sensemem.infrastructure.local.store import IndexDocument, IndexOperation
-from sensemem.kernel.derived import retrieval_document
+from sensemem.kernel.derived import SPEECH_IDENTITIES_PREFIX, retrieval_document
 from sensemem.kernel.lifecycle import Lifecycle
 from sensemem.kernel.runtime import (
     Index,
@@ -125,7 +125,7 @@ class Projection(Traced):
                         dict.fromkeys(
                             document.embedding.memory_id
                             for document in hydrated
-                            if "[speech identities:" in document.content
+                            if SPEECH_IDENTITIES_PREFIX in document.content
                         )
                     )
                     memories = self._store.records.read_memories(identity_memory_ids)

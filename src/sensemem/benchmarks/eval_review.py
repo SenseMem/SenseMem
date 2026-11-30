@@ -13,16 +13,9 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import cast
 
+from sensemem.benchmarks._contracts import positive_int
 from sensemem.benchmarks.artifact_io import encode_jsonl_bytes
-from sensemem.benchmarks.eval_diagnostics import LAYERS
-from sensemem.benchmarks.eval_results import EVAL_SCHEMA_VERSION
-
-
-def _positive(value: str) -> int:
-    count = int(value)
-    if count <= 0:
-        raise argparse.ArgumentTypeError("must be positive")
-    return count
+from sensemem.benchmarks.eval_results import EVAL_SCHEMA_VERSION, LAYERS
 
 
 def _sample_row(value: object) -> dict[str, object]:
@@ -70,7 +63,7 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> int:
     parser = argparse.ArgumentParser(prog=prog, description=__doc__)
     parser.add_argument("--samples", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--per-stratum", type=_positive, default=10)
+    parser.add_argument("--per-stratum", type=positive_int, default=10)
     parser.add_argument("--seed", type=int, default=0)
     arguments = parser.parse_args(argv)
     if arguments.samples.resolve() == arguments.output.resolve():

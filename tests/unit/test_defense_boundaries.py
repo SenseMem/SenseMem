@@ -279,21 +279,14 @@ def test_invalid_vectors_never_become_durable(tmp_path: Path, values: tuple[floa
 
 
 @pytest.mark.parametrize(
-    ("setting", "config"),
-    (
-        ("speaker_similarity", MemorySettings(speaker_similarity=float("nan"))),
-        ("speaker_margin", MemorySettings(speaker_margin=float("nan"))),
-        ("face_similarity", MemorySettings(face_similarity=float("nan"))),
-        ("face_margin", MemorySettings(face_margin=float("nan"))),
-    ),
+    "setting",
+    ("speaker_similarity", "speaker_margin", "face_similarity", "face_margin"),
 )
-def test_thresholds_are_rejected_at_assembly_before_storage(
-    tmp_path: Path, setting: str, config: MemorySettings
-) -> None:
+def test_thresholds_are_rejected_at_assembly_before_storage(tmp_path: Path, setting: str) -> None:
     with pytest.raises(ValidationError, match=setting):
         Memory.from_plugins(
             tmp_path,
             plugins=MemoryPlugins(embedder=TinyEmbedder()),
-            settings=config,
+            settings=MemorySettings(**{setting: float("nan")}),  # type: ignore[arg-type]
         )
     assert not (tmp_path / "state.sqlite3").exists()

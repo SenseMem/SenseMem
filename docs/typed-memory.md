@@ -114,11 +114,11 @@ Selected proofs are a separate delivery opt-in.
 
 ## Formation failures and inherited context
 
-Individually ungrounded proposals, including missing cue modality, incompatible frame, and
-conflicts within one source, are refused independently. The first accepted conflicting proposal
-stands. Refusals increment `sensemem.formation.refused_proposals`, complete the recipe, and are
-not automatically retried. Invalid batch structure/evidence declarations and model, embedding, or
-commit failures retain their errors and can leave a committed source pending settlement.
+Individually ungrounded proposals are refused independently. This includes a missing cue modality,
+an incompatible frame, an invalid citation, or a conflict within one source. The first accepted
+conflicting proposal stands. Refusals increment `sensemem.formation.refused_proposals` and
+formation completes for the source. Invalid batch structure and model, embedding, or commit
+failures retain their errors and can leave a committed source pending settlement.
 
 Formation inherits event/valid time and metric pose from its primary source. Place and metadata
 are retained only when every cited source agrees on each complete value. Entities, relations,

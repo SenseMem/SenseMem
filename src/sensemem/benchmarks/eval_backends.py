@@ -1,8 +1,8 @@
-"""Shared model ownership, borrowed SDK backends, and benchmark perception caches."""
+"""Shared model ownership and benchmark perception caches."""
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, suppress
 from dataclasses import replace
@@ -12,217 +12,48 @@ from typing import cast
 
 from opentelemetry import trace
 from opentelemetry.trace import Tracer
+from pydantic import TypeAdapter
+from pydantic import ValidationError as SchemaError
 
 from sensemem import (
-    AnswerPolicy,
-    AnswerResult,
     AssetRef,
     AsyncMemory,
-    CandidateSource,
-    ContextSelector,
-    FaceAnalysis,
-    IngestionStage,
-    Memory,
+    EmbedTask,
     MemorySpec,
     Modality,
-    QueryPolicy,
-    RankingPolicy,
-    RegisteredTool,
-    SearchHit,
-    ToolDefinition,
-    ToolRegistry,
-    ToolResult,
+    ModelError,
+    ModelInput,
+    SpeechAnalysis,
+    SpeechBackend,
+    ValidationError,
+    VisionAnalysisBackend,
+    VisionDescriptionBackend,
+    VisualDescription,
     build_memory_composition,
 )
-from sensemem._perception_codec import decode_description, encode_description
 from sensemem._telemetry import mark_model_requests, record_unmetered_model_usage
+from sensemem.benchmarks._contracts import MODALITY_BY_SUFFIX
 from sensemem.benchmarks.eval_adapters import MemoryItem
 from sensemem.benchmarks.eval_arms import _media_asset_ref
 from sensemem.benchmarks.eval_cache import DescriptionCache
-from sensemem.benchmarks.eval_config import _MODALITY_BY_SUFFIX
 from sensemem.benchmarks.model_config import ModelConfig
 from sensemem.benchmarks.prepare_media import _has_audio
 from sensemem.configuration import OpenAIGenerationConfig
-from sensemem.models.base import (
-    ConsolidationBackend,
-    EmbeddingBackend,
-    EmbeddingInputSupport,
-    EmbedTask,
-    FaceBackend,
-    FormationBackend,
-    GenerationBackend,
-    GenerationRoutingBackend,
-    ModelInput,
-    RerankingBackend,
-    SpeechBackend,
-    TranscriptionBackend,
-    VisionAnalysisBackend,
-    VisionDescriptionBackend,
-)
-from sensemem.perception import SpeechAnalysis, VisualDescription
 
-# Runtime protocols inspect attributes statically, so `__getattr__` cannot expose optional
-# capabilities. Bind only methods the pooled backend actually supports; role-specific wrappers
-# below expose the required members.
-_OPTIONAL_CAPABILITY_METHODS = (
-    "select",
-    "plan_recall",
-    "stream_answer",
-    "describe_analysis",
-    "grounding_assets",
-    "select_media",
-    "enrich",
-    "plan",
-    "rank",
-    "search",
-    "process",
-)
+_VISUAL_DESCRIPTION_CODEC = TypeAdapter(VisualDescription)
 
 
-class _BorrowedBackend:
-    """Forward a shared backend while making per-store ``close`` a no-op."""
-
-    def __init__(self, backend: object) -> None:
-        self._backend = backend
-        if isinstance(backend, CandidateSource):
-            self.requires_embeddings = backend.requires_embeddings
-        if isinstance(backend, IngestionStage):
-            self.name = backend.name
-            self.space = backend.space
-        if isinstance(backend, EmbeddingInputSupport):
-            self.embedding_routes = backend.embedding_routes
-        if isinstance(backend, GenerationRoutingBackend):
-            self.generation_routes = backend.generation_routes
-        for name in _OPTIONAL_CAPABILITY_METHODS:
-            # A subclass that wraps the call itself owns the name; anything else binds the
-            # pooled backend's own method, which also keeps its real signature.
-            if hasattr(type(self), name):
-                continue
-            method = getattr(backend, name, None)
-            if callable(method):
-                setattr(self, name, method)
-
-    def __getattr__(self, name: str) -> object:
-        return getattr(self._backend, name)
-
-    def resources(self) -> tuple[()]:
-        return ()
-
-    def close(self) -> None:
-        return None
+def _encode_description(value: VisualDescription) -> str:
+    return _VISUAL_DESCRIPTION_CODEC.dump_json(value).decode("utf-8")
 
 
-class _BorrowedToolRegistry(ToolRegistry):
-    """Lend the concrete registry API without transferring ownership of its nested tools."""
-
-    def __init__(self, registry: ToolRegistry) -> None:
-        self._registry = registry
-
-    @property
-    def closed(self) -> bool:
-        return self._registry.closed
-
-    @property
-    def definitions(self) -> tuple[ToolDefinition, ...]:
-        return self._registry.definitions
-
-    def register(self, tool: RegisteredTool) -> None:
-        self._registry.register(tool)
-
-    def get(self, name: str) -> RegisteredTool | None:
-        return self._registry.get(name)
-
-    def call(self, name: str, arguments: Mapping[str, object], *, call_id: str = "") -> ToolResult:
-        return self._registry.call(name, arguments, call_id=call_id)
-
-    def resources(self) -> tuple[()]:
-        return ()
-
-    def close(self) -> None:
-        return None
-
-
-class _BorrowedEmbeddingBackend(_BorrowedBackend):
-    """Expose required members to Python's static runtime-protocol inspection."""
-
-    @property
-    def embedding_capabilities(self) -> frozenset[Modality]:
-        return cast(EmbeddingBackend, self._backend).embedding_capabilities
-
-    @property
-    def embedding_model(self) -> str:
-        return cast(EmbeddingBackend, self._backend).embedding_model
-
-    @property
-    def embedding_space(self) -> str:
-        return cast(EmbeddingBackend, self._backend).embedding_space
-
-    @property
-    def embedding_dimension(self) -> int:
-        return cast(EmbeddingBackend, self._backend).embedding_dimension
-
-    def embed(
-        self, inputs: Sequence[ModelInput], task: EmbedTask = EmbedTask.DOCUMENT
-    ) -> tuple[tuple[float, ...], ...]:
-        return cast(EmbeddingBackend, self._backend).embed(inputs, task=task)
-
-
-class _BorrowedRerankingBackend(_BorrowedBackend):
-    """Preserve the runtime protocol without giving a store ownership of the model."""
-
-    @property
-    def reranking_capabilities(self) -> frozenset[Modality]:
-        return cast(RerankingBackend, self._backend).reranking_capabilities
-
-    @property
-    def reranking_model(self) -> str:
-        return cast(RerankingBackend, self._backend).reranking_model
-
-    def rerank(self, query: ModelInput, documents: Sequence[ModelInput]) -> tuple[float, ...]:
-        return cast(RerankingBackend, self._backend).rerank(query, documents)
-
-
-class _BorrowedFormationBackend(_BorrowedBackend):
-    """Expose the configured formation contract to static runtime-protocol inspection."""
-
-    def __init__(self, backend: FormationBackend) -> None:
-        super().__init__(backend)
-        self.formation_capabilities = backend.formation_capabilities
-        self.formation_model = backend.formation_model
-        self.formation_space = backend.formation_space
-        self.form = backend.form
-
-
-class _BorrowedConsolidationBackend(_BorrowedBackend):
-    """Expose the configured consolidation contract without owning its model."""
-
-    def __init__(self, backend: ConsolidationBackend) -> None:
-        super().__init__(backend)
-        self.consolidation_model = backend.consolidation_model
-        self.consolidation_recipe = backend.consolidation_recipe
-        self.consolidate = backend.consolidate
-
-
-class _BorrowedTranscriptionBackend(_BorrowedBackend):
-    """Keep plain transcription distinct from speaker analysis."""
-
-    def __init__(self, backend: TranscriptionBackend) -> None:
-        super().__init__(backend)
-        self.transcription_capabilities = backend.transcription_capabilities
-        self.transcription_model = backend.transcription_model
-        self.transcription_space = backend.transcription_space
-        self.transcribe = backend.transcribe
-
-
-class _BorrowedVisionDescriber(_BorrowedBackend):
-    """Expose visual description even when no benchmark description cache is configured."""
-
-    def __init__(self, backend: VisionDescriptionBackend) -> None:
-        super().__init__(backend)
-        self.vision_capabilities = backend.vision_capabilities
-        self.vision_model = backend.vision_model
-        self.vision_space = backend.vision_space
-        self.describe = backend.describe
+def _decode_description(value: str) -> VisualDescription:
+    try:
+        return _VISUAL_DESCRIPTION_CODEC.validate_json(value, strict=True)
+    except (SchemaError, ValidationError) as error:
+        raise ModelError(
+            "cached visual description is invalid", reason="response_invalid"
+        ) from error
 
 
 class _CachedVisionDescriber:
@@ -299,11 +130,11 @@ class _CachedVisionDescriber:
         written: list[tuple[str, str]] = []
         for key, found in zip(keys, known, strict=True):
             if found is not None:
-                described.append(decode_description(found))
+                described.append(_decode_description(found))
                 continue
             value = next(fresh)
             if key is not None:
-                written.append((key, encode_description(value)))
+                written.append((key, _encode_description(value)))
             described.append(value)
         # One commit for the batch: the cache is `synchronous=FULL`, so a per-caption write cost
         # an fsync each.
@@ -326,50 +157,7 @@ def _description_digest(value: ModelInput) -> str | None:
     return ":".join((*digests, value.text))
 
 
-class _BorrowedGenerationBackend(_BorrowedBackend):
-    """Lend one answerer without transferring ownership to a per-unit memory."""
-
-    @property
-    def generation_capabilities(self) -> frozenset[Modality]:
-        return cast(GenerationBackend, self._backend).generation_capabilities
-
-    def answer(
-        self,
-        question: ModelInput,
-        hits: Sequence[SearchHit],
-        *,
-        answer_policy: AnswerPolicy = "strict",
-        exhaustive: bool = False,
-    ) -> AnswerResult:
-        return cast(GenerationBackend, self._backend).answer(
-            question, hits, answer_policy=answer_policy, exhaustive=exhaustive
-        )
-
-
-class _BorrowedFaceBackend(_BorrowedBackend):
-    """Lend one face analyzer while preserving the runtime-checkable protocol."""
-
-    @property
-    def face_capabilities(self) -> frozenset[Modality]:
-        return cast(FaceBackend, self._backend).face_capabilities
-
-    @property
-    def face_model(self) -> str:
-        return cast(FaceBackend, self._backend).face_model
-
-    @property
-    def face_space(self) -> str:
-        return cast(FaceBackend, self._backend).face_space
-
-    @property
-    def face_analysis_space(self) -> str:
-        return cast(FaceBackend, self._backend).face_analysis_space
-
-    def analyze(self, assets: Sequence[AssetRef]) -> tuple[FaceAnalysis, ...]:
-        return cast(FaceBackend, self._backend).analyze(assets)
-
-
-class _BorrowedSpeechBackend(_BorrowedBackend):
+class _BorrowedSpeechBackend:
     """Skip visual-only videos before lending the shared speech backend, and analyse ahead.
 
     The store ingests a chunk as speech, then embedding, then write, so the GPU idles while the
@@ -383,7 +171,7 @@ class _BorrowedSpeechBackend(_BorrowedBackend):
     """
 
     def __init__(self, backend: object) -> None:
-        super().__init__(backend)
+        self._backend = backend
         self._ahead: dict[str, Future[dict[str, SpeechAnalysis]]] = {}
         self._ahead_lock = Lock()
         # One worker: the speech model serialises on its own lock, and a second thread would
@@ -401,7 +189,7 @@ class _BorrowedSpeechBackend(_BorrowedBackend):
             for atom in item.content:
                 if not isinstance(atom, Path):
                     continue
-                modality = _MODALITY_BY_SUFFIX.get(atom.suffix.casefold())
+                modality = MODALITY_BY_SUFFIX.get(atom.suffix.casefold())
                 if modality not in self.transcription_capabilities:
                     continue
                 if modality is Modality.VIDEO and not _has_audio(atom):
@@ -467,6 +255,12 @@ class _BorrowedSpeechBackend(_BorrowedBackend):
         with self._ahead_lock:
             self._ahead.clear()
 
+    def resources(self) -> tuple[()]:
+        return ()
+
+    def close(self) -> None:
+        return None
+
 
 class _BackendPool:
     """Load model weights once and lend them to every isolated store."""
@@ -487,12 +281,6 @@ class _BackendPool:
                 "benchmark execution requires --config with an explicit embedding section"
             )
         if isinstance(memory_config.generation, OpenAIGenerationConfig):
-            # The harness owns both of these for a run: `--model-args` and the environment
-            # name the modalities, and the video floor belongs to the corpus rather than to
-            # the endpoint. Injecting them here is what makes the configured path honour
-            # them -- the resolved backends are built from this document, so a floor left
-            # only on `ModelConfig` would be reported in the result artifact while short
-            # videos still went to the endpoint whole.
             update: dict[str, object] = {"modalities": config.generation_capabilities}
             if config.generation_min_video_seconds is not None:
                 update["min_video_seconds"] = config.generation_min_video_seconds
@@ -502,95 +290,24 @@ class _BackendPool:
         composition = build_memory_composition(memory_config)
         self._composition = composition
         plugins = composition.plugins
-        embedder = cast(EmbeddingBackend, _BorrowedEmbeddingBackend(plugins.embedder))
-        answerer = (
-            None
-            if plugins.answerer is None
-            else cast(GenerationBackend, _BorrowedGenerationBackend(plugins.answerer))
-        )
-        reranker = (
-            None
-            if plugins.reranker is None
-            else cast(RerankingBackend, _BorrowedRerankingBackend(plugins.reranker))
-        )
         transcriber = (
-            None
-            if plugins.transcriber is None
-            else cast(
-                SpeechBackend | TranscriptionBackend,
-                (
-                    _BorrowedSpeechBackend(plugins.transcriber)
-                    if isinstance(plugins.transcriber, SpeechBackend)
-                    else _BorrowedTranscriptionBackend(plugins.transcriber)
-                ),
+            cast(SpeechBackend, _BorrowedSpeechBackend(plugins.transcriber))
+            if isinstance(plugins.transcriber, SpeechBackend)
+            else plugins.transcriber
+        )
+        vision_describer = plugins.vision_describer
+        if vision_describer is not None and description_cache is not None:
+            self._description_cache = DescriptionCache(
+                description_cache, vision_describer.vision_space
             )
-        )
-        face_analyzer = (
-            None
-            if plugins.face_analyzer is None
-            else cast(FaceBackend, _BorrowedFaceBackend(plugins.face_analyzer))
-        )
-        former = (
-            None
-            if plugins.former is None
-            else cast(FormationBackend, _BorrowedFormationBackend(plugins.former))
-        )
-        consolidator = (
-            None
-            if plugins.consolidator is None
-            else cast(ConsolidationBackend, _BorrowedConsolidationBackend(plugins.consolidator))
-        )
-        if plugins.vision_describer is None:
-            vision_describer = None
-        else:
-            borrowed = cast(
-                VisionDescriptionBackend, _BorrowedVisionDescriber(plugins.vision_describer)
+            vision_describer = cast(
+                VisionDescriptionBackend,
+                _CachedVisionDescriber(vision_describer, self._description_cache),
             )
-            # Opened only when `vision:` is configured, so a run without the slot touches no
-            # cache file at all and behaves exactly as it does today.
-            if description_cache is not None:
-                self._description_cache = DescriptionCache(
-                    description_cache, plugins.vision_describer.vision_space
-                )
-                borrowed = cast(
-                    VisionDescriptionBackend,
-                    _CachedVisionDescriber(borrowed, self._description_cache),
-                )
-            vision_describer = borrowed
         self._plugins = replace(
             plugins,
-            embedder=embedder,
-            answerer=answerer,
-            reranker=reranker,
             transcriber=transcriber,
-            face_analyzer=face_analyzer,
-            former=former,
-            consolidator=consolidator,
             vision_describer=vision_describer,
-            query_policy=(
-                None
-                if plugins.query_policy is None
-                else cast(QueryPolicy, _BorrowedBackend(plugins.query_policy))
-            ),
-            candidate_source=(
-                None
-                if plugins.candidate_source is None
-                else cast(CandidateSource, _BorrowedBackend(plugins.candidate_source))
-            ),
-            ranking_policy=(
-                None
-                if plugins.ranking_policy is None
-                else cast(RankingPolicy, _BorrowedBackend(plugins.ranking_policy))
-            ),
-            context_selector=(
-                None
-                if plugins.context_selector is None
-                else cast(ContextSelector, _BorrowedBackend(plugins.context_selector))
-            ),
-            ingestion_stages=tuple(
-                cast(IngestionStage, _BorrowedBackend(stage)) for stage in plugins.ingestion_stages
-            ),
-            tools=None if plugins.tools is None else _BorrowedToolRegistry(plugins.tools),
         )
         # Answer-time reinforcement is a product behaviour, not a measured one: it makes a
         # question's retrieval depend on which earlier questions ran, and under concurrency on
@@ -608,14 +325,14 @@ class _BackendPool:
             self._plugins.transcriber.prefetch(items)
 
     def memory(self, data_dir: Path) -> AsyncMemory:
-        # Keep the validated policy object intact across the public SDK boundary.
-        return AsyncMemory(
-            Memory.from_plugins(
-                data_dir,
-                plugins=self._plugins,
-                tracer=self._tracer,
-                settings=self._settings,
-            )
+        # Keep the validated policy object intact across the public SDK boundary without
+        # transferring ownership of pooled backends to per-unit stores.
+        return AsyncMemory.from_plugins(
+            data_dir,
+            plugins=self._plugins,
+            tracer=self._tracer,
+            settings=self._settings,
+            close_plugins=False,
         )
 
     def close(self) -> None:

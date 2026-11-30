@@ -286,3 +286,58 @@ def test_reindex_rebuilds_from_stored_vectors_without_re_embedding(tmp_path: Pat
         results = memory.search("the kitchen at dusk", limit=2).hits
         assert kitchen.id in {result.id for result in results}
         assert embedder.document_calls == ingest_calls
+
+
+def test_identity_evidence_memory_ids_chunks_beyond_sqlite_parameter_limit(tmp_path: Path) -> None:
+    """Reading identity evidence for >1,000 memories must chunk cleanly instead of raising."""
+    with LocalStore(tmp_path) as store:
+        with store._connections.transaction() as connection:
+            connection.execute(
+                """
+                INSERT INTO identities (identity_id, created_at, updated_at)
+                VALUES ('person-1', ?, ?)
+                """,
+                (_NOW.isoformat(), _NOW.isoformat()),
+            )
+        memory_ids = tuple(f"mem-{index:04d}" for index in range(1_050))
+        result = store.identities.identity_evidence_memory_ids("person-1", memory_ids)
+        assert result == ()
+
+
+def test_event_checkpoint_rejects_invalid_and_traversal_digests(tmp_path: Path) -> None:
+    """Both `CheckpointBlob` construction and `EventCheckpoint.verify` reject traversal digests."""
+    from pydantic import ValidationError as PydanticValidationError
+
+    from sensemem.exceptions import ValidationError
+    from sensemem.infrastructure.local.event_checkpoint import (
+        CheckpointBlob,
+        CheckpointChunk,
+        EventCheckpoint,
+    )
+
+    with pytest.raises(PydanticValidationError, match="digest"):
+        CheckpointBlob(
+            digest="../outside",
+            media_type="image/png",
+            name="evil.png",
+            size_bytes=4,
+        )
+
+    checkpoint = EventCheckpoint(tmp_path / "checkpoint.json", data_dir=tmp_path)
+    forged_blob = CheckpointBlob.model_construct(
+        digest="../outside",
+        media_type="image/png",
+        name="evil.png",
+        size_bytes=4,
+    )
+    forged_chunk = CheckpointChunk.model_construct(
+        media=(forged_blob,),
+        occurred_at=_NOW,
+        occurred_end=_NOW,
+        stream_id="stream-1",
+        context=None,
+    )
+    with pytest.raises(ValidationError, match="digest"):
+        checkpoint.verify(forged_chunk)
+    with pytest.raises(ValidationError, match="digest"):
+        checkpoint.unpack(forged_chunk)

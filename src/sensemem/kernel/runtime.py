@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import errno
 import sqlite3
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from threading import RLock
-from typing import Protocol
+from typing import Protocol, TypeVar
 
 from sensemem.exceptions import IndexUnavailableError, StorageError
 from sensemem.infrastructure.local._lock import DataDirectoryInUseError
@@ -20,10 +20,16 @@ from sensemem.infrastructure.local.store import (
     IndexDocument,
     LocalStore,
     LocalStoreCapacityError,
+    NamingDocuments,
+    NamingPreparationRequired,
+    NamingProjection,
+    StaleOperationError,
     StoredDataError,
     UnsupportedSchemaError,
 )
 from sensemem.infrastructure.local.zvec_index import IndexHit
+
+_T = TypeVar("_T")
 
 
 class Index(Protocol):
@@ -165,3 +171,43 @@ class Storage:
     assets: AssetStore
     write_lock: RLock
     formation_lock: RLock
+
+
+def commit_with_naming(
+    commit: Callable[..., _T],
+    *,
+    write_lock: RLock,
+    prepare: Callable[[NamingDocuments], NamingProjection],
+    error_action: str,
+) -> _T:
+    """Commit under `write_lock`, preparing naming vectors outside it if SQLite requests them."""
+    try:
+        with write_lock, translate_storage_errors(error_action):
+            return commit()
+    except NamingPreparationRequired as pending_naming:
+        prepared_naming = prepare(pending_naming.documents)
+        with write_lock, translate_storage_errors(error_action):
+            return commit(naming_projection=prepared_naming)
+
+
+def retry_stale_operation(
+    action: Callable[[], _T],
+    *,
+    busy_message: str,
+    on_retry: Callable[[], None] | None = None,
+    attempts: int = 4,
+) -> _T:
+    """Retry a bounded optimistic transaction when concurrent identity state moves under it."""
+    for attempt in range(attempts):
+        try:
+            return action()
+        except StaleOperationError:
+            if on_retry is not None:
+                on_retry()
+            if attempt + 1 == attempts:
+                raise StorageError(
+                    busy_message,
+                    reason="capacity_exceeded",
+                    stage="admission",
+                ) from None
+    raise AssertionError("unreachable")

@@ -45,7 +45,7 @@ from sensemem.control_values import (
 from sensemem.exceptions import SenseMemError, ValidationError
 from sensemem.identity import IdentityChange, IdentityClaim
 from sensemem.kernel.contracts import declared_capabilities
-from sensemem.models._openai_defaults import DEFAULT_EMBEDDING_MODEL
+from sensemem.models._openai_protocol import DEFAULT_EMBEDDING_MODEL
 from sensemem.models.base import EmbedTask, ModelInput
 from sensemem.models.funasr import DEFAULT_FUNASR_MODEL_ID
 from sensemem.records import AnswerResult, MemoryRecord, Page, PendingCapture, SearchHit
@@ -1035,7 +1035,56 @@ def test_remote_mode_serializes_typed_observation_context(
         **context,
         "valid_until": None,
         "spatial": None,
+        "place_id": None,
     }
+
+
+def test_context_accepts_and_forwards_place_id(
+    app: str,
+    calls: list[tuple[str, str, object]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    status, added, _ = _run(
+        capsys,
+        "--app",
+        app,
+        "-q",
+        "add",
+        "kettle on the counter",
+        "--context",
+        json.dumps({"place_id": "kitchen"}),
+    )
+    assert status == 0
+    assert cast(dict[str, object], added)["place_id"] == "kitchen"
+
+    status, found, _ = _run(
+        capsys,
+        "--app",
+        app,
+        "-q",
+        "search",
+        "kettle",
+        "--scope",
+        json.dumps({"place_id": "kitchen"}),
+    )
+    assert status == 0
+    assert [hit["id"] for hit in cast(dict[str, list[dict[str, object]]], found)["hits"]] == [
+        cast(dict[str, object], added)["id"]
+    ]
+
+    status, _remote, _ = _run(
+        capsys,
+        "--url",
+        "http://owner:8000",
+        "-q",
+        "add",
+        "kettle on the counter",
+        "--context",
+        json.dumps({"place_id": "kitchen"}),
+    )
+    assert status == 0
+    body = cast(dict[str, object], calls[0][2])
+    assert cast(dict[str, object], body["context"])["place_id"] == "kitchen"
 
 
 def test_remote_mode_compiles_over_v1(

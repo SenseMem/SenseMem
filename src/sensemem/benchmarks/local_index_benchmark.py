@@ -25,6 +25,8 @@ from time import perf_counter
 
 import numpy as np
 
+from sensemem import IndexQuantization
+from sensemem.benchmarks._contracts import positive_int
 from sensemem.benchmarks.eval_statistics import percentile
 from sensemem.infrastructure.local import (
     IndexDocument,
@@ -32,9 +34,7 @@ from sensemem.infrastructure.local import (
     StoredEmbedding,
     StoredMemory,
 )
-from sensemem.infrastructure.local.zvec_index import ZvecIndex
-from sensemem.kernel.metadata import index_recipe_for
-from sensemem.types import IndexQuantization
+from sensemem.infrastructure.local.zvec_index import ZvecIndex, index_recipe_for
 
 _BATCH_SIZE = 512
 _MODEL_ID = "synthetic-fp32"
@@ -145,10 +145,10 @@ def run_benchmark(
 def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> int:
     """Parse CLI arguments, run the benchmark, and print one JSON document."""
     parser = argparse.ArgumentParser(prog=prog, description=__doc__)
-    parser.add_argument("--rows", type=_positive_int, default=1_000)
-    parser.add_argument("--dimension", type=_positive_int, default=128)
-    parser.add_argument("--queries", type=_positive_int, default=20)
-    parser.add_argument("--k", type=_positive_int, default=10)
+    parser.add_argument("--rows", type=positive_int, default=1_000)
+    parser.add_argument("--dimension", type=positive_int, default=128)
+    parser.add_argument("--queries", type=positive_int, default=20)
+    parser.add_argument("--k", type=positive_int, default=10)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--quantization",
@@ -331,13 +331,6 @@ def _validate_shape(*, rows: int, dimension: int, queries: int, k: int) -> None:
             raise ValueError(f"{name} must be a positive integer")
     if k > rows:
         raise ValueError("k must not exceed rows")
-
-
-def _positive_int(value: str) -> int:
-    parsed = int(value)
-    if parsed <= 0:
-        raise argparse.ArgumentTypeError("value must be a positive integer")
-    return parsed
 
 
 if __name__ == "__main__":

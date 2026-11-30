@@ -14,6 +14,7 @@ from time import perf_counter
 
 from opentelemetry.trace import Tracer
 
+from sensemem._corroboration import SupportSummary, independent_support, naming_conditions
 from sensemem.content import ContentInput
 from sensemem.context import (
     EvidenceClosure,
@@ -38,7 +39,7 @@ from sensemem.evidence_policy import required_support
 from sensemem.exceptions import ValidationError
 from sensemem.kernel.content import PreparedContent, verified_context_excerpt
 from sensemem.kernel.contracts import Backends
-from sensemem.kernel.corroboration import SupportSummary, independent_support, naming_conditions
+from sensemem.kernel.derived import OperationAssets
 from sensemem.kernel.hydration import Hydrator
 from sensemem.kernel.lifecycle import Lifecycle
 from sensemem.kernel.materialization import Materializer
@@ -53,7 +54,6 @@ from sensemem.kernel.tracing import Traced
 from sensemem.kernel.validation import (
     modality_names,
     pushed_memory_types,
-    scope_description,
     validated_retrieval_scope,
 )
 from sensemem.prompts import context as context_prompts
@@ -220,8 +220,9 @@ class Compilation(Traced):
     ) -> ContextBundle:
         with (
             self._trace("sensemem.compile", kind="operation"),
-            self._lifecycle.operation(model_work=True) as assets,
+            self._lifecycle.operation(model_work=True) as lease,
         ):
+            assets = OperationAssets(lease)
             # Taken before anything else, so `budget.max_latency_ms` bounds the compilation a
             # caller waits for rather than the selection pass alone.
             started_at = perf_counter()
@@ -238,13 +239,14 @@ class Compilation(Traced):
                 raise ValidationError("supplements must contain ContextSupplement values")
             scope = validated_retrieval_scope(scope)
             with self._trace("sensemem.content.prepare", kind="stage"):
-                prepared = self._materializer.materialize_content(goal, assets)
+                prepared = self._materializer.materialize_content(goal, assets.lease)
             explicit_reference = resolved_reference_at(reference_at)
             reference, temporal_text = temporal_context(
                 prepared.text,
                 explicit_reference or datetime.now(timezone.utc),
                 infer_reference=explicit_reference is None,
             )
+            temporal_range = query_temporal_range(temporal_text, reference)
             # `validate_limit` bounds what a caller may ask a public search to return, not how deep the
             # kernel ranks, so `_search_prepared` has no ceiling of its own and a bundle may rank
             # past one hundred. Three candidates per slot is the same headroom `ask()` gives its
@@ -265,7 +267,7 @@ class Compilation(Traced):
                 # window as every common one and comes back empty while the store holds records.
                 memory_types=pushed_memory_types(budget.memory_types),
                 reference_at=reference,
-                temporal_range=query_temporal_range(temporal_text, reference),
+                temporal_range=temporal_range,
                 occurred_from=None,
                 occurred_until=None,
                 scope=scope,
@@ -281,192 +283,39 @@ class Compilation(Traced):
                 candidate_limit=candidate_limit,
                 budget=budget,
                 reference_at=reference,
-                temporal_range=query_temporal_range(temporal_text, reference),
+                temporal_range=temporal_range,
                 scope=scope,
                 assets=assets,
                 started_at=started_at,
             )
-            completion_hits, capped_lineages = self._competing_lineage_hits(
-                ranked,
-                scope=scope,
-            )
-            candidate_by_id = {hit.id: hit for hit in ranked}
-            for hit in completion_hits:
-                candidate_by_id.setdefault(hit.id, hit)
-            candidates = tuple(candidate_by_id.values())
-            closures, unavailable = self._evidence_closures(
-                candidates,
-                budget=budget,
-                reference_at=reference,
-                scope=scope,
-                started_at=started_at,
-            )
-            candidates, closures, affect_unavailable = self._complete_affect_links(
+            (
                 candidates,
                 closures,
+                unavailable,
+                values_by_lineage,
+                competing_values,
+                incomplete_lineages,
+                candidate_by_id,
+            ) = self._complete_obligations(
+                ranked,
                 budget=budget,
-                reference_at=reference,
+                reference=reference,
                 scope=scope,
                 started_at=started_at,
             )
-            candidate_by_id = {hit.id: hit for hit in candidates}
-            unavailable = (*unavailable, *affect_unavailable)
-            closure_ids = frozenset(closure.anchor.id for closure in closures)
-            values_by_lineage = _functional_representatives(candidates)
-            competing_values = {
-                lineage_id: values
-                for lineage_id, values in values_by_lineage.items()
-                if len(values) > 1
-            }
-            incomplete_lineages = _incomplete_functional_lineages(
-                competing_values,
-                candidate_by_id,
-                closure_ids,
-                budget,
-                reference,
-                capped_lineages,
-            )
-            if incomplete_lineages:
-                # A functional assertion is never affirmative by itself once its indexed
-                # lineage completion found an unrenderable competitor or reached its cap.  The
-                # raw observations supporting it remain ordinary evidence, but every claim in
-                # the unsafe lineage is withheld before the compiler can fall back to flat rank.
-                withheld_ids = frozenset(
-                    hit.id
-                    for hit in candidates
-                    if (functional := functional_lineage(hit.context)) is not None
-                    and functional[0] in incomplete_lineages
+            hits, closures, named, provisional, withheld, unavailable = (
+                self._apply_consent_and_withholding(
+                    candidates,
+                    closures,
+                    unavailable,
+                    values_by_lineage=values_by_lineage,
+                    competing_values=competing_values,
+                    incomplete_lineages=incomplete_lineages,
+                    candidate_by_id=candidate_by_id,
+                    budget=budget,
+                    reference=reference,
+                    scope=scope,
                 )
-                ranked_withheld = sum(1 for hit in ranked if hit.id in withheld_ids)
-                candidates = tuple(hit for hit in candidates if hit.id not in withheld_ids)
-                closures = tuple(
-                    closure
-                    for closure in closures
-                    if not _closure_contains_functional_lineage(closure, incomplete_lineages)
-                )
-                unavailable = (
-                    *unavailable,
-                    ContextUnknown(
-                        kind=ContextUnknownKind.EVIDENCE_UNAVAILABLE,
-                        detail=(context_prompts.competing_evidence_required(ranked_withheld)),
-                    ),
-                )
-            closure_hits = tuple(
-                {
-                    hit.id: hit
-                    for hit in (
-                        *candidates,
-                        *(hit for closure in closures for hit in closure.members),
-                    )
-                }.values()
-            )
-            provisional = self._provisional_identities(closure_hits, scope=scope)
-            permitted, named, withheld, restrained = self._consented_actors(
-                closure_hits,
-                self._named_actors(closure_hits, scope=scope),
-                observed_identity_ids=frozenset(
-                    identity_id
-                    for identity_ids in provisional.values()
-                    for identity_id in identity_ids
-                ),
-            )
-            permitted_ids = {hit.id for hit in permitted}
-            closures_before_consent = closures
-            closures = tuple(
-                closure
-                for closure in closures
-                if all(member.id in permitted_ids for member in closure.members)
-            )
-            hits = tuple(hit for hit in candidates if hit.id in permitted_ids)
-            consent_closure_ids = frozenset(closure.anchor.id for closure in closures)
-            withheld_closures = _consent_withheld_required_closure(
-                closures_before_consent,
-                consent_closure_ids,
-                values_by_lineage,
-                candidate_by_id,
-                budget,
-                reference,
-            )
-            consent_incomplete_lineages = {
-                lineage_id
-                for lineage_id, values in competing_values.items()
-                if lineage_id not in incomplete_lineages
-                if any(
-                    not any(
-                        memory_id in permitted_ids and memory_id in consent_closure_ids
-                        for memory_id in representatives
-                    )
-                    for representatives in values.values()
-                )
-            }
-            if consent_incomplete_lineages:
-                # Consent cannot turn a previously known competitor into a silent agreement.  Do
-                # not name the withheld identity or value here: the only safe presentation is
-                # that the affirmative claim's competing evidence is unavailable.
-                consent_withheld_ids = frozenset(
-                    hit.id
-                    for hit in hits
-                    if (functional := functional_lineage(hit.context)) is not None
-                    and functional[0] in consent_incomplete_lineages
-                )
-                hits = tuple(hit for hit in hits if hit.id not in consent_withheld_ids)
-                closures = tuple(
-                    closure
-                    for closure in closures
-                    if not _closure_contains_functional_lineage(
-                        closure, consent_incomplete_lineages
-                    )
-                )
-                unavailable = (
-                    *unavailable,
-                    ContextUnknown(
-                        kind=ContextUnknownKind.EVIDENCE_UNAVAILABLE,
-                        detail=context_prompts.COMPETING_CONSENT_WITHHELD,
-                    ),
-                )
-            consent_closure_ids = frozenset(closure.anchor.id for closure in closures)
-            consent_incomplete_attributions = {
-                key
-                for hit in candidates
-                if (key := affect_link_key(hit)) is not None
-                and (hit.id not in permitted_ids or hit.id not in consent_closure_ids)
-            }
-            if consent_incomplete_attributions:
-                hits = tuple(
-                    hit
-                    for hit in hits
-                    if affect_link_key(hit) not in consent_incomplete_attributions
-                )
-                closures = tuple(
-                    closure
-                    for closure in closures
-                    if all(
-                        affect_link_key(member) not in consent_incomplete_attributions
-                        for member in closure.members
-                    )
-                )
-                unavailable = (
-                    *unavailable,
-                    ContextUnknown(
-                        kind=ContextUnknownKind.EVIDENCE_UNAVAILABLE,
-                        detail=context_prompts.AFFECT_CONSENT_WITHHELD,
-                    ),
-                )
-            consent_closure_ids = frozenset(closure.anchor.id for closure in closures)
-            deliverable_functional_ids = _deliverable_functional_representatives(
-                hits, consent_closure_ids, budget, reference
-            )
-            hits = tuple(
-                hit
-                for hit in hits
-                if (functional := functional_lineage(hit.context)) is None
-                or hit.id in deliverable_functional_ids
-            )
-            closures = tuple(
-                closure
-                for closure in closures
-                if functional_lineage(closure.anchor.context) is None
-                or closure.anchor.id in deliverable_functional_ids
             )
             excerpts = (
                 self._context_excerpts(
@@ -476,14 +325,6 @@ class Compilation(Traced):
                 if allow_partial_sources
                 else {}
             )
-            if withheld_closures:
-                unavailable = (
-                    *unavailable,
-                    ContextUnknown(
-                        kind=ContextUnknownKind.EVIDENCE_UNAVAILABLE,
-                        detail=context_prompts.EVIDENCE_CONSENT_WITHHELD,
-                    ),
-                )
             bundle = compile_context(
                 prepared.text,
                 hits,
@@ -497,15 +338,7 @@ class Compilation(Traced):
                     *unavailable,
                 ),
                 candidate_limit=candidate_limit,
-                provisional={
-                    memory_id: tuple(
-                        identity_id for identity_id in identity_ids if identity_id not in restrained
-                    )
-                    for memory_id, identity_ids in self._provisional_identities(
-                        permitted, scope=scope
-                    ).items()
-                    if any(identity_id not in restrained for identity_id in identity_ids)
-                },
+                provisional=provisional,
                 named=named,
                 resolve_co_derived_event_ids=partial(self._read_co_derived_event_ids, scope=scope),
                 closures=closures,
@@ -525,6 +358,247 @@ class Compilation(Traced):
                 reference_at=reference,
             )
             return bundle
+
+    def _complete_obligations(
+        self,
+        ranked: tuple[SearchHit, ...],
+        *,
+        budget: ContextBudget,
+        reference: datetime,
+        scope: RetrievalScope | None,
+        started_at: float,
+    ) -> tuple[
+        tuple[SearchHit, ...],
+        tuple[EvidenceClosure, ...],
+        tuple[ContextUnknown, ...],
+        dict[str, dict[str, list[str]]],
+        dict[str, dict[str, list[str]]],
+        set[str],
+        dict[str, SearchHit],
+    ]:
+        """Complete competing lineages, provenance closures, and affect attribution peers."""
+        completion_hits, capped_lineages = self._competing_lineage_hits(ranked, scope=scope)
+        candidate_by_id = {hit.id: hit for hit in ranked}
+        for hit in completion_hits:
+            candidate_by_id.setdefault(hit.id, hit)
+        candidates = tuple(candidate_by_id.values())
+        closures, unavailable = self._evidence_closures(
+            candidates,
+            budget=budget,
+            reference_at=reference,
+            scope=scope,
+            started_at=started_at,
+        )
+        candidates, closures, affect_unavailable = self._complete_affect_links(
+            candidates,
+            closures,
+            budget=budget,
+            reference_at=reference,
+            scope=scope,
+            started_at=started_at,
+        )
+        candidate_by_id = {hit.id: hit for hit in candidates}
+        unavailable = (*unavailable, *affect_unavailable)
+        closure_ids = frozenset(closure.anchor.id for closure in closures)
+        values_by_lineage = _functional_representatives(candidates)
+        competing_values = {
+            lineage_id: values
+            for lineage_id, values in values_by_lineage.items()
+            if len(values) > 1
+        }
+        incomplete_lineages = _incomplete_functional_lineages(
+            competing_values,
+            candidate_by_id,
+            closure_ids,
+            budget,
+            reference,
+            capped_lineages,
+        )
+        if incomplete_lineages:
+            # A functional assertion is never affirmative by itself once its indexed
+            # lineage completion found an unrenderable competitor or reached its cap. The
+            # raw observations supporting it remain ordinary evidence, but every claim in
+            # the unsafe lineage is withheld before the compiler can fall back to flat rank.
+            withheld_ids = frozenset(
+                hit.id
+                for hit in candidates
+                if (functional := functional_lineage(hit.context)) is not None
+                and functional[0] in incomplete_lineages
+            )
+            ranked_withheld = sum(1 for hit in ranked if hit.id in withheld_ids)
+            candidates = tuple(hit for hit in candidates if hit.id not in withheld_ids)
+            closures = tuple(
+                closure
+                for closure in closures
+                if not _closure_contains_functional_lineage(closure, incomplete_lineages)
+            )
+            unavailable = (
+                *unavailable,
+                ContextUnknown(
+                    kind=ContextUnknownKind.EVIDENCE_UNAVAILABLE,
+                    detail=context_prompts.competing_evidence_required(ranked_withheld),
+                ),
+            )
+        return (
+            candidates,
+            closures,
+            unavailable,
+            values_by_lineage,
+            competing_values,
+            incomplete_lineages,
+            candidate_by_id,
+        )
+
+    def _apply_consent_and_withholding(
+        self,
+        candidates: tuple[SearchHit, ...],
+        closures: tuple[EvidenceClosure, ...],
+        unavailable: tuple[ContextUnknown, ...],
+        *,
+        values_by_lineage: Mapping[str, Mapping[str, Sequence[str]]],
+        competing_values: Mapping[str, Mapping[str, Sequence[str]]],
+        incomplete_lineages: set[str],
+        candidate_by_id: Mapping[str, SearchHit],
+        budget: ContextBudget,
+        reference: datetime,
+        scope: RetrievalScope | None,
+    ) -> tuple[
+        tuple[SearchHit, ...],
+        tuple[EvidenceClosure, ...],
+        dict[str, tuple[NamedActorLink, ...]],
+        dict[str, tuple[str, ...]],
+        tuple[ContextUnknown, ...],
+        tuple[ContextUnknown, ...],
+    ]:
+        """Enforce actor consent, withhold incomplete lineages/attributions, and select final reps."""
+        closure_hits = tuple(
+            {
+                hit.id: hit
+                for hit in (
+                    *candidates,
+                    *(hit for closure in closures for hit in closure.members),
+                )
+            }.values()
+        )
+        provisional = self._provisional_identities(closure_hits, scope=scope)
+        permitted, named, withheld, restrained = self._consented_actors(
+            closure_hits,
+            self._named_actors(closure_hits, scope=scope),
+            observed_identity_ids=frozenset(
+                identity_id for identity_ids in provisional.values() for identity_id in identity_ids
+            ),
+        )
+        permitted_ids = {hit.id for hit in permitted}
+        closures_before_consent = closures
+        closures = tuple(
+            closure
+            for closure in closures
+            if all(member.id in permitted_ids for member in closure.members)
+        )
+        hits = tuple(hit for hit in candidates if hit.id in permitted_ids)
+        consent_closure_ids = frozenset(closure.anchor.id for closure in closures)
+        withheld_closures = _consent_withheld_required_closure(
+            closures_before_consent,
+            consent_closure_ids,
+            values_by_lineage,
+            candidate_by_id,
+            budget,
+            reference,
+        )
+        consent_incomplete_lineages = {
+            lineage_id
+            for lineage_id, values in competing_values.items()
+            if lineage_id not in incomplete_lineages
+            if any(
+                not any(
+                    memory_id in permitted_ids and memory_id in consent_closure_ids
+                    for memory_id in representatives
+                )
+                for representatives in values.values()
+            )
+        }
+        if consent_incomplete_lineages:
+            # Consent cannot turn a previously known competitor into a silent agreement. Do
+            # not name the withheld identity or value here: the only safe presentation is
+            # that the affirmative claim's competing evidence is unavailable.
+            consent_withheld_ids = frozenset(
+                hit.id
+                for hit in hits
+                if (functional := functional_lineage(hit.context)) is not None
+                and functional[0] in consent_incomplete_lineages
+            )
+            hits = tuple(hit for hit in hits if hit.id not in consent_withheld_ids)
+            closures = tuple(
+                closure
+                for closure in closures
+                if not _closure_contains_functional_lineage(closure, consent_incomplete_lineages)
+            )
+            unavailable = (
+                *unavailable,
+                ContextUnknown(
+                    kind=ContextUnknownKind.EVIDENCE_UNAVAILABLE,
+                    detail=context_prompts.COMPETING_CONSENT_WITHHELD,
+                ),
+            )
+        consent_closure_ids = frozenset(closure.anchor.id for closure in closures)
+        consent_incomplete_attributions = {
+            key
+            for hit in candidates
+            if (key := affect_link_key(hit)) is not None
+            and (hit.id not in permitted_ids or hit.id not in consent_closure_ids)
+        }
+        if consent_incomplete_attributions:
+            hits = tuple(
+                hit for hit in hits if affect_link_key(hit) not in consent_incomplete_attributions
+            )
+            closures = tuple(
+                closure
+                for closure in closures
+                if all(
+                    affect_link_key(member) not in consent_incomplete_attributions
+                    for member in closure.members
+                )
+            )
+            unavailable = (
+                *unavailable,
+                ContextUnknown(
+                    kind=ContextUnknownKind.EVIDENCE_UNAVAILABLE,
+                    detail=context_prompts.AFFECT_CONSENT_WITHHELD,
+                ),
+            )
+        consent_closure_ids = frozenset(closure.anchor.id for closure in closures)
+        deliverable_functional_ids = _deliverable_functional_representatives(
+            hits, consent_closure_ids, budget, reference
+        )
+        hits = tuple(
+            hit
+            for hit in hits
+            if (functional := functional_lineage(hit.context)) is None
+            or hit.id in deliverable_functional_ids
+        )
+        closures = tuple(
+            closure
+            for closure in closures
+            if functional_lineage(closure.anchor.context) is None
+            or closure.anchor.id in deliverable_functional_ids
+        )
+        if withheld_closures:
+            unavailable = (
+                *unavailable,
+                ContextUnknown(
+                    kind=ContextUnknownKind.EVIDENCE_UNAVAILABLE,
+                    detail=context_prompts.EVIDENCE_CONSENT_WITHHELD,
+                ),
+            )
+        permitted_provisional = {
+            memory_id: tuple(
+                identity_id for identity_id in identity_ids if identity_id not in restrained
+            )
+            for memory_id, identity_ids in provisional.items()
+            if memory_id in permitted_ids
+            and any(identity_id not in restrained for identity_id in identity_ids)
+        }
+        return hits, closures, named, permitted_provisional, withheld, unavailable
 
     def _context_excerpts(
         self,
@@ -877,7 +951,7 @@ class Compilation(Traced):
         if not cues:
             return {}
         with translate_storage_errors("read co-derived events"):
-            return self._store.identities.read_co_derived_event_ids(
+            return self._store.semantics.read_co_derived_event_ids(
                 cues,
                 valid_at=None if scope is None else scope.valid_at,
                 known_at=None if scope is None else scope.known_at,
@@ -1020,6 +1094,26 @@ class Compilation(Traced):
                     ),
                 )
             )
-        if not hits and (described := scope_description(scope)) is not None:
+        if not hits and (described := _scope_description(scope)) is not None:
             unknowns.append(ContextUnknown(kind=ContextUnknownKind.SCOPE_EMPTY, detail=described))
         return tuple(unknowns)
+
+
+def _scope_description(scope: RetrievalScope | None) -> str | None:
+    """Describe a requested scope that matched nothing, or `None` when none was requested."""
+    if scope is None:
+        return None
+    bounds: list[tuple[str, str, float | None]] = []
+    if scope.place_id is not None:
+        bounds.append(("place", scope.place_id, None))
+    if scope.identity_id is not None:
+        bounds.append(("identity", scope.identity_id, None))
+    if scope.near is not None:
+        bounds.append(("frame", scope.near.frame_id, scope.radius_m))
+    if scope.valid_at is not None:
+        bounds.append(("valid_at", scope.valid_at.isoformat(), None))
+    if scope.known_at is not None:
+        bounds.append(("known_at", scope.known_at.isoformat(), None))
+    if not bounds:
+        return None
+    return context_prompts.scope_empty(bounds)

@@ -93,12 +93,17 @@ def load_query_failure(payload: str) -> QueryFailure:
         raise StorageError("stored query failure is invalid") from error
 
 
-def query_failure_key(failure: QueryFailure) -> str:
-    value = json.loads(dump_query_failure(failure))
-    folded = unicodedata.normalize("NFKC", failure.query).casefold()
-    value["query"] = " ".join(
+def normalize_query_failure_text(query: str) -> str:
+    """Fold case, NFKC form, punctuation, and whitespace so near-equal failed queries match."""
+    folded = unicodedata.normalize("NFKC", query).casefold()
+    return " ".join(
         "".join(character if character.isalnum() else " " for character in folded).split()
     )
+
+
+def query_failure_key(failure: QueryFailure) -> str:
+    value = json.loads(dump_query_failure(failure))
+    value["query"] = normalize_query_failure_text(failure.query)
     value["reference_at"] = (
         None if failure.reference_at is None else failure.reference_at.date().isoformat()
     )

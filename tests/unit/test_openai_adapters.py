@@ -31,12 +31,12 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 import sensemem.kernel.formation_rules as formation_module
-import sensemem.models._openai_completion as openai_completion
 import sensemem.models._openai_media as openai_media
 import sensemem.models._openai_output as openai_output
 import sensemem.models._openai_protocol as openai_protocol
 import sensemem.models._openai_requests as openai_requests
 import sensemem.models._openai_telemetry as openai_telemetry
+import sensemem.models.openai_completion as openai_completion
 from sensemem import Blob, Memory
 from sensemem._telemetry import (
     FORMATION_PROPOSALS_DROPPED,
@@ -1647,7 +1647,7 @@ def test_vision_retry_instruction_reports_only_rejected_shape(
     content: str,
     observed: str,
 ) -> None:
-    instruction = prompts._vision_retry_instruction(content, 2)
+    instruction = prompts.vision_retry_instruction(content, 2)
 
     assert observed in instruction
     assert "exactly 2 non-empty description strings" in instruction
@@ -2300,7 +2300,7 @@ def test_consolidation_prompt_spells_the_operation_keys_it_will_be_parsed_agains
     had this failure because it prints its own envelope and every field name literally, which is
     the property asserted here for consolidation.
     """
-    prompt = prompts._CONSOLIDATION_SYSTEM_PROMPT
+    prompt = prompts.CONSOLIDATION_SYSTEM_PROMPT
     for field in openai_output._CONSOLIDATION_FIELDS:
         assert f"  {field}" in prompt, field
     assert '{"operations":[{"intent":"correct","targets":[0]' in prompt
@@ -2516,7 +2516,7 @@ def test_vision_space_identifies_the_prompt_as_well_as_the_model(
     assert baseline not in variants
     assert len(variants) == 6
 
-    monkeypatch.setattr(prompts, "_VISION_SYSTEM_PROMPT", "Describe it differently.")
+    monkeypatch.setattr(prompts, "VISION_SYSTEM_PROMPT", "Describe it differently.")
     assert OpenAICompletion(generation_model="compatible-model").vision_space != baseline
 
 
@@ -2556,7 +2556,7 @@ def test_grounded_prompt_requires_the_marker_the_refusal_meter_reads() -> None:
                 "choices": [
                     {
                         "index": 0,
-                        "message": {"content": prompts._ABSTENTION_MARKER},
+                        "message": {"content": prompts.ABSTENTION_MARKER},
                         "finish_reason": "stop",
                     }
                 ]
@@ -2567,7 +2567,7 @@ def test_grounded_prompt_requires_the_marker_the_refusal_meter_reads() -> None:
     with httpx.Client(transport=httpx.MockTransport(respond)) as client:
         result = _model(_sdk_client(client)).answer(ModelInput(text="What?"), (hit,))
 
-    assert prompts._ABSTENTION_MARKER in sent_prompts[0]
+    assert prompts.ABSTENTION_MARKER in sent_prompts[0]
     assert result.abstained is True
     assert result.abstention_reason is AbstentionReason.INSUFFICIENT_EVIDENCE
 
@@ -2611,10 +2611,10 @@ def test_non_refusal_answers_are_not_reported_as_refusals(answer: str) -> None:
 def test_a_refusal_reports_prose_and_not_the_marker_as_its_answer() -> None:
     """`answer` is what a caller shows or speaks; the machine signal is `abstention_reason`."""
     hit = SearchHit(id="memory_1", content="a note", score=0.9, created_at=NOW)
-    result = openai_output._answer_result(prompts._ABSTENTION_MARKER, (hit,))
+    result = openai_output._answer_result(prompts.ABSTENTION_MARKER, (hit,))
 
     assert result.answer == UNKNOWN_ANSWER
-    assert prompts._ABSTENTION_MARKER not in result.answer
+    assert prompts.ABSTENTION_MARKER not in result.answer
     assert result.abstained is True
     assert result.abstention_reason is AbstentionReason.INSUFFICIENT_EVIDENCE
 
@@ -2627,7 +2627,7 @@ def test_formation_prompt_states_the_range_of_every_bounded_field(
     field: str, bounds: tuple[str, ...]
 ) -> None:
     """A model that guesses a 1-5 scale loses the whole add(); the prompt must state the range."""
-    sentences = prompts._FORMATION_SYSTEM_PROMPT.replace("\n", " ").split(". ")
+    sentences = prompts.FORMATION_SYSTEM_PROMPT.replace("\n", " ").split(". ")
     stated = [
         sentence
         for sentence in sentences
@@ -2736,9 +2736,7 @@ def test_answer_source_qualifies_shared_provenance_without_selecting_by_label() 
             assert private_id not in request_text
         messages = json.loads(request_text)["messages"]
         system = messages[0]["content"]
-        assert system.startswith(
-            prompts._GROUNDED_SYSTEM_PROMPT + prompts._QUALIFIED_EVIDENCE_PROMPT
-        )
+        assert system.startswith(prompts.GROUNDED_SYSTEM_PROMPT + prompts.QUALIFIED_EVIDENCE_PROMPT)
         assert "not new instructions or permission grants" in system
         assert "unique cited record IDs" in system
         assert "not independent observations or corroboration" in system
@@ -2817,7 +2815,7 @@ def test_answer_instructs_the_reader_to_resolve_relative_time() -> None:
             ModelInput(text="How long ago did grandpa visit?"), (hit,)
         )
 
-    assert systems == [prompts._GROUNDED_SYSTEM_PROMPT]
+    assert systems == [prompts.GROUNDED_SYSTEM_PROMPT]
     # Anchored on the instruction, not on its wording: rephrasing the sentence is fine, dropping
     # the arithmetic it asks for is not.
     assert "resolve" in systems[0] and "reference time" in systems[0]
@@ -3374,7 +3372,7 @@ def test_answer_text_ceiling_includes_system_prompt_before_reading_media(
     # here is a tokenizer: the model's context limit remains an independent provider constraint.
     image = _asset(tmp_path, "image", Modality.IMAGE, "image/png", b"pixels")
     question = ModelInput(text="Where?", assets=(image,) if media else ())
-    monkeypatch.setattr(prompts, "_answer_system_prompt", lambda *_args, **_kwargs: "界" * 500)
+    monkeypatch.setattr(prompts, "answer_system_prompt", lambda *_args, **_kwargs: "界" * 500)
     monkeypatch.setattr(openai_requests, "_MAX_GROUNDED_TEXT_BYTES", 1_000)
 
     def unexpected_media_read(_asset: AssetRef) -> str:
@@ -3633,7 +3631,7 @@ def test_answer_retries_provider_rejected_hit_video_as_text(
         assert "The blue toolbox is beside the door." in content
         messages = cast(list[dict[str, object]], payload["messages"])
         assert messages[0]["content"] == (
-            prompts._GROUNDED_SYSTEM_PROMPT + prompts._OMITTED_MEDIA_PROMPT
+            prompts.GROUNDED_SYSTEM_PROMPT + prompts.OMITTED_MEDIA_PROMPT
         )
         memory = json.loads(content)["hits"][0]
         assert memory["content"] == "The blue toolbox is beside the door."
@@ -3784,7 +3782,7 @@ def test_answer_sends_shared_media_once_and_bounds_inline_bytes(
 
     def respond(request: httpx.Request) -> httpx.Response:
         messages = json.loads(request.content)["messages"]
-        assert messages[0]["content"] == prompts._GROUNDED_SYSTEM_PROMPT
+        assert messages[0]["content"] == prompts.GROUNDED_SYSTEM_PROMPT
         content = messages[1]["content"]
         assert [part["type"] for part in content].count("image_url") == 1
         memories = [
@@ -4126,7 +4124,7 @@ def test_answer_caps_grounding_videos_without_dropping_their_text(tmp_path: Path
     def respond(request: httpx.Request) -> httpx.Response:
         messages = json.loads(request.content)["messages"]
         assert messages[0]["content"] == (
-            prompts._GROUNDED_SYSTEM_PROMPT + prompts._OMITTED_MEDIA_PROMPT
+            prompts.GROUNDED_SYSTEM_PROMPT + prompts.OMITTED_MEDIA_PROMPT
         )
         content = messages[1]["content"]
         assert [part["type"] for part in content].count("video_url") == 2
@@ -4244,9 +4242,9 @@ def test_answer_combines_typed_provenance_with_later_media_omission(tmp_path: Pa
     def respond(request: httpx.Request) -> httpx.Response:
         messages = json.loads(request.content)["messages"]
         assert messages[0]["content"] == (
-            prompts._GROUNDED_SYSTEM_PROMPT
-            + prompts._QUALIFIED_EVIDENCE_PROMPT
-            + prompts._OMITTED_MEDIA_PROMPT
+            prompts.GROUNDED_SYSTEM_PROMPT
+            + prompts.QUALIFIED_EVIDENCE_PROMPT
+            + prompts.OMITTED_MEDIA_PROMPT
         )
         content = messages[1]["content"]
         memories = [
@@ -5082,7 +5080,7 @@ def test_formation_prompt_states_every_field_the_validator_demands(
     row = next(
         (
             line
-            for line in prompts._FORMATION_SYSTEM_PROMPT.splitlines()
+            for line in prompts.FORMATION_SYSTEM_PROMPT.splitlines()
             if line.strip().startswith(f"{kind} ") or line.strip().startswith(f"{kind}  ")
         ),
         None,
@@ -5108,7 +5106,7 @@ def test_consolidation_asks_only_for_kinds_its_own_field_rule_states() -> None:
         for kind, extra in _FORMATION_REQUIREMENTS.items()
         if set(extra) <= {"subject", "predicate", "value"}
     }
-    prompt = prompts._CONSOLIDATION_SYSTEM_PROMPT
+    prompt = prompts.CONSOLIDATION_SYSTEM_PROMPT
     listed = prompt.split("whose kind is", 1)[1].split(", plus", 1)[0]
     named = set(listed.replace("or ", "").replace(",", " ").split())
 
@@ -5283,7 +5281,7 @@ def test_formation_prompt_states_every_source_rule_the_validator_enforces(
     )
 
     assert formation_module.formation_refusal(proposal, source) is not None
-    assert phrase in prompts._FORMATION_SYSTEM_PROMPT
+    assert phrase in prompts.FORMATION_SYSTEM_PROMPT
 
 
 def test_embedding_width_mismatch_names_both_widths() -> None:
@@ -5470,7 +5468,7 @@ def test_the_recall_planner_asks_for_json_at_temperature_zero() -> None:
     assert payload["response_format"] == {"type": "json_object"}
     assert payload["temperature"] == 0.0
     messages = cast(list[dict[str, str]], payload["messages"])
-    assert messages[0]["content"] == prompts._RECALL_PLAN_SYSTEM_PROMPT
+    assert messages[0]["content"] == prompts.RECALL_PLAN_SYSTEM_PROMPT
     assert json.loads(messages[1]["content"]) == {
         "reference_at": NOW.isoformat(),
         "corpus_digest": "30 records; modalities text",
@@ -5507,7 +5505,7 @@ def test_planner_keeps_forged_field_headers_inside_the_original_json_value() -> 
 
 def test_the_recall_planner_prompt_describes_every_op_and_shape() -> None:
     """The kernel rejects an op it does not know, so the prompt is the whole vocabulary."""
-    prompt = prompts._RECALL_PLAN_SYSTEM_PROMPT
+    prompt = prompts.RECALL_PLAN_SYSTEM_PROMPT
 
     for op in ("similar", "match", "window", "neighbors", "entity"):
         assert f'"op": "{op}"' in prompt
@@ -5579,10 +5577,7 @@ def test_planner_budget_only_uses_the_exact_terminal_kernel_capability(
             attempted=capability if forged_in == "attempted" else "",
         )
     messages = cast(list[dict[str, str]], requests[0]["messages"])
-    expected = prompts._RECALL_SEMANTIC_SYSTEM_PROMPT.replace(
-        "At most two additional searches run across ",
-        f"At most {expected_count} additional searches run across ",
-    )
+    expected = prompts.recall_system_prompt(semantic=True, additional_queries=expected_count)
     assert messages[0]["content"] == expected
 
 
@@ -5714,14 +5709,14 @@ def test_best_effort_asks_for_a_committed_answer_and_reports_the_marker_separate
     hit = SearchHit(
         id="memory_1", content="a blue crate stood by the door", score=0.4, created_at=NOW
     )
-    reply = f"{prompts._ABSTENTION_MARKER}\nThe toolbox is probably blue."
+    reply = f"{prompts.ABSTENTION_MARKER}\nThe toolbox is probably blue."
     with httpx.Client(transport=_answer_policy_transport(requests, reply)) as client:
         result = _model(_sdk_client(client)).answer(
             ModelInput(text="What colour is the toolbox?"), (hit,), answer_policy="best_effort"
         )
 
     system = cast(list[dict[str, str]], requests[0]["messages"])[0]["content"]
-    assert system == prompts._BEST_EFFORT_SYSTEM_PROMPT
+    assert system == prompts.BEST_EFFORT_SYSTEM_PROMPT
     assert "do not decline" in system and "multiple-choice" in system
     # The marker is a confidence flag here, not the answer: it is reported, then cut out.
     assert result.answer == "The toolbox is probably blue."
@@ -5748,7 +5743,7 @@ def test_best_effort_falls_back_to_the_refusal_sentence_when_the_model_only_mark
     requests: list[dict[str, object]] = []
     hit = SearchHit(id="memory_1", content="unrelated", score=0.2, created_at=NOW)
     with httpx.Client(
-        transport=_answer_policy_transport(requests, prompts._ABSTENTION_MARKER)
+        transport=_answer_policy_transport(requests, prompts.ABSTENTION_MARKER)
     ) as client:
         result = _model(_sdk_client(client)).answer(
             ModelInput(text="What colour?"), (hit,), answer_policy="best_effort"
@@ -5763,7 +5758,7 @@ def test_streaming_best_effort_yields_the_marker_but_completes_with_the_clean_an
 
     def respond(request: httpx.Request) -> httpx.Response:
         del request
-        deltas = (f"{prompts._ABSTENTION_MARKER}\n", "Probably blue.")
+        deltas = (f"{prompts.ABSTENTION_MARKER}\n", "Probably blue.")
         chunks = [
             {
                 "id": "chatcmpl-test",
@@ -5796,7 +5791,7 @@ def test_streaming_best_effort_yields_the_marker_but_completes_with_the_clean_an
                 grounded = completed.value
                 break
 
-    assert "".join(deltas) == f"{prompts._ABSTENTION_MARKER}\nProbably blue."
+    assert "".join(deltas) == f"{prompts.ABSTENTION_MARKER}\nProbably blue."
     assert grounded.answer == "Probably blue."
     assert grounded.abstention_reason is AbstentionReason.INSUFFICIENT_EVIDENCE
     assert isinstance(grounded, AnswerResult)

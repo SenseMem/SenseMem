@@ -20,8 +20,7 @@ from sensemem.benchmarks._official import personamem_v3_tasks as tasks
 from sensemem.benchmarks.artifact_io import encode_jsonl_bytes
 from sensemem.benchmarks.eval_adapters import EvalQuestion, EvalUnit, LoadedTask, load_task
 from sensemem.benchmarks.eval_arms import _Arm
-from sensemem.benchmarks.eval_config import _Arguments, _JudgeConfig
-from sensemem.benchmarks.eval_options import EvaluationOptions
+from sensemem.benchmarks.eval_config import EvaluationOptions, _Arguments, _JudgeConfig
 from sensemem.benchmarks.eval_results import SampleResult, _AnswerOutcome
 from sensemem.benchmarks.eval_runner import _run_unit
 from sensemem.benchmarks.official_scorers import (

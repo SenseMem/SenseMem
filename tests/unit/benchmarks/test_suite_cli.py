@@ -80,7 +80,7 @@ def test_dispatch_lazily_calls_each_supported_runner(
             return ama
         if name.endswith("eval_review"):
             return review
-        if name.endswith("locomo_refined_cli"):
+        if name.endswith("locomo_refined"):
             return locomo
         return evaluation if name.endswith(".eval") else local
 

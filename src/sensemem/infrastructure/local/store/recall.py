@@ -2,44 +2,282 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Sequence
 from datetime import datetime
 from sqlite3 import Connection
 
+from sensemem._predicates import normalize_label
 from sensemem.infrastructure.local.store._codec import (
+    RECALL_FOLD_FUNCTION,
     SQLITE_PARAMETER_BATCH,
+    batched_ids,
+    datetime_text,
     optional_datetime_from_row,
+    recall_fold,
     row_text,
 )
 from sensemem.infrastructure.local.store._connections import Connections
 from sensemem.infrastructure.local.store._identity import resolve_identity_id
-from sensemem.infrastructure.local.store._recall import (
-    RECALL_EVENT_TIME,
-    RELATED_EDGES,
-    neighbor_ids,
-    recall_term_clause,
-    recall_terms,
-    recall_time_clause,
-    related_memory_ids,
-    require_recall_filters,
-    require_recall_neighbors,
-    require_recall_window,
-    require_related_edges,
+from sensemem.infrastructure.local.store._membership import (
+    IDENTITY_MEMORIES_SQL,
+    identity_projections,
 )
 from sensemem.infrastructure.local.store._selection import (
     identity_scope,
     memory_time_clause,
 )
-from sensemem.infrastructure.local.store.records import MemoryRecords
+from sensemem.infrastructure.local.store.records import read_memories
 from sensemem.infrastructure.local.store.rows import (
+    MEMORY_MODALITIES,
+    MEMORY_TYPES,
     RecallDigest,
     RecallRead,
     RelatedRead,
-    StoredMemory,
+    require_aware,
     require_identifier,
 )
-from sensemem.kernel.predicates import normalize_label
+from sensemem.recall import RECALL_MAX_ROWS, RECALL_MAX_TERM_CHARS
 from sensemem.spatial import SpatialContext
+
+# The event time the recall primitives order and window by. A record with no stated `occurred_at`
+# is placed at the time it was stored, which is the same substitution the answer prompt tells the
+# reader about, so one timeline covers a corpus that dates some records and not others.
+RECALL_EVENT_TIME = "COALESCE(occurred_at, created_at)"
+
+# The structural edges a related read may follow. Every one is an authoritative column the kernel
+# wrote, never a similarity: two records share a capture, a person, a room, a lineage, or an
+# evidence link, or they do not. That is what makes expansion free -- the edges are already in
+# SQLite, so recovering the rest of a question's support costs one indexed read and no model call.
+RELATED_EDGES: tuple[str, ...] = ("capture", "identity", "place", "lineage", "evidence")
+
+# Anchor rows to the keys one edge groups by, and those keys back to the memories that carry
+# them. `identity` and `evidence` are not key lookups and are handled in `_related_memory_ids`.
+_EDGE_KEYS: dict[str, str] = {
+    "capture": (
+        "SELECT DISTINCT source_id AS edge_key FROM memory_semantics "
+        "WHERE memory_id IN ({ids}) AND source_id IS NOT NULL"
+    ),
+    "lineage": (
+        "SELECT DISTINCT lineage_id AS edge_key FROM memory_semantics WHERE memory_id IN ({ids})"
+    ),
+    "place": (
+        "SELECT DISTINCT place_id AS edge_key FROM memory_records "
+        "WHERE memory_id IN ({ids}) AND place_id IS NOT NULL"
+    ),
+}
+
+# ponytail: `memory_semantics.source_id` carries no index, so the capture edge is a scan of the
+# semantic table -- fine at the sizes a companion store reaches, wrong for a million-record one.
+# `CREATE INDEX memory_semantics_source_idx ON memory_semantics (source_id, memory_id) WHERE
+# source_id IS NOT NULL` is the upgrade, and it needs a schema version.
+_EDGE_MEMBERS: dict[str, str] = {
+    "capture": "SELECT memory_id FROM memory_semantics WHERE source_id IN ({keys})",
+    "lineage": "SELECT memory_id FROM memory_semantics WHERE lineage_id IN ({keys})",
+    "place": "SELECT memory_id FROM memory_records WHERE place_id IN ({keys})",
+}
+
+
+def _recall_terms(terms: Sequence[str]) -> tuple[str, ...]:
+    if isinstance(terms, (str, bytes)):
+        raise ValueError("terms must be a sequence of strings")
+    folded: list[str] = []
+    for term in terms:
+        if not isinstance(term, str) or not term.strip():
+            raise ValueError("every term must be non-empty text")
+        if len(term) > RECALL_MAX_TERM_CHARS:
+            raise ValueError(f"a term must be at most {RECALL_MAX_TERM_CHARS} characters")
+        folded.append(recall_fold(term.strip()))
+    return tuple(dict.fromkeys(folded))
+
+
+def _require_recall_window(
+    occurred_from: datetime | None,
+    occurred_until: datetime | None,
+) -> None:
+    if occurred_from is not None:
+        require_aware(occurred_from, "occurred_from")
+    if occurred_until is not None:
+        require_aware(occurred_until, "occurred_until")
+    if occurred_from is not None and occurred_until is not None and occurred_until <= occurred_from:
+        raise ValueError("occurred_until must be later than occurred_from")
+
+
+def _require_recall_filters(modality: str | None, memory_type: str | None, max_rows: int) -> None:
+    if modality is not None and modality not in MEMORY_MODALITIES:
+        raise ValueError("modality is invalid")
+    if memory_type is not None and memory_type not in MEMORY_TYPES:
+        raise ValueError("memory_type is invalid")
+    if isinstance(max_rows, bool) or not isinstance(max_rows, int):
+        raise ValueError(f"max_rows must be between 1 and {RECALL_MAX_ROWS}")
+    if not 1 <= max_rows <= RECALL_MAX_ROWS:
+        raise ValueError(f"max_rows must be between 1 and {RECALL_MAX_ROWS}")
+
+
+def _require_recall_neighbors(before: int, after: int, max_rows: int) -> None:
+    for name, value in (("before", before), ("after", after)):
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 50:
+            raise ValueError(f"{name} must be between 0 and 50")
+    if before == 0 and after == 0:
+        raise ValueError("before and after must not both be zero")
+    _require_recall_filters(None, None, max_rows)
+
+
+def _recall_time_clause(
+    occurred_from: datetime | None,
+    occurred_until: datetime | None,
+) -> tuple[str, tuple[object, ...]]:
+    """Bound the effective event interval, start inclusive and end exclusive.
+
+    Ranked index retrieval excludes rows without `occurred_at` from its preferred time route
+    and retains a global fallback. These primitives are the answer themselves, so a record
+    with no stated event time is placed at its `created_at` rather than left out of every window.
+    """
+    clauses: list[str] = []
+    parameters: list[object] = []
+    if occurred_from is not None:
+        start = datetime_text(occurred_from)
+        clauses.append(
+            f"""AND (
+                (occurred_end IS NOT NULL AND occurred_end > ?)
+                OR (occurred_end IS NULL AND {RECALL_EVENT_TIME} >= ?)
+            )"""
+        )
+        parameters.extend((start, start))
+    if occurred_until is not None:
+        clauses.append(f"AND {RECALL_EVENT_TIME} < ?")
+        parameters.append(datetime_text(occurred_until))
+    return " ".join(clauses), tuple(parameters)
+
+
+def _recall_term_clause(terms: Sequence[str], *, any_of: bool) -> tuple[str, tuple[object, ...]]:
+    if not terms:
+        return "", ()
+    if not isinstance(any_of, bool):
+        raise ValueError("any_of must be a boolean")
+    joiner = " OR " if any_of else " AND "
+    tests = joiner.join(f"instr({RECALL_FOLD_FUNCTION}(content), ?) > 0" for _term in terms)
+    return f"AND ({tests})", tuple(terms)
+
+
+def _neighbor_ids(
+    connection: sqlite3.Connection,
+    position: sqlite3.Row,
+    *,
+    before: int,
+    after: int,
+    place_id: str | None,
+    identity_clause: str,
+    identity_parameters: tuple[object, ...],
+) -> tuple[tuple[str, int, str], ...]:
+    """Read the rows immediately around one anchor, each with its own order key."""
+    event_time = position["event_time"]
+    row_position = position["row_position"]
+    place_clause = "" if place_id is None else "AND place_id = ?"
+    place_parameters: tuple[object, ...] = () if place_id is None else (place_id,)
+    found: list[tuple[str, int, str]] = []
+    for comparison, order, count in (("<", "DESC", before), (">", "ASC", after)):
+        if count == 0:
+            continue
+        rows = connection.execute(
+            f"""
+            SELECT memory_id, {RECALL_EVENT_TIME} AS event_time, rowid AS row_position
+            FROM memory_records
+            WHERE forgotten_at IS NULL
+              AND (
+                  {RECALL_EVENT_TIME} {comparison} ?
+                  OR ({RECALL_EVENT_TIME} = ? AND rowid {comparison} ?)
+              )
+              {place_clause}
+              {identity_clause}
+            ORDER BY {RECALL_EVENT_TIME} {order}, rowid {order}
+            LIMIT ?
+            """,
+            (event_time, event_time, row_position, *place_parameters, *identity_parameters, count),
+        ).fetchall()
+        found.extend(
+            (row_text(row, "event_time"), int(row["row_position"]), row_text(row, "memory_id"))
+            for row in rows
+        )
+    return tuple(found)
+
+
+def _require_related_edges(edges: Sequence[str]) -> tuple[str, ...]:
+    if isinstance(edges, (str, bytes)):
+        raise ValueError("edges must be a sequence of edge names")
+    chosen = tuple(dict.fromkeys(edges))
+    unknown = tuple(edge for edge in chosen if edge not in RELATED_EDGES)
+    if not chosen or unknown:
+        raise ValueError(f"edges must be chosen from {', '.join(RELATED_EDGES)}")
+    return chosen
+
+
+def _related_memory_ids(
+    connection: sqlite3.Connection,
+    anchors: Sequence[str],
+    *,
+    edges: Sequence[str],
+    ceiling: int | None,
+) -> tuple[dict[str, tuple[str, ...]], tuple[str, ...]]:
+    """Return the memories each edge links the anchors to, and the edges that matched too much."""
+    found: dict[str, tuple[str, ...]] = {}
+    dropped: list[str] = []
+    for edge in edges:
+        if edge == "identity":
+            keys = tuple(
+                dict.fromkeys(
+                    identity_id
+                    for identities in identity_projections(connection, anchors).values()
+                    for identity_id in identities
+                )
+            )
+            members = tuple(
+                row_text(row, "memory_id")
+                for key in keys
+                for row in connection.execute(IDENTITY_MEMORIES_SQL, (key, key, key))
+            )
+        elif edge == "evidence":
+            members = tuple(
+                row_text(row, "memory_id")
+                for statement in (
+                    "SELECT memory_id FROM memory_evidence "
+                    "WHERE source_memory_id IN ({ids}) AND retired_at IS NULL",
+                    "SELECT source_memory_id AS memory_id FROM memory_evidence "
+                    "WHERE memory_id IN ({ids}) AND retired_at IS NULL",
+                )
+                for row in _rows_for_ids(connection, statement, anchors)
+            )
+        else:
+            keys = tuple(
+                dict.fromkeys(
+                    row_text(row, "edge_key")
+                    for row in _rows_for_ids(connection, _EDGE_KEYS[edge], anchors)
+                )
+            )
+            members = tuple(
+                row_text(row, "memory_id")
+                for row in _rows_for_ids(connection, _EDGE_MEMBERS[edge], keys, key="keys")
+            )
+        linked = tuple(dict.fromkeys(members))
+        if ceiling is not None and len(linked) > ceiling:
+            dropped.append(edge)
+            continue
+        found[edge] = linked
+    return found, tuple(dropped)
+
+
+def _rows_for_ids(
+    connection: sqlite3.Connection,
+    statement: str,
+    identifiers: Sequence[str],
+    *,
+    key: str = "ids",
+) -> tuple[sqlite3.Row, ...]:
+    """Run one `IN (...)` statement over an identifier set too large for a single bind."""
+    rows: list[sqlite3.Row] = []
+    for batch, placeholders in batched_ids(identifiers, batch_size=SQLITE_PARAMETER_BATCH):
+        rows.extend(connection.execute(statement.format(**{key: placeholders}), tuple(batch)))
+    return tuple(rows)
 
 
 class RecallReads:
@@ -49,10 +287,8 @@ class RecallReads:
         self,
         *,
         connections: Connections,
-        records: MemoryRecords,
     ) -> None:
         self._connections = connections
-        self._records = records
         self._digest: tuple[int, RecallDigest] | None = None
 
     def match_memories(
@@ -89,35 +325,66 @@ class RecallReads:
         `entity_id` is an additional named-person predicate. It intersects the caller's
         `identity_id` scope before the row bound; a record can belong to both people.
         """
-        folded = recall_terms(terms)
-        require_recall_window(occurred_from, occurred_until)
-        require_recall_filters(modality, memory_type, max_rows)
-        selected = self._recall_memory_ids(
-            folded,
-            any_of=any_of,
-            occurred_from=occurred_from,
-            occurred_until=occurred_until,
-            modality=modality,
-            memory_type=memory_type,
-            max_rows=max_rows,
-            place_id=place_id,
-            identity_id=identity_id,
-            entity_id=entity_id,
-            valid_at=valid_at,
-            known_at=known_at,
+        folded = _recall_terms(terms)
+        _require_recall_window(occurred_from, occurred_until)
+        _require_recall_filters(modality, memory_type, max_rows)
+        clauses: list[str] = []
+        parameters: list[object] = []
+        time_clause, time_parameters = _recall_time_clause(occurred_from, occurred_until)
+        clauses.append(time_clause)
+        parameters.extend(time_parameters)
+        for column, value in (("modality", modality), ("memory_type", memory_type)):
+            if value is not None:
+                clauses.append(f"AND {column} = ?")
+                parameters.append(value)
+        if place_id is not None:
+            clauses.append("AND place_id = ?")
+            parameters.append(place_id)
+        term_clause, term_parameters = _recall_term_clause(folded, any_of=any_of)
+        clauses.append(term_clause)
+        parameters.extend(term_parameters)
+        eligibility_clause, eligibility_parameters = memory_time_clause(
+            valid_at=valid_at, known_at=known_at
         )
-        return RecallRead(
-            self._hydrate_recall(
-                selected,
-                valid_at=valid_at,
-                known_at=known_at,
-                near=near,
-                radius_m=radius_m,
-                place_id=place_id,
-                identity_id=identity_id,
-            ),
-            selected=len(selected),
-        )
+        clauses.append(eligibility_clause)
+        parameters.extend(eligibility_parameters)
+        with self._connections.read_transaction() as connection:
+            identity_clause, identity_parameters = identity_scope(connection, identity_id)
+            if identity_clause is None:
+                return RecallRead()
+            entity_clause, entity_parameters = identity_scope(connection, entity_id)
+            if entity_clause is None:
+                return RecallRead()
+            rows = connection.execute(
+                f"""
+                SELECT memory_id
+                FROM memory_records
+                WHERE forgotten_at IS NULL
+                {" ".join(clauses)}
+                {identity_clause}
+                {entity_clause}
+                ORDER BY {RECALL_EVENT_TIME}, rowid
+                LIMIT ?
+                """,
+                (*parameters, *identity_parameters, *entity_parameters, max_rows),
+            ).fetchall()
+            selected = tuple(row_text(row, "memory_id") for row in rows)
+            hydrated = (
+                read_memories(
+                    connection,
+                    selected,
+                    valid_at=valid_at,
+                    known_at=known_at,
+                    near=near,
+                    radius_m=radius_m,
+                    place_id=place_id,
+                    identity_id=identity_id,
+                    active_only=True,
+                )
+                if selected
+                else ()
+            )
+        return RecallRead(hydrated, selected=len(selected))
 
     def memories_in_window(
         self,
@@ -183,13 +450,14 @@ class RecallReads:
         anchors = tuple(dict.fromkeys(memory_ids))
         for memory_id in anchors:
             require_identifier(memory_id, "memory_id")
-        require_recall_neighbors(before, after, max_rows)
+        _require_recall_neighbors(before, after, max_rows)
         if not anchors:
             return RecallRead()
         # ponytail: two statements per anchor, each an index-less ordered scan bounded by
         # `before`/`after`. Anchors are bounded by the caller's plan; if a plan ever wants
         # hundreds, a single window-function query over the whole ordered set is the upgrade.
         found: list[tuple[str, int, str]] = []
+        anchor_ids = set(anchors)
         with self._connections.read_transaction() as connection:
             identity_clause, identity_parameters = identity_scope(connection, identity_id)
             if identity_clause is None:
@@ -206,7 +474,7 @@ class RecallReads:
                 if position is None:
                     continue
                 found.extend(
-                    neighbor_ids(
+                    _neighbor_ids(
                         connection,
                         position,
                         before=before,
@@ -216,27 +484,30 @@ class RecallReads:
                         identity_parameters=identity_parameters,
                     )
                 )
-        anchor_ids = set(anchors)
-        ordered = tuple(
-            dict.fromkeys(
-                memory_id
-                for _event_time, _row_position, memory_id in sorted(found)
-                if memory_id not in anchor_ids
+            ordered = tuple(
+                dict.fromkeys(
+                    memory_id
+                    for _event_time, _row_position, memory_id in sorted(found)
+                    if memory_id not in anchor_ids
+                )
             )
-        )
-        selected = ordered[:max_rows]
-        return RecallRead(
-            self._hydrate_recall(
-                selected,
-                valid_at=valid_at,
-                known_at=known_at,
-                near=near,
-                radius_m=radius_m,
-                place_id=place_id,
-                identity_id=identity_id,
-            ),
-            selected=len(selected),
-        )
+            selected = ordered[:max_rows]
+            hydrated = (
+                read_memories(
+                    connection,
+                    selected,
+                    valid_at=valid_at,
+                    known_at=known_at,
+                    near=near,
+                    radius_m=radius_m,
+                    place_id=place_id,
+                    identity_id=identity_id,
+                    active_only=True,
+                )
+                if selected
+                else ()
+            )
+        return RecallRead(hydrated, selected=len(selected))
 
     def related_memories(
         self,
@@ -270,8 +541,8 @@ class RecallReads:
         anchors = tuple(dict.fromkeys(memory_ids))
         for memory_id in anchors:
             require_identifier(memory_id, "memory_id")
-        chosen = require_related_edges(edges)
-        require_recall_filters(None, None, max_rows)
+        chosen = _require_related_edges(edges)
+        _require_recall_filters(None, None, max_rows)
         if ceiling is not None and (isinstance(ceiling, bool) or not isinstance(ceiling, int)):
             raise ValueError("ceiling must be an integer or None")
         if not anchors:
@@ -281,7 +552,7 @@ class RecallReads:
             identity_clause, identity_parameters = identity_scope(connection, identity_id)
             if identity_clause is None:
                 return RelatedRead()
-            linked, dropped = related_memory_ids(
+            linked, dropped = _related_memory_ids(
                 connection,
                 anchors,
                 edges=chosen,
@@ -303,7 +574,22 @@ class RecallReads:
                 identity_clause=identity_clause,
                 identity_parameters=identity_parameters,
             )
-        selected = ordered[:max_rows]
+            selected = ordered[:max_rows]
+            hydrated = (
+                read_memories(
+                    connection,
+                    selected,
+                    valid_at=valid_at,
+                    known_at=known_at,
+                    near=near,
+                    radius_m=radius_m,
+                    place_id=place_id,
+                    identity_id=identity_id,
+                    active_only=True,
+                )
+                if selected
+                else ()
+            )
         # Counted over the rows this read returns, not over what the edges linked to. Scope,
         # corpus order and `max_rows` all drop rows between the two, and the caller states the
         # attribution to a reader: an edge whose rows all fell out must not be named as the
@@ -312,15 +598,7 @@ class RecallReads:
             edge: sum(1 for found in selected if found in ids) for edge, ids in members.items()
         }
         return RelatedRead(
-            self._hydrate_recall(
-                selected,
-                valid_at=valid_at,
-                known_at=known_at,
-                near=near,
-                radius_m=radius_m,
-                place_id=place_id,
-                identity_id=identity_id,
-            ),
+            hydrated,
             selected=len(selected),
             edges=counts,
             dropped=dropped,
@@ -361,9 +639,7 @@ class RecallReads:
         place_clause = "" if place_id is None else "AND place_id = ?"
         place_parameters: tuple[object, ...] = () if place_id is None else (place_id,)
         found: list[tuple[str, int, str]] = []
-        for offset in range(0, len(candidates), SQLITE_PARAMETER_BATCH):
-            batch = candidates[offset : offset + SQLITE_PARAMETER_BATCH]
-            placeholders = ", ".join("?" for _memory_id in batch)
+        for batch, placeholders in batched_ids(candidates, batch_size=SQLITE_PARAMETER_BATCH):
             found.extend(
                 (
                     row_text(row, "event_time"),
@@ -423,9 +699,10 @@ class RecallReads:
         Three aggregate reads, none of them touching content or media: a count, the span of the
         effective event time, and what modalities and named identities exist at all.
         """
+        self._connections.require_open()
+        generation = self._connections.read_generation
         cached = self._digest
-        generation = self._connections.write_generation
-        if cached is not None and cached[0] == generation:
+        if generation is not None and cached is not None and cached[0] == generation:
             return cached[1]
         with self._connections.read_transaction() as connection:
             span = connection.execute(
@@ -455,89 +732,6 @@ class RecallReads:
             modalities=tuple(row_text(row, "modality") for row in modalities),
             named_identities=0 if named is None else int(named["named"]),
         )
-        self._digest = (generation, digest)
+        if generation is not None and generation == self._connections.read_generation:
+            self._digest = (generation, digest)
         return digest
-
-    def _recall_memory_ids(
-        self,
-        terms: tuple[str, ...],
-        *,
-        any_of: bool,
-        occurred_from: datetime | None,
-        occurred_until: datetime | None,
-        modality: str | None,
-        memory_type: str | None,
-        max_rows: int,
-        place_id: str | None,
-        identity_id: str | None,
-        entity_id: str | None,
-        valid_at: datetime | None,
-        known_at: datetime | None,
-    ) -> tuple[str, ...]:
-        """Select the bounded, chronologically ordered ID set one recall predicate defines."""
-        clauses: list[str] = []
-        parameters: list[object] = []
-        time_clause, time_parameters = recall_time_clause(occurred_from, occurred_until)
-        clauses.append(time_clause)
-        parameters.extend(time_parameters)
-        for column, value in (("modality", modality), ("memory_type", memory_type)):
-            if value is not None:
-                clauses.append(f"AND {column} = ?")
-                parameters.append(value)
-        if place_id is not None:
-            clauses.append("AND place_id = ?")
-            parameters.append(place_id)
-        term_clause, term_parameters = recall_term_clause(terms, any_of=any_of)
-        clauses.append(term_clause)
-        parameters.extend(term_parameters)
-        eligibility_clause, eligibility_parameters = memory_time_clause(
-            valid_at=valid_at, known_at=known_at
-        )
-        clauses.append(eligibility_clause)
-        parameters.extend(eligibility_parameters)
-        with self._connections.read_transaction() as connection:
-            identity_clause, identity_parameters = identity_scope(connection, identity_id)
-            if identity_clause is None:
-                return ()
-            entity_clause, entity_parameters = identity_scope(connection, entity_id)
-            if entity_clause is None:
-                return ()
-            rows = connection.execute(
-                f"""
-                SELECT memory_id
-                FROM memory_records
-                WHERE forgotten_at IS NULL
-                {" ".join(clauses)}
-                {identity_clause}
-                {entity_clause}
-                ORDER BY {RECALL_EVENT_TIME}, rowid
-                LIMIT ?
-                """,
-                (*parameters, *identity_parameters, *entity_parameters, max_rows),
-            ).fetchall()
-        return tuple(row_text(row, "memory_id") for row in rows)
-
-    def _hydrate_recall(
-        self,
-        memory_ids: Sequence[str],
-        *,
-        valid_at: datetime | None,
-        known_at: datetime | None,
-        near: SpatialContext | None,
-        radius_m: float | None,
-        place_id: str | None,
-        identity_id: str | None,
-    ) -> tuple[StoredMemory, ...]:
-        """Hydrate a selected ID set through the one authoritative scoped read."""
-        if not memory_ids:
-            return ()
-        return self._records.read_memories(
-            memory_ids,
-            valid_at=valid_at,
-            known_at=known_at,
-            near=near,
-            radius_m=radius_m,
-            place_id=place_id,
-            identity_id=identity_id,
-            active_only=True,
-        )

@@ -36,6 +36,15 @@ These checks establish SDK behavior and extension contracts. They do not measure
 quality or dataset-scale latency. Each deployed custom policy or stage needs its own fixture set,
 model revision where applicable, and task-specific quality thresholds.
 
+The routing regressions use `query-policy-fixture:v1` with text, an image, and a later text
+part. Lexical, dense, and hybrid retrieval must all find the record named by the later part,
+including when vision supplies the image representation. The `reranking-fixture:64` embedder and
+`query-document-fixture@fixed` reranker exercise a close reservation pair. A strict preference
+must resolve the pair, and equal scores must retain ambiguity.
+The `investigation-progress-fixture-v1` backend must recover the crate color on a second
+predicate read under strict answering, with a single streamed answer and no extra semantic
+query. Real model services and dataset accuracy were not evaluated for these routing changes.
+
 ### Structural refactor evidence
 
 The 2026-11-17 refactor retains the default model identifiers `text-embedding-3-small`,

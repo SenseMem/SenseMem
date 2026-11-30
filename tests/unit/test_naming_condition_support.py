@@ -25,9 +25,9 @@ from sensemem import (
     RecordKind,
     StorageError,
 )
+from sensemem._corroboration import Assessment, EvidenceNode, independent_support
 from sensemem.infrastructure.local import LocalStore
 from sensemem.infrastructure.local.store._lineage import add_evidence_clause
-from sensemem.kernel.corroboration import Assessment, EvidenceNode, independent_support
 
 
 class TraitReports:

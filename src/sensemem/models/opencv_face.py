@@ -147,6 +147,7 @@ class OpenCVFaceAnalyzer:
         ):
             raise ValidationError("assets must contain resolved image or video AssetRef values")
         if not batch:
+            mark_model_requests(0, token_usage_expected=0)
             return ()
         mark_model_requests(len(batch), token_usage_expected=0)
         with self._lock:

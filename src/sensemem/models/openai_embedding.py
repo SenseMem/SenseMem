@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, cast
 
 if TYPE_CHECKING:
@@ -19,12 +18,16 @@ from sensemem.models import _openai_output as output
 from sensemem.models import _openai_protocol as protocol
 from sensemem.models import _openai_requests as requests
 from sensemem.models import _openai_telemetry as telemetry
-from sensemem.models._openai_client import OpenAIClient
-from sensemem.models._openai_defaults import DEFAULT_EMBEDDING_DIMENSION, DEFAULT_EMBEDDING_MODEL
+from sensemem.models._openai_protocol import (
+    DEFAULT_EMBEDDING_DIMENSION,
+    DEFAULT_EMBEDDING_MODEL,
+    OpenAIClient,
+)
 from sensemem.models.base import (
     EmbedTask,
     ModelInput,
     _modalities,
+    prefix_model_input_text,
 )
 from sensemem.prompts import embedding as embedding_prompts
 from sensemem.types import Modality
@@ -127,20 +130,7 @@ class OpenAIEmbedder(OpenAIClient):
                 else embedding_prompts.EMBEDDINGGEMMA_DOCUMENT_PREFIX
             )
             # Prefix text only, matching the local checkpoint recipe; media alone stays bare.
-            batch = tuple(
-                replace(
-                    value,
-                    text=prefix + value.text if value.text else "",
-                    parts=tuple(
-                        replace(part, value=prefix + part.value)
-                        if part.kind != "asset"
-                        and all(earlier.kind == "asset" for earlier in value.parts[:position])
-                        else part
-                        for position, part in enumerate(value.parts)
-                    ),
-                )
-                for value in batch
-            )
+            batch = tuple(prefix_model_input_text(value, prefix) for value in batch)
         embedding_assets = tuple(asset for value in batch for asset in value.assets)
         media._require_consistent_assets(embedding_assets)
         image_parts = media._image_transport_parts(embedding_assets, self._image_max_pixels)

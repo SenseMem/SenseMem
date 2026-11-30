@@ -143,6 +143,38 @@ def semantic_hits(
     return tuple(offered)
 
 
+def effective_budget(
+    evidence_budget: int | None,
+    recall_set_budget: int,
+    *,
+    use_recall_budget: bool,
+) -> int | None:
+    """Apply the recall-set cap without widening an explicit tighter evidence budget."""
+    if not use_recall_budget:
+        return evidence_budget
+    return recall_set_budget if evidence_budget is None else min(evidence_budget, recall_set_budget)
+
+
+def append_ranked_tail(
+    hits: tuple[SearchHit, ...],
+    ranked: tuple[SearchHit, ...],
+    program: RecallResult | None,
+    *,
+    evidence_budget: int | None,
+    budget: int | None,
+) -> tuple[SearchHit, ...]:
+    """Append budgeted ranked-tail hits after exhaustive or semantic recall rows."""
+    exhaustive = program is not None and program.plan.exhaustive
+    if budget is None or (evidence_budget is None and not exhaustive):
+        return hits
+    tail = (
+        recall_ranked_tail(program, ranked, budgeted=evidence_budget is not None)
+        if program is not None and exhaustive
+        else ranked
+    )
+    return (*hits, *budgeted_hits(tail, hits, budget))
+
+
 def recall_ranked_tail(
     program: RecallResult, ranked: tuple[SearchHit, ...], *, budgeted: bool
 ) -> tuple[SearchHit, ...]:

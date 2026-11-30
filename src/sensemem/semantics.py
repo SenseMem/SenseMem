@@ -8,13 +8,14 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
 
-from sensemem._validation import unit_interval
-from sensemem._value_validation import (
-    _bounded_optional,
-    _optional_text,
-    _require_aware,
-    _require_named_interval,
-    _text,
+from sensemem._validation import (
+    bounded_optional,
+    nonempty_text,
+    optional_text,
+    require_aware,
+    require_interval,
+    strict_bool,
+    unit_interval,
 )
 from sensemem.exceptions import ValidationError
 from sensemem.spatial import SpatialContext
@@ -31,7 +32,7 @@ class AffectObjectRef:
     def __post_init__(self) -> None:
         for name in ("memory_id", "identity_id"):
             object.__setattr__(
-                self, name, _optional_text(getattr(self, name), f"affect object {name}")
+                self, name, optional_text(getattr(self, name), f"affect object {name}")
             )
         if (self.memory_id is None) == (self.identity_id is None):
             raise ValidationError("affect object requires exactly one memory_id or identity_id")
@@ -47,7 +48,9 @@ class AffectLink:
     polarity: Literal["affirmed", "denied"] = "affirmed"
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "affect_id", _text(self.affect_id, "affect link affect_id"))
+        object.__setattr__(
+            self, "affect_id", nonempty_text(self.affect_id, "affect link affect_id")
+        )
         if self.role not in {"target", "elicitor"}:
             raise ValidationError("affect link role must be target or elicitor")
         if self.polarity not in {"affirmed", "denied"}:
@@ -68,7 +71,9 @@ class AffectWitness:
 
     def __post_init__(self) -> None:
         for name in ("source_id", "reporter", "quote"):
-            object.__setattr__(self, name, _text(getattr(self, name), f"affect witness {name}"))
+            object.__setattr__(
+                self, name, nonempty_text(getattr(self, name), f"affect witness {name}")
+            )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -114,12 +119,12 @@ class FormationProposal:
                 raise ValidationError("formation basis is invalid") from None
         if self.basis is EvidenceBasis.OBSERVATION:
             raise ValidationError("formation basis cannot be observation")
-        object.__setattr__(self, "content", _text(self.content, "formation content"))
+        object.__setattr__(self, "content", nonempty_text(self.content, "formation content"))
         for name in ("subject", "predicate", "value"):
             object.__setattr__(
                 self,
                 name,
-                _optional_text(getattr(self, name), f"formation {name}"),
+                optional_text(getattr(self, name), f"formation {name}"),
             )
         needs_subject = {
             RecordKind.ENTITY,
@@ -147,7 +152,7 @@ class FormationProposal:
             "confidence",
             unit_interval(self.confidence, "formation confidence"),
         )
-        _require_named_interval(
+        require_interval(
             self.valid_from,
             self.valid_until,
             "formation valid_from",
@@ -183,13 +188,13 @@ class FormationProposal:
             if cue_modality is Modality.OMNI:
                 raise ValidationError("formation cue_modality must be atomic")
             object.__setattr__(self, "cue_modality", cue_modality)
-        object.__setattr__(self, "valence", _bounded_optional(self.valence, "valence", -1, 1))
-        object.__setattr__(self, "arousal", _bounded_optional(self.arousal, "arousal", 0, 1))
+        object.__setattr__(self, "valence", bounded_optional(self.valence, "valence", -1, 1))
+        object.__setattr__(self, "arousal", bounded_optional(self.arousal, "arousal", 0, 1))
         if self.kind is not RecordKind.AFFECT and any(
             value is not None for value in (self.cue_modality, self.valence, self.arousal)
         ):
             raise ValidationError("affect fields require kind='affect'")
-        object.__setattr__(self, "local_id", _optional_text(self.local_id, "formation local_id"))
+        object.__setattr__(self, "local_id", optional_text(self.local_id, "formation local_id"))
         if self.local_id is not None and (
             len(self.local_id) > 128 or not re.fullmatch(r"[A-Za-z0-9_-]+", self.local_id)
         ):
@@ -235,16 +240,15 @@ class RecordSemantics:
             "confidence",
             unit_interval(self.confidence, "memory context confidence"),
         )
-        _require_named_interval(
+        require_interval(
             self.valid_from,
             self.valid_until,
             "memory context valid_from",
             "memory context valid_until",
         )
-        _require_aware(self.recorded_at, "memory context recorded_at")
-        if not isinstance(self.visible, bool):
-            raise ValidationError("memory context visible must be a boolean")
-        _require_aware(self.retired_at, "memory context retired_at")
+        require_aware(self.recorded_at, "memory context recorded_at")
+        strict_bool(self.visible, "memory context visible")
+        require_aware(self.retired_at, "memory context retired_at")
         if self.retired_at is not None and self.retired_at <= self.recorded_at:
             raise ValidationError("memory context retired_at must follow recorded_at")
         for name in (
@@ -261,7 +265,7 @@ class RecordSemantics:
             object.__setattr__(
                 self,
                 name,
-                _optional_text(getattr(self, name), f"memory context {name}"),
+                optional_text(getattr(self, name), f"memory context {name}"),
             )
         evidence_ids = tuple(dict.fromkeys(self.evidence_ids))
         if any(not isinstance(value, str) or not value.strip() for value in evidence_ids):
@@ -271,8 +275,8 @@ class RecordSemantics:
             raise ValidationError("memory context spatial value is invalid")
         if self.cue_modality is not None and not isinstance(self.cue_modality, Modality):
             raise ValidationError("memory context cue_modality is invalid")
-        object.__setattr__(self, "valence", _bounded_optional(self.valence, "valence", -1, 1))
-        object.__setattr__(self, "arousal", _bounded_optional(self.arousal, "arousal", 0, 1))
+        object.__setattr__(self, "valence", bounded_optional(self.valence, "valence", -1, 1))
+        object.__setattr__(self, "arousal", bounded_optional(self.arousal, "arousal", 0, 1))
         _validate_affect_link(self.kind, self.predicate, self.affect_link, self.affect_witnesses)
         object.__setattr__(self, "affect_witnesses", tuple(dict.fromkeys(self.affect_witnesses)))
         if self.affect_link is not None and any(

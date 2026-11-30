@@ -17,6 +17,7 @@ from collections.abc import (
     AsyncGenerator,
     AsyncIterable,
     AsyncIterator,
+    Callable,
     Generator,
     Iterable,
     Iterator,
@@ -24,16 +25,18 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import AbstractContextManager
-from dataclasses import fields
 from datetime import datetime
 from pathlib import Path
 from threading import RLock
+from typing import TypeVar
 
 from opentelemetry import trace
 from opentelemetry.trace import Tracer
 
-from sensemem._resources import close_quietly, unique_resources
+from sensemem._capacity import Capacity
+from sensemem._resources import Resource, close_quietly, unique_resources
 from sensemem._telemetry import TRACER_NAME
+from sensemem._validation import strict_bool
 from sensemem.candidate_sources import CandidateSource, DefaultCandidateSource
 from sensemem.capabilities import MemoryCapabilities
 from sensemem.configuration import (
@@ -70,6 +73,7 @@ from sensemem.identity import (
     PerceptionResult,
 )
 from sensemem.infrastructure.local.assets import AssetStore
+from sensemem.infrastructure.local.event_checkpoint import EventCheckpoint
 from sensemem.infrastructure.local.store import LocalStore
 from sensemem.infrastructure.local.zvec_index import ZvecIndex, validate_index_configuration
 from sensemem.kernel.answering import Answering
@@ -78,7 +82,8 @@ from sensemem.kernel.compilation import Compilation
 from sensemem.kernel.contracts import resolve_backends
 from sensemem.kernel.control_plane import ControlPlane
 from sensemem.kernel.embedding import DOCUMENT_TASK, Embedding
-from sensemem.kernel.execution import Execution
+from sensemem.kernel.events import EventSegmentation
+from sensemem.kernel.execution import Execution, StreamWorkers
 from sensemem.kernel.formation import Formation
 from sensemem.kernel.hydration import Hydrator
 from sensemem.kernel.identity import Identities
@@ -99,11 +104,11 @@ from sensemem.kernel.runtime import (
 )
 from sensemem.kernel.settings import resolve_settings
 from sensemem.kernel.speech import Speech
-from sensemem.kernel.tools import Tools
 from sensemem.kernel.vision import Vision
 from sensemem.models.base import (
     ConsolidationBackend,
     EmbeddingBackend,
+    EventSegmentationBackend,
     FaceBackend,
     FormationBackend,
     GenerationBackend,
@@ -133,6 +138,7 @@ from sensemem.tools import ToolRegistry, ToolResult
 from sensemem.types import AnswerPolicy, MemoryCategory
 
 _LOGGER = logging.getLogger(__name__)
+_T = TypeVar("_T")
 
 
 class Memory:
@@ -159,36 +165,74 @@ class Memory:
         settings: MemorySettings | None = None,
         tracer: Tracer | None = None,
     ) -> None:
-        self._tools = tools if tools is not None else ToolRegistry()
-        self._ranking_policy = DefaultRankingPolicy() if ranking_policy is None else ranking_policy
-        self._query_policy = DefaultQueryPolicy() if query_policy is None else query_policy
+        self._open(
+            data_dir,
+            plugins=MemoryPlugins(
+                embedder=embedder,
+                answerer=answerer,
+                transcriber=transcriber,
+                vision_describer=vision_describer,
+                face_analyzer=face_analyzer,
+                former=former,
+                consolidator=consolidator,
+                reranker=reranker,
+                query_policy=query_policy,
+                candidate_source=candidate_source,
+                ranking_policy=ranking_policy,
+                context_selector=context_selector,
+                ingestion_stages=ingestion_stages,
+                tools=tools,
+            ),
+            settings=settings,
+            tracer=tracer,
+            close_plugins=True,
+        )
+
+    def _open(
+        self,
+        data_dir: str | Path,
+        *,
+        plugins: MemoryPlugins,
+        settings: MemorySettings | None,
+        tracer: Tracer | None,
+        close_plugins: bool,
+    ) -> None:
+        self._close_plugins = strict_bool(close_plugins, "close_plugins")
+        self._plugins = plugins
+        self._tools = plugins.tools if plugins.tools is not None else ToolRegistry()
+        self._ranking_policy = (
+            DefaultRankingPolicy() if plugins.ranking_policy is None else plugins.ranking_policy
+        )
+        self._query_policy = (
+            DefaultQueryPolicy() if plugins.query_policy is None else plugins.query_policy
+        )
         self._candidate_source = (
-            DefaultCandidateSource() if candidate_source is None else candidate_source
+            DefaultCandidateSource()
+            if plugins.candidate_source is None
+            else plugins.candidate_source
         )
         self._context_selector = (
-            DefaultContextSelector() if context_selector is None else context_selector
+            DefaultContextSelector()
+            if plugins.context_selector is None
+            else plugins.context_selector
         )
-        self._ingestion_stages = ingestion_stages
+        self._ingestion_stages = plugins.ingestion_stages
+        owned_plugins: tuple[Resource, ...] = (
+            (
+                plugins,
+                self._query_policy,
+                self._candidate_source,
+                self._ranking_policy,
+                self._context_selector,
+                self._tools,
+            )
+            if self._close_plugins
+            else ()
+        )
         store: LocalStore | None = None
         execution: Execution | None = None
-        injected = (
-            embedder,
-            transcriber,
-            vision_describer,
-            face_analyzer,
-            former,
-            consolidator,
-            answerer,
-            reranker,
-            self._query_policy,
-            self._candidate_source,
-            self._ranking_policy,
-            self._context_selector,
-            *ingestion_stages,
-            self._tools,
-        )
         try:
-            if tools is not None and not isinstance(tools, ToolRegistry):
+            if plugins.tools is not None and not isinstance(plugins.tools, ToolRegistry):
                 raise ValidationError("tools must be a ToolRegistry")
             validate_computation_plugins(
                 self._ranking_policy,
@@ -203,8 +247,8 @@ class Memory:
             self._settings = resolve_settings(settings)
             if (
                 self._settings.recall_planning
-                and answerer is not None
-                and not isinstance(answerer, RecallPlanningBackend)
+                and plugins.answerer is not None
+                and not isinstance(plugins.answerer, RecallPlanningBackend)
             ):
                 # Planning deliberately falls back on failures; flag missing wiring at assembly.
                 _LOGGER.warning(
@@ -212,14 +256,14 @@ class Memory:
                     "fallback plan"
                 )
             self._backends = resolve_backends(
-                embedder=embedder,
-                answerer=answerer,
-                transcriber=transcriber,
-                vision_describer=vision_describer,
-                face_analyzer=face_analyzer,
-                former=former,
-                consolidator=consolidator,
-                reranker=reranker,
+                embedder=plugins.embedder,
+                answerer=plugins.answerer,
+                transcriber=plugins.transcriber,
+                vision_describer=plugins.vision_describer,
+                face_analyzer=plugins.face_analyzer,
+                former=plugins.former,
+                consolidator=plugins.consolidator,
+                reranker=plugins.reranker,
             )
             try:
                 validate_index_configuration(
@@ -241,7 +285,6 @@ class Memory:
                 storage=self._storage,
             )
             self._execution = execution = Execution(lifecycle=self._lifecycle)
-            self._tool_execution = Tools(registry=self._tools, lifecycle=self._lifecycle)
             self._hydrator = Hydrator(
                 storage=self._storage,
             )
@@ -259,7 +302,7 @@ class Memory:
                 ingestion_stages=self._ingestion_stages,
             ).reconcile_store(index_path)
         except BaseException:
-            close_quietly(*injected, execution, store)
+            close_quietly(*owned_plugins, execution, store)
             raise
 
         try:
@@ -269,7 +312,7 @@ class Memory:
                 quantization=self._settings.index_quantization,
             )
         except Exception as error:
-            close_quietly(*injected, self._execution, self._store)
+            close_quietly(*owned_plugins, self._execution, self._store)
             if isinstance(error, OSError) and error.errno in {errno.EMFILE, errno.ENFILE}:
                 raise StorageError(
                     "local file descriptor capacity exceeded",
@@ -390,7 +433,9 @@ class Memory:
             settings=self._settings,
             hydrator=self._hydrator,
             retrieval=self._retrieval,
-            planner=answerer if isinstance(answerer, RecallPlanningBackend) else None,
+            planner=plugins.answerer
+            if isinstance(plugins.answerer, RecallPlanningBackend)
+            else None,
         )
         self._answering = Answering(
             tracer=tracer,
@@ -460,16 +505,20 @@ class Memory:
         plugins: MemoryPlugins,
         settings: MemorySettings | None = None,
         tracer: Tracer | None = None,
+        close_plugins: bool = True,
     ) -> Memory:
         """Open memory from an explicit capability bundle and local policy."""
         if not isinstance(plugins, MemoryPlugins):
             raise ValidationError("plugins must be a MemoryPlugins value")
-        return cls(
+        instance = cls.__new__(cls)
+        instance._open(
             data_dir,
-            tracer=tracer,
-            **{field.name: getattr(plugins, field.name) for field in fields(plugins)},
+            plugins=plugins,
             settings=settings,
+            tracer=tracer,
+            close_plugins=close_plugins,
         )
+        return instance
 
     @classmethod
     def from_config(
@@ -738,7 +787,8 @@ class Memory:
         self, name: str, arguments: Mapping[str, object], *, call_id: str = ""
     ) -> ToolResult:
         """Run one registered capability under this instance's operation lifecycle."""
-        return self._tool_execution.call(name, arguments, call_id=call_id)
+        with self._lifecycle.operation(model_work=True):
+            return self._tools.call(name, arguments, call_id=call_id)
 
     def prepare_input(self, content: ContentInput) -> AbstractContextManager[ModelInput]:
         """Lease model-ready media for a custom computation without creating a memory record."""
@@ -1087,22 +1137,28 @@ class Memory:
             "failed to close local memory resources", reason="io_failed", stage="close"
         ) from first
 
+    def _stream_workers(self) -> StreamWorkers:
+        return self._execution.streams
+
+    def _request_capacity(self) -> Capacity:
+        return self._execution.requests
+
     def _close_resources(self) -> builtins.list[Exception]:
         failures: builtins.list[Exception] = []
-        for resource in unique_resources(
-            (
-                self._execution,
-                self._tools,
-                self._ranking_policy,
-                self._query_policy,
-                self._candidate_source,
-                self._context_selector,
-                *self._ingestion_stages,
-                *self._backends.resources(),
-                self._index,
-                self._store,
+        owned: builtins.list[Resource] = [self._execution]
+        if self._close_plugins:
+            owned.extend(
+                (
+                    self._tools,
+                    self._ranking_policy,
+                    self._query_policy,
+                    self._candidate_source,
+                    self._context_selector,
+                    self._plugins,
+                )
             )
-        ):
+        owned.extend((self._index, self._store))
+        for resource in unique_resources(owned):
             try:
                 resource.close()
             except Exception as error:
@@ -1126,9 +1182,18 @@ class AsyncMemory:
         plugins: MemoryPlugins,
         settings: MemorySettings | None = None,
         tracer: Tracer | None = None,
+        close_plugins: bool = True,
     ) -> AsyncMemory:
         """Open async memory from an explicit capability bundle and local policy."""
-        return cls(Memory.from_plugins(data_dir, plugins=plugins, settings=settings, tracer=tracer))
+        return cls(
+            Memory.from_plugins(
+                data_dir,
+                plugins=plugins,
+                settings=settings,
+                tracer=tracer,
+                close_plugins=close_plugins,
+            )
+        )
 
     @classmethod
     def from_config(
@@ -1238,6 +1303,48 @@ class AsyncMemory:
     ) -> MemoryRecord:
         return await self._memory._execution.run_in_worker(
             self._memory._ingestion.add_stream_item, content, index=index, capture=capture
+        )
+
+    @property
+    def _max_asset_bytes(self) -> int:
+        return self._memory._storage.assets.max_bytes
+
+    async def _run_in_worker(self, call: Callable[[], _T]) -> _T:
+        return await self._memory._execution.run_in_worker(call)
+
+    async def _describe_image_if_configured(self, image: Blob) -> str | None:
+        if self._memory._backends.vision_describer is None:
+            return None
+        return (
+            await self._memory._execution.run_in_worker(self._memory._vision.describe, (image,))
+        )[0]
+
+    def _create_event_plane(
+        self,
+        *,
+        segmenter: EventSegmentationBackend,
+        max_streams: int,
+        max_chunks: int,
+        max_buffer_bytes: int,
+        max_pending_bytes: int,
+        checkpoint_path: Path | None,
+    ) -> EventSegmentation:
+        core = self._memory
+        return EventSegmentation(
+            tracer=core._tracer,
+            segmenter=segmenter,
+            lifecycle=core._lifecycle,
+            materializer=core._materializer,
+            hydrator=core._hydrator,
+            max_streams=max_streams,
+            max_chunks=max_chunks,
+            max_buffer_bytes=max_buffer_bytes,
+            max_pending_bytes=max_pending_bytes,
+            checkpoint=(
+                None
+                if checkpoint_path is None
+                else EventCheckpoint(checkpoint_path, data_dir=core.data_dir)
+            ),
         )
 
     async def add_stream(
@@ -1377,6 +1484,8 @@ class AsyncMemory:
         )
 
     async def replay_sources(self, destination: AsyncMemory) -> AsyncIterator[MemoryRecord]:
+        if not isinstance(destination, AsyncMemory):
+            raise ValidationError("replay destination must be an AsyncMemory instance")
         records = self._memory.replay_sources(destination._memory)
         try:
             while (

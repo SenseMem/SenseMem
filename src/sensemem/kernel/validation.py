@@ -2,33 +2,25 @@
 
 from __future__ import annotations
 
-import base64
-import json
-import math
 import unicodedata
 from collections.abc import Iterable, Sequence
-from datetime import datetime, timedelta
-from typing import get_args
+from datetime import datetime
+from typing import Protocol, get_args
 
-from sensemem._validation import encode_page_cursor
+from sensemem._validation import decode_page_cursor, encode_page_cursor
 from sensemem.exceptions import ValidationError
-from sensemem.infrastructure.local.store import StoredMemory
-from sensemem.prompts import context as context_prompts
 from sensemem.spatial import RetrievalScope
-from sensemem.types import AnswerPolicy, MemoryCategory, Modality, RetrievalMode
+from sensemem.types import AnswerPolicy, MemoryCategory, Modality
 
 MAX_TEXT_CHARACTERS = 65_536
 
 
-def positive_seconds(value: object, name: str) -> timedelta:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int | float)
-        or not math.isfinite(float(value))
-        or value <= 0
-    ):
-        raise ValidationError(f"{name} must be a positive finite number")
-    return timedelta(seconds=float(value))
+class _CursorRecord(Protocol):
+    @property
+    def created_at(self) -> datetime: ...
+
+    @property
+    def memory_id(self) -> str: ...
 
 
 def validated_text(value: object, name: str) -> str:
@@ -44,35 +36,9 @@ def modality_names(modalities: Iterable[Modality]) -> str:
     return ", ".join(sorted(modality.value for modality in modalities)) or "nothing"
 
 
-def scope_description(scope: RetrievalScope | None) -> str | None:
-    """Describe a requested scope that matched nothing, or `None` when none was requested."""
-    if scope is None:
-        return None
-    bounds: list[tuple[str, str, float | None]] = []
-    if scope.place_id is not None:
-        bounds.append(("place", scope.place_id, None))
-    if scope.identity_id is not None:
-        bounds.append(("identity", scope.identity_id, None))
-    if scope.near is not None:
-        bounds.append(("frame", scope.near.frame_id, scope.radius_m))
-    if scope.valid_at is not None:
-        bounds.append(("valid_at", scope.valid_at.isoformat(), None))
-    if scope.known_at is not None:
-        bounds.append(("known_at", scope.known_at.isoformat(), None))
-    if not bounds:
-        return None
-    return context_prompts.scope_empty(bounds)
-
-
 def validated_retrieval_scope(value: RetrievalScope | None) -> RetrievalScope | None:
     if value is not None and not isinstance(value, RetrievalScope):
         raise ValidationError("scope must be a RetrievalScope")
-    return value
-
-
-def validated_retrieval_mode(value: RetrievalMode) -> RetrievalMode:
-    if not isinstance(value, RetrievalMode):
-        raise ValidationError("retrieval_mode must be a RetrievalMode")
     return value
 
 
@@ -100,22 +66,6 @@ def pushed_memory_types(
     return None if pushed >= frozenset(MemoryCategory) else pushed
 
 
-def validated_decay_half_life(days: float | None) -> timedelta | None:
-    if days is None:
-        return None
-    if (
-        isinstance(days, bool)
-        or not isinstance(days, int | float)
-        or not math.isfinite(days)
-        or days <= 0
-    ):
-        raise ValidationError("decay_half_life_days must be a positive finite number")
-    try:
-        return timedelta(days=days)
-    except OverflowError:
-        raise ValidationError("decay_half_life_days is too large") from None
-
-
 def validated_identifier(value: object, name: str) -> str:
     if not isinstance(value, str) or not value.strip() or value != value.strip():
         raise ValidationError(f"{name} must be non-empty and trimmed")
@@ -129,16 +79,22 @@ def strict_bool(value: object, name: str) -> bool:
     return value
 
 
-def memory_id_filter(memory_ids: Sequence[str] | None) -> tuple[str, ...] | None:
-    """Normalize an optional `memory_ids` filter the way `forget()` normalizes its argument."""
-    if memory_ids is None:
-        return None
+def validated_memory_ids(
+    memory_ids: Sequence[str], *, deduplicate: bool = False
+) -> tuple[str, ...]:
+    """Validate a sequence of memory IDs, rejecting bare strings and non-iterables."""
     if isinstance(memory_ids, (str, bytes)):
         raise ValidationError("memory_ids must be a sequence of memory IDs")
     try:
-        return tuple(validated_identifier(memory_id, "memory_id") for memory_id in memory_ids)
+        validated = (validated_identifier(memory_id, "memory_id") for memory_id in memory_ids)
+        return tuple(dict.fromkeys(validated) if deduplicate else validated)
     except TypeError:
         raise ValidationError("memory_ids must be a sequence of memory IDs") from None
+
+
+def memory_id_filter(memory_ids: Sequence[str] | None) -> tuple[str, ...] | None:
+    """Normalize an optional `memory_ids` filter."""
+    return None if memory_ids is None else validated_memory_ids(memory_ids)
 
 
 def validated_identity_name(value: object, label: str = "identity name") -> str:
@@ -159,29 +115,9 @@ def validate_answer_policy(value: object) -> None:
         raise ValidationError("answer_policy must be 'strict' or 'best_effort'")
 
 
-def encode_cursor(memory: StoredMemory) -> str:
+def encode_cursor(memory: _CursorRecord) -> str:
     return encode_page_cursor(memory.created_at, memory.memory_id)
 
 
 def decode_cursor(cursor: object) -> tuple[datetime, str]:
-    if not isinstance(cursor, str) or not cursor.strip() or cursor != cursor.strip():
-        raise ValidationError("cursor is invalid")
-    try:
-        padding = "=" * (-len(cursor) % 4)
-        payload = base64.b64decode(cursor + padding, altchars=b"-_", validate=True)
-        decoded: object = json.loads(payload)
-        if (
-            not isinstance(decoded, list)
-            or len(decoded) != 3
-            or decoded[0] != "v1"
-            or not isinstance(decoded[1], str)
-            or not isinstance(decoded[2], str)
-        ):
-            raise ValueError
-        created_at = datetime.fromisoformat(decoded[1].replace("Z", "+00:00"))
-        if created_at.tzinfo is None or created_at.utcoffset() is None:
-            raise ValueError
-        memory_id = validated_identifier(decoded[2], "cursor memory_id")
-    except ValueError:
-        raise ValidationError("cursor is invalid") from None
-    return created_at, memory_id
+    return decode_page_cursor(cursor)

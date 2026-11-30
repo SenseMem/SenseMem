@@ -1,6 +1,9 @@
 """Strict wire shapes; reference and evidence semantics remain locally validated."""
 
-from typing import Literal
+from collections.abc import Mapping
+from typing import Literal, cast
+
+from sensemem.models._answer_output import _Envelope
 
 SchemaName = Literal[
     "formation",
@@ -216,121 +219,41 @@ def response_schema(name: SchemaName) -> dict[str, object]:
     )
 
 
+def _inline_pydantic_schema(raw: Mapping[str, object]) -> dict[str, object]:
+    """Normalize a Pydantic JSON schema into an inline, closed OpenAI strict wire schema."""
+    raw_defs = raw.get("$defs")
+    defs = (
+        cast(Mapping[str, Mapping[str, object]], raw_defs) if isinstance(raw_defs, Mapping) else {}
+    )
+
+    def normalize(node: object) -> object:
+        if isinstance(node, list):
+            return [normalize(item) for item in node]
+        if not isinstance(node, Mapping):
+            return node
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/$defs/"):
+            return normalize(defs[ref.removeprefix("#/$defs/")])
+        result: dict[str, object] = {}
+        for key, value in node.items():
+            if key in ("$defs", "title"):
+                continue
+            if key == "const":
+                result["enum"] = [value]
+            else:
+                result[key] = normalize(value)
+        if result.get("type") == "object":
+            properties = result.get("properties")
+            if isinstance(properties, Mapping):
+                result["required"] = list(properties)
+            result["additionalProperties"] = False
+        return result
+
+    return cast(dict[str, object], normalize(raw))
+
+
 def _answer_schema() -> dict[str, object]:
-    label: dict[str, object] = {"type": "string", "pattern": "^E[1-9][0-9]*$"}
-    labels = {**_array_schema(label), "maxItems": 128}
-    quote: dict[str, object] = {"type": "string", "minLength": 1, "maxLength": 1_000}
-    quoted = {"evidence_label": label, "quote": quote}
-    operand = _object_schema(
-        {
-            **quoted,
-            "value": {
-                "type": "string",
-                "pattern": r"^[+-]?(?:[0-9]{1,64}|[0-9]{1,3}(?:,[0-9]{3}){1,21})(?:\.[0-9]{1,32})?$",
-            },
-            "unit": {"type": "string", "minLength": 1, "maxLength": 64},
-        }
-    )
-    return _object_schema(
-        {
-            "draft": {
-                "anyOf": [
-                    _object_schema(
-                        {
-                            "kind": {"type": "string", "enum": ["text"]},
-                            "answer": {"type": "string", "minLength": 1},
-                            "evidence_labels": labels,
-                            "abstained": {"type": "boolean"},
-                        }
-                    ),
-                    _object_schema(
-                        {
-                            "kind": {"type": "string", "enum": ["source_ids"]},
-                            "evidence_labels": {**labels, "minItems": 1},
-                        }
-                    ),
-                    _object_schema(
-                        {
-                            "kind": {"type": "string", "enum": ["date"]},
-                            "source_value": {"type": "string", "minLength": 1},
-                            "format": {"type": "string", "enum": ["iso8601", "utc_datetime"]},
-                            "granularity": {
-                                "type": "string",
-                                "enum": ["year", "month", "day", "minute", "second"],
-                            },
-                            "evidence": _object_schema(
-                                {
-                                    "evidence_label": label,
-                                    "quote": _nullable_schema(quote),
-                                    "timestamp_field": {
-                                        "type": ["string", "null"],
-                                        "enum": ["occurred_at", "occurred_end", "created_at", None],
-                                    },
-                                }
-                            ),
-                        }
-                    ),
-                    _object_schema(
-                        {
-                            "kind": {"type": "string", "enum": ["calculation"]},
-                            "operation": {
-                                "type": "string",
-                                "enum": ["scalar", "sum", "difference"],
-                            },
-                            "format": {"type": "string", "enum": ["with_unit", "number"]},
-                            "operands": {**_array_schema(operand), "minItems": 1, "maxItems": 128},
-                        }
-                    ),
-                    _object_schema(
-                        {
-                            "kind": {"type": "string", "enum": ["calculation"]},
-                            "operation": {"type": "string", "enum": ["count_distinct"]},
-                            "members": {
-                                **_array_schema(
-                                    _object_schema(
-                                        {
-                                            **quoted,
-                                            "key": {
-                                                "type": "string",
-                                                "minLength": 1,
-                                                "maxLength": 200,
-                                            },
-                                        }
-                                    )
-                                ),
-                                "minItems": 1,
-                                "maxItems": 128,
-                            },
-                        }
-                    ),
-                    _object_schema(
-                        {
-                            "kind": {"type": "string", "enum": ["calculation"]},
-                            "operation": {"type": "string", "enum": ["duration_days"]},
-                            "format": {"type": "string", "enum": ["with_unit", "number"]},
-                            "interval_semantics": {
-                                "type": "string",
-                                "enum": ["half_open", "closed"],
-                            },
-                            "intervals": {
-                                **_array_schema(
-                                    _object_schema(
-                                        {
-                                            **quoted,
-                                            "start_date": {"type": "string", "minLength": 1},
-                                            "end_date": {"type": "string", "minLength": 1},
-                                        }
-                                    )
-                                ),
-                                "minItems": 1,
-                                "maxItems": 128,
-                            },
-                        }
-                    ),
-                ]
-            }
-        }
-    )
+    return _inline_pydantic_schema(_Envelope.model_json_schema())
 
 
 def _recall_steps() -> dict[str, object]:

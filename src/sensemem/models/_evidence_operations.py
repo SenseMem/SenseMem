@@ -17,20 +17,26 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 from pydantic import ValidationError as PydanticValidationError
 
 from sensemem.evidence import evidence_aliases
+from sensemem.models._grounded_literals import (
+    Label as _Label,
+)
+from sensemem.models._grounded_literals import (
+    NumberLiteral as _Number,
+)
+from sensemem.models._grounded_literals import (
+    decimal_text,
+    number_spans,
+    source_metadata_value,
+    unique_quote_offset,
+    unit_attached,
+)
 from sensemem.records import SearchHit
 from sensemem.types import AbstentionReason
 
 EVIDENCE_OPERATION_TOOL_NAME = "submit_evidence_operation"
 
-_Label = Annotated[str, StringConstraints(pattern=r"^E[1-9][0-9]*$")]
 _Id = Annotated[str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")]
 _Text = Annotated[str, StringConstraints(min_length=1, max_length=1_000)]
-_Number = Annotated[
-    str,
-    StringConstraints(
-        pattern=r"^[+-]?(?:[0-9]{1,64}|[0-9]{1,3}(?:,[0-9]{3}){1,21})(?:\.[0-9]{1,32})?$"
-    ),
-]
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,8 +257,7 @@ def _anchor_text(
     if hit is None:
         raise _invalid("operation references evidence outside the fitted context")
     if anchor.quote is not None:
-        start = hit.content.find(anchor.quote)
-        if start < 0 or hit.content.find(anchor.quote, start + 1) >= 0:
+        if unique_quote_offset(hit.content, anchor.quote) is None:
             raise _invalid("operation requires a uniquely located delivered text quote")
         return anchor.quote
     if anchor.attachment not in catalogue.visible_media.get(anchor.evidence_label, frozenset()):
@@ -279,24 +284,12 @@ def _number(
     if fact.anchor.quote is not None:
         whole = visible[fact.anchor.evidence_label].content
     unit = "" if fact.unit is None else fact.unit
-    pattern = (
-        r"(?<![\w.,+\-\u2212])(?:"
-        + re.escape(unit)
-        + r"\s*)?(?<![0-9.,+\-\u2212])(?P<value>"
-        + re.escape(fact.value)
-        + r")(?![0-9]|[.,][0-9])(?:\s*"
-        + re.escape(unit)
-        + r")?(?!\w|[.,][0-9])"
-    )
-    matches = tuple(re.finditer(pattern, text))
-    if len(matches) != 1:
+    spans = number_spans(fact.value, text, unit)
+    if len(spans) != 1:
         raise _invalid("operation requires one complete numeric literal")
-    match = matches[0]
     offset = 0 if fact.anchor.quote is None else whole.index(text)
-    begin, end = match.span("value")
-    if (offset + begin, offset + end) not in {
-        item.span("value") for item in re.finditer(pattern, whole)
-    }:
+    begin, end = spans[0]
+    if (offset + begin, offset + end) not in number_spans(fact.value, whole, unit):
         raise _invalid("operation value omits part of its source number")
     if fact.extent == "quantity":
         value = Decimal(fact.value.replace(",", ""))
@@ -305,23 +298,7 @@ def _number(
     else:
         if fact.unit is None:
             raise _invalid("operation numeric measure requires a literal unit")
-        before, after = text[:begin].rstrip(), text[end:].lstrip()
-        if not (
-            (
-                after.startswith(unit)
-                and (
-                    len(after) == len(unit)
-                    or not (after[len(unit)].isalnum() or after[len(unit)] == "_")
-                )
-            )
-            or (
-                before.endswith(unit)
-                and (
-                    len(before) == len(unit)
-                    or not (before[-len(unit) - 1].isalnum() or before[-len(unit) - 1] == "_")
-                )
-            )
-        ):
+        if not unit_attached(text, begin, end, unit):
             raise _invalid("operation unit is not attached to its value")
         value = Decimal(fact.value.replace(",", ""))
     if (fact.extent == "part") != (fact.part_key is not None):
@@ -335,17 +312,10 @@ def _number(
 
 
 def _source_id(hit: SearchHit, catalogue: EvidenceCatalogue) -> str:
-    source = hit.metadata.get(catalogue.source_metadata_key)
-    if not isinstance(source, str) or not source.strip():
+    source = source_metadata_value(hit, catalogue.source_metadata_key)
+    if source is None:
         raise _invalid("operation requires host-selected application source metadata")
     return source
-
-
-def _decimal_text(value: Decimal) -> str:
-    text = format(value, "f")
-    if "." in text:
-        text = text.rstrip("0").rstrip(".")
-    return "0" if Decimal(text) == 0 else text
 
 
 def execute_evidence_operation(
@@ -754,7 +724,7 @@ def _numeric_answer(  # noqa: C901 - operation-dependent numeric dependency eval
             value = totals[chosen[0]] - totals[chosen[1]]
         else:
             value = sum(totals.values(), Decimal(0))
-    text = _decimal_text(value)
+    text = decimal_text(value)
     if proposal.format == "with_unit":
         unit = next(iter(units))
         if unit in {"£", "$", "€"}:

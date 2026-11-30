@@ -18,10 +18,10 @@ from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+from sensemem._media_metadata import image_capture_metadata
 from sensemem.content import AssetRef
 from sensemem.evidence import retain_source_complete_hits
 from sensemem.exceptions import ModelError
-from sensemem.infrastructure.local.media_metadata import image_capture_metadata
 from sensemem.models._media import (
     asset_data,
     asset_url_part,
@@ -301,7 +301,7 @@ def _image_transport_parts(
     return parts
 
 
-def _bounded_image_url(  # noqa: C901 - reuse source headers while bounding image transport
+def _bounded_image_url(
     asset: AssetRef,
     max_pixels: int,
     *,
@@ -338,27 +338,15 @@ def _bounded_image_url(  # noqa: C901 - reuse source headers while bounding imag
                 image = (
                     ImageOps.exif_transpose(source) if source.getexif().get(274, 1) != 1 else source
                 )
-                bound = max_pixels
-                while True:
-                    if image.width * image.height > bound:
-                        scale = math.sqrt(bound / (image.width * image.height))
-                        width = max(1, min(image.width, bound, int(image.width * scale)))
-                        height = max(1, min(image.height, bound // width))
-                        image = image.resize((width, height), Image.Resampling.LANCZOS)
-                    if image.mode != "RGB":
-                        image = image.convert("RGB")
-                    encoded = BytesIO()
-                    image.save(encoded, format="JPEG", quality=85, subsampling=2, optimize=False)
-                    if (
-                        len("data:image/jpeg;base64,") + _encoded_size(encoded.tell())
-                        <= max_encoded_bytes
-                    ):
-                        return "data:image/jpeg;base64," + base64.b64encode(
-                            encoded.getvalue()
-                        ).decode("ascii")
-                    if image.width * image.height == 1:
-                        break
-                    bound = max(1, image.width * image.height // 2)
+                url = _encode_bounded_jpeg(
+                    image,
+                    max_pixels=max_pixels,
+                    max_encoded_bytes=max_encoded_bytes,
+                    subsampling=2,
+                    optimize=False,
+                )
+                if url is not None:
+                    return url
     except (
         OSError,
         ValueError,
@@ -823,28 +811,49 @@ def _video_frame_urls(  # noqa: C901 - bounded ordered sampling in one decode pa
         return None
 
 
-def _jpeg_frame_url(frame: VideoFrame, *, max_encoded_bytes: int | None = None) -> str:
-    if max_encoded_bytes is not None:
-        from PIL import Image as PILImage
+def _encode_bounded_jpeg(
+    image: Image,
+    *,
+    max_encoded_bytes: int,
+    max_pixels: int | None = None,
+    subsampling: int | None = None,
+    optimize: bool = False,
+) -> str | None:
+    """Resize ``image`` progressively in half-pixel steps until its JPEG data URL fits."""
+    from PIL import Image as PILImage
 
-        image = cast("Callable[[], Image]", frame.to_image)().convert("RGB")
-        while True:
-            encoded = BytesIO()
-            image.save(encoded, format="JPEG", quality=85)
-            url = "data:image/jpeg;base64," + base64.b64encode(encoded.getvalue()).decode("ascii")
-            if len(url) <= max_encoded_bytes:
-                return url
-            if image.width * image.height == 1:
-                raise ValueError("video frame cannot fit the request byte budget")
-            bound = max(1, image.width * image.height // 2)
+    bound = image.width * image.height if max_pixels is None else max_pixels
+    while True:
+        if image.width * image.height > bound:
             scale = math.sqrt(bound / (image.width * image.height))
             width = max(1, min(image.width, bound, int(image.width * scale)))
             height = max(1, min(image.height, bound // width))
             image = image.resize((width, height), PILImage.Resampling.LANCZOS)
+        if image.mode != "RGB":
+            image = image.convert("RGB")
+        encoded = BytesIO()
+        if subsampling is None:
+            image.save(encoded, format="JPEG", quality=85)
+        else:
+            image.save(
+                encoded, format="JPEG", quality=85, subsampling=subsampling, optimize=optimize
+            )
+        if len("data:image/jpeg;base64,") + _encoded_size(encoded.tell()) <= max_encoded_bytes:
+            return "data:image/jpeg;base64," + base64.b64encode(encoded.getvalue()).decode("ascii")
+        if image.width * image.height == 1:
+            return None
+        bound = max(1, image.width * image.height // 2)
+
+
+def _jpeg_frame_url(frame: VideoFrame, *, max_encoded_bytes: int | None = None) -> str:
+    image = cast("Callable[[], Image]", frame.to_image)().convert("RGB")
+    if max_encoded_bytes is not None:
+        url = _encode_bounded_jpeg(image, max_encoded_bytes=max_encoded_bytes)
+        if url is None:
+            raise ValueError("video frame cannot fit the request byte budget")
+        return url
     encoded = BytesIO()
-    cast("Callable[[], Image]", frame.to_image)().convert("RGB").save(
-        encoded, format="JPEG", quality=85
-    )
+    image.save(encoded, format="JPEG", quality=85)
     return f"data:image/jpeg;base64,{base64.b64encode(encoded.getvalue()).decode('ascii')}"
 
 

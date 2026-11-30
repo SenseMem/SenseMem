@@ -32,7 +32,6 @@ from sensemem.control_values import (
 from sensemem.exceptions import MemoryNotFoundError, ModelError, SenseMemError, ValidationError
 from sensemem.identity import IdentityChange
 from sensemem.infrastructure.local.store import (
-    NamingPreparationRequired,
     ProtectedMemoryError,
     StaleOperationError,
     StoredMemory,
@@ -42,11 +41,12 @@ from sensemem.infrastructure.local.store.errors import ReplacementNotVisibleErro
 from sensemem.kernel.affect import affect_witness_refusal, resolve_affect_proposal
 from sensemem.kernel.content import prepare_memory
 from sensemem.kernel.contracts import Backends
+from sensemem.kernel.derived import OperationAssets
 from sensemem.kernel.embedding import Embedding
 from sensemem.kernel.formation import Formation, RejectedOperation
-from sensemem.kernel.formation_identity import claim_identity
 from sensemem.kernel.formation_rules import (
     agreed_inheritance,
+    claim_identity,
     consolidation_primary,
     formation_context,
     formation_evidence_active,
@@ -60,15 +60,15 @@ from sensemem.kernel.formation_rules import (
 )
 from sensemem.kernel.hydration import Hydrator, operation_record
 from sensemem.kernel.identity import Identities
-from sensemem.kernel.lifecycle import Lifecycle, OperationAssets
+from sensemem.kernel.lifecycle import Lifecycle
 from sensemem.kernel.materialization import Materializer
 from sensemem.kernel.projection import Projection
 from sensemem.kernel.retrieval import Retrieval
-from sensemem.kernel.runtime import Storage, translate_storage_errors
+from sensemem.kernel.runtime import Storage, commit_with_naming, translate_storage_errors
 from sensemem.kernel.settings import ResolvedSettings
 from sensemem.kernel.temporal import query_temporal_range
 from sensemem.kernel.tracing import Traced
-from sensemem.kernel.validation import validate_limit, validated_identifier
+from sensemem.kernel.validation import validate_limit, validated_identifier, validated_memory_ids
 from sensemem.records import MemoryRecord
 from sensemem.types import EvidenceBasis, RecordKind
 
@@ -152,8 +152,9 @@ class ControlPlane(Traced):
     ) -> tuple[ConsolidationCandidate, ...]:
         with (
             self._trace("sensemem.consolidation_candidates", kind="operation"),
-            self._lifecycle.operation(model_work=True) as assets,
+            self._lifecycle.operation(model_work=True) as lease,
         ):
+            assets = OperationAssets(lease)
             validate_limit(limit, maximum=100)
             if not isinstance(idle, bool):
                 raise ValidationError("idle must be a boolean")
@@ -206,7 +207,7 @@ class ControlPlane(Traced):
         candidates: list[ConsolidationCandidate] = []
         for failure in failures:
             query_failure = load_query_failure(failure.context_json)
-            prepared = self._materializer.materialize_content(failure.query, assets)
+            prepared = self._materializer.materialize_content(failure.query, assets.lease)
             outcome = self._retrieval.search_prepared(
                 prepared,
                 limit=min(100, max(2, limit // 4)),
@@ -296,8 +297,9 @@ class ControlPlane(Traced):
             raise ValidationError("query failure context requires its matching trigger")
         with (
             self._trace("sensemem.consolidate.pass", kind="operation"),
-            self._lifecycle.operation(model_work=True) as assets,
+            self._lifecycle.operation(model_work=True) as lease,
         ):
+            assets = OperationAssets(lease)
             if self._backends.consolidator is None:
                 raise ModelError(
                     "consolidation backend is not configured",
@@ -391,7 +393,7 @@ class ControlPlane(Traced):
             )
 
     def _query_still_failed(self, failure: QueryFailure, *, assets: OperationAssets) -> bool:
-        prepared = self._materializer.materialize_content(failure.query, assets)
+        prepared = self._materializer.materialize_content(failure.query, assets.lease)
         reference = failure.reference_at or datetime.now(timezone.utc)
         outcome = self._retrieval.search_prepared(
             prepared,
@@ -436,8 +438,9 @@ class ControlPlane(Traced):
     def apply(self, operation: MemoryOperation) -> MemoryOperationRecord:
         with (
             self._trace("sensemem.apply", kind="operation"),
-            self._lifecycle.operation(model_work=True) as assets,
+            self._lifecycle.operation(model_work=True) as lease,
         ):
+            assets = OperationAssets(lease)
             if not isinstance(operation, MemoryOperation):
                 raise ValidationError("operation must be a MemoryOperation")
             shown, _window = self._consolidation_evidence(
@@ -506,16 +509,10 @@ class ControlPlane(Traced):
     def forget(self, memory_ids: Sequence[str]) -> MemoryOperationRecord | None:
         with (
             self._trace("sensemem.forget", kind="operation"),
-            self._lifecycle.operation(model_work=True) as assets,
+            self._lifecycle.operation(model_work=True) as lease,
         ):
-            if isinstance(memory_ids, (str, bytes)):
-                raise ValidationError("memory_ids must be a sequence of memory IDs")
-            try:
-                targets = tuple(
-                    validated_identifier(memory_id, "memory_id") for memory_id in memory_ids
-                )
-            except TypeError:
-                raise ValidationError("memory_ids must be a sequence of memory IDs") from None
+            assets = OperationAssets(lease)
+            targets = validated_memory_ids(memory_ids)
             if not targets:
                 return None
             try:
@@ -540,9 +537,10 @@ class ControlPlane(Traced):
     def rollback(self, operation_id: int) -> bool:
         with (
             self._trace("sensemem.rollback", kind="operation"),
-            self._lifecycle.operation(model_work=True) as assets,
-            self._write_lock,
+            self._lifecycle.operation(model_work=True) as lease,
+            self._formation_lock,
         ):
+            assets = OperationAssets(lease)
             if (
                 isinstance(operation_id, bool)
                 or not isinstance(operation_id, int)
@@ -565,61 +563,58 @@ class ControlPlane(Traced):
             # trail -- but only naming feeds a projection that has to be repainted afterwards.
             naming = operation.intent is MemoryIntent.IDENTIFY
             assertion = naming or operation.intent is MemoryIntent.CONSENT
-            with translate_storage_errors("roll back a memory operation"):
-                # One transaction: the created records disappear in the same commit that marks
-                # the operation rolled back, so a crash between the two cannot leave an active
-                # operation whose recorded output is gone.
-                commit_naming = partial(
-                    self._store.control.rollback_operation,
-                    row.operation_id,
-                    rolled_back_at=datetime.now(timezone.utc),
-                    delete_memory_ids=(
-                        row.created_ids if operation.intent is MemoryIntent.CONSOLIDATE else ()
-                    ),
-                    # `linked` is the evidence this operation actually inserted, so a link that
-                    # predated it survives the reversal. Records deleted above take their own.
-                    retire_evidence=(() if row.clause_changes else row.linked),
-                    reverse_clause_changes=row.clause_changes,
-                    # A CORRECT retired the versions it named. A CONSOLIDATE may also have
-                    # superseded records in the derived record's lineage that no backend ever
-                    # saw; the log row names those exactly, so both halves reverse here.
-                    restore_versions=(
-                        row.changed_ids
-                        if operation.intent is MemoryIntent.CORRECT
-                        else row.superseded
-                    ),
-                    # An identity assertion is retracted rather than deleted: its own version
-                    # is retired here and `restore_versions` brings back the one it displaced.
-                    retire_versions=(
-                        *row.activated_ids,
-                        *(row.created_ids if assertion else ()),
-                    ),
-                    require_no_later_dependencies=(
-                        *row.created_ids,
-                        *row.activated_ids,
-                        *row.forgotten_ids,
-                    ),
-                    require_in_force=(
-                        (*row.created_ids, *row.changed_ids) if row.superseded else ()
-                    ),
-                    # Recorded per operation, so cognitive forgetting and the consolidation
-                    # forgetting a CONSOLIDATE carried both reverse through one field. A FORGET
-                    # row logged before that field existed carries the same IDs in `changed_ids`,
-                    # and must still un-forget rather than silently do nothing.
-                    clear_forgotten=row.forgotten_ids,
-                    projection_identity_ids=(operation.claim.identity_id,)
-                    if naming and operation.claim is not None
-                    else (),
-                )
-                try:
-                    reverted, orphaned = commit_naming()
-                except NamingPreparationRequired as pending_naming:
-                    prepared_naming = self._embedding.prepare_naming_documents(
-                        pending_naming.documents, assets
-                    )
-                    reverted, orphaned = commit_naming(naming_projection=prepared_naming)
+            # One transaction: the created records disappear in the same commit that marks
+            # the operation rolled back, so a crash between the two cannot leave an active
+            # operation whose recorded output is gone.
+            commit_naming = partial(
+                self._store.control.rollback_operation,
+                row.operation_id,
+                rolled_back_at=datetime.now(timezone.utc),
+                delete_memory_ids=(
+                    row.created_ids if operation.intent is MemoryIntent.CONSOLIDATE else ()
+                ),
+                # `linked` is the evidence this operation actually inserted, so a link that
+                # predated it survives the reversal. Records deleted above take their own.
+                retire_evidence=(() if row.clause_changes else row.linked),
+                reverse_clause_changes=row.clause_changes,
+                # A CORRECT retired the versions it named. A CONSOLIDATE may also have
+                # superseded records in the derived record's lineage that no backend ever
+                # saw; the log row names those exactly, so both halves reverse here.
+                restore_versions=(
+                    row.changed_ids if operation.intent is MemoryIntent.CORRECT else row.superseded
+                ),
+                # An identity assertion is retracted rather than deleted: its own version
+                # is retired here and `restore_versions` brings back the one it displaced.
+                retire_versions=(
+                    *row.activated_ids,
+                    *(row.created_ids if assertion else ()),
+                ),
+                require_no_later_dependencies=(
+                    *row.created_ids,
+                    *row.activated_ids,
+                    *row.forgotten_ids,
+                ),
+                require_in_force=((*row.created_ids, *row.changed_ids) if row.superseded else ()),
+                # Recorded per operation, so cognitive forgetting and the consolidation
+                # forgetting a CONSOLIDATE carried both reverse through one field. A FORGET
+                # row logged before that field existed carries the same IDs in `changed_ids`,
+                # and must still un-forget rather than silently do nothing.
+                clear_forgotten=row.forgotten_ids,
+                projection_identity_ids=(operation.claim.identity_id,)
+                if naming and operation.claim is not None
+                else (),
+            )
+            reverted, orphaned = commit_with_naming(
+                commit_naming,
+                write_lock=self._write_lock,
+                prepare=lambda documents: self._embedding.prepare_naming_documents(
+                    documents, assets
+                ),
+                error_action="roll back a memory operation",
+            )
             self._lifecycle.queue_asset_cleanup(orphaned)
-            self._projection.drain()
+            with self._write_lock:
+                self._projection.drain()
             return reverted
 
     def _rollback_identity(
@@ -642,23 +637,22 @@ class ControlPlane(Traced):
             return False
         absorbed = change.moved_ids[0]
         merging = operation.intent is MemoryIntent.CORRECT
-        with translate_storage_errors("roll back an identity operation"):
-            commit_naming = partial(
-                self._store.control.rollback_operation,
-                row.operation_id,
-                rolled_back_at=datetime.now(timezone.utc),
-                split_identity=None if merging else absorbed,
-                merge_identities=(change.identity_id, absorbed) if merging else None,
-                projection_identity_ids=(change.identity_id, absorbed),
-            )
-            try:
-                reverted, _orphaned = commit_naming()
-            except NamingPreparationRequired as pending_naming:
-                prepared_naming = self._embedding.prepare_naming_documents(
-                    pending_naming.documents, assets
-                )
-                reverted, _orphaned = commit_naming(naming_projection=prepared_naming)
-        self._projection.drain()
+        commit_naming = partial(
+            self._store.control.rollback_operation,
+            row.operation_id,
+            rolled_back_at=datetime.now(timezone.utc),
+            split_identity=None if merging else absorbed,
+            merge_identities=(change.identity_id, absorbed) if merging else None,
+            projection_identity_ids=(change.identity_id, absorbed),
+        )
+        reverted, _orphaned = commit_with_naming(
+            commit_naming,
+            write_lock=self._write_lock,
+            prepare=lambda documents: self._embedding.prepare_naming_documents(documents, assets),
+            error_action="roll back an identity operation",
+        )
+        with self._write_lock:
+            self._projection.drain()
         return reverted
 
     def operations(self, *, limit: int = 100) -> tuple[MemoryOperationRecord, ...]:
@@ -696,7 +690,7 @@ class ControlPlane(Traced):
                 raise ValidationError("evidence_ids must be a sequence of memory IDs") from None
             requested = candidates
         elif query is not None:
-            prepared = self._materializer.materialize_content(query, operation)
+            prepared = self._materializer.materialize_content(query, operation.lease)
             reference = datetime.now(timezone.utc)
             outcome = self._retrieval.search_prepared(
                 prepared,
@@ -941,47 +935,39 @@ class ControlPlane(Traced):
             ):
                 raise RejectedOperation("unauthorized")
             forget_ids = operation.target_ids
+        commit_naming = partial(
+            self._store.control.apply_control_operation,
+            pending,
+            reinforce=reinforce,
+            correct_ids=correct_ids,
+            forget_ids=forget_ids,
+            # Re-checked inside the apply transaction, because everything above was read
+            # before it opened. A REINFORCE target must additionally still stand: a
+            # CORRECT between validation and here makes the proposal stale. `forget()`
+            # deliberately gets no such check -- forgetting a corrected record is legal.
+            require_active=(
+                *(target for target in operation.target_ids if target not in withdraw_retained),
+                *operation.evidence_ids,
+            ),
+            withdraw_retained=tuple(withdraw_retained),
+            require_unretired=(
+                operation.target_ids if operation.intent is MemoryIntent.REINFORCE else ()
+            ),
+            require_visible=operation.evidence_ids,
+            preserve_response_policies=not host_authored,
+            record_budget=(
+                self._settings.memory_budget_records if forget_ids and not host_authored else None
+            ),
+        )
+        logged = commit_with_naming(
+            commit_naming,
+            write_lock=self._write_lock,
+            prepare=lambda documents: self._embedding.prepare_naming_documents(documents, assets),
+            error_action="apply a memory operation",
+        )
+        if logged is None:
+            raise RejectedOperation("duplicate")
         with self._write_lock:
-            with translate_storage_errors("apply a memory operation"):
-                commit_naming = partial(
-                    self._store.control.apply_control_operation,
-                    pending,
-                    reinforce=reinforce,
-                    correct_ids=correct_ids,
-                    forget_ids=forget_ids,
-                    # Re-checked inside the apply transaction, because everything above was read
-                    # before it opened. A REINFORCE target must additionally still stand: a
-                    # CORRECT between validation and here makes the proposal stale. `forget()`
-                    # deliberately gets no such check -- forgetting a corrected record is legal.
-                    require_active=(
-                        *(
-                            target
-                            for target in operation.target_ids
-                            if target not in withdraw_retained
-                        ),
-                        *operation.evidence_ids,
-                    ),
-                    withdraw_retained=tuple(withdraw_retained),
-                    require_unretired=(
-                        operation.target_ids if operation.intent is MemoryIntent.REINFORCE else ()
-                    ),
-                    require_visible=operation.evidence_ids,
-                    preserve_response_policies=not host_authored,
-                    record_budget=(
-                        self._settings.memory_budget_records
-                        if forget_ids and not host_authored
-                        else None
-                    ),
-                )
-                try:
-                    logged = commit_naming()
-                except NamingPreparationRequired as pending_naming:
-                    prepared_naming = self._embedding.prepare_naming_documents(
-                        pending_naming.documents, assets
-                    )
-                    logged = commit_naming(naming_projection=prepared_naming)
-            if logged is None:
-                raise RejectedOperation("duplicate")
             self._projection.drain()
         return logged
 
@@ -1106,7 +1092,7 @@ class ControlPlane(Traced):
             place_id = episode.place_id
         prepared = replace(
             prepare_memory(
-                self._materializer.materialize_content(proposal.content, assets),
+                self._materializer.materialize_content(proposal.content, assets.lease),
                 occurred_at=episode.occurred_at,
                 occurred_end=episode.occurred_end,
                 metadata=metadata,
@@ -1227,7 +1213,7 @@ class ControlPlane(Traced):
         )
         prepared = replace(
             prepare_memory(
-                self._materializer.materialize_content(proposal.content, assets),
+                self._materializer.materialize_content(proposal.content, assets.lease),
                 occurred_at=None,
                 occurred_end=None,
                 # A name is not observed anywhere: who somebody is stays true in the next room,
@@ -1245,23 +1231,22 @@ class ControlPlane(Traced):
             context=context,
         )
 
-        # Hold the lock while `_commit_formation` prepares the assertion and projection vectors
-        # and commits both, so no concurrent naming write can invalidate the preview.
-        with self._write_lock:
-            logged = self._formation.commit(
-                tuple((prepared, source.id, proposal.confidence) for source in sources),
-                (),
-                assets=assets,
-                completed_at=now,
-                recipe=self._backends.consolidation_recipe,
-                operation=pending,
-                # Re-checked inside the apply transaction, because everything above was read
-                # before it opened: forgotten, hidden or retired evidence makes the naming
-                # stale, and the dispatch turns that into a `stale` rejection.
-                require_visible=operation.evidence_ids,
-                preserve_response_policies=not host_authored,
-                projection_identity_id=identity_id,
-            )
+        # `_formation_lock` already serializes naming and consolidation applies; let
+        # `Formation.commit` release `_write_lock` while preparing naming embeddings.
+        logged = self._formation.commit(
+            tuple((prepared, source.id, proposal.confidence) for source in sources),
+            (),
+            assets=assets,
+            completed_at=now,
+            recipe=self._backends.consolidation_recipe,
+            operation=pending,
+            # Re-checked inside the apply transaction, because everything above was read
+            # before it opened: forgotten, hidden or retired evidence makes the naming
+            # stale, and the dispatch turns that into a `stale` rejection.
+            require_visible=operation.evidence_ids,
+            preserve_response_policies=not host_authored,
+            projection_identity_id=identity_id,
+        )
         if logged is None:
             raise RejectedOperation("duplicate")
         return logged

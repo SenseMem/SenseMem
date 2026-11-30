@@ -1,4 +1,4 @@
-"""Stream values values and pure operations for the public SDK."""
+"""Stream values and pure operations for the public SDK."""
 
 from __future__ import annotations
 
@@ -9,8 +9,14 @@ from enum import Enum
 from pathlib import Path
 from typing import TypeAlias
 
-from sensemem._validation import positive_int
-from sensemem._value_validation import _optional_text, _require_aware, _require_interval, _text
+from sensemem._validation import (
+    nonempty_text,
+    optional_text,
+    positive_int,
+    require_aware,
+    require_interval,
+    strict_bool,
+)
 from sensemem.content import AssetRef, Blob, ContentInput, _stream_content
 from sensemem.context_bundle import ContextBundle
 from sensemem.exceptions import ValidationError
@@ -35,7 +41,7 @@ class StreamInput:
 
     def __post_init__(self) -> None:
         content = _stream_content(self.content)
-        _require_interval(self.occurred_at, self.occurred_end)
+        require_interval(self.occurred_at, self.occurred_end)
         if not isinstance(self.memory_type, MemoryCategory):
             raise ValidationError("memory_type is invalid")
         metadata = self.metadata
@@ -50,17 +56,17 @@ class StreamInput:
         object.__setattr__(
             self,
             "transcript",
-            _optional_text(self.transcript, "stream transcript"),
+            optional_text(self.transcript, "stream transcript"),
         )
         object.__setattr__(
             self,
             "description",
-            _optional_text(self.description, "stream description"),
+            optional_text(self.description, "stream description"),
         )
         object.__setattr__(
             self,
             "interpretation",
-            _optional_text(self.interpretation, "stream interpretation"),
+            optional_text(self.interpretation, "stream interpretation"),
         )
 
 
@@ -87,9 +93,7 @@ class PCMChunk:
         if not isinstance(self.data, bytes) or not self.data:
             raise ValidationError("PCM chunk data must be non-empty bytes")
         for name in ("sample_rate_hz", "channels", "sample_width_bytes"):
-            value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-                raise ValidationError(f"PCM {name} must be a positive integer")
+            positive_int(getattr(self, name), f"PCM {name}")
         if self.sample_width_bytes > 4:
             raise ValidationError("PCM sample_width_bytes must be between one and four")
         frame_bytes = self.channels * self.sample_width_bytes
@@ -97,8 +101,8 @@ class PCMChunk:
             raise ValidationError("PCM format exceeds WAV limits")
         if len(self.data) % frame_bytes:
             raise ValidationError("PCM chunk data must contain complete sample frames")
-        object.__setattr__(self, "stream_id", _text(self.stream_id, "stream_id"))
-        _require_aware(self.occurred_at, "PCM occurred_at")
+        object.__setattr__(self, "stream_id", nonempty_text(self.stream_id, "stream_id"))
+        require_aware(self.occurred_at, "PCM occurred_at")
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,10 +114,9 @@ class VADPacket:
     occurred_at: datetime | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.active, bool):
-            raise ValidationError("VAD active must be a boolean")
-        object.__setattr__(self, "stream_id", _text(self.stream_id, "stream_id"))
-        _require_aware(self.occurred_at, "VAD occurred_at")
+        strict_bool(self.active, "VAD active")
+        object.__setattr__(self, "stream_id", nonempty_text(self.stream_id, "stream_id"))
+        require_aware(self.occurred_at, "VAD occurred_at")
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,8 +131,8 @@ class ASRPartial:
         if not isinstance(self.text, str):
             raise ValidationError("ASR partial text must be text")
         object.__setattr__(self, "text", self.text.strip())
-        object.__setattr__(self, "stream_id", _text(self.stream_id, "stream_id"))
-        _require_aware(self.occurred_at, "ASR occurred_at")
+        object.__setattr__(self, "stream_id", nonempty_text(self.stream_id, "stream_id"))
+        require_aware(self.occurred_at, "ASR occurred_at")
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,8 +149,8 @@ class AcousticBoundary:
                 object.__setattr__(self, "boundary", AudioBoundary(self.boundary))
             except (TypeError, ValueError):
                 raise ValidationError("audio boundary is invalid") from None
-        object.__setattr__(self, "stream_id", _text(self.stream_id, "stream_id"))
-        _require_aware(self.occurred_at, "audio boundary occurred_at")
+        object.__setattr__(self, "stream_id", nonempty_text(self.stream_id, "stream_id"))
+        require_aware(self.occurred_at, "audio boundary occurred_at")
 
 
 AudioStreamPacket: TypeAlias = PCMChunk | VADPacket | ASRPartial | AcousticBoundary
@@ -172,8 +175,8 @@ class VisionFrame:
     def __post_init__(self) -> None:
         if not isinstance(self.image, Blob) or not self.image.media_type.startswith("image/"):
             raise ValidationError("vision frame must contain an image Blob")
-        object.__setattr__(self, "stream_id", _text(self.stream_id, "stream_id"))
-        _require_aware(self.occurred_at, "vision frame occurred_at")
+        object.__setattr__(self, "stream_id", nonempty_text(self.stream_id, "stream_id"))
+        require_aware(self.occurred_at, "vision frame occurred_at")
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,8 +191,8 @@ class VisionPartial:
         if not isinstance(self.text, str):
             raise ValidationError("vision partial text must be text")
         object.__setattr__(self, "text", self.text.strip())
-        object.__setattr__(self, "stream_id", _text(self.stream_id, "stream_id"))
-        _require_aware(self.occurred_at, "vision partial occurred_at")
+        object.__setattr__(self, "stream_id", nonempty_text(self.stream_id, "stream_id"))
+        require_aware(self.occurred_at, "vision partial occurred_at")
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,8 +209,8 @@ class SceneBoundary:
                 object.__setattr__(self, "boundary", VisionBoundary(self.boundary))
             except (TypeError, ValueError):
                 raise ValidationError("vision boundary is invalid") from None
-        object.__setattr__(self, "stream_id", _text(self.stream_id, "stream_id"))
-        _require_aware(self.occurred_at, "vision boundary occurred_at")
+        object.__setattr__(self, "stream_id", nonempty_text(self.stream_id, "stream_id"))
+        require_aware(self.occurred_at, "vision boundary occurred_at")
 
 
 VisionStreamPacket: TypeAlias = VisionFrame | VisionPartial | SceneBoundary
@@ -235,7 +238,7 @@ class StreamEvent:
                 object.__setattr__(self, "phase", StreamPhase(self.phase))
             except (TypeError, ValueError):
                 raise ValidationError("stream phase is invalid") from None
-        object.__setattr__(self, "stream_id", _text(self.stream_id, "stream_id"))
+        object.__setattr__(self, "stream_id", nonempty_text(self.stream_id, "stream_id"))
         if self.phase is StreamPhase.CANCEL:
             if self.item is not None:
                 raise ValidationError("cancel stream events must not contain an item")
@@ -303,14 +306,13 @@ class StreamCommit:
     def __post_init__(self) -> None:
         if not isinstance(self.record, MemoryRecord):
             raise ValidationError("stream commit values are invalid")
-        if not isinstance(self.pending_settlement, bool):
-            raise ValidationError("stream commit pending_settlement must be a boolean")
+        strict_bool(self.pending_settlement, "stream commit pending_settlement")
         if self.prefetch is not None and not isinstance(self.prefetch, PrefetchResult):
             raise ValidationError("stream prefetch result is invalid")
-        error = _optional_text(self.retrieval_error, "stream retrieval_error")
+        error = optional_text(self.retrieval_error, "stream retrieval_error")
         if (self.prefetch is not None and error is not None) or (
             self.prefetch is None and error is None and not self.pending_settlement
         ):
             raise ValidationError("stream commit requires either prefetch or retrieval_error")
         object.__setattr__(self, "retrieval_error", error)
-        object.__setattr__(self, "stream_id", _text(self.stream_id, "stream_id"))
+        object.__setattr__(self, "stream_id", nonempty_text(self.stream_id, "stream_id"))

@@ -15,8 +15,7 @@ from sensemem import (
     RecordSemantics,
 )
 from sensemem.kernel.affect import resolve_affect_proposal
-from sensemem.kernel.formation_identity import history_identity_refusal
-from sensemem.kernel.formation_rules import formation_memory_id
+from sensemem.kernel.formation_rules import formation_memory_id, history_identity_refusal
 from sensemem.models.base import ModelInput
 
 _NOW = datetime(2026, 11, 16, tzinfo=timezone.utc)

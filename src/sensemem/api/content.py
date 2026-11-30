@@ -26,12 +26,15 @@ from pydantic import (
     Field,
     PrivateAttr,
     StringConstraints,
+    TypeAdapter,
     field_validator,
     model_validator,
 )
+from pydantic import ValidationError as PydanticValidationError
 
 from sensemem.content import AssetRef, Blob, ContentInput
 from sensemem.context_values import ContextBudget, ContextSupplement
+from sensemem.exceptions import ValidationError
 from sensemem.types import MemoryCategory, Modality
 
 MAX_TEXT_CHARACTERS = 65_536
@@ -40,6 +43,8 @@ MAX_TEXT_CHARACTERS = 65_536
 MAX_INLINE_MEDIA_BYTES = 8 * 1024 * 1024
 MAX_CONTENT_PARTS = 16
 
+# Non-empty, non-padded identifier or short text shared by REST bodies and MCP arguments.
+Identifier = Annotated[str, StringConstraints(min_length=1, pattern=r"^\S(?:.*\S)?$")]
 Text = Annotated[
     str,
     StringConstraints(
@@ -202,22 +207,40 @@ InputPart: TypeAlias = Annotated[
 ]
 Parts = Annotated[tuple[InputPart, ...], Field(min_length=1, max_length=MAX_CONTENT_PARTS)]
 Content: TypeAlias = Text | Parts
+_CONTENT_ADAPTER: TypeAdapter[Content] = TypeAdapter(Content)
+_INPUT_PART_ADAPTER: TypeAdapter[InputPart] = TypeAdapter(InputPart)
 
 
 def content_input(content: Content) -> ContentInput:
     """Normalize validated transport parts into one public ordered content value."""
     if isinstance(content, str):
         return content
-    atoms: list[str | Blob | AssetRef] = []
-    for part in content:
-        if isinstance(part, _InputText):
-            atoms.append(part.text)
-        else:
-            assert part._value is not None
-            atoms.append(
-                part._value.blob if isinstance(part._value, _DecodedMedia) else part._value
-            )
-    return tuple(atoms)
+    return tuple(_part_atom(part) for part in content)
+
+
+def decode_input_part(value: object) -> str | Blob | AssetRef:
+    """Validate and decode one JSON transport part into its SDK content atom."""
+    try:
+        part = _INPUT_PART_ADAPTER.validate_python(value)
+    except PydanticValidationError as error:
+        raise ValidationError(error.errors()[0]["msg"]) from None
+    return _part_atom(part)
+
+
+def decode_content(value: object) -> ContentInput:
+    """Validate and decode a JSON string or part list using the shared transport contract."""
+    try:
+        validated = _CONTENT_ADAPTER.validate_python(value)
+    except PydanticValidationError as error:
+        raise ValidationError(error.errors()[0]["msg"]) from None
+    return content_input(validated)
+
+
+def _part_atom(part: InputPart) -> str | Blob | AssetRef:
+    if isinstance(part, _InputText):
+        return part.text
+    assert part._value is not None
+    return part._value.blob if isinstance(part._value, _DecodedMedia) else part._value
 
 
 # The compilation bounds both transports accept. REST publishes it as `ContextBudgetRequest` and

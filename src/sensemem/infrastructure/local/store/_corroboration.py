@@ -7,24 +7,27 @@ import sqlite3
 from collections import deque
 from dataclasses import replace
 
-from sensemem.infrastructure.local.store._codec import optional_row_text, row_text
-from sensemem.kernel.corroboration import (
+from sensemem._corroboration import (
     Assessment,
     EvidenceNode,
     SupportSummary,
     independent_support,
 )
+from sensemem.infrastructure.local.store._codec import optional_row_text, row_text
 
 _MAX_NODES = 256
 _MAX_MEMBER_ROWS = 4096
 _LOGGER = logging.getLogger(__name__)
+EVIDENCE_RECIPE_KEY = "evidence.projection_recipe"
+INDEPENDENT_EVIDENCE_RECIPE = "independent-v2"
 
 
 def independent_evidence_enabled(connection: sqlite3.Connection) -> bool:
     row = connection.execute(
-        "SELECT value FROM store_metadata WHERE key = 'evidence.projection_recipe'"
+        "SELECT value FROM store_metadata WHERE key = ?",
+        (EVIDENCE_RECIPE_KEY,),
     ).fetchone()
-    return row is not None and row_text(row, "value") == "independent-v2"
+    return row is not None and row_text(row, "value") == INDEPENDENT_EVIDENCE_RECIPE
 
 
 def evidence_support(

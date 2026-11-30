@@ -5,9 +5,9 @@ from __future__ import annotations
 import math
 import threading
 from collections.abc import Iterable, Sequence
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from contextvars import copy_context
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, ConfigDict, Field, FiniteFloat
@@ -21,10 +21,11 @@ from sensemem._telemetry import (
 )
 from sensemem._validation import nonempty_text, optional_text, positive_int, server_base_url
 from sensemem.exceptions import ModelError, ValidationError
+from sensemem.models._concurrency import LifecycleGate, ordered_calls
 from sensemem.models._media import asset_url_part
+from sensemem.models._openai_protocol import http_status_reason
 from sensemem.models.base import ModelInput, _modalities
-from sensemem.models.reranking import reranking_inputs
-from sensemem.prompts import reranking as prompts
+from sensemem.models.reranking import rerank_with_media_fusion, reranking_inputs
 from sensemem.types import Modality
 
 if TYPE_CHECKING:
@@ -62,6 +63,7 @@ class _RequestUsage:
     reported: int = 0
     input_tokens: int = 0
     total_tokens: int = 0
+    lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 class VLLMReranker:
@@ -128,9 +130,7 @@ class VLLMReranker:
         self._workers = ThreadPoolExecutor(
             max_workers=self._request_concurrency, thread_name_prefix="sensemem-reranking"
         )
-        self._condition = threading.Condition()
-        self._closed = False
-        self._active_requests = 0
+        self._gate = LifecycleGate()
 
     @property
     def reranking_capabilities(self) -> frozenset[Modality]:
@@ -142,64 +142,32 @@ class VLLMReranker:
 
     def rerank(self, query: ModelInput, documents: Sequence[ModelInput]) -> tuple[float, ...]:
         batch = reranking_inputs(query, documents, self._capabilities)
-        with self._condition:
-            if self._closed:
-                raise ModelError("reranking backend is closed", stage="reranking")
-            if not batch:
-                return ()
-            self._active_requests += 1
+        if not batch:
+            self._gate.require_open("reranking backend is closed", stage="reranking")
+            mark_model_requests(0, token_usage_expected=0)
+            return ()
         usage = _RequestUsage()
-        try:
-            if self._media_candidates is None:
-                return self._score(query, batch, usage)
-            text_query = ModelInput(text=query.text or prompts.MEDIA_QUERY_FALLBACK)
-            scores = list(
-                self._score(
-                    text_query,
-                    tuple(
-                        ModelInput(text=row.text or prompts.MEDIA_DOCUMENT_FALLBACK)
-                        for row in batch
-                    ),
-                    usage,
+        with self._gate.enter("reranking backend is closed", stage="reranking"):
+            try:
+                if self._media_candidates is None:
+                    return self._score(query, batch, usage)
+                return rerank_with_media_fusion(
+                    query,
+                    batch,
+                    score_fn=lambda q, docs: self._score(q, docs, usage),
+                    media_candidates=self._media_candidates,
+                    media_weight=self._media_weight,
                 )
-            )
-            eligible = sorted(
-                (index for index, row in enumerate(batch) if row.assets or query.assets),
-                key=lambda index: (-scores[index], index),
-            )[: self._media_candidates]
-            if eligible:
-                from opentelemetry.trace import get_current_span
-
-                get_current_span().set_attribute(
-                    "sensemem.reranking.media_candidates", len(eligible)
-                )
-                refined = self._score(query, tuple(batch[index] for index in eligible), usage)
-                for index, value in zip(eligible, refined, strict=True):
-                    if not 0 <= scores[index] <= 1 or not 0 <= value <= 1:
-                        raise ModelError(
-                            "fusion requires probability scores",
-                            reason="response_invalid",
-                            stage="reranking",
-                        )
-                    base = min(max(scores[index], 1e-7), 1 - 1e-7)
-                    media = min(max(value, 1e-7), 1 - 1e-7)
-                    logit = (1 - self._media_weight) * math.log(
-                        base / (1 - base)
-                    ) + self._media_weight * math.log(media / (1 - media))
-                    scores[index] = 1 / (1 + math.exp(-logit))
-            return tuple(scores)
-        finally:
-            record_model_usage(
-                input_tokens=usage.input_tokens if usage.reported else None,
-                output_tokens=0,
-                total_tokens=usage.total_tokens if usage.reported else None,
-                request_count=usage.requests,
-                expected_requests=usage.requests,
-                reported_requests=usage.reported,
-            )
-            with self._condition:
-                self._active_requests -= 1
-                self._condition.notify_all()
+            finally:
+                if usage.requests > 0:
+                    record_model_usage(
+                        input_tokens=usage.input_tokens if usage.reported else None,
+                        output_tokens=0,
+                        total_tokens=usage.total_tokens if usage.reported else None,
+                        request_count=usage.requests,
+                        expected_requests=usage.requests,
+                        reported_requests=usage.reported,
+                    )
 
     def _score(
         self, query: ModelInput, batch: Sequence[ModelInput], usage: _RequestUsage
@@ -208,11 +176,8 @@ class VLLMReranker:
 
         query_payload = _score_input(query, {})
         headers = {} if self._api_key is None else {"Authorization": f"Bearer {self._api_key}"}
-        scores = [0.0] * len(batch)
-        pending: dict[Future[httpx2.Response], int] = {}
-        request_lock = threading.Lock()
 
-        def request(start: int) -> httpx2.Response:
+        def score_chunk(start: int) -> tuple[float, ...]:
             chunk = batch[start : start + self._batch_size]
             cache: dict[str, str] = {}
             payload = {
@@ -220,11 +185,11 @@ class VLLMReranker:
                 "queries": query_payload,
                 "documents": [_score_input(document, cache) for document in chunk],
             }
-            with request_lock:
+            with usage.lock:
                 usage.requests += 1
                 mark_model_requests(usage.requests)
             try:
-                return self._client.post(
+                response = self._client.post(
                     self._url, json=payload, headers=headers, timeout=self._timeout
                 )
             except httpx2.TimeoutException:
@@ -235,41 +200,22 @@ class VLLMReranker:
                 raise ModelError(
                     "reranking connection failed", reason="connection_failed", stage="reranking"
                 ) from None
+            return _response_scores(response, len(chunk), usage)
 
-        starts = iter(range(0, len(batch), self._batch_size))
-        try:
-            for _ in range(
-                min(self._request_concurrency, math.ceil(len(batch) / self._batch_size))
-            ):
-                start = next(starts)
-                pending[self._workers.submit(copy_context().run, request, start)] = start
-            while pending:
-                done, _remaining = wait(pending, return_when=FIRST_COMPLETED)
-                for future in done:
-                    start = pending.pop(future)
-                    count = min(self._batch_size, len(batch) - start)
-                    scores[start : start + count] = _response_scores(future.result(), count, usage)
-                for _ in done:
-                    next_start = next(starts, None)
-                    if next_start is None:
-                        break
-                    pending[self._workers.submit(copy_context().run, request, next_start)] = (
-                        next_start
-                    )
-            return tuple(scores)
-        finally:
-            # A failed call owns its media until every started reader has stopped.
-            for future in pending:
-                future.cancel()
-            wait(pending)
+        chunks = ordered_calls(
+            tuple(partial(score_chunk, start) for start in range(0, len(batch), self._batch_size)),
+            concurrency=self._request_concurrency,
+            executor=self._workers,
+        )
+        return tuple(score for chunk in chunks for score in chunk)
 
     def close(self) -> None:
-        with self._condition:
-            self._closed = True
-            self._condition.wait_for(lambda: self._active_requests == 0)
+        def shutdown() -> None:
             self._workers.shutdown(wait=True)
             if not self._client.is_closed:
                 self._client.close()
+
+        self._gate.close(shutdown)
 
 
 def _score_input(value: ModelInput, cache: dict[str, str]) -> str | dict[str, object]:
@@ -293,16 +239,11 @@ def _response_scores(
     if request_id:
         record_model_request_id(request_id)
     if not response.is_success:
-        reason = {
-            401: "auth_failed",
-            403: "auth_failed",
-            408: "timeout",
-            413: "payload_too_large",
-            429: "rate_limited",
-        }.get(response.status_code)
-        if reason is None:
-            reason = "provider_unavailable" if response.status_code >= 500 else "request_rejected"
-        raise ModelError("reranking request failed", reason=reason, stage="reranking")
+        raise ModelError(
+            "reranking request failed",
+            reason=http_status_reason(response.status_code),
+            stage="reranking",
+        )
     try:
         result = _ScoreResponse.model_validate_json(response.content)
     except PydanticValidationError:
@@ -317,7 +258,8 @@ def _response_scores(
         record_model_request_id(result.id)
     record_model_provenance(response_model=result.model, system_fingerprint=None)
     if result.usage is not None:
-        usage.reported += 1
-        usage.input_tokens += result.usage.prompt_tokens
-        usage.total_tokens += result.usage.total_tokens
+        with usage.lock:
+            usage.reported += 1
+            usage.input_tokens += result.usage.prompt_tokens
+            usage.total_tokens += result.usage.total_tokens
     return tuple(row.score for row in sorted(result.data, key=lambda row: row.index))

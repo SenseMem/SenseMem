@@ -7,6 +7,7 @@ from datetime import datetime
 
 from sensemem._context_proofs import proof_support
 from sensemem._naming_conditions import is_naming_condition
+from sensemem._validation import non_negative_int
 from sensemem.context_rendering import compact_context, render_context
 from sensemem.context_values import (
     AffectCue,
@@ -67,12 +68,7 @@ class ContextBundle:
         if any(not isinstance(item, ContextSupplement) for item in supplements):
             raise ValidationError("supplements must contain ContextSupplement values")
         object.__setattr__(self, "supplements", supplements)
-        if (
-            isinstance(self.omitted_supplements, bool)
-            or not isinstance(self.omitted_supplements, int)
-            or self.omitted_supplements < 0
-        ):
-            raise ValidationError("omitted_supplements must be a non-negative integer")
+        non_negative_int(self.omitted_supplements, "omitted_supplements")
         # The affect section is the one whose entries carry more than a hit does, and every
         # transport reads that extra without asking. A plain hit here would serialize as an
         # affect cue with an empty hop, so the type is enforced rather than defaulted.

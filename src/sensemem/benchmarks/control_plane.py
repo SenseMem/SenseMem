@@ -21,13 +21,22 @@ from pathlib import Path
 
 import yaml
 
-from sensemem import MemorySettings
-from sensemem.configuration import MemorySpec, build_memory_composition
-from sensemem.control_values import MemoryIntent, MemoryOperationRecord, MemoryOutcome
-from sensemem.memory import Memory
-from sensemem.models.base import ConsolidationBackend, EmbeddingBackend, FormationInput
-from sensemem.semantics import FormationProposal
-from sensemem.types import Modality, RecordKind
+from sensemem import (
+    ConsolidationBackend,
+    EmbeddingBackend,
+    FormationInput,
+    FormationProposal,
+    Memory,
+    MemoryIntent,
+    MemoryOperationRecord,
+    MemoryOutcome,
+    MemorySettings,
+    MemorySpec,
+    Modality,
+    RecordKind,
+    build_memory_composition,
+)
+from sensemem.benchmarks._contracts import positive_int
 
 # The scenario's own clock. Fixed, so two runs of one seed ingest byte-identical occurrence times.
 _EPOCH = datetime(2026, 1, 6, 9, tzinfo=timezone.utc)
@@ -343,7 +352,7 @@ def main(argv: Sequence[str] | None = None, *, prog: str | None = None) -> int:
         ),
     )
     parser.add_argument("--data-dir", type=Path, required=True)
-    parser.add_argument("--persons", type=_positive_int, default=4)
+    parser.add_argument("--persons", type=positive_int, default=4)
     parser.add_argument("--seed", type=int, default=42)
     arguments = parser.parse_args(argv)
     composition = build_memory_composition(_config(arguments.config))
@@ -370,13 +379,6 @@ def _config(path: Path) -> MemorySpec:
         raise ValueError(f"configuration {path} must be a mapping")
     values = {name: value for name, value in document.items() if name != "benchmark"}
     return MemorySpec.model_validate(values)
-
-
-def _positive_int(value: str) -> int:
-    number = int(value)
-    if number <= 0:
-        raise argparse.ArgumentTypeError("must be a positive integer")
-    return number
 
 
 if __name__ == "__main__":

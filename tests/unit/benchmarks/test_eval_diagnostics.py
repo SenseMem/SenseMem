@@ -16,14 +16,27 @@ import pytest
 from sensemem import AnswerChunk, AnswerResult, AsyncMemory, SearchHit
 from sensemem._telemetry import _record_generation_inputs, _record_retrieval_results
 from sensemem.benchmarks.eval_adapters import EvalQuestion, EvalUnit, LoadedTask, MemoryItem
-from sensemem.benchmarks.eval_answers import _answer_many, _answer_span
+from sensemem.benchmarks.eval_answers import (
+    _answer_many,
+    _answer_span,
+)
+from sensemem.benchmarks.eval_answers import (
+    cache_outcome as _cache_outcome,
+)
+from sensemem.benchmarks.eval_answers import (
+    cached_results as _cached_results,
+)
 from sensemem.benchmarks.eval_arms import _Arm, _BaselineGenerator
 from sensemem.benchmarks.eval_cache import CachedAnswer, ResponseCache
-from sensemem.benchmarks.eval_evidence import EvidenceInterval
-from sensemem.benchmarks.eval_options import EvaluationOptions
+from sensemem.benchmarks.eval_config import EvaluationOptions
 from sensemem.benchmarks.eval_report import _with_grounding_loss
-from sensemem.benchmarks.eval_results import SampleResult, _AnswerOutcome
-from sensemem.benchmarks.eval_samples import _cache_outcome, _cached_results
+from sensemem.benchmarks.eval_results import (
+    EvidenceInterval,
+    SampleResult,
+    _AnswerOutcome,
+    quality_diagnostics,
+    summarize_diagnostics,
+)
 from sensemem.benchmarks.eval_telemetry import EvaluationTelemetry
 from sensemem.benchmarks.task_catalog import TaskSpec
 
@@ -54,8 +67,7 @@ def _sample(**changes: object) -> SampleResult:
 
 
 def _diagnose(sample: SampleResult) -> dict[str, Any]:
-    module = importlib.import_module("sensemem.benchmarks.eval_diagnostics")
-    result: dict[str, Any] = module.quality_diagnostics(sample)
+    result: dict[str, Any] = quality_diagnostics(sample)
     return result
 
 
@@ -144,14 +156,13 @@ def test_text_only_sources_are_reported_without_full_or_reader_coverage() -> Non
 
 
 def test_conditional_scores_count_unknown_observations_separately() -> None:
-    module = importlib.import_module("sensemem.benchmarks.eval_diagnostics")
     full = _sample(
         generation_evidence=(
             EvidenceInterval("m1", "s1", None, None),
             EvidenceInterval("m2", "s2", None, None),
         )
     )
-    summary = module.summarize_diagnostics((full, _sample(), _sample(metadata={})))
+    summary = cast(dict[str, Any], summarize_diagnostics((full, _sample(), _sample(metadata={}))))
     layer = summary["layers"]["organization"]
     assert layer["observed_count"] == 1
     assert layer["coverage_measured_count"] == 1

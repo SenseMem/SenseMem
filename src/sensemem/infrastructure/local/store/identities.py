@@ -11,6 +11,7 @@ from typing import Literal
 from sensemem.identity import ConsentState, IdentityErasure, IdentityProfile
 from sensemem.infrastructure.local.store._codec import (
     SQLITE_PARAMETER_BATCH,
+    batched_ids,
     datetime_text,
     optional_row_text,
     prepare_write_batch,
@@ -39,9 +40,8 @@ from sensemem.infrastructure.local.store._lineage import (
 )
 from sensemem.infrastructure.local.store._naming_projection import validate_speech_projection
 from sensemem.infrastructure.local.store._operations import active_operation_id, insert_operation
-from sensemem.infrastructure.local.store._outbox import queue_identity_projection
+from sensemem.infrastructure.local.store.index import queue_identity_projection
 from sensemem.infrastructure.local.store.records import (
-    MemoryRecords,
     delete_memory,
     replace_memory_embeddings,
 )
@@ -52,11 +52,9 @@ from sensemem.infrastructure.local.store.rows import (
     StoredMemory,
     StoredOperation,
     require_identifier,
-    require_optional_identifier,
     validated_identity_modality,
     validated_identity_name,
 )
-from sensemem.spatial import SpatialContext
 from sensemem.types import EvidenceBasis, RecordKind
 
 
@@ -340,10 +338,8 @@ class IdentityRegistry:
         self,
         *,
         connections: Connections,
-        records: MemoryRecords,
     ) -> None:
         self._connections = connections
-        self._records = records
 
     def naming_projection_after_delete(
         self,
@@ -611,93 +607,6 @@ class IdentityRegistry:
                 batch = ids[offset : offset + SQLITE_PARAMETER_BATCH // 3]
                 merge_named_identity_links(connection, batch, named, links)
         return {memory_id: tuple(sorted(entries)) for memory_id, entries in sorted(links.items())}
-
-    def read_co_derived_event_ids(
-        self,
-        memory_ids: Sequence[str],
-        *,
-        valid_at: datetime | None = None,
-        known_at: datetime | None = None,
-        near: SpatialContext | None = None,
-        radius_m: float | None = None,
-        place_id: str | None = None,
-        identity_id: str | None = None,
-    ) -> dict[str, tuple[str, ...]]:
-        """Return, per memory, the active event records formed from the same observations.
-
-        The edge is shared evidence: an event is reported for a memory exactly when both cite
-        one `memory_evidence.source_memory_id`. That is co-occurrence inside one capture and
-        not a cause, and the memory itself is never its own co-derived event. The candidates are
-        then read through `read_memories(active_only=True)` under every scope axis a search
-        hydration applies, so a retired version, a hidden assertion, a forgotten record, and
-        anything outside the asked-for validity, pose, or place are all left out. That second
-        read is its own transaction: a `known_at` pins what both see, and without one a write
-        landing between them can only remove an event from the hop, never add one the join did
-        not already hold. Empty entries are dropped, so a missing key means no event shares this
-        memory's observations.
-        """
-        ids = tuple(dict.fromkeys(memory_ids))
-        for memory_id in ids:
-            require_identifier(memory_id, "memory_id")
-        require_optional_identifier(place_id, "place_id")
-        require_optional_identifier(identity_id, "identity_id")
-        if not ids:
-            return {}
-        # Both evidence sides are read as of the same transaction time the versions are, so a
-        # link retired after `known_at` still joins the pair it joined then.
-        current = "{alias}.retired_at IS NULL"
-        as_of = (
-            "{alias}.recorded_at <= ? AND ({alias}.retired_at IS NULL OR {alias}.retired_at > ?)"
-        )
-        clause = current if known_at is None else as_of
-        known_parameters: tuple[object, ...] = (
-            () if known_at is None else (datetime_text(known_at), datetime_text(known_at))
-        )
-        derived: dict[str, list[str]] = {}
-        # Half a batch: each statement binds the cue IDs once and the time bounds twice.
-        with self._connections.read_transaction() as connection:
-            for offset in range(0, len(ids), SQLITE_PARAMETER_BATCH // 2):
-                batch = ids[offset : offset + SQLITE_PARAMETER_BATCH // 2]
-                placeholders = ", ".join("?" for _memory_id in batch)
-                for row in connection.execute(
-                    f"""
-                    SELECT DISTINCT cue.memory_id AS memory_id, ev.memory_id AS event_id
-                    FROM memory_evidence AS cue
-                    JOIN memory_evidence AS ev
-                        ON ev.source_memory_id = cue.source_memory_id
-                        AND ev.memory_id <> cue.memory_id
-                    JOIN memory_semantics AS s ON s.memory_id = ev.memory_id
-                    WHERE cue.memory_id IN ({placeholders}) AND s.kind = ?
-                      AND {clause.format(alias="cue")} AND {clause.format(alias="ev")}
-                    """,
-                    (*batch, RecordKind.EVENT.value, *known_parameters, *known_parameters),
-                ).fetchall():
-                    derived.setdefault(row_text(row, "memory_id"), []).append(
-                        row_text(row, "event_id")
-                    )
-        if not derived:
-            return {}
-        candidates = tuple(
-            dict.fromkeys(event_id for events in derived.values() for event_id in events)
-        )
-        active = {
-            memory.memory_id
-            for memory in self._records.read_memories(
-                candidates,
-                valid_at=valid_at,
-                known_at=known_at,
-                near=near,
-                radius_m=radius_m,
-                place_id=place_id,
-                identity_id=identity_id,
-                active_only=True,
-            )
-        }
-        return {
-            memory_id: standing
-            for memory_id, events in sorted(derived.items())
-            if (standing := tuple(sorted(event for event in events if event in active)))
-        }
 
     def identity_profile(self, identity_id: str) -> IdentityProfile | None:
         """Return one identity's profile, or None when it does not exist.
@@ -1113,26 +1022,27 @@ class IdentityRegistry:
         candidates = tuple(dict.fromkeys(memory_ids))
         if not candidates:
             return ()
-        placeholders = ", ".join("?" for _memory_id in candidates)
+        found: list[str] = []
         with self._connections.connection() as connection:
             resolved_id = resolve_identity_id(connection, identity_id)
             if resolved_id is None:
                 return ()
-            rows = connection.execute(
-                f"""
-                SELECT DISTINCT ma.memory_id
-                FROM memory_assets AS ma
-                WHERE ma.memory_id IN ({placeholders}) AND (
-                    EXISTS (
-                        SELECT 1 FROM speech_segments AS s
-                        WHERE s.asset_id = ma.asset_id AND s.speaker_id = ?
-                    ) OR EXISTS (
-                        SELECT 1 FROM face_observations AS f
-                        WHERE f.asset_id = ma.asset_id AND f.identity_id = ?
+            for batch, placeholders in batched_ids(candidates):
+                rows = connection.execute(
+                    f"""
+                    SELECT DISTINCT ma.memory_id
+                    FROM memory_assets AS ma
+                    WHERE ma.memory_id IN ({placeholders}) AND (
+                        EXISTS (
+                            SELECT 1 FROM speech_segments AS s
+                            WHERE s.asset_id = ma.asset_id AND s.speaker_id = ?
+                        ) OR EXISTS (
+                            SELECT 1 FROM face_observations AS f
+                            WHERE f.asset_id = ma.asset_id AND f.identity_id = ?
+                        )
                     )
-                )
-                ORDER BY ma.memory_id
-                """,
-                (*candidates, resolved_id, resolved_id),
-            ).fetchall()
-        return tuple(row_text(row, "memory_id") for row in rows)
+                    """,
+                    (*batch, resolved_id, resolved_id),
+                ).fetchall()
+                found.extend(row_text(row, "memory_id") for row in rows)
+        return tuple(sorted(set(found)))

@@ -2,21 +2,30 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import platform
+import re
 from collections.abc import (
     Mapping,
     Sequence,
 )
-from dataclasses import replace
+from dataclasses import fields, replace
 from importlib import metadata
 from pathlib import Path
 from typing import cast
 
+import yaml
+from pydantic import SecretStr
+
 from sensemem import (
     DEFAULT_FUNASR_MODEL_ID,
+    EmbedTask,
     MemorySpec,
     Modality,
 )
+from sensemem.benchmarks._contracts import MODALITY_BY_SUFFIX
+from sensemem.benchmarks.artifact_io import encode_jsonl_bytes, replace_artifact_files
 from sensemem.benchmarks.baseline_prompts import (
     BLIND_PROMPT_VERSION,
     COMPILE_SURFACE_PROMPT_VERSION,
@@ -24,13 +33,17 @@ from sensemem.benchmarks.baseline_prompts import (
 )
 from sensemem.benchmarks.eval_adapters import (
     LoadedTask,
+    MediaManifest,
 )
 from sensemem.benchmarks.eval_arms import (
     _answers_through_ask,
     _requests_answer_policy,
 )
 from sensemem.benchmarks.eval_config import (
-    _MODALITY_BY_SUFFIX,
+    _CONFIG_FILE,
+    _PARTIAL_SAMPLES_FILE,
+    _RESULTS_FILE,
+    _SAMPLES_FILE,
     RETRIEVAL_CANDIDATE_LIMIT,
     _Arguments,
     _generation_temperature,
@@ -53,19 +66,19 @@ from sensemem.benchmarks.eval_metrics import (
 )
 from sensemem.benchmarks.eval_results import (
     DEFAULT_ARM,
-    EVAL_SCHEMA_VERSION,
-    SampleResult,
-)
-from sensemem.benchmarks.eval_runtime import (
-    _SDK_OPERATION_LIMIT,
-    _SDK_STREAM_LIMIT,
     EVAL_RUNNER_VERSION,
+    EVAL_SCHEMA_VERSION,
+    SDK_OPERATION_LIMIT,
+    SDK_STREAM_LIMIT,
+    SampleResult,
 )
 from sensemem.benchmarks.eval_telemetry import (
     EvaluationTelemetry,
 )
 from sensemem.benchmarks.model_config import (
+    DownloadSettings,
     ModelConfig,
+    ServerMetricsOverrides,
 )
 from sensemem.benchmarks.official_scorers import (
     retrieval_gold_ids,
@@ -80,9 +93,6 @@ from sensemem.configuration import (
     SentenceTransformersEmbeddingConfig,
 )
 from sensemem.models._openai_protocol import reasoning_model
-from sensemem.models.base import (
-    EmbedTask,
-)
 
 
 def _task_performance(
@@ -327,7 +337,7 @@ def _results(
         "media_roots": media_roots,
         "unit_concurrency": arguments.unit_concurrency,
         "ingest_concurrency": arguments.ingest_concurrency,
-        "effective_ingest_concurrency": min(arguments.ingest_concurrency, _SDK_OPERATION_LIMIT),
+        "effective_ingest_concurrency": min(arguments.ingest_concurrency, SDK_OPERATION_LIMIT),
         "request_concurrency": arguments.request_concurrency,
         "stream_answers": arguments.stream_answers,
         "recall_limit": arguments.recall_limit,
@@ -536,7 +546,7 @@ def _arm_provenance(
         "answer_delivery": "streamed" if arguments.stream_answers else "buffered",
         "effective_ask_concurrency": min(
             arguments.request_concurrency,
-            _SDK_STREAM_LIMIT if arguments.stream_answers else _SDK_OPERATION_LIMIT,
+            SDK_STREAM_LIMIT if arguments.stream_answers else SDK_OPERATION_LIMIT,
         ),
         "search_e2e_source": "post-answer public Memory.search replay",
         "evidence_budget_chars": evidence_budget_chars,
@@ -634,7 +644,7 @@ def _task_modalities(task: LoadedTask) -> list[str]:
         for item in unit.memories:
             for atom in item.content:
                 if isinstance(atom, Path):
-                    modality = _MODALITY_BY_SUFFIX.get(atom.suffix.casefold())
+                    modality = MODALITY_BY_SUFFIX.get(atom.suffix.casefold())
                     if modality is not None:
                         modalities.add(modality.value)
     return sorted(modalities)
@@ -669,3 +679,149 @@ def _regressed(comparisons: Sequence[Mapping[str, object]], *, threshold: float)
         ):
             return True
     return False
+
+
+_SECRET_CONFIG_KEYS = frozenset({"api_key", "authorization", "password", "secret", "token"})
+_OPAQUE_CONFIG_KEYS = frozenset({"extra_body"})
+_URL_USERINFO = re.compile(r"(?<=://)[^/@\s]+@")
+
+
+def write_artifacts(
+    arguments: _Arguments,
+    samples: Sequence[SampleResult],
+    results: Mapping[str, object],
+    *,
+    config_bytes: bytes | None = None,
+) -> None:
+    samples_bytes = encode_jsonl_bytes(sample.json() for sample in samples)
+    document = dict(results)
+    document["samples_sha256"] = hashlib.sha256(samples_bytes).hexdigest()
+    results_bytes = encode_jsonl_bytes((document,))
+    arguments.output_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    files = [
+        (arguments.output_path / _SAMPLES_FILE, samples_bytes),
+        (arguments.output_path / _RESULTS_FILE, results_bytes),
+    ]
+    if config_bytes is not None:
+        files.append((arguments.output_path / _CONFIG_FILE, config_bytes))
+    replace_artifact_files(files)
+    # The real samples file now holds everything the crash copy did.
+    (arguments.output_path / _PARTIAL_SAMPLES_FILE).unlink(missing_ok=True)
+
+
+def config_artifact(
+    arguments: _Arguments,
+    config: ModelConfig,
+    judge_config: _JudgeConfig,
+    memory_config: MemorySpec | None,
+    download: DownloadSettings,
+    server_metrics: ServerMetricsOverrides,
+) -> bytes:
+    """Serialize the resolved run configuration without serializing credentials."""
+    product = (
+        {
+            "embedding": None,
+            "generation": {
+                "provider": "openai",
+                "base_url": config.generation_base_url,
+                "model": config.generation_model,
+                "timeout": config.timeout_seconds,
+                "modalities": sorted(modality.value for modality in config.generation_capabilities),
+                "min_video_seconds": config.generation_min_video_seconds,
+            },
+        }
+        if memory_config is None
+        else _memory_config_payload(memory_config)
+    )
+    run = {
+        item.name: getattr(arguments, item.name)
+        for item in fields(_Arguments)
+        if item.name not in {"judge_model_args", "memory_config"}
+    }
+    document = {
+        "artifact": {
+            "kind": "sensemem-bench-effective-config",
+            "schema_version": 1,
+            "credentials": "omitted",
+        },
+        "product": product,
+        "benchmark": {
+            "judge": {
+                "model": judge_config.model,
+                "base_url": judge_config.base_url,
+                "timeout_seconds": judge_config.timeout_seconds,
+                "concurrency": judge_config.concurrency,
+            },
+            "download": {
+                "benchmarks_root": download.benchmarks_root,
+                "data_root": download.data_root,
+                "hf_home": download.hf_home,
+                "hf_endpoint": download.hf_endpoint,
+                "youtube_sleep_seconds": download.youtube_sleep_seconds,
+            },
+            "server_metrics": server_metrics.model_dump(mode="json"),
+            "run": run,
+        },
+    }
+    safe = _secret_free_yaml_value(document)
+    return yaml.safe_dump(safe, allow_unicode=True, sort_keys=True).encode("utf-8")
+
+
+def _secret_free_yaml_value(value: object) -> object:
+    """Convert a resolved config tree to safe YAML primitives and omit credential fields."""
+    if isinstance(value, Mapping):
+        result: dict[str, object] = {}
+        for key, item in value.items():
+            name = str(key)
+            normalized = name.casefold()
+            if normalized in _SECRET_CONFIG_KEYS:
+                continue
+            if normalized in _OPAQUE_CONFIG_KEYS and item:
+                result[name] = {"configured": True, "values": "omitted"}
+                continue
+            result[name] = _secret_free_yaml_value(item)
+        return result
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, (set, frozenset)):
+        return [_secret_free_yaml_value(item) for item in sorted(value, key=str)]
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        return [_secret_free_yaml_value(item) for item in value]
+    if isinstance(value, SecretStr):
+        return "<redacted>"
+    if isinstance(value, str):
+        return _URL_USERINFO.sub("", value)
+    return value
+
+
+def merged_manifest(
+    manifest: MediaManifest | None,
+    manifest_directory: Path | None,
+    generated: Mapping[str, object],
+) -> dict[str, object]:
+    payload = cast(
+        dict[str, object],
+        _absolute_manifest_paths(
+            {} if manifest is None else json.loads(manifest.source_json), manifest_directory
+        ),
+    )
+    merged = cast(dict[str, object], payload.get("tasks", {}))
+    merged.update(generated)
+    payload.update({"version": 1, "tasks": merged})
+    return payload
+
+
+def _absolute_manifest_paths(value: object, directory: Path | None) -> object:
+    if isinstance(value, list):
+        return [_absolute_manifest_paths(item, directory) for item in value]
+    if not isinstance(value, dict):
+        return value
+    result = {key: _absolute_manifest_paths(item, directory) for key, item in value.items()}
+    path = result.get("path")
+    if (
+        isinstance(path, str)
+        and directory is not None
+        and not Path(path).expanduser().is_absolute()
+    ):
+        result["path"] = str((directory / Path(path).expanduser()).resolve())
+    return result

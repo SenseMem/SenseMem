@@ -44,7 +44,6 @@ from sensemem.benchmarks import eval_console as eval_console_module
 from sensemem.benchmarks import eval_ingest as eval_ingest_module
 from sensemem.benchmarks import eval_metrics as eval_metrics_module
 from sensemem.benchmarks import eval_results as eval_results_module
-from sensemem.benchmarks import eval_samples as eval_samples_module
 from sensemem.benchmarks import eval_telemetry as eval_telemetry_module
 from sensemem.benchmarks.eval_adapters import (
     EvalQuestion,
@@ -52,9 +51,8 @@ from sensemem.benchmarks.eval_adapters import (
     LoadedTask,
     MemoryItem,
 )
-from sensemem.benchmarks.eval_evidence import EvidenceInterval
 from sensemem.benchmarks.eval_metrics import NOISE_FLOOR
-from sensemem.benchmarks.eval_results import SampleResult
+from sensemem.benchmarks.eval_results import EvidenceInterval, SampleResult
 from sensemem.benchmarks.eval_statistics import ScoredValue, percentile
 from sensemem.benchmarks.eval_telemetry import (
     ASK_RETRIEVAL_SPAN,
@@ -1305,10 +1303,10 @@ def test_candidate_pool_stops_at_the_question_cutoff() -> None:
         ),
     )
 
-    assert eval_samples_module._candidate_count(unit, unit.questions[0]) == 2
+    assert eval_answers_module._candidate_count(unit, unit.questions[0]) == 2
     for cutoff, count in ((0.0, 0), (10.0, 1), (29.9, 2), (30.0, 3), (None, 4), (20.0, 2)):
         assert (
-            eval_samples_module._candidate_count(
+            eval_answers_module._candidate_count(
                 unit, replace(unit.questions[0], cutoff_seconds=cutoff)
             )
             == count

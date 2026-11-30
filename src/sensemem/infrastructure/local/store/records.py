@@ -8,7 +8,6 @@ from collections.abc import Collection, Iterable, Sequence
 from datetime import datetime, timezone
 
 from sensemem.infrastructure.local.store._cache import ReadCache
-from sensemem.infrastructure.local.store._capture_queue import enqueue_capture
 from sensemem.infrastructure.local.store._codec import (
     SQLITE_PARAMETER_BATCH,
     asset_from_row,
@@ -19,7 +18,6 @@ from sensemem.infrastructure.local.store._codec import (
     row_text,
 )
 from sensemem.infrastructure.local.store._connections import Connections
-from sensemem.infrastructure.local.store._embeddings import write_embeddings
 from sensemem.infrastructure.local.store._identity import (
     dependent_naming_identities,
     displaced_naming_versions,
@@ -39,13 +37,14 @@ from sensemem.infrastructure.local.store._lineage import (
     version_retired,
     write_memory_context,
 )
-from sensemem.infrastructure.local.store._outbox import queue_memory_embeddings
 from sensemem.infrastructure.local.store._selection import (
     identity_scope,
     memory_in_scope,
     read_memory_contexts,
     select_memory_contexts,
 )
+from sensemem.infrastructure.local.store.errors import LocalStoreCapacityError
+from sensemem.infrastructure.local.store.index import queue_memory_embeddings, write_embeddings
 from sensemem.infrastructure.local.store.media import (
     commit_speech_plans,
     read_unreferenced_assets,
@@ -62,6 +61,33 @@ from sensemem.infrastructure.local.store.rows import (
 )
 from sensemem.spatial import SpatialContext
 from sensemem.types import EvidenceBasis, RecordKind
+
+MAX_PENDING_CAPTURES = 10_000
+
+
+def enqueue_capture(connection: sqlite3.Connection, memory_id: str, enqueued_at: datetime) -> None:
+    """Queue a captured memory for settlement; one already waiting keeps its earlier slot."""
+    if (
+        connection.execute(
+            "SELECT 1 FROM capture_queue WHERE memory_id = ?", (memory_id,)
+        ).fetchone()
+        is not None
+    ):
+        return
+    if (
+        connection.execute("SELECT count(*) FROM capture_queue").fetchone()[0]
+        >= MAX_PENDING_CAPTURES
+    ):
+        raise LocalStoreCapacityError(
+            "pending capture capacity exceeded; settle existing captures before retrying"
+        )
+    connection.execute(
+        """
+        INSERT INTO capture_queue (memory_id, enqueued_at) VALUES (?, ?)
+        ON CONFLICT (memory_id) DO NOTHING
+        """,
+        (memory_id, datetime_text(enqueued_at)),
+    )
 
 
 def read_memories(
@@ -668,7 +694,7 @@ class MemoryRecords:
                     by_id[row_text(row, "memory_id")] = row
             scoped, semantic_ids = select_memory_contexts(
                 connection,
-                tuple(memory_ids),
+                tuple(by_id),
                 valid_at=valid_at,
                 known_at=known_at,
                 near=near,

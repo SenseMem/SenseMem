@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from sensemem._resources import Closable, present_resources
 from sensemem._validation import nonempty_text
 from sensemem.candidate_sources import CandidateSource
 from sensemem.context_selection import ContextSelector
@@ -43,6 +44,25 @@ class MemoryPlugins:
     context_selector: ContextSelector | None = None
     ingestion_stages: tuple[IngestionStage, ...] = ()
     tools: ToolRegistry | None = None
+
+    def resources(self) -> tuple[Closable, ...]:
+        """Return every configured plugin in canonical teardown order."""
+        return present_resources(
+            self.tools,
+            self.query_policy,
+            self.candidate_source,
+            self.ranking_policy,
+            self.context_selector,
+            *self.ingestion_stages,
+            self.face_analyzer,
+            self.vision_describer,
+            self.transcriber,
+            self.consolidator,
+            self.former,
+            self.answerer,
+            self.reranker,
+            self.embedder,
+        )
 
 
 def validate_computation_plugins(

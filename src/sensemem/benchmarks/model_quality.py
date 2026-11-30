@@ -31,10 +31,10 @@ from sensemem import (
     GenerationBackend,
     Memory,
     MemorySettings,
+    OpenAICompletion,
     SenseMemError,
 )
 from sensemem.benchmarks.quality_support import CaseResult, QualityReport, _FixtureEmbedder
-from sensemem.models.openai_completion import OpenAICompletion
 
 FIXTURE_VERSION = "sensemem-reader-quality-v3"
 _REFERENCE_AT = datetime(2026, 1, 1, tzinfo=timezone.utc)

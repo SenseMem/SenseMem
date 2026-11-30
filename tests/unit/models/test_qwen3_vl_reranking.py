@@ -73,8 +73,10 @@ def test_invalid_probability_output_is_rejected(values: object) -> None:
 def test_resolve_revision_lazily_and_sanitize_inference_errors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import sensemem.models.sentence_transformers as sentence_transformers
+
     monkeypatch.setattr(
-        reranking,
+        sentence_transformers,
         "import_module",
         lambda name: SimpleNamespace(model_info=lambda _model: SimpleNamespace(sha=REVISION)),
     )

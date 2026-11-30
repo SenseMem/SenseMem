@@ -30,12 +30,12 @@ from sensemem import (
     MemorySettings,
     Modality,
     ObservationContext,
+    OpenAICompletion,
     RecordKind,
     RetrievalScope,
     SenseMemError,
 )
 from sensemem.benchmarks.quality_support import _FixtureEmbedder
-from sensemem.models.openai_completion import OpenAICompletion
 
 FIXTURE_VERSION = "sensemem-affective-quality-v5"
 DEFAULT_MODEL = "qwen3.8-omni-flash"

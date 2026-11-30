@@ -251,8 +251,9 @@ conjunction; provenance does not establish independent or complete semantic supp
 History is text-only, unique, excludes the primary target, and reports truncation. Retired
 background can inform interpretation but not support an affirmative proposal. Commit revalidates
 citations atomically. Canonical self-citation refuses the complete proposal without manufacturing
-a smaller clause; other valid proposals survive. Place and metadata inheritance requires agreement
-across cited sources; uncited background has no effect.
+a smaller clause. A proposal is also refused if its citations omit the primary observation or
+include a source absent from the offered batch and target history. Other valid proposals survive.
+Place and metadata inheritance requires agreement across cited sources.
 
 The bundled former receives aliases, enriched content/assets, occurrence/creation, basis,
 confidence, explicit validity, and spatial frame/anchor. It receives no identity roster.

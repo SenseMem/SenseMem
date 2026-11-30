@@ -22,8 +22,8 @@ from sensemem.infrastructure.local.store._identity import (
     delete_unobserved_identities,
     match_identities,
 )
-from sensemem.infrastructure.local.store._outbox import queue_asset_identity_projection
 from sensemem.infrastructure.local.store.errors import StaleOperationError
+from sensemem.infrastructure.local.store.index import queue_asset_identity_projection
 from sensemem.infrastructure.local.store.rows import (
     SpeechPlan,
     StoredAsset,

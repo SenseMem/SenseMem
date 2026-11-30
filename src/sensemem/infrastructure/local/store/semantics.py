@@ -5,8 +5,9 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Sequence
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime
 
+from sensemem._corroboration import EvidenceNode
 from sensemem.infrastructure.local.store._candidates import (
     FUNCTIONAL_CLAIM_PARAMETERS,
     FUNCTIONAL_CLAIM_SQL,
@@ -14,12 +15,12 @@ from sensemem.infrastructure.local.store._candidates import (
 from sensemem.infrastructure.local.store._codec import (
     SQLITE_PARAMETER_BATCH,
     datetime_text,
+    optional_row_text,
     prepare_write_batch,
     row_text,
 )
 from sensemem.infrastructure.local.store._connections import Connections
 from sensemem.infrastructure.local.store._corroboration import _load_nodes
-from sensemem.infrastructure.local.store._embeddings import write_embeddings
 from sensemem.infrastructure.local.store._identity import (
     reproject_named_identities,
     resolve_identity_id,
@@ -47,15 +48,14 @@ from sensemem.infrastructure.local.store._operations import (
     insert_operation,
     retained_evidence_edges,
 )
-from sensemem.infrastructure.local.store._recall import require_recall_filters
 from sensemem.infrastructure.local.store._selection import identity_scope, version_time_clause
 from sensemem.infrastructure.local.store.errors import (
     ProtectedMemoryError,
     ReplacementNotVisibleError,
     StaleOperationError,
 )
+from sensemem.infrastructure.local.store.index import queue_memory_embeddings, write_embeddings
 from sensemem.infrastructure.local.store.records import (
-    MemoryRecords,
     read_memories,
     write_memory,
 )
@@ -68,9 +68,11 @@ from sensemem.infrastructure.local.store.rows import (
     canonical_object_json,
     require_aware,
     require_identifier,
+    require_optional_identifier,
 )
-from sensemem.kernel.corroboration import EvidenceNode
+from sensemem.recall import RECALL_MAX_ROWS
 from sensemem.spatial import RetrievalScope, SpatialContext
+from sensemem.types import RecordKind
 
 
 class Semantics:
@@ -80,10 +82,8 @@ class Semantics:
         self,
         *,
         connections: Connections,
-        records: MemoryRecords,
     ) -> None:
         self._connections = connections
-        self._records = records
 
     def delivery_evidence(
         self, memory_id: str, *, scope: RetrievalScope | None = None
@@ -142,7 +142,12 @@ class Semantics:
         ids = tuple(dict.fromkeys(affect_ids))
         for memory_id in ids:
             require_identifier(memory_id, "affect_id")
-        require_recall_filters(None, None, limit)
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not 1 <= limit <= RECALL_MAX_ROWS
+        ):
+            raise ValueError(f"max_rows must be between 1 and {RECALL_MAX_ROWS}")
         if not ids:
             return RecallRead()
         version_clause, version_parameters = version_time_clause(
@@ -272,8 +277,8 @@ class Semantics:
         `forget_ids` is consolidation forgetting: sources the derived record replaces in ordinary
         recall, retired in this same commit and cleared again by rolling the operation back.
         `narrowed` is `(memory_id, place_id, metadata_json)` for records already written whose
-        inherited columns no longer hold for all their evidence. Only those two columns change,
-        and neither reaches the search index, so nothing is queued for re-indexing.
+        inherited columns no longer hold for all their evidence. When `place_id` changes, the
+        record's existing embeddings are re-queued so Zvec's `place_id` filter stays authoritative.
         `require_active` names memories that must still exist and still be un-forgotten inside
         this transaction; if any moved since the caller validated it, nothing is written and
         `StaleOperationError` is raised. `require_unretired` names memories whose current version
@@ -403,24 +408,32 @@ class Semantics:
                     memory_id for memory_id, _version in superseded[superseded_before:]
                 ):
                     raise ProtectedMemoryError((memory.memory_id,))
-            connection.executemany(
-                """
-                UPDATE memory_records
-                SET place_id = ?,
-                    metadata_json = ?,
-                    updated_at = MAX(updated_at, ?)
-                WHERE memory_id = ?
-                """,
-                (
+            for memory_id, place_id, metadata_json in narrowed:
+                current = connection.execute(
+                    "SELECT place_id FROM memory_records WHERE memory_id = ?",
+                    (memory_id,),
+                ).fetchone()
+                connection.execute(
+                    """
+                    UPDATE memory_records
+                    SET place_id = ?,
+                        metadata_json = ?,
+                        updated_at = MAX(updated_at, ?)
+                    WHERE memory_id = ?
+                    """,
                     (
                         place_id,
                         canonical_object_json(metadata_json),
                         datetime_text(completed_at),
                         memory_id,
+                    ),
+                )
+                if current is not None and optional_row_text(current, "place_id") != place_id:
+                    queue_memory_embeddings(
+                        connection,
+                        memory_id,
+                        exclude=supplied_by_memory.get(memory_id, set()),
                     )
-                    for memory_id, place_id, metadata_json in narrowed
-                ),
-            )
             write_embeddings(connection, supplied_embeddings)
             linked: list[tuple[str, str]] = []
             clause_changes: list[StoredEvidenceClauseChange] = []
@@ -587,10 +600,9 @@ class Semantics:
             or per_lineage_limit <= 0
         ):
             raise ValueError("per_lineage_limit must be a positive integer")
-        query_valid_at = valid_at or datetime.now(timezone.utc)
-        query_known_at = known_at or datetime.now(timezone.utc)
-        valid_text = datetime_text(query_valid_at)
-        known_text = datetime_text(query_known_at)
+        version_clause, version_parameters = version_time_clause(
+            valid_at=valid_at, known_at=known_at, active_only=True
+        )
         selected_ids: list[str] = []
         with self._connections.read_transaction() as connection:
             for lineage_id in dict.fromkeys(lineage_ids):
@@ -603,33 +615,27 @@ class Semantics:
                     WHERE s.lineage_id = ?
                       AND {FUNCTIONAL_CLAIM_SQL}
                       AND r.forgotten_at IS NULL
-                      AND v.visible = 1
-                      AND v.recorded_at <= ?
-                      AND (v.retired_at IS NULL OR v.retired_at > ?)
-                      AND (v.valid_from IS NULL OR v.valid_from <= ?)
-                      AND (v.valid_until IS NULL OR v.valid_until > ?)
+                      {version_clause}
                     ORDER BY s.memory_id
                     """,
                     (
                         lineage_id,
                         *FUNCTIONAL_CLAIM_PARAMETERS,
-                        known_text,
-                        known_text,
-                        valid_text,
-                        valid_text,
+                        *version_parameters,
                     ),
                 ).fetchall()
                 selected_ids.extend(row_text(row, "memory_id") for row in rows)
-        scoped = self._records.read_memories(
-            selected_ids,
-            valid_at=valid_at,
-            known_at=known_at,
-            near=near,
-            radius_m=radius_m,
-            place_id=place_id,
-            identity_id=identity_id,
-            active_only=True,
-        )
+            scoped = read_memories(
+                connection,
+                selected_ids,
+                valid_at=valid_at,
+                known_at=known_at,
+                near=near,
+                radius_m=radius_m,
+                place_id=place_id,
+                identity_id=identity_id,
+                active_only=True,
+            )
         representatives: list[StoredMemory] = []
         values: dict[str, set[str]] = {}
         incomplete: set[str] = set()
@@ -647,3 +653,86 @@ class Semantics:
             lineage_values.add(context.value)
             representatives.append(memory)
         return tuple(representatives), frozenset(incomplete)
+
+    def read_co_derived_event_ids(
+        self,
+        memory_ids: Sequence[str],
+        *,
+        valid_at: datetime | None = None,
+        known_at: datetime | None = None,
+        near: SpatialContext | None = None,
+        radius_m: float | None = None,
+        place_id: str | None = None,
+        identity_id: str | None = None,
+    ) -> dict[str, tuple[str, ...]]:
+        """Return, per memory, the active event records formed from the same observations.
+
+        The edge is shared evidence: an event is reported for a memory exactly when both cite
+        one `memory_evidence.source_memory_id`. That is co-occurrence inside one capture and
+        not a cause, and the memory itself is never its own co-derived event. Both the join and
+        scoped visibility check run in one read transaction. Empty entries are dropped, so a
+        missing key means no event shares this memory's observations.
+        """
+        ids = tuple(dict.fromkeys(memory_ids))
+        for memory_id in ids:
+            require_identifier(memory_id, "memory_id")
+        require_optional_identifier(place_id, "place_id")
+        require_optional_identifier(identity_id, "identity_id")
+        if not ids:
+            return {}
+        # Both evidence sides are read as of the same transaction time the versions are, so a
+        # link retired after `known_at` still joins the pair it joined then.
+        current = "{alias}.retired_at IS NULL"
+        as_of = (
+            "{alias}.recorded_at <= ? AND ({alias}.retired_at IS NULL OR {alias}.retired_at > ?)"
+        )
+        clause = current if known_at is None else as_of
+        known_parameters: tuple[object, ...] = (
+            () if known_at is None else (datetime_text(known_at), datetime_text(known_at))
+        )
+        derived: dict[str, list[str]] = {}
+        # Half a batch: each statement binds the cue IDs once and the time bounds twice.
+        with self._connections.read_transaction() as connection:
+            for offset in range(0, len(ids), SQLITE_PARAMETER_BATCH // 2):
+                batch = ids[offset : offset + SQLITE_PARAMETER_BATCH // 2]
+                placeholders = ", ".join("?" for _memory_id in batch)
+                for row in connection.execute(
+                    f"""
+                    SELECT DISTINCT cue.memory_id AS memory_id, ev.memory_id AS event_id
+                    FROM memory_evidence AS cue
+                    JOIN memory_evidence AS ev
+                        ON ev.source_memory_id = cue.source_memory_id
+                        AND ev.memory_id <> cue.memory_id
+                    JOIN memory_semantics AS s ON s.memory_id = ev.memory_id
+                    WHERE cue.memory_id IN ({placeholders}) AND s.kind = ?
+                      AND {clause.format(alias="cue")} AND {clause.format(alias="ev")}
+                    """,
+                    (*batch, RecordKind.EVENT.value, *known_parameters, *known_parameters),
+                ).fetchall():
+                    derived.setdefault(row_text(row, "memory_id"), []).append(
+                        row_text(row, "event_id")
+                    )
+            if not derived:
+                return {}
+            candidates = tuple(
+                dict.fromkeys(event_id for events in derived.values() for event_id in events)
+            )
+            active = {
+                memory.memory_id
+                for memory in read_memories(
+                    connection,
+                    candidates,
+                    valid_at=valid_at,
+                    known_at=known_at,
+                    near=near,
+                    radius_m=radius_m,
+                    place_id=place_id,
+                    identity_id=identity_id,
+                    active_only=True,
+                )
+            }
+        return {
+            memory_id: standing
+            for memory_id, events in sorted(derived.items())
+            if (standing := tuple(sorted(event for event in events if event in active)))
+        }

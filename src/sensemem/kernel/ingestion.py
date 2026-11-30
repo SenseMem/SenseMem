@@ -18,7 +18,7 @@ from opentelemetry.trace import Tracer
 from sensemem._telemetry import CAPTURE_FAILED, CAPTURE_SETTLED, CAPTURE_TIME_TO_SEARCHABLE
 from sensemem.content import AssetRef, Blob, ContentInput
 from sensemem.exceptions import ModelError, SenseMemError, StorageError, ValidationError
-from sensemem.infrastructure.local.store import StaleOperationError, StoredEmbedding, StoredMemory
+from sensemem.infrastructure.local.store import StoredEmbedding, StoredMemory
 from sensemem.kernel.content import (
     PreparedContent,
     PreparedMemory,
@@ -29,10 +29,10 @@ from sensemem.kernel.content import (
 )
 from sensemem.kernel.contracts import Backends, fallback_unsupported
 from sensemem.kernel.derived import (
-    description_sections,
-    has_stream_description,
+    OperationAssets,
     prepared_from_stored,
     refresh_stream_content,
+    with_descriptions,
     with_stream_description,
     with_stream_interpretation,
     with_stream_transcript,
@@ -42,16 +42,15 @@ from sensemem.kernel.execution import Execution
 from sensemem.kernel.formation import Formation
 from sensemem.kernel.hydration import Hydrator
 from sensemem.kernel.identity import Identities
-from sensemem.kernel.lifecycle import Lifecycle, OperationAssets
+from sensemem.kernel.lifecycle import Lifecycle
 from sensemem.kernel.materialization import Materializer
 from sensemem.kernel.processing import IngestionStages
 from sensemem.kernel.projection import Projection
-from sensemem.kernel.runtime import Storage, translate_storage_errors
+from sensemem.kernel.runtime import Storage, retry_stale_operation, translate_storage_errors
 from sensemem.kernel.settings import ResolvedSettings
 from sensemem.kernel.speech import Speech
 from sensemem.kernel.tracing import Traced
 from sensemem.kernel.validation import (
-    MAX_TEXT_CHARACTERS,
     decode_cursor,
     memory_id_filter,
     strict_bool,
@@ -168,12 +167,13 @@ class Ingestion(Traced):
     ) -> MemoryRecord:
         with (
             self._trace("sensemem.add", kind="operation"),
-            self._lifecycle.operation(model_work=True) as assets,
+            self._lifecycle.operation(model_work=True) as lease,
         ):
+            assets = OperationAssets(lease)
             if self._backends.former is not None and context is None:
                 context = ObservationContext()
             with self._trace("sensemem.content.prepare", kind="stage"):
-                prepared_content = self._materializer.materialize_content(content, assets)
+                prepared_content = self._materializer.materialize_content(content, assets.lease)
                 if transcript is not None:
                     prepared_content = with_stream_transcript(prepared_content, transcript)
                 if description is not None:
@@ -206,8 +206,9 @@ class Ingestion(Traced):
     ) -> tuple[MemoryRecord, ...]:
         with (
             self._trace("sensemem.add_many", kind="operation"),
-            self._lifecycle.operation(model_work=True) as assets,
+            self._lifecycle.operation(model_work=True) as lease,
         ):
+            assets = OperationAssets(lease)
             normalized_memory_type = validated_memory_type(memory_type)
             if isinstance(contents, (str, bytes, Path, Blob, AssetRef, Mapping)):
                 raise ValidationError("contents must be a sequence of memory inputs")
@@ -232,7 +233,7 @@ class Ingestion(Traced):
                     self._materializer.materialize_batch_item(
                         content,
                         index=index,
-                        operation=assets,
+                        operation=assets.lease,
                         occurred_at=event_time,
                         occurred_end=event_end,
                         metadata=item_metadata,
@@ -297,12 +298,13 @@ class Ingestion(Traced):
     ) -> MemoryRecord:
         with (
             self._trace("sensemem.capture", kind="operation"),
-            self._lifecycle.operation() as assets,
+            self._lifecycle.operation() as lease,
         ):
+            assets = OperationAssets(lease)
             if self._backends.former is not None and context is None:
                 context = ObservationContext()
             with self._trace("sensemem.content.prepare", kind="stage"):
-                prepared_content = self._materializer.materialize_content(content, assets)
+                prepared_content = self._materializer.materialize_content(content, assets.lease)
                 # Folded in here, exactly as `_add_one` folds them, so a streaming FINAL that
                 # already carries ASR or caption text keeps the same content-addressed ID on
                 # either commit path and `settle()` sees the marker instead of paying again.
@@ -394,8 +396,9 @@ class Ingestion(Traced):
     ) -> int:
         with (
             self._trace("sensemem.settle", kind="operation") as span,
-            self._lifecycle.operation(model_work=True) as assets,
+            self._lifecycle.operation(model_work=True) as lease,
         ):
+            assets = OperationAssets(lease)
             validate_limit(limit, maximum=100)
             if (
                 isinstance(max_attempts, bool)
@@ -561,24 +564,21 @@ class Ingestion(Traced):
         with self._write_lock:
             self._projection.drain(force=True)
 
+    @staticmethod
+    def _reset_speech_plans(operation: OperationAssets) -> None:
+        for plan in operation.speech_plans:
+            operation.speech_segments.pop(plan.asset.asset_id, None)
+        operation.speech_plans.clear()
+        operation.speaker_names.clear()
+
     def _add_prepared(
         self, prepared: Sequence[PreparedMemory], *, operation: OperationAssets
     ) -> tuple[tuple[MemoryRecord, ...], dict[str, datetime]]:
-        for attempt in range(4):
-            try:
-                return self._add_prepared_once(prepared, operation=operation)
-            except StaleOperationError:
-                for plan in operation.speech_plans:
-                    operation.speech_segments.pop(plan.asset.asset_id, None)
-                operation.speech_plans.clear()
-                operation.speaker_names.clear()
-                if attempt == 3:
-                    raise StorageError(
-                        "identity state is busy; retry the write",
-                        reason="capacity_exceeded",
-                        stage="admission",
-                    ) from None
-        raise AssertionError("unreachable")
+        return retry_stale_operation(
+            lambda: self._add_prepared_once(prepared, operation=operation),
+            on_retry=lambda: self._reset_speech_plans(operation),
+            busy_message="identity state is busy; retry the write",
+        )
 
     def _prepare_documents(
         self,
@@ -620,7 +620,13 @@ class Ingestion(Traced):
         memories = [
             replace(
                 memory,
-                content=self._with_visual_descriptions(memory.content, described, operation),
+                content=with_descriptions(
+                    memory.content,
+                    described,
+                    names_for=lambda asset_id: self._identities.known_speaker_names(
+                        asset_id, operation
+                    ),
+                ),
             )
             for memory in memories
         ]
@@ -876,7 +882,8 @@ class Ingestion(Traced):
                 return False
             enqueued_at = queued[0].enqueued_at
             try:
-                with self._lifecycle.operation() as operation:
+                with self._lifecycle.operation() as lease:
+                    operation = OperationAssets(lease)
                     with self._write_lock:
                         # Another claimant may have committed enrichment before failing later.
                         # Resume from authoritative content, not the pre-claim queue snapshot.
@@ -1024,21 +1031,11 @@ class Ingestion(Traced):
         enqueued_at: datetime,
         operation: OperationAssets,
     ) -> StoredMemory | None:
-        for attempt in range(4):
-            try:
-                return self._enrich_row_once(row, enqueued_at=enqueued_at, operation=operation)
-            except StaleOperationError:
-                for plan in operation.speech_plans:
-                    operation.speech_segments.pop(plan.asset.asset_id, None)
-                operation.speech_plans.clear()
-                operation.speaker_names.clear()
-                if attempt == 3:
-                    raise StorageError(
-                        "identity state is busy; retry the write",
-                        reason="capacity_exceeded",
-                        stage="admission",
-                    ) from None
-        raise AssertionError("unreachable")
+        return retry_stale_operation(
+            lambda: self._enrich_row_once(row, enqueued_at=enqueued_at, operation=operation),
+            on_retry=lambda: self._reset_speech_plans(operation),
+            busy_message="identity state is busy; retry the write",
+        )
 
     def _enrich_row_once(
         self,
@@ -1102,62 +1099,3 @@ class Ingestion(Traced):
         for asset in prepared.assets:
             if Modality(asset.modality) in self._backends.vision_capabilities:
                 operation.descriptions.setdefault(asset.asset_id, VisualDescription(description))
-
-    def _with_visual_descriptions(
-        self,
-        prepared: PreparedContent,
-        descriptions: Mapping[str, VisualDescription],
-        operation: OperationAssets,
-    ) -> PreparedContent:
-        """Union derived visual text into the indexed document, whatever the embedder can take.
-
-        Routing media to the embedder is a capability decision; what a memory's full-text document
-        contains is not. Describing an image only when the embedder could not take one made the
-        recommended omni composition the one that stored the empty string as its whole BM25
-        document, so a stronger embedder deleted the lexical half of the dense+lexical union.
-        Union does not lose here; replacement does.
-
-        One caption becomes up to two sections: what the pixels show, and the durable facts
-        distilled from them and from the clip's words. They are separate because they are
-        different claims -- one is observation, the other a distillation that outlives the clip --
-        and a reader that cannot tell them apart cannot correct the wrong one.
-        """
-        sections = tuple(
-            section
-            for asset in prepared.assets
-            if asset.asset_id in descriptions
-            and not has_stream_description(prepared.text, (asset,))
-            for section in description_sections(
-                asset.asset_id,
-                descriptions[asset.asset_id],
-                self._identities.known_speaker_names(asset.asset_id, operation),
-            )
-        )
-        if not sections:
-            return prepared
-        # A description is derived convenience, not the caller's content, so one that does not fit
-        # is omitted rather than allowed to fail a write whose own text is inside the limit. The
-        # asset is still stored and still embedded; each description that did land carries its
-        # `[visual description:<asset_id>]` marker, so which ones are present is inspectable
-        # through `get`. Failing here instead would make a long note plus an image unstorable for
-        # no reason the caller could act on.
-        kept: list[str] = []
-        text = prepared.text
-        for section in sections:
-            candidate = "\n\n".join(value for value in (text, section) if value)
-            if len(candidate) > MAX_TEXT_CHARACTERS:
-                continue
-            text = candidate
-            kept.append(section)
-        if not kept:
-            return prepared
-        sections = tuple(kept)
-        return replace(
-            prepared,
-            text=text,
-            canonical_parts=(
-                *prepared.canonical_parts,
-                *(("visual_description", section) for section in sections),
-            ),
-            visual_description=True,
-        )

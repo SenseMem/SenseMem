@@ -9,17 +9,19 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
-from dataclasses import replace
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from typing import Literal, cast
 
 from sensemem.exceptions import ModelError, ValidationError
 from sensemem.identity import FaceObservation, SpeakerSegment
-from sensemem.infrastructure.local.store import IndexDocument, StoredAsset, StoredMemory
-from sensemem.kernel.content import PreparedContent, PreparedMemory
+from sensemem.infrastructure.local.store import IndexDocument, SpeechPlan, StoredAsset, StoredMemory
+from sensemem.kernel.content import PreparedContent, PreparedMemory, is_derived_only_text
+from sensemem.kernel.lifecycle import OperationLease
 from sensemem.kernel.validation import MAX_TEXT_CHARACTERS, validated_text
 from sensemem.models.base import ModelInput
-from sensemem.perception import VisualDescription
+from sensemem.perception import SpeechAnalysis, VisualDescription
+from sensemem.processing import StageResult
 from sensemem.types import MemoryCategory, Modality
 
 # A describer is shown this write's own transcript as context, under the same labels the index
@@ -27,6 +29,70 @@ from sensemem.types import MemoryCategory, Modality
 # one long clip's words would dominate the token budget every visual in it pays; cut at a line
 # boundary so a turn is never split mid-sentence.
 MAX_DESCRIBE_CONTEXT_CHARACTERS = 12_000
+
+SPEECH_IDENTITIES_PREFIX = "[speech identities:"
+
+
+@dataclass(slots=True)
+class OperationAssets:
+    """Transient perception and staging caches tied to one `OperationLease`."""
+
+    lease: OperationLease = field(default_factory=OperationLease)
+    transcripts: dict[str, str] = field(default_factory=dict)
+    transcript_updates: dict[str, str] = field(default_factory=dict)
+    speech_updates: dict[str, SpeechAnalysis] = field(default_factory=dict)
+    speech_segments: dict[str, tuple[SpeakerSegment, ...]] = field(default_factory=dict)
+    face_observations: dict[str, tuple[FaceObservation, ...]] = field(default_factory=dict)
+    descriptions: dict[str, VisualDescription] = field(default_factory=dict)
+    query_descriptions: dict[str, VisualDescription | ModelError] = field(default_factory=dict)
+    # Identity ID -> inferred name and the source assets whose captions stated it. Staged rather
+    # than applied on the spot: the naming assertion reindexes every memory that mentions the
+    # person, and this write's own memory does not exist until it commits.
+    speaker_names: dict[str, tuple[str, set[str]]] = field(default_factory=dict)
+    speech_plans: list[SpeechPlan] = field(default_factory=list)
+    stage_results: dict[tuple[str, str, str], StageResult] = field(default_factory=dict)
+    # A naming fact that named nobody: a label no recognizer in this clip produced, an identity
+    # that no longer exists by binding time, or a name that failed validation. Counted rather
+    # than only logged, alongside the refusals `_bind_speaker_names` already counts for a name
+    # that conflicts with one a person already carries.
+    speaker_names_refused: int = 0
+
+    @property
+    def leased(self) -> list[StoredAsset]:
+        return self.lease.leased
+
+    @property
+    def cleanup(self) -> list[StoredAsset]:
+        return self.lease.cleanup
+
+    @property
+    def persisted(self) -> set[str]:
+        return self.lease.persisted
+
+
+def section_marker(kind: str, asset_id: str) -> str:
+    return f"[{kind}:{asset_id}]"
+
+
+def has_asset_section(text: str, asset_id: str, *kinds: str) -> bool:
+    return any(f"{section_marker(kind, asset_id)}\n" in text for kind in kinds)
+
+
+def strip_derived_sections(
+    content: PreparedContent,
+    removed: Sequence[tuple[str, str]],
+) -> tuple[str, tuple[tuple[str, str], ...]]:
+    """Remove selected derived sections from the trailing derived suffix without touching originals."""
+    original = "\n\n".join(value for kind, value in content.canonical_parts if kind == "text")
+    # Enrichment follows the original words. Restrict replacement to that suffix so an
+    # original quote equal to a derived section can never be edited as a side effect.
+    suffix = content.text[len(original) :] if original else f"\n\n{content.text}"
+    for _kind, value in removed:
+        suffix = suffix.replace(f"\n\n{value}", "", 1)
+    text = "\n\n".join(value for value in (original, suffix.strip()) if value)
+    removed_set = set(removed)
+    remaining_parts = tuple(part for part in content.canonical_parts if part not in removed_set)
+    return text, remaining_parts
 
 
 def prepared_from_stored(memory: StoredMemory) -> PreparedMemory:
@@ -116,27 +182,17 @@ def refresh_stream_content(existing: PreparedContent, supplied: PreparedContent)
     if not replacements or all(part in existing.canonical_parts for part in replacements):
         return existing
     kinds = {kind for kind, _value in replacements}
-    original = "\n\n".join(value for kind, value in existing.canonical_parts if kind == "text")
-    # Enrichment follows the original words. Restrict replacement to that suffix so an
-    # original quote equal to a derived section can never be edited as a side effect.
-    suffix = existing.text[len(original) :] if original else f"\n\n{existing.text}"
-    for kind, value in existing.canonical_parts:
-        if kind in kinds:
-            suffix = suffix.replace(f"\n\n{value}", "", 1)
+    removed = tuple(part for part in existing.canonical_parts if part[0] in kinds)
+    base_text, kept_parts = strip_derived_sections(existing, removed)
     text = "\n\n".join(
-        value
-        for value in (original, suffix.strip(), *(value for _kind, value in replacements))
-        if value
+        value for value in (base_text, *(value for _kind, value in replacements)) if value
     )
     if len(text) > MAX_TEXT_CHARACTERS:
         raise ValidationError(f"content text must not exceed {MAX_TEXT_CHARACTERS} characters")
     return replace(
         existing,
         text=text,
-        canonical_parts=(
-            *(part for part in existing.canonical_parts if part[0] not in kinds),
-            *replacements,
-        ),
+        canonical_parts=(*kept_parts, *replacements),
         audio_transcript=existing.audio_transcript or supplied.audio_transcript,
         visual_description=existing.visual_description or supplied.visual_description,
     )
@@ -144,7 +200,8 @@ def refresh_stream_content(existing: PreparedContent, supplied: PreparedContent)
 
 def has_stream_transcript(text: str, assets: Sequence[StoredAsset]) -> bool:
     return any(
-        asset.modality == Modality.AUDIO.value and f"[transcript:{asset.asset_id}]\n" in text
+        asset.modality == Modality.AUDIO.value
+        and has_asset_section(text, asset.asset_id, "transcript")
         for asset in assets
     )
 
@@ -152,10 +209,7 @@ def has_stream_transcript(text: str, assets: Sequence[StoredAsset]) -> bool:
 def has_stream_description(text: str, assets: Sequence[StoredAsset]) -> bool:
     return any(
         asset.modality in {Modality.IMAGE.value, Modality.VIDEO.value}
-        and (
-            f"[visual description:{asset.asset_id}]\n" in text
-            or f"[facts:{asset.asset_id}]\n" in text
-        )
+        and has_asset_section(text, asset.asset_id, "visual description", "facts")
         for asset in assets
     )
 
@@ -291,18 +345,18 @@ def speaker_prose(asset_id: str, segments: Sequence[SpeakerSegment]) -> str | No
     )
 
 
-def speaker_labels(segments: Sequence[SpeakerSegment]) -> dict[str, str]:
-    """Map each per-run identity ID to the stable `speaker_N` label the projection prints.
+def _speaker_alias(speaker_id: object, aliases: dict[str, str]) -> str | None:
+    """Assign each per-run `identity_*` ID a deterministic `speaker_N` alias in encounter order."""
+    if isinstance(speaker_id, str) and speaker_id.startswith("identity_"):
+        return aliases.setdefault(speaker_id, f"speaker_{len(aliases) + 1}")
+    return speaker_id if isinstance(speaker_id, str) else None
 
-    Mirrors the aliasing rule inside `speech_retrieval_text`, which is what writes those labels
-    into the document; a distilled fact naming `speaker_2` can only be resolved back to a person
-    by the same rule, so a test pins the two against each other.
-    """
+
+def speaker_labels(segments: Sequence[SpeakerSegment]) -> dict[str, str]:
+    """Map each per-run identity ID to the stable `speaker_N` label the projection prints."""
     labels: dict[str, str] = {}
     for segment in segments:
-        speaker_id = segment.speaker_id
-        if speaker_id is not None and speaker_id.startswith("identity_"):
-            labels.setdefault(speaker_id, f"speaker_{len(labels) + 1}")
+        _speaker_alias(segment.speaker_id, labels)
     return labels
 
 
@@ -352,19 +406,19 @@ def face_identity_text(
 def has_indexed_speech(memory: StoredMemory) -> bool:
     """Report whether stored content carries a speech projection that names its speakers."""
     return any(
-        f"[speech identities:{asset.asset_id}]\n" in memory.content
+        has_asset_section(memory.content, asset.asset_id, "speech identities")
         for asset in memory.assets
         if asset.modality in {"audio", "video"}
     )
 
 
 def without_speech_identities(text: str, asset_ids: Sequence[str]) -> str:
-    markers = tuple(f"[speech identities:{asset_id}]\n" for asset_id in asset_ids)
+    markers = tuple(f"{section_marker('speech identities', asset_id)}\n" for asset_id in asset_ids)
     return "\n\n".join(section for section in text.split("\n\n") if not section.startswith(markers))
 
 
 def retrieval_content(prepared: PreparedContent) -> PreparedContent:
-    if "[speech identities:" not in prepared.text:
+    if SPEECH_IDENTITIES_PREFIX not in prepared.text:
         return prepared
     asset_ids = frozenset(asset.asset_id for asset in prepared.assets)
     return replace(
@@ -372,7 +426,7 @@ def retrieval_content(prepared: PreparedContent) -> PreparedContent:
         text=_retrieval_text(prepared.text, asset_ids),
         canonical_parts=tuple(
             (kind, _retrieval_text(value, asset_ids))
-            if kind == "text" and "[speech identities:" in value
+            if kind == "text" and SPEECH_IDENTITIES_PREFIX in value
             else (kind, value)
             for kind, value in prepared.canonical_parts
         ),
@@ -383,7 +437,7 @@ def retrieval_document(
     document: IndexDocument,
     asset_ids: frozenset[str],
 ) -> IndexDocument:
-    if "[speech identities:" not in document.content:
+    if SPEECH_IDENTITIES_PREFIX not in document.content:
         return document
     return replace(document, content=_retrieval_text(document.content, asset_ids))
 
@@ -392,8 +446,8 @@ def _retrieval_text(text: str, asset_ids: frozenset[str]) -> str:
     sections = []
     for section in text.split("\n\n"):
         marker, separator, payload = section.partition("\n")
-        if separator and marker.startswith("[speech identities:") and marker.endswith("]"):
-            asset_id = marker.removeprefix("[speech identities:").removesuffix("]")
+        if separator and marker.startswith(SPEECH_IDENTITIES_PREFIX) and marker.endswith("]"):
+            asset_id = marker.removeprefix(SPEECH_IDENTITIES_PREFIX).removesuffix("]")
             if asset_id in asset_ids:
                 projected = speech_retrieval_text(payload, asset_id)
                 if projected is not None:
@@ -430,9 +484,7 @@ def speech_retrieval_text(payload: str, asset_id: str) -> str | None:
         for segment in segments:
             if not isinstance(segment, dict) or "speaker_id" not in segment:
                 return None
-            speaker_id = segment.get("speaker_id")
-            if isinstance(speaker_id, str) and speaker_id.startswith("identity_"):
-                speaker_id = aliases.setdefault(speaker_id, f"speaker_{len(aliases) + 1}")
+            speaker_id = _speaker_alias(segment.get("speaker_id"), aliases)
             name = segment.get("speaker_name")
             speaker = name if isinstance(name, str) and name.strip() else speaker_id
             spoken = segment.get("text")
@@ -464,3 +516,105 @@ def validated_descriptions(
             "vision description exceeded the supported text length", reason="payload_too_large"
         )
     return values
+
+
+def has_derived_text(text: str, asset_id: str, modality: Modality) -> bool:
+    """A representation belongs to one asset, never to an entire mixed observation."""
+    kinds: list[str] = []
+    if modality in {Modality.AUDIO, Modality.VIDEO}:
+        kinds.extend(("transcript", "speech identities"))
+    if modality in {Modality.IMAGE, Modality.VIDEO}:
+        kinds.extend(("visual description", "facts"))
+    markers = {section_marker(kind, asset_id) for kind in kinds}
+    return any(
+        marker in markers and bool(body.strip())
+        for section in text.split("\n\n")
+        for marker, _, body in (section.partition("\n"),)
+    )
+
+
+def derived_modalities(values: Sequence[ModelInput]) -> frozenset[Modality]:
+    """Report modalities with a source-backed representation for every supplied asset."""
+    available: set[Modality] = set()
+    missing: set[Modality] = set()
+    for value in values:
+        for asset in value.assets:
+            modality = asset.modality
+            if modality is not None:
+                available.add(modality)
+                if not has_derived_text(value.text, asset.id, modality):
+                    missing.add(modality)
+    return frozenset(available - missing)
+
+
+def with_descriptions(
+    prepared: PreparedContent,
+    descriptions: Mapping[str, VisualDescription | ModelError],
+    *,
+    names_for: Callable[[str], Mapping[str, str]] | None = None,
+) -> PreparedContent:
+    """Attach bounded, source-labelled descriptions without changing source identity."""
+    sections = tuple(
+        section
+        for asset in prepared.assets
+        if (description := descriptions.get(asset.asset_id)) is not None
+        and not isinstance(description, ModelError)
+        and not has_stream_description(prepared.text, (asset,))
+        for section in description_sections(
+            asset.asset_id,
+            description,
+            _NO_NAMES if names_for is None else names_for(asset.asset_id),
+        )
+    )
+    if not sections:
+        return prepared
+    text = prepared.text
+    parts = list(prepared.canonical_parts)
+    described = prepared.visual_description
+    for section in sections:
+        candidate = "\n\n".join(value for value in (text, section) if value)
+        if len(candidate) <= MAX_TEXT_CHARACTERS:
+            text = candidate
+            parts.append(("visual_description", section))
+            described = True
+    return replace(prepared, text=text, canonical_parts=tuple(parts), visual_description=described)
+
+
+def route_input(
+    prepared: PreparedContent,
+    value: ModelInput,
+    supported: frozenset[Modality],
+    operation: str,
+) -> ModelInput:
+    """Keep native assets, substituting only source-backed text for unsupported assets."""
+    missing = value.modalities - supported
+    if not missing:
+        return value
+    if missing == {Modality.TEXT} and is_derived_only_text(prepared):
+        return ModelInput(assets=value.assets)
+    unsupported = []
+    for asset in prepared.assets:
+        modality = Modality(asset.modality)
+        if modality in supported:
+            continue
+        transcript = bool(asset.transcript and asset.transcript.strip())
+        if Modality.TEXT not in supported or not (
+            transcript or has_derived_text(prepared.text, asset.asset_id, modality)
+        ):
+            unsupported.append(modality)
+    if Modality.TEXT in missing:
+        unsupported.append(Modality.TEXT)
+    if unsupported:
+        names = ", ".join(sorted({modality.value for modality in unsupported}))
+        raise ModelError(
+            f"configured {operation} model does not support: {names}",
+            reason="unsupported_modality",
+        )
+    text = derived_text(value.text, prepared.assets)
+    assets = tuple(asset for asset in value.assets if asset.modality in supported)
+    if not text and not assets:
+        raise ModelError(
+            f"configured {operation} model has no usable representation",
+            reason="unsupported_modality",
+        )
+    return ModelInput(text=text, assets=assets, parts=value.parts)

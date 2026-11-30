@@ -13,6 +13,7 @@ import pytest
 
 from sensemem import Blob, Memory, MemorySettings, Modality, RetrievalMode
 from sensemem.exceptions import ModelError
+from sensemem.kernel.derived import OperationAssets
 from sensemem.models.base import EmbedTask, ModelInput
 
 
@@ -175,10 +176,9 @@ def test_query_description_cache_lives_for_one_operation_only(tmp_path: Path, fa
     ) as memory:
         memory.add("a blue poster")
         query = Blob(b"query", "image/png")
-        with memory._lifecycle.operation(model_work=True) as operation:
-            prepared = memory._retrieval._materializer.materialize_content(
-                (query, query), operation
-            )
+        with memory._lifecycle.operation(model_work=True) as lease:
+            operation = OperationAssets(lease)
+            prepared = memory._retrieval._materializer.materialize_content((query, query), lease)
             for _ in range(2):
                 memory._retrieval.search_prepared(
                     prepared,

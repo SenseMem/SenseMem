@@ -2,12 +2,21 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from enum import Enum
 from typing import Literal, TypeAlias
 
-from sensemem._value_validation import _SHA256, _memory_ids, _optional_text, _text
+from sensemem._validation import (
+    SHA256_PATTERN,
+    memory_ids,
+    non_negative_int,
+    nonempty_text,
+    normalized_bounding_box,
+    optional_text,
+    printable_label,
+    require_ms_range,
+    unit_interval,
+)
 from sensemem.exceptions import ValidationError
 
 
@@ -24,14 +33,12 @@ class IdentityClaim:
     relationship: str | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "identity_id", _text(self.identity_id, "identity_id"))
-        for label, value in (("name", self.name), ("relationship", self.relationship)):
-            if value is None and label == "relationship":
-                continue
-            text = _text(value, f"identity {label}")
-            if len(text) > 255 or not text.isprintable():
-                raise ValidationError(f"identity {label} must be at most 255 printable characters")
-            object.__setattr__(self, label, text)
+        object.__setattr__(self, "identity_id", nonempty_text(self.identity_id, "identity_id"))
+        object.__setattr__(self, "name", printable_label(self.name, "identity name"))
+        if self.relationship is not None:
+            object.__setattr__(
+                self, "relationship", printable_label(self.relationship, "identity relationship")
+            )
 
 
 class ConsentState(str, Enum):
@@ -63,13 +70,13 @@ class ConsentClaim:
     note: str | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "identity_id", _text(self.identity_id, "identity_id"))
+        object.__setattr__(self, "identity_id", nonempty_text(self.identity_id, "identity_id"))
         if not isinstance(self.state, ConsentState):
             try:
                 object.__setattr__(self, "state", ConsentState(self.state))
             except (TypeError, ValueError):
                 raise ValidationError("consent state is invalid") from None
-        object.__setattr__(self, "note", _optional_text(self.note, "consent note"))
+        object.__setattr__(self, "note", optional_text(self.note, "consent note"))
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -88,8 +95,8 @@ class IdentityChange:
     moved_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "identity_id", _text(self.identity_id, "identity_id"))
-        moved = _memory_ids(self.moved_ids, "moved_ids")
+        object.__setattr__(self, "identity_id", nonempty_text(self.identity_id, "identity_id"))
+        moved = memory_ids(self.moved_ids, "moved_ids")
         if self.identity_id in moved:
             raise ValidationError("an identity change must not move the identity it keeps")
         object.__setattr__(self, "moved_ids", moved)
@@ -108,36 +115,17 @@ class SpeakerSegment:
     identity_score: float | None = None
 
     def __post_init__(self) -> None:
-        if _SHA256.fullmatch(self.asset_id) is None:
+        if SHA256_PATTERN.fullmatch(self.asset_id) is None:
             raise ValidationError("speaker segment asset_id must be a SHA-256 identifier")
-        if (
-            isinstance(self.start_ms, bool)
-            or not isinstance(self.start_ms, int)
-            or isinstance(self.end_ms, bool)
-            or not isinstance(self.end_ms, int)
-            or self.start_ms < 0
-            or self.end_ms <= self.start_ms
-        ):
-            raise ValidationError("speaker segment must have a positive time range")
-        object.__setattr__(self, "text", _text(self.text, "speaker segment text"))
-        if self.speaker_id is not None:
-            object.__setattr__(
-                self,
-                "speaker_id",
-                _text(self.speaker_id, "speaker_id"),
-            )
+        require_ms_range(self.start_ms, self.end_ms, "speaker segment")
+        object.__setattr__(self, "text", nonempty_text(self.text, "speaker segment text"))
+        object.__setattr__(self, "speaker_id", optional_text(self.speaker_id, "speaker_id"))
         if self.speaker_name is not None:
-            name = _text(self.speaker_name, "speaker_name")
-            if len(name) > 255 or not name.isprintable():
-                raise ValidationError("speaker_name must be at most 255 printable characters")
-            object.__setattr__(self, "speaker_name", name)
-        if self.identity_score is not None and (
-            isinstance(self.identity_score, bool)
-            or not isinstance(self.identity_score, int | float)
-            or not math.isfinite(float(self.identity_score))
-            or not 0.0 <= self.identity_score <= 1.0
-        ):
-            raise ValidationError("identity_score must be between zero and one")
+            object.__setattr__(
+                self, "speaker_name", printable_label(self.speaker_name, "speaker_name")
+            )
+        if self.identity_score is not None:
+            unit_interval(self.identity_score, "identity_score")
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,21 +144,17 @@ class IdentityProfile:
     evidence_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "identity_id", _text(self.identity_id, "identity_id"))
+        object.__setattr__(self, "identity_id", nonempty_text(self.identity_id, "identity_id"))
         object.__setattr__(self, "confirmed", bool(self.confirmed))
         object.__setattr__(
             self,
             "evidence_ids",
-            tuple(_text(value, "evidence id") for value in self.evidence_ids),
+            tuple(nonempty_text(value, "evidence id") for value in self.evidence_ids),
         )
         for label in ("name", "relationship"):
             value = getattr(self, label)
-            if value is None:
-                continue
-            text = _text(value, f"identity {label}")
-            if len(text) > 255 or not text.isprintable():
-                raise ValidationError(f"identity {label} must be at most 255 printable characters")
-            object.__setattr__(self, label, text)
+            if value is not None:
+                object.__setattr__(self, label, printable_label(value, f"identity {label}"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,41 +169,18 @@ class FaceObservation:
     observed_at_ms: int | None = None
 
     def __post_init__(self) -> None:
-        if _SHA256.fullmatch(self.asset_id) is None:
+        if SHA256_PATTERN.fullmatch(self.asset_id) is None:
             raise ValidationError("face observation asset_id must be a SHA-256 identifier")
-        box = tuple(self.bounding_box)
-        if len(box) != 4 or any(not math.isfinite(value) for value in box):
-            raise ValidationError("face bounding_box must contain four finite values")
-        x, y, width, height = box
-        if (
-            x < 0.0
-            or y < 0.0
-            or width <= 0.0
-            or height <= 0.0
-            or x + width > 1.0
-            or y + height > 1.0
-        ):
-            raise ValidationError("face bounding_box must be normalized within the frame")
-        object.__setattr__(self, "bounding_box", box)
-        object.__setattr__(self, "identity_id", _text(self.identity_id, "identity_id"))
+        object.__setattr__(self, "bounding_box", normalized_bounding_box(self.bounding_box))
+        object.__setattr__(self, "identity_id", nonempty_text(self.identity_id, "identity_id"))
         if self.identity_name is not None:
-            name = _text(self.identity_name, "identity_name")
-            if len(name) > 255 or not name.isprintable():
-                raise ValidationError("identity_name must be at most 255 printable characters")
-            object.__setattr__(self, "identity_name", name)
-        if self.identity_score is not None and (
-            isinstance(self.identity_score, bool)
-            or not isinstance(self.identity_score, int | float)
-            or not math.isfinite(float(self.identity_score))
-            or not 0.0 <= self.identity_score <= 1.0
-        ):
-            raise ValidationError("identity_score must be between zero and one")
-        if self.observed_at_ms is not None and (
-            isinstance(self.observed_at_ms, bool)
-            or not isinstance(self.observed_at_ms, int)
-            or self.observed_at_ms < 0
-        ):
-            raise ValidationError("observed_at_ms must be a non-negative integer")
+            object.__setattr__(
+                self, "identity_name", printable_label(self.identity_name, "identity_name")
+            )
+        if self.identity_score is not None:
+            unit_interval(self.identity_score, "identity_score")
+        if self.observed_at_ms is not None:
+            non_negative_int(self.observed_at_ms, "observed_at_ms")
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,11 +201,9 @@ class IdentityErasure:
     speech_segments: int
 
     def __post_init__(self) -> None:
-        _text(self.identity_id, "identity_id")
+        nonempty_text(self.identity_id, "identity_id")
         for name in ("face_exemplars", "voice_exemplars", "face_observations", "speech_segments"):
-            value = getattr(self, name)
-            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-                raise ValidationError(f"{name} must be a non-negative integer")
+            non_negative_int(getattr(self, name), name)
 
 
 PerceptionKind: TypeAlias = Literal["speech", "faces"]
@@ -266,7 +225,7 @@ class PerceptionCoverage:
     def __post_init__(self) -> None:
         if self.kind not in {"speech", "faces"}:
             raise ValidationError("perception kind is invalid")
-        _text(self.asset_id, "asset_id")
+        nonempty_text(self.asset_id, "asset_id")
         if self.reason not in {
             None,
             "not_requested",

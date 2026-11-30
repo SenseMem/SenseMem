@@ -8,18 +8,20 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+import re
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 
+from sensemem._predicates import claim_lineage_id, normalize_label, resolve_predicate
 from sensemem.control import CONSENT_PREDICATE, affect_link_payload
 from sensemem.control_values import MemoryIntent, MemoryOperation
+from sensemem.exceptions import ValidationError
 from sensemem.identity import ConsentClaim
 from sensemem.infrastructure.local.store import (
     StoredMemory,
     datetime_text,
 )
 from sensemem.kernel.content import encode_metadata, observation_from_record
-from sensemem.kernel.predicates import claim_lineage_id, normalize_label, resolve_predicate
 from sensemem.models.base import FormationInput, ModelInput
 from sensemem.records import MemoryRecord
 from sensemem.semantics import FormationProposal, RecordSemantics
@@ -31,6 +33,92 @@ def formation_evidence_active(record: MemoryRecord) -> bool:
     context = record.context
     return record.forgotten_at is None and (
         context is None or (context.visible and context.retired_at is None)
+    )
+
+
+def contains_label_word(text: str, label: str, *, ignore_case: bool = False) -> bool:
+    """Check whether `label` appears as a standalone identifier token inside `text`."""
+    flags = re.IGNORECASE if ignore_case else 0
+    return (
+        re.search(rf"(?<![A-Za-z0-9_]){re.escape(label)}(?![A-Za-z0-9_])", text, flags) is not None
+    )
+
+
+def standing_entity_witnesses(
+    records: Iterable[MemoryRecord],
+    subject: str | None,
+) -> tuple[MemoryRecord, ...]:
+    """Return active, visible ENTITY records matching a normalized subject label."""
+    if subject is None:
+        return ()
+    return tuple(
+        record
+        for record in records
+        if formation_evidence_active(record)
+        and record.context is not None
+        and record.context.kind is RecordKind.ENTITY
+        and normalize_label(record.context.subject) == subject
+    )
+
+
+def standing_entity_identities(
+    records: Iterable[MemoryRecord],
+    subject: str | None,
+) -> set[str]:
+    """Return distinct bound identity IDs named by active, visible ENTITY records for `subject`."""
+    return {
+        record.context.identity_id
+        for record in standing_entity_witnesses(records, subject)
+        if record.context is not None and record.context.identity_id is not None
+    }
+
+
+def claim_identity(proposal: FormationProposal, evidence: Sequence[MemoryRecord]) -> str | None:
+    """Resolve a unique, standing cited name, refusing an ambiguous conjunction."""
+    subject = normalize_label(proposal.subject)
+    if (
+        subject is None
+        or proposal.kind is RecordKind.ENTITY
+        or proposal.predicate == CONSENT_PREDICATE
+    ):
+        return None
+    identities = standing_entity_identities(evidence, subject)
+    if len(identities) > 1:
+        raise ValidationError("claim evidence names more than one identity")
+    return next(iter(identities), None)
+
+
+def history_identity_refusal(
+    proposal: FormationProposal, source: FormationInput, evidence: Sequence[MemoryRecord]
+) -> bool:
+    """Require historical naming unless original text already grounds an unbound label.
+
+    An original explicit label can stand unbound even when history names a stable identity.
+    Binding still needs its cited naming premise; this exception grants no identity, statement
+    authority, or permission to remove a declared premise.
+    """
+    subject = normalize_label(proposal.subject)
+    if subject is None or proposal.kind is RecordKind.ENTITY:
+        return False
+    known = tuple(
+        record
+        for record in source.history
+        if record.context is not None
+        and record.context.kind is RecordKind.ENTITY
+        and normalize_label(record.context.subject) == subject
+    )
+    if not known:
+        return False
+    witnesses = standing_entity_witnesses(evidence, subject)
+    try:
+        claim_identity(proposal, witnesses)
+    except ValidationError:
+        return True
+    if witnesses:
+        return False
+    return not any(
+        part.kind == "text" and contains_label_word(normalize_label(part.value) or "", subject)
+        for part in source.content.parts
     )
 
 

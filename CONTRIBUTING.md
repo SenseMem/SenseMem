@@ -73,8 +73,7 @@ Documentation changes must pass the same pinned tools and arguments as CI:
 
 ```bash
 docker run --rm -v "$PWD:/workdir:ro" davidanson/markdownlint-cli2:v0.23.0 \
-  "**/*.md" "!.git/**" "!**/.venv/**" "!.pytest_cache/**" "!.benchmarks/**" \
-  "!.superpowers/**" "!docs/superpowers/**" "!.claude/worktrees/**" "!autoresearch/**"
+  "**/*.md" "!.git/**" "!**/.venv/**" "!.pytest_cache/**" "!.benchmarks/**"
 docker run --rm -v "$PWD:/input:ro" -w /input lycheeverse/lychee:0.23.0 \
   --no-progress --root-dir /input \
   --exclude-path 'docs/research/' \
@@ -90,8 +89,7 @@ Without Docker, use a compatible Node.js/npm installation and the
 
 ```bash
 npm exec --yes --package markdownlint-cli2@0.23.0 -- markdownlint-cli2 \
-  "**/*.md" "!.git/**" "!**/.venv/**" "!.pytest_cache/**" "!.benchmarks/**" \
-  "!.superpowers/**" "!docs/superpowers/**" "!.claude/worktrees/**" "!autoresearch/**"
+  "**/*.md" "!.git/**" "!**/.venv/**" "!.pytest_cache/**" "!.benchmarks/**"
 lychee --no-progress --root-dir "$PWD" \
   --exclude-path 'docs/research/' \
   './*.md' './docs/**/*.md' './.github/**/*.md'

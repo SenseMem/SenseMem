@@ -11,9 +11,8 @@ from threading import RLock
 
 from opentelemetry.trace import Tracer
 
-from sensemem._content import MAX_CONTENT_PARTS
 from sensemem._telemetry import mark_model_requests
-from sensemem.content import Blob, ContentAtom
+from sensemem.content import MAX_CONTENT_PARTS, Blob, ContentAtom
 from sensemem.events import EventChunk, EventSegment
 from sensemem.exceptions import ModelError, StorageError, ValidationError
 from sensemem.infrastructure.local.event_checkpoint import (

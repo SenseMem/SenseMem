@@ -15,14 +15,14 @@ from sensemem import (
     ObservationContext,
     ValidationError,
 )
-from sensemem.api.content import ContextBudgetInput, context_budget
-from sensemem.api.responses import ContextBundleResponse
-from sensemem.kernel.corroboration import (
+from sensemem._corroboration import (
     Assessment,
     EvidenceNode,
     SupportSummary,
     independent_support,
 )
+from sensemem.api.content import ContextBudgetInput, context_budget
+from sensemem.api.responses import ContextBundleResponse
 from sensemem.kernel.proofs import certificates, proof_support, select_certificates
 
 

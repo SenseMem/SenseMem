@@ -6,7 +6,7 @@ import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from re import fullmatch
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from sensemem._validation import nonempty_text
 from sensemem.exceptions import ModelError, ValidationError
@@ -15,6 +15,37 @@ from sensemem.models._openai_schemas import SchemaName, response_schema
 from sensemem.models._openai_telemetry import _member, _record_provider_request_id
 from sensemem.prompts import generation as prompts
 from sensemem.types import Modality
+
+if TYPE_CHECKING:
+    from openai import OpenAI
+
+DEFAULT_EMBEDDING_MODEL = "text-embedding-3-small"
+DEFAULT_GENERATION_MODEL = "gpt-5-mini-2025-08-07"
+DEFAULT_TRANSCRIPTION_MODEL = "whisper-1"
+DEFAULT_EMBEDDING_DIMENSION = 1536
+
+
+class OpenAIClient:
+    """Explicit ownership of one SDK client, shared by independent request adapters."""
+
+    def __init__(self, client: OpenAI | None, *, owns_client: bool = False) -> None:
+        self._sdk = client
+        self._owns_client = owns_client
+        self._client_closed = False
+
+    def _client(self, operation: str) -> OpenAI:
+        if self._sdk is None:
+            raise ModelError(
+                f"{operation} SDK client is not configured", reason="backend_not_configured"
+            )
+        return self._sdk
+
+    def close(self) -> None:
+        """Close only clients explicitly transferred to this adapter."""
+        if not self._client_closed:
+            self._client_closed = True
+            if self._owns_client and self._sdk is not None:
+                self._sdk.close()
 
 
 def reasoning_model(model: str) -> bool:
@@ -84,6 +115,28 @@ def output_limit_parameter(model: str) -> str:
     return "max_completion_tokens" if reasoning_model(model) else "max_tokens"
 
 
+def uses_audio_data_url(model: str) -> bool:
+    """Return whether ``model`` expects audio inputs encoded as data-URL parts."""
+    return model.rsplit("/", 1)[-1] == "qwen3.8-omni-flash"
+
+
+_HTTP_STATUS_REASONS: Mapping[int, str] = {
+    401: "auth_failed",
+    403: "auth_failed",
+    408: "timeout",
+    413: "payload_too_large",
+    429: "rate_limited",
+}
+
+
+def http_status_reason(status_code: int) -> str:
+    """Map an unsuccessful HTTP status code to a canonical SenseMem failure reason."""
+    reason = _HTTP_STATUS_REASONS.get(status_code)
+    if reason is not None:
+        return reason
+    return "provider_unavailable" if status_code >= 500 else "request_rejected"
+
+
 _VISION_SEED = 0
 
 
@@ -104,7 +157,7 @@ _SAFETY_ERRORS = frozenset({"content_policy_violation", "content_filter"})
 def _schema_recipe(name: SchemaName) -> str:
     recipe: dict[str, object] = {
         "schema": response_schema(name),
-        "instruction": prompts._STRICT_JSON_INSTRUCTION,
+        "instruction": prompts.STRICT_JSON_INSTRUCTION,
     }
     if name == "formation":
         # The schema varies with each request; persist the strategy rather than one batch.
@@ -174,7 +227,7 @@ def _default_vision_space(
     """Bind cached captions to their prompt, model controls, and media transport recipe."""
     payload = json.dumps(
         {
-            "prompt": prompts._VISION_SYSTEM_PROMPT,
+            "prompt": prompts.VISION_SYSTEM_PROMPT,
             "capabilities": sorted(modality.value for modality in capabilities),
             "seed": seed,
             "temperature": temperature,
@@ -245,7 +298,7 @@ def _default_formation_space(
 ) -> str:
     recipe = _default_reasoning_recipe(
         model,
-        prompt=prompts._FORMATION_SYSTEM_PROMPT,
+        prompt=prompts.FORMATION_SYSTEM_PROMPT,
         label="formation",
         capabilities=capabilities,
         seed=seed,
@@ -288,13 +341,14 @@ def _provider_reason(error: Exception) -> str | None:
         return "context_length_exceeded"
     if _is_generation_abort_rejection(error):
         return "provider_unavailable"
-    # Proxies can reject before returning a JSON error body. The SDK represents HTTP 413
-    # as APIStatusError rather than BadRequestError; status is authoritative in either form.
-    if isinstance(error, openai.APIStatusError) and error.status_code == 413:
-        return "payload_too_large"
+    # Proxies can reject before returning a JSON error body. The SDK represents HTTP 408/413
+    # as APIStatusError rather than a narrower subclass; status is authoritative in either form.
+    if isinstance(error, openai.APIStatusError) and error.status_code in (408, 413):
+        return http_status_reason(error.status_code)
     # ``APITimeoutError`` subclasses ``APIConnectionError``, so the narrower class is checked first.
     for provider_error, reason in (
         (openai.AuthenticationError, "auth_failed"),
+        (openai.PermissionDeniedError, "auth_failed"),
         (openai.APITimeoutError, "timeout"),
         (openai.APIConnectionError, "connection_failed"),
         (openai.BadRequestError, "request_rejected"),

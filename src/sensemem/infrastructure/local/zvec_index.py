@@ -71,6 +71,16 @@ _HNSW_M = 50
 _HNSW_EF_CONSTRUCTION = 500
 _RABITQ_TOTAL_BITS = 7
 _RABITQ_NUM_CLUSTERS = 16
+_INDEX_RECIPE_PREFIX = (
+    "zvec-0.8:hnsw-cosine-m50-efc500:fts-bigram-fused:grouped-range:context-keys-v12"
+)
+
+
+def index_recipe_for(quantization: IndexQuantization) -> str:
+    """Return the versioned Zvec index recipe identifier for one quantization mode."""
+    return f"{_INDEX_RECIPE_PREFIX}:quantization-{quantization.value}"
+
+
 # Zvec's native HNSW refuses a larger candidate list outright ("ef_search must be greater than 0
 # and less than or equal to 2048"), and the refusal surfaces as a Gandiva execution error from the
 # query rather than as a validation error, so every `ef` this module sends is clamped here.

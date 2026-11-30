@@ -15,14 +15,13 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from sensemem import AsyncMemory, Memory, MemorySpec, Modality
+from sensemem import AsyncMemory, EmbedTask, Memory, MemorySpec, Modality, ModelInput
 from sensemem.benchmarks import eval as evaluation
 from sensemem.benchmarks import eval_backends as eval_backends_module
 from sensemem.benchmarks import eval_leaderboard as aml
 from sensemem.benchmarks.artifact_io import encode_json_bytes, replace_artifact_files
+from sensemem.benchmarks.isolation import DirectoryInUseError, DirectoryLock
 from sensemem.configuration import OpenAIEmbeddingConfig
-from sensemem.infrastructure.local._lock import DataDirectoryInUseError, DataDirectoryLock
-from sensemem.models.base import EmbedTask, ModelInput
 
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWQAAAABJRU5ErkJggg=="
@@ -344,8 +343,8 @@ def test_cli_loads_config_runs_server_and_closes_backends(
     class Pool:
         def __init__(self, *args: object, **kwargs: object) -> None:
             with (
-                pytest.raises(DataDirectoryInUseError),
-                closing(DataDirectoryLock(tmp_path / "data")),
+                pytest.raises(DirectoryInUseError),
+                closing(DirectoryLock(tmp_path / "data")),
             ):
                 pass
             configs.append(cast(MemorySpec, kwargs["memory_config"]))
@@ -358,7 +357,7 @@ def test_cli_loads_config_runs_server_and_closes_backends(
 
     def run(app: object, **kwargs: object) -> None:
         assert kwargs == {"host": "127.0.0.1", "port": 8123, "access_log": False}
-        with pytest.raises(DataDirectoryInUseError), closing(DataDirectoryLock(tmp_path / "data")):
+        with pytest.raises(DirectoryInUseError), closing(DirectoryLock(tmp_path / "data")):
             pass
         with TestClient(cast(FastAPI, app)) as client:
             assert client.post("/add", headers=HEADERS, json=payload()).status_code == 200
@@ -386,7 +385,7 @@ def test_cli_loads_config_runs_server_and_closes_backends(
     assert configs[0].generation is None
     assert isinstance(configs[0].embedding, OpenAIEmbeddingConfig)
     assert closed == [True]
-    with closing(DataDirectoryLock(tmp_path / "data")):
+    with closing(DirectoryLock(tmp_path / "data")):
         pass
 
 
@@ -400,7 +399,7 @@ def test_cli_refuses_an_owned_root_before_loading_models(
         raise AssertionError("an owned root must fail before any backend is loaded")
 
     monkeypatch.setattr(eval_backends_module, "_BackendPool", load)
-    with closing(DataDirectoryLock(tmp_path / "data")), pytest.raises(DataDirectoryInUseError):
+    with closing(DirectoryLock(tmp_path / "data")), pytest.raises(DirectoryInUseError):
         aml.main(
             [
                 "--config",
@@ -425,8 +424,8 @@ def test_cli_releases_root_after_startup_failure(
     class Pool:
         def __init__(self, *args: object, **kwargs: object) -> None:
             with (
-                pytest.raises(DataDirectoryInUseError),
-                closing(DataDirectoryLock(tmp_path / "data")),
+                pytest.raises(DirectoryInUseError),
+                closing(DirectoryLock(tmp_path / "data")),
             ):
                 pass
             if stage == "load":
@@ -454,7 +453,7 @@ def test_cli_releases_root_after_startup_failure(
             ]
         )
     assert closed == ([True] if stage == "serve" else [])
-    with closing(DataDirectoryLock(tmp_path / "data")):
+    with closing(DirectoryLock(tmp_path / "data")):
         pass
 
 
@@ -464,7 +463,7 @@ def test_second_owner_fails_and_different_roots_work(tmp_path: Path) -> None:
     other = aml.create_app(data_root=tmp_path / "b", memory_factory=memory_factory, api_key=None)
     with TestClient(first), TestClient(other) as client:
         assert client.get("/health").status_code == 200
-        with pytest.raises(DataDirectoryInUseError), TestClient(second):
+        with pytest.raises(DirectoryInUseError), TestClient(second):
             pass
 
 

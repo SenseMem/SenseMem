@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 
+from sensemem._predicates import PREDICATE_REGISTRY_VERSION
 from sensemem.infrastructure.local.store._codec import row_text
 from sensemem.infrastructure.local.store.errors import UnsupportedSchemaError
 
@@ -641,3 +642,13 @@ def create_schema(
         if connection.in_transaction:
             connection.rollback()
         raise
+
+
+def validate_predicate_provenance(connection: sqlite3.Connection) -> None:
+    if connection.execute(
+        "SELECT 1 FROM memory_semantics WHERE predicate_registry IS NULL OR predicate_registry <> ? "
+        "OR predicate_match IS NULL OR predicate_match NOT IN "
+        "('canonical', 'alias', 'literal', 'ineligible', 'custom') LIMIT 1",
+        (PREDICATE_REGISTRY_VERSION,),
+    ).fetchone():
+        raise UnsupportedSchemaError("local schema has unsupported predicate provenance")

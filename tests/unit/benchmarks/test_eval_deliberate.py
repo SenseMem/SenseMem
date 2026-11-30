@@ -32,10 +32,10 @@ from sensemem.benchmarks.eval_adapters import (
     LoadedTask,
     MemoryItem,
 )
+from sensemem.benchmarks.eval_config import EvaluationOptions
 from sensemem.benchmarks.eval_ingest import IngestRunState
-from sensemem.benchmarks.eval_options import EvaluationOptions
+from sensemem.benchmarks.eval_results import MemoryFactory
 from sensemem.benchmarks.eval_runner import run_loaded_task
-from sensemem.benchmarks.eval_runtime import MemoryFactory
 from sensemem.benchmarks.isolation import BenchmarkRun
 from sensemem.benchmarks.task_catalog import TaskSpec
 

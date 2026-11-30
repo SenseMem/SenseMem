@@ -26,10 +26,15 @@ from sensemem.benchmarks import eval_ingest as eval_ingest_module
 from sensemem.benchmarks.eval_adapters import EvalQuestion, EvalUnit, LoadedTask, MemoryItem
 from sensemem.benchmarks.eval_answers import _answer_many
 from sensemem.benchmarks.eval_arms import PRODUCT_ARM, _Arm
-from sensemem.benchmarks.eval_options import EvaluationOptions
-from sensemem.benchmarks.eval_results import SampleResult, _AnswerOutcome
+from sensemem.benchmarks.eval_config import EvaluationOptions
+from sensemem.benchmarks.eval_results import (
+    SampleResult,
+    _AnswerOutcome,
+)
+from sensemem.benchmarks.eval_results import (
+    model_operation as _model_operation,
+)
 from sensemem.benchmarks.eval_runner import _measure_standalone_searches, run_loaded_task
-from sensemem.benchmarks.eval_runtime import _model_operation
 from sensemem.benchmarks.eval_telemetry import EvaluationTelemetry
 from sensemem.benchmarks.isolation import BenchmarkRun
 from sensemem.benchmarks.task_catalog import TaskSpec

@@ -34,7 +34,7 @@ from sensemem.infrastructure.local.store import (
 )
 from sensemem.infrastructure.local.store.records import MemoryRecords
 from sensemem.kernel.content import prepare_memory
-from sensemem.kernel.derived import with_stream_interpretation
+from sensemem.kernel.derived import OperationAssets, with_stream_interpretation
 
 
 class RecordingStage:
@@ -392,9 +392,10 @@ def test_transcript_refresh_replaces_pipeline_interpretations_without_feedback(
 def test_retry_cache_changes_only_when_effective_stage_input_changes(tmp_path: Path) -> None:
     stage = RecordingStage(lambda input: StageResult(f"Interpreted {input.text}"))
     with Memory(tmp_path, embedder=TinyEmbedder(), ingestion_stages=(stage,)) as memory:
-        with memory._lifecycle.operation() as operation:
+        with memory._lifecycle.operation() as lease:
+            operation = OperationAssets(lease)
             prepared = prepare_memory(
-                memory._materializer.materialize_content("Original source", operation),
+                memory._materializer.materialize_content("Original source", lease),
                 occurred_at=None,
                 occurred_end=None,
                 metadata=None,

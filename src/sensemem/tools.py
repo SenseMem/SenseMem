@@ -52,6 +52,26 @@ def _validate_tool_call_id(value: str) -> None:
         raise ValidationError("tool call id must be text and cannot be whitespace")
 
 
+def _plain_json_value(value: object) -> object:
+    if value is None or isinstance(value, str | bool | int):
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return value
+    if isinstance(value, Mapping):
+        if any(not isinstance(key, str) for key in value):
+            raise ValidationError("tool JSON objects require text keys")
+        return {key: _plain_json_value(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_plain_json_value(item) for item in value]
+    raise ValidationError("tool values must contain only finite JSON data")
+
+
+def _plain_json_object(value: Mapping[str, object]) -> dict[str, object]:
+    if not isinstance(value, Mapping):
+        raise ValidationError("tool values must be JSON objects")
+    return cast(dict[str, object], _plain_json_value(value))
+
+
 def _freeze_json_value(value: object) -> object:
     if value is None or isinstance(value, str | bool | int):
         return value
@@ -256,9 +276,7 @@ class Tool(Generic[_Input, _Output]):
         if self.closed:
             return ToolResult(call_id, name, error=ToolError("tool_closed", "The tool is closed."))
         try:
-            payload = json.dumps(
-                _json_object_document(_freeze_json_object(arguments)), allow_nan=False
-            )
+            payload = json.dumps(_plain_json_object(arguments), allow_nan=False)
             inputs = self._input_model.model_validate_json(payload, strict=True)
         except Exception:
             return ToolResult(
@@ -277,9 +295,7 @@ class Tool(Generic[_Input, _Output]):
         try:
             if not isinstance(output, self._output_model):
                 raise ValueError("unexpected output model")
-            payload = json.dumps(
-                output.model_dump(mode="json", by_alias=False, warnings=False), allow_nan=False
-            )
+            payload = output.model_dump_json(by_alias=False, warnings=False)
             validated = self._output_model.model_validate_json(
                 payload, strict=True, by_alias=False, by_name=True
             )

@@ -13,7 +13,6 @@ given. There is no default and no environment fallback, which is this surface's 
 from __future__ import annotations
 
 import argparse
-import base64
 import inspect
 import json
 import math
@@ -25,27 +24,33 @@ from datetime import datetime, timedelta
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import ClassVar, Protocol, TextIO, TypeAlias, cast
+from typing import ClassVar, Protocol, TextIO, TypeAlias, TypeVar, cast
 from urllib.parse import quote, urlencode
-from uuid import uuid4
+
+from pydantic import ValidationError as PydanticValidationError
 
 from sensemem import MemorySettings, recipes
 from sensemem._resources import Closable, close_quietly
 from sensemem.api.client import JsonDocument as _Document
 from sensemem.api.client import RemoteFailure, request_json
+from sensemem.api.content import StrictModel, decode_input_part
+from sensemem.api.errors import error_envelope
 from sensemem.api.responses import (
     AffectCueResponse,
     MemoryResponse,
+    RetentionResponse,
     SearchHitResponse,
     _bundle_response,
+    _export_response,
+    _operation_response,
 )
-from sensemem.content import AssetRef, Blob, ContentAtom, ContentInput
+from sensemem.content import ContentAtom, ContentInput
 from sensemem.context_bundle import ContextBundle
 from sensemem.context_values import (
     AffectCue,
     ContextBudget,
 )
-from sensemem.control import dump_operation, load_operation
+from sensemem.control import load_operation
 from sensemem.control_values import (
     ExportBundle,
     MemoryOperation,
@@ -55,6 +60,7 @@ from sensemem.control_values import (
     RetentionReport,
 )
 from sensemem.exceptions import (
+    RETRYABLE_REASONS,
     IdentityNotFoundError,
     IndexUnavailableError,
     MemoryNotFoundError,
@@ -79,9 +85,9 @@ from sensemem.models.base import (
     VisionDescriptionBackend,
 )
 from sensemem.records import MemoryRecord, SearchHit
-from sensemem.spatial import ObservationContext, RetrievalScope, SpatialContext
+from sensemem.spatial import ObservationContext, RetrievalScope
 from sensemem.stream_values import StreamInput
-from sensemem.types import EvidenceBasis, MemoryCategory, Modality, SpatialAnchor
+from sensemem.types import MemoryCategory
 
 
 class _DataclassInstance(Protocol):
@@ -140,7 +146,41 @@ _TUNING: tuple[str, ...] = (
 _STDIN = "-"
 
 _Atom: TypeAlias = tuple[str, str]
-_stdin_consumed = False
+_BackendT = TypeVar("_BackendT", bound=Closable)
+
+
+class _Stdin:
+    """Per-invocation stdin claim state so stdin can be consumed at most once."""
+
+    def __init__(self) -> None:
+        self._consumed = False
+
+    def claim(self) -> TextIO:
+        if self._consumed:
+            raise ValidationError("standard input can only be read once per invocation")
+        if sys.stdin.isatty():
+            raise ValidationError("no content was supplied and standard input is a terminal")
+        self._consumed = True
+        return sys.stdin
+
+    def read(self) -> str:
+        return self.claim().read()
+
+
+def _stdin(arguments: argparse.Namespace) -> _Stdin:
+    state = getattr(arguments, "_stdin", None)
+    if not isinstance(state, _Stdin):
+        state = _Stdin()
+        arguments._stdin = state
+    return state
+
+
+class _ContextInput(StrictModel):
+    context: ObservationContext
+
+
+class _ScopeInput(StrictModel):
+    scope: RetrievalScope
 
 
 class _CompositionError(Exception):
@@ -158,9 +198,8 @@ class _CompositionError(Exception):
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run one command and return its exit status."""
-    global _stdin_consumed
-    _stdin_consumed = False
     arguments = _parser().parse_args(None if argv is None else list(argv))
+    arguments._stdin = _Stdin()
     try:
         document = _dispatch(arguments)
     except KeyboardInterrupt:
@@ -275,24 +314,34 @@ def _reject_embedder_only_options(arguments: argparse.Namespace) -> None:
 def _open_memory(arguments: argparse.Namespace) -> Memory:
     if arguments.app is not None:
         return _application_memory(arguments.app)
-    backends: dict[str, Closable] = {}
+    created: list[Closable] = []
+
+    def build(factory: Callable[[str], _BackendT], name: str | None) -> _BackendT | None:
+        if name is None:
+            return None
+        backend = factory(name)
+        created.append(backend)
+        return backend
+
     try:
         with _composing():
-            for slot in _SLOTS:
-                name = getattr(arguments, slot)
-                if name is not None:
-                    build = cast(Callable[[str], Closable], getattr(recipes, slot))
-                    backends[slot] = build(name)
+            embedder = recipes.embedder(arguments.embedder)
+            created.append(embedder)
+            answerer = build(recipes.answerer, arguments.answerer)
+            former = build(recipes.former, arguments.former)
+            consolidator = build(recipes.consolidator, arguments.consolidator)
+            transcriber = build(recipes.transcriber, arguments.transcriber)
+            vision_describer = build(recipes.vision, arguments.vision)
         # `Memory` closes the backends it accepted, but it opens the store before it accepts them,
         # so a busy data directory would otherwise leak whatever this process just constructed.
         return Memory(
             _data_dir(arguments),
-            embedder=backends["embedder"],  # type: ignore[arg-type]
-            answerer=backends.get("answerer"),  # type: ignore[arg-type]
-            former=backends.get("former"),  # type: ignore[arg-type]
-            consolidator=backends.get("consolidator"),  # type: ignore[arg-type]
-            transcriber=backends.get("transcriber"),  # type: ignore[arg-type]
-            vision_describer=backends.get("vision"),  # type: ignore[arg-type]
+            embedder=embedder,
+            answerer=answerer,
+            former=former,
+            consolidator=consolidator,
+            transcriber=transcriber,
+            vision_describer=vision_describer,
             settings=MemorySettings(
                 index_speech=arguments.index_speech,
                 minimum_relevance=arguments.minimum_relevance,
@@ -301,7 +350,7 @@ def _open_memory(arguments: argparse.Namespace) -> Memory:
             ),
         )
     except BaseException:
-        close_quietly(*backends.values())
+        close_quietly(*created)
         raise
 
 
@@ -509,33 +558,35 @@ def _installed_version() -> str:
 
 
 def _add(memory: Memory, arguments: argparse.Namespace) -> _Document:
+    stdin = _stdin(arguments)
     return _memory_document(
         memory.add(
             _content_input(arguments),
             occurred_at=_optional_time(arguments.occurred_at, "occurred_at"),
             occurred_end=_optional_time(arguments.occurred_end, "occurred_end"),
-            metadata=_metadata_value(_json_source(arguments.metadata)),
+            metadata=_metadata_value(_json_source(arguments.metadata, stdin)),
             memory_type=MemoryCategory(arguments.memory_type),
-            context=_observation_context(_json_source(arguments.context)),
+            context=_observation_context(_json_source(arguments.context, stdin)),
         )
     )
 
 
 def _capture(memory: Memory, arguments: argparse.Namespace) -> _Document:
+    stdin = _stdin(arguments)
     return _memory_document(
         memory.capture(
             _content_input(arguments),
             occurred_at=_optional_time(arguments.occurred_at, "occurred_at"),
             occurred_end=_optional_time(arguments.occurred_end, "occurred_end"),
-            metadata=_metadata_value(_json_source(arguments.metadata)),
+            metadata=_metadata_value(_json_source(arguments.metadata, stdin)),
             memory_type=MemoryCategory(arguments.memory_type),
-            context=_observation_context(_json_source(arguments.context)),
+            context=_observation_context(_json_source(arguments.context, stdin)),
         )
     )
 
 
 def _add_many(memory: Memory, arguments: argparse.Namespace) -> _Document:
-    items = _jsonl(arguments.source)
+    items = _jsonl(arguments.source, _stdin(arguments))
     return {
         "memories": [
             _memory_document(record)
@@ -566,7 +617,7 @@ def _add_stream(memory: Memory, arguments: argparse.Namespace) -> _Document:
             memory_type=memory_type,
             context=_observation_context(item.get("context")),
         )
-        for item in _jsonl_stream(arguments.source)
+        for item in _jsonl_stream(arguments.source, _stdin(arguments))
     )
     # ponytail: preserve the CLI's one-JSON-document contract by collecting result records; add
     # streaming output only if finite CLI imports outgrow memory. The SDK input path stays lazy.
@@ -586,7 +637,7 @@ def _search(memory: Memory, arguments: argparse.Namespace) -> _Document:
         reference_at=_optional_time(arguments.reference_at, "reference_at"),
         occurred_from=_optional_time(arguments.occurred_from, "occurred_from"),
         occurred_until=_optional_time(arguments.occurred_until, "occurred_until"),
-        scope=_retrieval_scope(_json_source(arguments.scope)),
+        scope=_retrieval_scope(_json_source(arguments.scope, _stdin(arguments))),
         explain=arguments.explain,
     )
     return {
@@ -601,7 +652,7 @@ def _ask(memory: Memory, arguments: argparse.Namespace) -> _Document:
         limit=arguments.limit,
         memory_type=_optional_memory_type(arguments),
         reference_at=_optional_time(arguments.reference_at, "reference_at"),
-        scope=_retrieval_scope(_json_source(arguments.scope)),
+        scope=_retrieval_scope(_json_source(arguments.scope, _stdin(arguments))),
     )
     return {
         "answer": result.answer,
@@ -646,7 +697,7 @@ def _compile(memory: Memory, arguments: argparse.Namespace) -> _Document:
         _content_input(arguments),
         budget=_budget(arguments),
         reference_at=_optional_time(arguments.reference_at, "reference_at"),
-        scope=_retrieval_scope(_json_source(arguments.scope)),
+        scope=_retrieval_scope(_json_source(arguments.scope, _stdin(arguments))),
         allow_partial_sources=arguments.allow_partial_sources,
     )
     # `ContextBundle.document()` is the projection REST and MCP publish too, so a section added
@@ -731,13 +782,7 @@ def _export(memory: Memory, arguments: argparse.Namespace) -> _Document:
 
 
 def _export_document(bundle: ExportBundle) -> _Document:
-    return {
-        "exported_at": _encode_time(bundle.exported_at),
-        "identity_id": bundle.identity_id,
-        "identities": [_document(profile) for profile in bundle.identities],
-        "records": [_memory_document(record) for record in bundle.records],
-        "operations": [_operation_document(record) for record in bundle.operations],
-    }
+    return cast("_Document", _export_response(bundle).model_dump(mode="json"))
 
 
 def _apply_retention(memory: Memory, arguments: argparse.Namespace) -> _Document:
@@ -745,8 +790,7 @@ def _apply_retention(memory: Memory, arguments: argparse.Namespace) -> _Document
 
 
 def _retention_document(report: RetentionReport) -> _Document:
-    # `deleted` is derived, not a declared field, so it is the one value `asdict` cannot supply.
-    return {**_document(report), "deleted": report.deleted}
+    return cast("_Document", RetentionResponse.model_validate(report).model_dump(mode="json"))
 
 
 def _settle(memory: Memory, arguments: argparse.Namespace) -> _Document:
@@ -828,12 +872,16 @@ def _consolidate(memory: Memory, arguments: argparse.Namespace) -> _Document:
 
 
 def _apply(memory: Memory, arguments: argparse.Namespace) -> _Document:
-    return {"operation": _operation_document(memory.apply(_operation_input(arguments.operation)))}
+    return {
+        "operation": _operation_document(
+            memory.apply(_operation_input(arguments.operation, _stdin(arguments)))
+        )
+    }
 
 
-def _operation_input(source: str) -> MemoryOperation:
+def _operation_input(source: str, stdin: _Stdin) -> MemoryOperation:
     """Read one operation from the same JSON the log stores, so a log row replays verbatim."""
-    return load_operation(_read_source(source))
+    return load_operation(_read_source(source, stdin))
 
 
 def _record_outcome(memory: Memory, arguments: argparse.Namespace) -> _Document:
@@ -864,39 +912,7 @@ def _operations(memory: Memory, arguments: argparse.Namespace) -> _Document:
 
 
 def _operation_document(record: MemoryOperationRecord) -> _Document:
-    # `claim` and `proposal` are read back from the canonical payload the operation log stores,
-    # so the only audit surface for an operation prints exactly what was logged: an `identify`
-    # row carries no evidence or targets, and its claim is the whole of what it did.
-    logged = json.loads(dump_operation(record.operation))
-    return {
-        "operation_id": record.operation_id,
-        "intent": record.operation.intent.value,
-        "trigger": record.trigger.value,
-        "evidence_ids": list(record.operation.evidence_ids),
-        "target_ids": list(record.operation.target_ids),
-        # A consolidation's subject is what it proposed, so without this its row would report
-        # an intent and no statement -- and `apply --operation` takes a row as `operations`
-        # prints it, which the kernel refuses for a consolidation carrying no proposal.
-        "proposal": logged["proposal"],
-        # A merge, split, or identity erasure names people rather than records, so without this
-        # its row would report an intent and no subject at all.
-        "identity": logged["identity"],
-        # A naming or consent row asserts something about a person, so without these two its
-        # row would report an intent and no statement at all.
-        "claim": logged["claim"],
-        "consent": logged["consent"],
-        "rationale": record.operation.rationale,
-        "model_id": record.model_id,
-        "recipe": record.recipe,
-        "created_ids": list(record.created_ids),
-        "changed_ids": list(record.changed_ids),
-        "forgotten_ids": list(record.forgotten_ids),
-        "superseded": [[memory_id, version] for memory_id, version in record.superseded],
-        "applied_at": _encode_time(record.applied_at),
-        "rolled_back_at": _encode_optional_time(record.rolled_back_at),
-        "outcome": None if record.outcome is None else record.outcome.value,
-        "outcome_note": record.outcome_note,
-    }
+    return cast("_Document", _operation_response(record).model_dump(mode="json"))
 
 
 def _list(memory: Memory, arguments: argparse.Namespace) -> _Document:
@@ -1008,23 +1024,24 @@ def _remote_switch_off(command: str, url: str, failure: RemoteFailure) -> Except
 
 
 def _remote_add(arguments: argparse.Namespace) -> tuple[str, str, _Document | None]:
+    stdin = _stdin(arguments)
     body: _Document = {
         "content": _content_value(arguments),
         "memory_type": arguments.memory_type,
     }
     _put(body, "occurred_at", _remote_time(arguments.occurred_at, "occurred_at"))
     _put(body, "occurred_end", _remote_time(arguments.occurred_end, "occurred_end"))
-    _put(body, "metadata", _metadata_value(_json_source(arguments.metadata)))
+    _put(body, "metadata", _metadata_value(_json_source(arguments.metadata, stdin)))
     _put(
         body,
         "context",
-        _observation_context_document(_observation_context(_json_source(arguments.context))),
+        _optional_document(_observation_context(_json_source(arguments.context, stdin))),
     )
     return "POST", "/v1/memories", body
 
 
 def _remote_add_many(arguments: argparse.Namespace) -> tuple[str, str, _Document | None]:
-    items = _jsonl(arguments.source)
+    items = _jsonl(arguments.source, _stdin(arguments))
     body: _Document = {
         "contents": [_remote_content(item["content"]) for item in items],
         "memory_type": arguments.memory_type,
@@ -1038,7 +1055,7 @@ def _remote_add_many(arguments: argparse.Namespace) -> tuple[str, str, _Document
         body["metadata"] = metadata
     contexts = [_observation_context(item.get("context")) for item in items]
     if any(value is not None for value in contexts):
-        body["context"] = [_observation_context_document(value) for value in contexts]
+        body["context"] = [_optional_document(value) for value in contexts]
     return "POST", "/v1/memories/batch", body
 
 
@@ -1089,7 +1106,7 @@ def _remote_query(field: str, arguments: argparse.Namespace) -> _Document:
     _put(
         body,
         "scope",
-        _retrieval_scope_document(_retrieval_scope(_json_source(arguments.scope))),
+        _optional_document(_retrieval_scope(_json_source(arguments.scope, _stdin(arguments)))),
     )
     return body
 
@@ -1103,7 +1120,7 @@ def _remote_compile(arguments: argparse.Namespace) -> tuple[str, str, _Document 
     _put(
         body,
         "scope",
-        _retrieval_scope_document(_retrieval_scope(_json_source(arguments.scope))),
+        _optional_document(_retrieval_scope(_json_source(arguments.scope, _stdin(arguments)))),
     )
     if arguments.allow_partial_sources:
         body["allow_partial_sources"] = True
@@ -1222,11 +1239,12 @@ def _reject_duplicate_content(arguments: argparse.Namespace) -> None:
 
 def _atoms(arguments: argparse.Namespace) -> tuple[_Atom, ...]:
     """Decode ordered content atoms without shell quoting tricks."""
+    stdin = _stdin(arguments)
     values: list[str] = list(arguments.content) or [_STDIN]
     atoms: list[_Atom] = []
     for value in values:
         if value == _STDIN:
-            atoms.append(("text", _read_stdin()))
+            atoms.append(("text", stdin.read()))
         elif value.startswith("@@"):
             atoms.append(("text", value[1:]))
         elif value.startswith("@"):
@@ -1238,7 +1256,7 @@ def _atoms(arguments: argparse.Namespace) -> tuple[_Atom, ...]:
 
 def _content_input(arguments: argparse.Namespace) -> ContentInput:
     if arguments.content_json is not None:
-        return _parts_input(_json_source(arguments.content_json))
+        return _parts_input(_json_source(arguments.content_json, _stdin(arguments)))
     atoms: list[ContentAtom] = [
         value if kind == "text" else Path(value) for kind, value in _atoms(arguments)
     ]
@@ -1248,7 +1266,7 @@ def _content_input(arguments: argparse.Namespace) -> ContentInput:
 def _content_value(arguments: argparse.Namespace) -> object:
     """The `content` a `/v1` request carries. Local paths deliberately never cross the wire."""
     if arguments.content_json is not None:
-        return _remote_content(_json_source(arguments.content_json))
+        return _remote_content(_json_source(arguments.content_json, _stdin(arguments)))
     atoms = _atoms(arguments)
     if any(kind == "path" for kind, _value in atoms):
         raise _CompositionError(
@@ -1287,54 +1305,15 @@ def _parts_input(value: object) -> ContentInput:
 
 
 def _part(item: object) -> ContentAtom:
-    if not isinstance(item, dict):
-        raise ValidationError("each content part must be an object")
-    kind = item.get("type")
-    if kind == "input_text":
-        _fields(item, {"type", "text"})
-        text = item.get("text")
-        if not isinstance(text, str):
-            raise ValidationError("input_text requires a text string")
-        return text
-    if kind == "input_image":
-        _fields(item, {"type", "image_url", "file_id"})
-        source, value = _one_source(item, ("image_url", "file_id"))
-        if source == "file_id":
-            return AssetRef(id=str(value), modality=Modality.IMAGE)
-        return _data_blob(str(value), name=None, expected="image/*")
-    if kind == "input_file":
-        return _file_part(item)
-    raise ValidationError(f"unknown content part type: {kind!r}")
-
-
-def _file_part(item: Mapping[str, object]) -> ContentAtom:
-    _fields(item, {"type", "file_url", "file_data", "file_id", "media_type", "filename", "path"})
-    media_type = item.get("media_type")
-    filename = item.get("filename")
-    name = None if filename is None else str(filename)
-    source, value = _one_source(item, ("file_url", "file_data", "file_id", "path"))
-    if source == "path":
+    if isinstance(item, dict) and item.get("type") == "input_file" and item.get("path") is not None:
+        _fields(item, {"type", "path", "media_type", "filename"})
+        path = item["path"]
+        if not isinstance(path, str) or not path.strip():
+            raise ValidationError("input_file.path must be a non-empty string")
         # The one part type REST and MCP refuse: the CLI runs on the machine that owns the data
         # directory, and `Memory` already accepts a `Path` atom.
-        return Path(str(value))
-    if source == "file_id":
-        return _asset_reference(str(value), media_type)
-    if source == "file_data":
-        if not isinstance(media_type, str) or media_type.endswith("/*"):
-            raise ValidationError("file_data requires a concrete media_type")
-        return Blob(data=_decode_base64(str(value)), media_type=media_type, name=name)
-    return _data_blob(
-        str(value), name=name, expected=None if media_type is None else str(media_type)
-    )
-
-
-def _asset_reference(file_id: str, media_type: object) -> AssetRef:
-    if media_type is None:
-        return AssetRef(id=file_id)
-    text = str(media_type)
-    if text.endswith("/*"):
-        return AssetRef(id=file_id, modality=Modality(text.split("/", 1)[0]))
-    return AssetRef(id=file_id, media_type=text)
+        return Path(path)
+    return decode_input_part(item)
 
 
 def _fields(item: Mapping[str, object], accepted: set[str]) -> None:
@@ -1343,44 +1322,13 @@ def _fields(item: Mapping[str, object], accepted: set[str]) -> None:
         raise ValidationError(f"unexpected fields: {', '.join(unexpected)}")
 
 
-def _one_source(item: Mapping[str, object], sources: tuple[str, ...]) -> tuple[str, object]:
-    present = [name for name in sources if item.get(name) is not None]
-    if len(present) != 1:
-        raise ValidationError(f"exactly one of {', '.join(sources)} is required")
-    return present[0], item[present[0]]
+def _jsonl(source: str, stdin: _Stdin) -> tuple[Mapping[str, object], ...]:
+    return tuple(_jsonl_stream(source, stdin))
 
 
-def _data_blob(value: str, *, name: str | None, expected: str | None) -> Blob:
-    header, separator, payload = value.partition(",")
-    if not value.startswith("data:") or not separator or not header.endswith(";base64"):
-        raise ValidationError(
-            "remote URLs are not accepted; supply base64 media in a data URL, or @PATH locally"
-        )
-    media_type = header.removeprefix("data:").removesuffix(";base64").lower()
-    if not media_type or "/" not in media_type:
-        raise ValidationError("data URL must declare a media type")
-    if expected is not None and not (
-        expected == media_type
-        or (expected.endswith("/*") and expected.split("/", 1)[0] == media_type.split("/", 1)[0])
-    ):
-        raise ValidationError("media_type contradicts the data URL")
-    return Blob(data=_decode_base64(payload), media_type=media_type, name=name)
-
-
-def _decode_base64(value: str) -> bytes:
-    try:
-        return base64.b64decode(value, validate=True)
-    except ValueError as error:
-        raise ValidationError("media bytes must be valid base64") from error
-
-
-def _jsonl(source: str) -> tuple[Mapping[str, object], ...]:
-    return tuple(_jsonl_stream(source))
-
-
-def _jsonl_stream(source: str) -> Iterator[Mapping[str, object]]:
+def _jsonl_stream(source: str, stdin: _Stdin) -> Iterator[Mapping[str, object]]:
     found = False
-    for number, line in enumerate(_source_lines(source), start=1):
+    for number, line in enumerate(_source_lines(source, stdin), start=1):
         if not line.strip():
             continue
         try:
@@ -1396,9 +1344,9 @@ def _jsonl_stream(source: str) -> Iterator[Mapping[str, object]]:
         raise ValidationError("no memories were supplied")
 
 
-def _source_lines(source: str) -> Iterable[str]:
+def _source_lines(source: str, stdin: _Stdin) -> Iterable[str]:
     if source == _STDIN:
-        yield from _claim_stdin()
+        yield from stdin.claim()
         return
     if source.startswith("@"):
         try:
@@ -1423,18 +1371,10 @@ def _observation_context(value: object) -> ObservationContext | None:
         return None
     if not isinstance(value, dict):
         raise ValidationError("context must be a JSON object")
-    _fields(
-        value,
-        {"basis", "source_id", "confidence", "valid_from", "valid_until", "spatial"},
-    )
-    return ObservationContext(
-        basis=cast(EvidenceBasis, value.get("basis", EvidenceBasis.OBSERVATION)),
-        source_id=cast(str | None, value.get("source_id")),
-        confidence=cast(float, value.get("confidence", 1.0)),
-        valid_from=_optional_time(value.get("valid_from"), "context.valid_from"),
-        valid_until=_optional_time(value.get("valid_until"), "context.valid_until"),
-        spatial=_spatial_context(value.get("spatial")),
-    )
+    try:
+        return _ContextInput.model_validate({"context": value}).context
+    except PydanticValidationError as error:
+        raise ValidationError(error.errors()[0]["msg"]) from None
 
 
 def _retrieval_scope(value: object) -> RetrievalScope | None:
@@ -1442,96 +1382,34 @@ def _retrieval_scope(value: object) -> RetrievalScope | None:
         return None
     if not isinstance(value, dict):
         raise ValidationError("scope must be a JSON object")
-    _fields(value, {"valid_at", "known_at", "near", "radius_m", "place_id", "identity_id"})
-    return RetrievalScope(
-        valid_at=_optional_time(value.get("valid_at"), "scope.valid_at"),
-        known_at=_optional_time(value.get("known_at"), "scope.known_at"),
-        near=_spatial_context(value.get("near")),
-        radius_m=cast(float | None, value.get("radius_m")),
-        place_id=cast(str | None, value.get("place_id")),
-        identity_id=cast(str | None, value.get("identity_id")),
-    )
+    try:
+        return _ScopeInput.model_validate({"scope": value}).scope
+    except PydanticValidationError as error:
+        raise ValidationError(error.errors()[0]["msg"]) from None
 
 
-def _spatial_context(value: object) -> SpatialContext | None:
-    if value is None:
-        return None
-    if not isinstance(value, dict):
-        raise ValidationError("spatial context must be a JSON object")
-    _fields(
-        value,
-        {
-            "frame_id",
-            "anchor",
-            "x",
-            "y",
-            "z",
-            "orientation_xyzw",
-            "position_uncertainty_m",
-        },
-    )
-    orientation = value.get("orientation_xyzw")
-    if orientation is not None and not isinstance(orientation, list | tuple):
-        raise ValidationError("spatial orientation_xyzw must be an array")
-    return SpatialContext(
-        frame_id=cast(str, value.get("frame_id")),
-        anchor=cast(SpatialAnchor, value.get("anchor")),
-        x=cast(float, value.get("x")),
-        y=cast(float, value.get("y")),
-        z=cast(float, value.get("z", 0.0)),
-        orientation_xyzw=(
-            None if orientation is None else cast(tuple[float, float, float, float], orientation)
-        ),
-        position_uncertainty_m=cast(float | None, value.get("position_uncertainty_m")),
-    )
+def _optional_document(value: _DataclassInstance | None) -> _Document | None:
+    return None if value is None else _document(value)
 
 
-def _observation_context_document(context: ObservationContext | None) -> _Document | None:
-    # Every declared field but `place_id`, which the SDK reads from `spatial` on the way in and
-    # never echoes back on this document.
-    return (
-        None
-        if context is None
-        else {name: value for name, value in _document(context).items() if name != "place_id"}
-    )
-
-
-def _retrieval_scope_document(scope: RetrievalScope | None) -> _Document | None:
-    return None if scope is None else _document(scope)
-
-
-def _json_source(value: str | None) -> object:
+def _json_source(value: str | None, stdin: _Stdin) -> object:
     if value is None:
         return None
     try:
-        return json.loads(_read_source(value))
+        return json.loads(_read_source(value, stdin))
     except ValueError as error:
         raise ValidationError("value must be valid JSON") from error
 
 
-def _read_source(value: str) -> str:
+def _read_source(value: str, stdin: _Stdin) -> str:
     if value == _STDIN:
-        return _read_stdin()
+        return stdin.read()
     if value.startswith("@"):
         try:
             return Path(value[1:]).read_text(encoding="utf-8")
         except OSError as error:
             raise ValidationError(f"cannot read {value[1:]}: {error.strerror}") from None
     return value
-
-
-def _read_stdin() -> str:
-    return _claim_stdin().read()
-
-
-def _claim_stdin() -> TextIO:
-    global _stdin_consumed
-    if _stdin_consumed:
-        raise ValidationError("standard input can only be read once per invocation")
-    if sys.stdin.isatty():
-        raise ValidationError("no content was supplied and standard input is a terminal")
-    _stdin_consumed = True
-    return sys.stdin
 
 
 def _optional_time(value: object, name: str) -> datetime | None:
@@ -1604,10 +1482,6 @@ def _json_native(value: object) -> object:
     return value
 
 
-def _encode_optional_time(value: datetime | None) -> str | None:
-    return None if value is None else _encode_time(value)
-
-
 # ---------------------------------------------------------------------------------------------
 # Failure
 
@@ -1621,19 +1495,17 @@ def _fail(
     stage: str | None = None,
     subject: str | None = None,
 ) -> int:
-    envelope: _Document = {
-        "code": code,
-        "reason": reason,
-        "retryable": SenseMemError(reason=reason).retryable if retryable is None else retryable,
-        "stage": stage,
+    envelope = error_envelope(
+        code,
+        message,
+        reason=reason,
+        retryable=(reason in RETRYABLE_REASONS) if retryable is None else retryable,
+        stage=stage,
         # Unlike REST, the CLI runs as the invoking user on the machine that owns `data_dir`, so a
         # local path or a failing batch position is information the caller already holds.
-        "subject": subject,
-        "message": message,
-        "trace_id": f"trace_{uuid4().hex}",
-        "issues": [],
-    }
-    return _forward(envelope)
+        subject=subject,
+    )
+    return _forward(cast("_Document", envelope.model_dump(mode="json")))
 
 
 def _forward(envelope: _Document) -> int:

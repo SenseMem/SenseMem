@@ -335,7 +335,7 @@ def test_short_video_sampling_label_still_respects_the_total_text_ceiling(
     clip = _video(tmp_path)
     question, hits = ModelInput(text="What?"), (_hit(clip),)
     texts = requests._answer_text_parts(question, hits, answer_evidence_payloads(hits))
-    bare_label_bytes = len(prompts._GROUNDED_SYSTEM_PROMPT.encode()) + sum(
+    bare_label_bytes = len(prompts.GROUNDED_SYSTEM_PROMPT.encode()) + sum(
         len(text.encode()) for text in (*texts, "attachment 1")
     )
     monkeypatch.setattr(requests, "_MAX_GROUNDED_TEXT_BYTES", bare_label_bytes)

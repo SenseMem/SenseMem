@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import wave
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -13,15 +13,13 @@ from functools import partial
 from pathlib import Path
 from typing import TypeVar, cast
 
-from sensemem._content import content_atoms, snapshot_content
+from sensemem._resources import _CoalescingWorker
 from sensemem._validation import nonempty_text, positive_int
-from sensemem.content import Blob, ContentAtom, ContentInput
+from sensemem.content import Blob, ContentAtom, ContentInput, content_atoms, snapshot_content
 from sensemem.context_values import ContextBudget
 from sensemem.events import EventChunk
 from sensemem.exceptions import SenseMemError, ValidationError
-from sensemem.infrastructure.local.event_checkpoint import EventCheckpoint
 from sensemem.kernel.content import declared_atom_modality
-from sensemem.kernel.events import EventSegmentation
 from sensemem.kernel.temporal import resolved_reference_at, search_occurrence_range
 from sensemem.kernel.validation import optional_memory_type, validate_limit
 from sensemem.memory import AsyncMemory
@@ -49,6 +47,25 @@ from sensemem.stream_values import (
 from sensemem.types import MemoryCategory, Modality
 
 _T = TypeVar("_T")
+
+
+async def _await_uninterruptible(operation: Awaitable[_T]) -> _T:
+    """Drain an already-started worker operation before letting cancellation propagate."""
+    task = asyncio.ensure_future(operation)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+        except Exception:
+            if not cancelled:
+                raise
+    if cancelled:
+        if not task.cancelled():
+            task.exception()
+        raise asyncio.CancelledError
+    return task.result()
 
 
 @dataclass(slots=True)
@@ -101,120 +118,61 @@ class AsyncOmniPrefetch:
         ):
             raise ValidationError("compiled prefetch uses budget filters instead of search filters")
         self._budget = budget
-        self._revision = 0
-        self._submitted: tuple[int, ContentInput] | None = None
-        self._pending: tuple[int, ContentInput] | None = None
-        self._latest: PrefetchResult | None = None
-        self._latest_revision = 0
-        self._failure: tuple[int, Exception] | None = None
-        self._worker: asyncio.Task[None] | None = None
-        self._closed = False
-        self._changed = asyncio.Event()
+        self._coalescer: _CoalescingWorker[ContentInput, PrefetchResult] = _CoalescingWorker(
+            self._retrieve,
+            name="prefetch",
+            snapshot=snapshot_content,
+            cancel_on_close=False,
+            discard_stale_results=False,
+            shield_finalize=True,
+        )
+
+    @property
+    def _closed(self) -> bool:
+        return self._coalescer._closed
+
+    @property
+    def _worker(self) -> asyncio.Task[None] | None:
+        return self._coalescer._worker
 
     @property
     def latest(self) -> PrefetchResult | None:
         """Return the newest completed result without waiting."""
-        return self._latest
+        latest = self._coalescer.latest
+        return None if latest is None else latest[1]
 
     def submit(self, query: ContentInput) -> int:
         """Queue a complete snapshot and return its request-local revision."""
-        if self._closed:
-            raise ValidationError("prefetch is closed")
-        loop = asyncio.get_running_loop()
-        snapshot = snapshot_content(query)
-        if self._submitted is not None and self._submitted[1] == snapshot:
-            failed = self._failure is not None and self._failure[0] == self._submitted[0]
-            if not failed:
-                return self._submitted[0]
-        self._revision += 1
-        revision = self._revision
-        self._submitted = (revision, snapshot)
-        self._pending = self._submitted
-        self._failure = None
-        if self._worker is None:
-            self._worker = loop.create_task(self._run())
-        return revision
+        return self._coalescer.submit(query)
 
     async def updates(self) -> AsyncIterator[PrefetchUpdate]:
         """Yield matching completions as they arrive, without retaining an update queue."""
-        seen = 0
-        while True:
-            if (
-                self._latest is not None
-                and self._latest_revision > seen
-                and self._submitted is not None
-                and self._latest_revision == self._submitted[0]
-            ):
-                seen = self._latest_revision
-                yield PrefetchUpdate(seen, self._latest)
-            elif self._closed and self._worker is None:
-                return
-            else:
-                self._changed.clear()
-                await self._changed.wait()
+        async for revision, result in self._coalescer.updates():
+            yield PrefetchUpdate(revision, result)
 
     async def finalize(self, query: ContentInput | None = None) -> PrefetchResult:
         """Finish the turn and return a result for the exact final snapshot."""
-        if self._closed:
-            raise ValidationError("prefetch is closed")
-        if query is None:
-            if self._submitted is None:
-                raise ValidationError("prefetch has no submitted query")
-        else:
-            self.submit(query)
-        assert self._submitted is not None
-        target = self._submitted[0]
-        self._closed = True
-        self._changed.set()
-        worker = self._worker
-        if worker is not None:
-            await asyncio.shield(worker)
-        if self._latest is not None and self._latest_revision == target:
-            return self._latest
-        if self._failure is not None and self._failure[0] == target:
-            raise self._failure[1]
-        raise RuntimeError("prefetch completed without its final revision")
+        return await self._coalescer.finalize(query)
 
     async def close(self) -> None:
         """Discard queued snapshots and drain the operation that may already be running."""
-        self._closed = True
-        self._pending = None
-        self._changed.set()
-        worker = self._worker
-        if worker is not None:
-            await asyncio.shield(worker)
+        await self._coalescer.close()
 
-    async def _run(self) -> None:
-        try:
-            while self._pending is not None:
-                revision, query = self._pending
-                self._pending = None
-                try:
-                    if self._budget is None:
-                        result = await self._memory.search(
-                            query,
-                            limit=self._limit,
-                            memory_type=self._memory_type,
-                            reference_at=self._reference_at,
-                            occurred_from=self._occurred_from,
-                            occurred_until=self._occurred_until,
-                        )
-                        completed = PrefetchResult(hits=result.hits)
-                    else:
-                        bundle = await self._memory.compile(
-                            query, budget=self._budget, reference_at=self._reference_at
-                        )
-                        completed = PrefetchResult(hits=bundle.hits, bundle=bundle)
-                except Exception as error:
-                    self._failure = (revision, error)
-                    self._changed.set()
-                    continue
-                self._latest = completed
-                self._latest_revision = revision
-                self._changed.set()
-        finally:
-            self._worker = None
-            self._changed.set()
+    async def _retrieve(self, _revision: int, query: ContentInput) -> PrefetchResult:
+        if self._budget is None:
+            result = await self._memory.search(
+                query,
+                limit=self._limit,
+                memory_type=self._memory_type,
+                reference_at=self._reference_at,
+                occurred_from=self._occurred_from,
+                occurred_until=self._occurred_until,
+            )
+            return PrefetchResult(hits=result.hits)
+        bundle = await self._memory.compile(
+            query, budget=self._budget, reference_at=self._reference_at
+        )
+        return PrefetchResult(hits=bundle.hits, bundle=bundle)
 
 
 class AsyncCaptureStream:
@@ -288,27 +246,9 @@ class AsyncCaptureStream:
                 prefetches.pop(stream_id, None)
                 # ponytail: FINAL is the commit point; a cancellable storage transaction would
                 # be needed to revoke it safely once the worker thread has started.
-                commit = asyncio.create_task(
+                record = await _await_uninterruptible(
                     self._memory._write_stream_item(item, capture=self._capture)
                 )
-                cancelled = False
-                while not commit.done():
-                    try:
-                        await asyncio.shield(commit)
-                    except asyncio.CancelledError:
-                        cancelled = True
-                    except Exception:
-                        if cancelled:
-                            raise asyncio.CancelledError from None
-                        raise
-                try:
-                    record = commit.result()
-                except Exception:
-                    if cancelled:
-                        raise asyncio.CancelledError from None
-                    raise
-                if cancelled:
-                    raise asyncio.CancelledError
                 if retrieval_error is not None:
                     yield StreamCommit(
                         record=record,
@@ -443,22 +383,13 @@ class AsyncEventStream:
             raise ValidationError("checkpoint_path must be a Path")
         if max_chunks < 2:
             raise ValidationError("max_chunks must allow a continuation and one new chunk")
-        core = memory._memory
-        self._plane = EventSegmentation(
-            tracer=core._tracer,
+        self._plane = memory._create_event_plane(
             segmenter=segmenter,
-            lifecycle=core._lifecycle,
-            materializer=core._materializer,
-            hydrator=core._hydrator,
             max_streams=max_streams,
             max_chunks=max_chunks,
             max_buffer_bytes=max_buffer_bytes,
             max_pending_bytes=max_pending_bytes,
-            checkpoint=(
-                None
-                if checkpoint_path is None
-                else EventCheckpoint(checkpoint_path, data_dir=core.data_dir)
-            ),
+            checkpoint_path=checkpoint_path,
         )
         self._consuming = False
         self._processing = False
@@ -570,23 +501,9 @@ class AsyncEventStream:
                         yield event
 
     async def _drain_call(self, call: Callable[[], _T]) -> _T:
-        assessment = asyncio.create_task(self._memory._memory._execution.run_in_worker(call))
-        cancelled = False
         # The next consume may reuse this state or close the caller's segmenter. Drain active
         # model calls and checkpoint writes before cancellation releases that ownership boundary.
-        while not assessment.done():
-            try:
-                await asyncio.shield(assessment)
-            except asyncio.CancelledError:
-                cancelled = True
-            except Exception:
-                if not cancelled:
-                    raise
-        if cancelled:
-            if not assessment.cancelled():
-                assessment.exception()
-            raise asyncio.CancelledError
-        return assessment.result()
+        return await _await_uninterruptible(self._memory._run_in_worker(call))
 
 
 class AsyncAudioStream:
@@ -611,7 +528,7 @@ class AsyncAudioStream:
         capabilities = memory.capabilities.embedding
         self._native_audio = Modality.AUDIO in capabilities
         self._native_text = Modality.TEXT in capabilities
-        self._max_pcm_bytes = memory._memory._storage.assets.max_bytes - 44
+        self._max_pcm_bytes = memory._max_asset_bytes - 44
         self._capture = AsyncCaptureStream(
             memory,
             limit=limit,
@@ -876,13 +793,10 @@ class AsyncVisionStream:
             and not state.description
             and not self._native_image
             and self._native_text
-            and self._memory._memory._backends.vision_describer is not None
         ):
-            state.description = (
-                await self._memory._memory._execution.run_in_worker(
-                    self._memory._memory._vision.describe, (state.image,)
-                )
-            )[0]
+            description = await self._memory._describe_image_if_configured(state.image)
+            if description is not None:
+                state.description = description
         # Sampled here, at the boundary, so the pose belongs to the scene being committed.
         context = self._context()
         if state.image is not None:

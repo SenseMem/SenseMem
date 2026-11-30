@@ -1,4 +1,4 @@
-"""Bounded EXIF capture metadata from local images, independent of model adapters."""
+"""Bounded EXIF capture metadata from local images, independent of storage and model adapters."""
 
 from __future__ import annotations
 

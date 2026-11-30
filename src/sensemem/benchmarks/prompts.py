@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from sensemem.types import AnswerPolicy
+from sensemem import AnswerPolicy
 
 AnswerSurface = Literal["ask", "compile"]
 

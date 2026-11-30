@@ -8,10 +8,10 @@ from typing import cast
 
 from opentelemetry import trace
 
+from sensemem._media_metadata import image_capture_metadata
 from sensemem.content import AssetRef
 from sensemem.exceptions import ModelError
 from sensemem.infrastructure.local.gazetteer import OfflineGazetteer
-from sensemem.infrastructure.local.media_metadata import image_capture_metadata
 from sensemem.types import Modality
 
 

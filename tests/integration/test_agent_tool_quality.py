@@ -12,8 +12,7 @@ import pytest
 from openai import OpenAI
 from pydantic import BaseModel, ConfigDict
 
-from sensemem.agents import AgentResult, AgentStep, AgentTurn
-from sensemem.kernel.agent import AgentRunner
+from sensemem.agents import AgentResult, AgentRunner, AgentStep, AgentTurn
 from sensemem.models.base import ModelInput
 from sensemem.models.openai_agent import OpenAIAgent
 from sensemem.tools import Tool, ToolCall, ToolRegistry

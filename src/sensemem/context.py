@@ -459,21 +459,31 @@ def compile_context(  # noqa: C901 - filters, closed selection, and deadlines sh
             ),
         )
     context_selector = DefaultContextSelector() if context_selector is None else context_selector
-    sections, selected_excerpts, selected_projections, selected_proofs, unproposed = _select(
-        selected_closures
-        if closed_mode and remaining_items
-        else tuple(EvidenceClosure(hit, (hit,)) for hit in candidates)
-        if remaining_items
-        else (),
-        goal=goal,
-        budget=selection_budget,
-        reference_at=reference_at,
-        overhead=overhead,
-        excerpts=excerpt_candidates,
-        projections=projection_candidates,
-        closed_evidence=closed_mode,
-        context_selector=context_selector,
-    )
+
+    def run_select() -> tuple[
+        dict[str, tuple[SearchHit, ...]],
+        tuple[ContextExcerpt, ...],
+        tuple[ContextProjection, ...],
+        tuple[ContextProof, ...],
+        frozenset[str],
+    ]:
+        return _select(
+            selected_closures
+            if closed_mode and remaining_items
+            else tuple(EvidenceClosure(hit, (hit,)) for hit in candidates)
+            if remaining_items
+            else (),
+            goal=goal,
+            budget=selection_budget,
+            reference_at=reference_at,
+            overhead=overhead,
+            excerpts=excerpt_candidates,
+            projections=projection_candidates,
+            closed_evidence=closed_mode,
+            context_selector=context_selector,
+        )
+
+    sections, selected_excerpts, selected_projections, selected_proofs, unproposed = run_select()
     # The deadline is checked here, between section assembly and the optional enrichment that
     # follows it. Nothing already computed is discarded and no stage is cut in half, so a bundle
     # under a deadline is a prefix of the one without it, never a different one.
@@ -502,20 +512,8 @@ def compile_context(  # noqa: C901 - filters, closed selection, and deadlines sh
             for closure in selected_closures
         )
         # Affect hops annotate rather than support records, so closed selection stays unchanged.
-        sections, selected_excerpts, selected_projections, selected_proofs, unproposed = _select(
-            selected_closures
-            if closed_mode and remaining_items
-            else tuple(EvidenceClosure(hit, (hit,)) for hit in candidates)
-            if remaining_items
-            else (),
-            goal=goal,
-            budget=selection_budget,
-            reference_at=reference_at,
-            overhead=overhead,
-            excerpts=excerpt_candidates,
-            projections=projection_candidates,
-            closed_evidence=closed_mode,
-            context_selector=context_selector,
+        sections, selected_excerpts, selected_projections, selected_proofs, unproposed = (
+            run_select()
         )
     if any(
         affect_link_key(hit) is not None for section in sections.values() for hit in section
@@ -534,20 +532,8 @@ def compile_context(  # noqa: C901 - filters, closed selection, and deadlines sh
         selected_closures = tuple(
             closure for closure in selected_closures if closure.anchor.id not in withheld_anchors
         )
-        sections, selected_excerpts, selected_projections, selected_proofs, unproposed = _select(
-            selected_closures
-            if closed_mode and remaining_items
-            else tuple(EvidenceClosure(hit, (hit,)) for hit in candidates)
-            if remaining_items
-            else (),
-            goal=goal,
-            budget=selection_budget,
-            reference_at=reference_at,
-            overhead=overhead,
-            excerpts=excerpt_candidates,
-            projections=projection_candidates,
-            closed_evidence=closed_mode,
-            context_selector=context_selector,
+        sections, selected_excerpts, selected_projections, selected_proofs, unproposed = (
+            run_select()
         )
         unknowns = (
             *unknowns,

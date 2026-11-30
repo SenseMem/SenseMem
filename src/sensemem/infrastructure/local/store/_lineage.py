@@ -15,7 +15,14 @@ from collections.abc import Iterable, Sequence
 from datetime import datetime, timedelta
 from itertools import groupby
 
+from sensemem._corroboration import Assessment
+from sensemem._intervals import intervals_overlap
 from sensemem._naming_conditions import is_naming_condition
+from sensemem._predicates import (
+    PREDICATE_REGISTRY_VERSION,
+    claim_lineage_id,
+    resolve_predicate,
+)
 from sensemem.evidence_policy import required_support, state_can_supersede
 from sensemem.infrastructure.local.store._codec import (
     SQLITE_PARAMETER_BATCH,
@@ -32,20 +39,45 @@ from sensemem.infrastructure.local.store._corroboration import (
     evidence_support,
     independent_evidence_enabled,
 )
-from sensemem.infrastructure.local.store._outbox import queue_memory_embeddings
-from sensemem.infrastructure.local.store._predicates import predicate_binding
 from sensemem.infrastructure.local.store.errors import StaleOperationError
+from sensemem.infrastructure.local.store.index import queue_memory_embeddings
 from sensemem.infrastructure.local.store.rows import (
     StoredEvidenceClauseChange,
     StoredMemory,
     canonical_object_json,
     require_identifier,
 )
-from sensemem.kernel.corroboration import Assessment
-from sensemem.kernel.predicates import PREDICATE_REGISTRY_VERSION
-from sensemem.kernel.temporal import intervals_overlap
 from sensemem.semantics import RecordSemantics
 from sensemem.types import EvidenceBasis, RecordKind
+
+
+def predicate_binding(
+    lineage_id: str,
+    *,
+    kind: str,
+    basis: str,
+    predicate: str | None,
+    value: str | None,
+    subject: str | None,
+    identity_id: str | None,
+    frame_id: str | None,
+    anchor: str | None,
+) -> tuple[str | None, str]:
+    resolution = resolve_predicate(predicate, kind=kind, basis=basis, value=value)
+    canonical = claim_lineage_id(
+        kind=kind,
+        predicate=predicate,
+        subject=subject,
+        identity_id=identity_id,
+        frame_id=frame_id,
+        anchor=anchor,
+        resolution=resolution,
+    )
+    if lineage_id != canonical:
+        # A caller's custom lineage is authority too; an apparent alias is no permission to
+        # reinterpret it. Leave the resolved key empty and identify the custom binding explicitly.
+        return None, "custom"
+    return resolution.key, resolution.match
 
 
 def _merge_affect_witnesses(
@@ -398,6 +430,8 @@ def _carry_memory_version(
     valid_from: datetime | None,
     valid_until: datetime | None,
     recorded_at: datetime,
+    confidence: float | None = None,
+    visible: bool | None = None,
 ) -> None:
     memory_id = row_text(row, "memory_id")
     latest = connection.execute(
@@ -416,11 +450,11 @@ def _carry_memory_version(
         (
             memory_id,
             int(latest["version"]) + 1,
-            float(row["confidence"]),
+            float(row["confidence"]) if confidence is None else confidence,
             optional_datetime_text(valid_from),
             optional_datetime_text(valid_until),
             datetime_text(recorded_at),
-            int(row["visible"]),
+            int(row["visible"]) if visible is None else int(visible),
             optional_row_text(row, "supersedes_id"),
         ),
     )
@@ -1858,21 +1892,8 @@ def refresh_evidence_projection(
             valid_from=optional_datetime_from_row(row, "valid_from"),
             valid_until=optional_datetime_from_row(row, "valid_until"),
             recorded_at=tx_time,
-        )
-        latest = connection.execute(
-            """
-            SELECT MAX(version) AS version FROM memory_versions WHERE memory_id = ?
-            """,
-            (memory_id,),
-        ).fetchone()
-        if latest is None:
-            raise RuntimeError("failed to update evidence projection")
-        connection.execute(
-            """
-            UPDATE memory_versions SET confidence = ?, visible = ?
-            WHERE memory_id = ? AND version = ?
-            """,
-            (confidence, int(visible), memory_id, int(latest["version"])),
+            confidence=confidence,
+            visible=visible,
         )
 
 
@@ -2015,17 +2036,6 @@ def rebuild_reconciled_lineage(  # noqa: C901 - replay order is the state contra
             valid_from=valid_from,
             valid_until=valid_until,
             recorded_at=tx_time,
-        )
-        latest = connection.execute(
-            "SELECT MAX(version) AS version FROM memory_versions WHERE memory_id = ?",
-            (memory_id,),
-        ).fetchone()
-        if latest is None:
-            raise RuntimeError("failed to rebuild a reconciled memory lineage")
-        connection.execute(
-            """
-            UPDATE memory_versions SET confidence = ?, visible = ?
-            WHERE memory_id = ? AND version = ?
-            """,
-            (confidence, int(visible), memory_id, int(latest["version"])),
+            confidence=confidence,
+            visible=visible,
         )

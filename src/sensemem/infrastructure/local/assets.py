@@ -16,11 +16,14 @@ from pathlib import Path
 from typing import BinaryIO
 
 from sensemem.infrastructure.local.store import StoredAsset, validate_asset_name
+from sensemem.infrastructure.local.store.rows import (
+    validated_mime_type,
+    validated_modality,
+    validated_sha256,
+)
 
 _CHUNK_BYTES = 1024 * 1024
 _DEFAULT_MAX_BYTES = 512 * 1024 * 1024
-_MEDIA_MODALITIES = frozenset({"image", "video", "audio"})
-_MEDIA_TYPE = re.compile(r"[!#$&^_.+0-9A-Za-z-]+/[!#$&^_.+0-9A-Za-z-]+\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
 
@@ -188,8 +191,10 @@ class AssetStore:
 
     def delete_id(self, asset_id: str) -> None:
         """Idempotently remove one validated CAS ID without SQLite metadata."""
-        if not isinstance(asset_id, str) or _SHA256.fullmatch(asset_id) is None:
-            raise AssetStoreError("asset id is invalid")
+        try:
+            validated_sha256(asset_id)
+        except ValueError:
+            raise AssetStoreError("asset id is invalid") from None
         with self._write_lock:
             self._delete_path(self.assets_dir / asset_id[:2] / asset_id)
 
@@ -307,15 +312,10 @@ def _read_chunks(stream: BinaryIO) -> Iterable[bytes]:
 
 
 def _validate_media(modality: str, mime_type: str) -> None:
-    if modality not in _MEDIA_MODALITIES:
-        raise ValueError("asset modality must be image, video, or audio")
-    if (
-        not isinstance(mime_type, str)
-        or mime_type != mime_type.strip().casefold()
-        or _MEDIA_TYPE.fullmatch(mime_type) is None
-        or mime_type.split("/", 1)[0] != modality
-    ):
+    validated_modality(modality, asset=True)
+    if not isinstance(mime_type, str) or mime_type != mime_type.strip().casefold():
         raise ValueError("mime_type must be canonical and match asset modality")
+    validated_mime_type(mime_type, modality)
 
 
 def _secure_directory(path: Path) -> None:

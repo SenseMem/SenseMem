@@ -35,9 +35,9 @@ from sensemem.benchmarks.eval_config import (
 )
 from sensemem.benchmarks.eval_results import (
     DEFAULT_ARM,
+    EVAL_RUNNER_VERSION,
     EVAL_SCHEMA_VERSION,
 )
-from sensemem.benchmarks.eval_runtime import EVAL_RUNNER_VERSION
 from sensemem.benchmarks.model_config import (
     ModelConfig,
 )

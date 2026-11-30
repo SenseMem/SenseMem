@@ -63,18 +63,15 @@ class QueryPolicy(Protocol):
 
 
 class DefaultQueryPolicy:
-    """Prefer the aggregate, retain focused atomic keys, and add visual text routes."""
+    """Combine complete and focused keys with available visual text routes."""
 
     def plan(self, request: QueryRequest) -> QueryRepresentationPlan:
         embedding_inputs: tuple[ModelInput, ...] = ()
         optional_inputs: tuple[ModelInput, ...] = ()
         if request.mode is not RetrievalMode.LEXICAL:
-            complete = (
-                (request.aggregate,)
-                if request.aggregate is not None and request.aggregate in request.complete_inputs
-                else request.complete_inputs
+            embedding_inputs = tuple(
+                dict.fromkeys((*request.complete_inputs, *request.focused_inputs))
             )
-            embedding_inputs = tuple(dict.fromkeys((*complete, *request.focused_inputs)))
             if Modality.TEXT in request.embedding_capabilities:
                 optional_inputs = tuple(ModelInput(text=value) for value in request.descriptions)
         return QueryRepresentationPlan(
@@ -82,7 +79,7 @@ class DefaultQueryPolicy:
             embedding_inputs=embedding_inputs,
             optional_embedding_inputs=optional_inputs,
             lexical_queries=(
-                (request.focused_text, *request.descriptions)
+                (request.focused_text, request.content.text, *request.descriptions)
                 if request.mode is not RetrievalMode.DENSE
                 else ()
             ),

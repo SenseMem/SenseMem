@@ -18,6 +18,7 @@ from types import TracebackType
 from opentelemetry import trace
 from opentelemetry.context import Context
 from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor, TracerProvider
+from opentelemetry.trace import Span as TraceSpan
 from opentelemetry.trace import StatusCode, Tracer
 from opentelemetry.util.types import AttributeValue
 
@@ -43,7 +44,6 @@ from sensemem._telemetry import (
     RECALL_NON_SELECTIVE_STEPS,
     RECALL_REPLAN,
     RECALL_SHAPE,
-    SPAN_KIND,
     TOKEN_AUDIO_SECONDS,
     TOKEN_CACHED_INPUT,
     TOKEN_CACHED_INPUT_COMPLETE,
@@ -60,6 +60,9 @@ from sensemem._telemetry import (
     VISION_BATCHES_FAILED,
     token_modality_attribute,
 )
+from sensemem._telemetry import (
+    SPAN_KIND as SPAN_KIND,
+)
 from sensemem.benchmarks.eval_environment import nvidia_smi_rows
 from sensemem.benchmarks.eval_statistics import percentile
 
@@ -75,6 +78,28 @@ BENCHMARK_DIAGNOSTIC_SPAN = "sensemem.benchmark.retrieval_diagnostic"
 BENCHMARK_JUDGE_SPAN = "sensemem.benchmark.judge"
 BENCHMARK_INGEST_SPAN = "sensemem.benchmark.ingest"
 BENCHMARK_INGEST_ITEMS = "sensemem.benchmark.ingest.items"
+
+
+@contextmanager
+def benchmark_span(
+    tracer: Tracer,
+    name: str,
+    *,
+    attributes: Mapping[str, AttributeValue],
+) -> Iterator[TraceSpan]:
+    """Create a benchmark span that records only a generic error status."""
+    with tracer.start_as_current_span(
+        name,
+        attributes=attributes,
+        record_exception=False,
+        set_status_on_exception=False,
+    ) as span:
+        try:
+            yield span
+        except BaseException:
+            span.set_status(StatusCode.ERROR)
+            raise
+
 
 # The fast plane's three product operations: `capture()` acknowledges after the SQLite commit,
 # so its own span duration *is* capture-acknowledgement latency; `settle()`'s span duration is the

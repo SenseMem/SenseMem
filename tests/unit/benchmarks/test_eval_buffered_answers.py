@@ -19,8 +19,7 @@ from sensemem import (
 )
 from sensemem.benchmarks import eval_config
 from sensemem.benchmarks.eval_adapters import EvalQuestion, EvalUnit, LoadedTask, MemoryItem
-from sensemem.benchmarks.eval_config import _arguments, _build_parser
-from sensemem.benchmarks.eval_options import EvaluationOptions
+from sensemem.benchmarks.eval_config import EvaluationOptions, _arguments, _build_parser
 from sensemem.benchmarks.eval_runner import run_loaded_task
 from sensemem.benchmarks.isolation import BenchmarkRun
 from sensemem.benchmarks.model_config import HarnessOverrides, RunOverrides

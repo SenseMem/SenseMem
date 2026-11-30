@@ -23,10 +23,6 @@ from sensemem import (
     IndexUnavailableError,
     MemoryCategory,
 )
-from sensemem._telemetry import (
-    SPAN_KIND,
-    traced_span,
-)
 from sensemem.benchmarks.eval_adapters import (
     MemoryItem,
 )
@@ -40,19 +36,23 @@ from sensemem.benchmarks.eval_console import (
 from sensemem.benchmarks.eval_inputs import _memory_content, _memory_metadata, _prefix_end
 from sensemem.benchmarks.eval_results import (
     DEFAULT_ARM,
+    SDK_OPERATION_LIMIT,
     FailureDetail,
+    MemoryFactory,
     _failure_detail,
     _raise_if_systemic_embedding,
     _restored_failure,
     _retry_transient,
+    model_operation,
 )
-from sensemem.benchmarks.eval_runtime import _SDK_OPERATION_LIMIT, MemoryFactory, _model_operation
 from sensemem.benchmarks.eval_telemetry import (
     BENCHMARK_ARM,
     BENCHMARK_INGEST_ITEMS,
     BENCHMARK_INGEST_SPAN,
     BENCHMARK_PURPOSE,
     PRODUCT_PURPOSE,
+    SPAN_KIND,
+    benchmark_span,
 )
 from sensemem.benchmarks.isolation import BenchmarkRun
 
@@ -186,7 +186,7 @@ def _durable_write(
     if tracer is None:
         yield
         return
-    with traced_span(
+    with benchmark_span(
         tracer,
         BENCHMARK_INGEST_SPAN,
         attributes={
@@ -236,7 +236,7 @@ async def _capture_chunk(
         # drains what this unit itself captured.
         while True:
             try:
-                settled = await _model_operation(model_semaphore, lambda: memory.settle(limit=100))
+                settled = await model_operation(model_semaphore, lambda: memory.settle(limit=100))
             except IndexUnavailableError:
                 raise
             except Exception as error:
@@ -311,7 +311,7 @@ async def _ingest(  # noqa: C901 - bisection, systemic-outage abort, and transie
                 )
 
         try:
-            await _retry_transient(lambda: _model_operation(model_semaphore, add_all))
+            await _retry_transient(lambda: model_operation(model_semaphore, add_all))
             return 0
         except IndexUnavailableError:
             raise
@@ -325,7 +325,7 @@ async def _ingest(  # noqa: C901 - bisection, systemic-outage abort, and transie
                     chunk[middle:], failure_callback
                 )
         try:
-            await _retry_transient(lambda: _model_operation(model_semaphore, add_first))
+            await _retry_transient(lambda: model_operation(model_semaphore, add_first))
         except IndexUnavailableError:
             raise
         except Exception as error:
@@ -402,7 +402,7 @@ async def _ingest_chunks(  # noqa: C901 - bounded waves drain before releasing o
                 await asyncio.gather(*predecessors)
             return await ingest_chunk(chunk)
 
-        width = min(ingest_concurrency, _SDK_OPERATION_LIMIT)
+        width = min(ingest_concurrency, SDK_OPERATION_LIMIT)
         for start in range(0, len(items), batch_size * width):
             offsets = range(start, min(start + batch_size * width, len(items)), batch_size)
             chunks = [items[offset : offset + batch_size] for offset in offsets]

@@ -257,7 +257,7 @@ def test_diagnosis_text_ceiling_includes_system_prompt_before_http(
 ) -> None:
     image = _asset(tmp_path, "image", Modality.IMAGE, "image/png", b"pixels")
     hit = replace(_search_hit(), assets=(image,), modality=Modality.IMAGE)
-    monkeypatch.setattr("sensemem.prompts.generation._MEDIA_DIAGNOSTIC_PROMPT", "界" * 500)
+    monkeypatch.setattr("sensemem.prompts.generation.MEDIA_DIAGNOSTIC_PROMPT", "界" * 500)
     monkeypatch.setattr("sensemem.models._openai_requests._MAX_GROUNDED_TEXT_BYTES", 1_000)
 
     def unexpected_request(_request: httpx.Request) -> httpx.Response:

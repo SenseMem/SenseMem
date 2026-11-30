@@ -27,11 +27,11 @@ from sensemem.benchmarks.eval_config import (
     RETRIEVAL_CANDIDATE_LIMIT,
     _Arguments,
 )
-from sensemem.benchmarks.eval_diagnostics import summarize_diagnostics
 from sensemem.benchmarks.eval_results import (
     DEFAULT_ARM,
     EVAL_SCHEMA_VERSION,
     SampleResult,
+    summarize_diagnostics,
 )
 from sensemem.benchmarks.eval_statistics import (
     ScoredValue,

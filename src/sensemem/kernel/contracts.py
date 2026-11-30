@@ -13,7 +13,8 @@ from sensemem._resources import Closable, present_resources, unique_resources
 from sensemem._validation import nonempty_text, positive_int
 from sensemem.capabilities import MemoryCapabilities
 from sensemem.exceptions import ModelError, ValidationError
-from sensemem.kernel.content import PreparedContent, prepared_modalities
+from sensemem.kernel.content import PreparedContent, is_derived_only_text, prepared_modalities
+from sensemem.kernel.derived import SPEECH_IDENTITIES_PREFIX
 from sensemem.models.base import (
     ConsolidationBackend,
     EmbeddingBackend,
@@ -47,7 +48,7 @@ def fallback_unsupported(
     fallback = {Modality.AUDIO}
     if (
         any(asset.transcript is not None for asset in prepared.assets)
-        or "[speech identities:" in prepared.text
+        or SPEECH_IDENTITIES_PREFIX in prepared.text
     ):
         fallback.add(Modality.VIDEO)
     if prepared.visual_description:
@@ -57,12 +58,7 @@ def fallback_unsupported(
     fatal = set(unsupported - fallback)
     if Modality.TEXT not in supported:
         fatal.update(unsupported & fallback)
-    if (
-        fatal == {Modality.TEXT}
-        and prepared.assets
-        and any(kind not in {"text", "asset"} for kind, _text in prepared.canonical_parts)
-        and not any(kind == "text" and text.strip() for kind, text in prepared.canonical_parts)
-    ):
+    if fatal == {Modality.TEXT} and is_derived_only_text(prepared):
         fatal.clear()
     if fatal:
         names = ", ".join(sorted(modality.value for modality in fatal))

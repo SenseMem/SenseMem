@@ -6,12 +6,14 @@ import math
 from dataclasses import dataclass
 from datetime import datetime
 
-from sensemem._validation import unit_interval
-from sensemem._value_validation import (
-    _optional_text,
-    _require_aware,
-    _require_named_interval,
-    _text,
+from sensemem._validation import (
+    non_negative_finite,
+    nonempty_text,
+    optional_text,
+    require_aware,
+    require_interval,
+    trimmed_text,
+    unit_interval,
 )
 from sensemem.exceptions import ValidationError
 from sensemem.types import EvidenceBasis, SpatialAnchor
@@ -30,7 +32,7 @@ class SpatialContext:
     position_uncertainty_m: float | None = None
 
     def __post_init__(self) -> None:  # noqa: C901 - validates one physical value
-        object.__setattr__(self, "frame_id", _text(self.frame_id, "spatial frame_id"))
+        object.__setattr__(self, "frame_id", nonempty_text(self.frame_id, "spatial frame_id"))
         if not isinstance(self.anchor, SpatialAnchor):
             try:
                 object.__setattr__(self, "anchor", SpatialAnchor(self.anchor))
@@ -45,18 +47,12 @@ class SpatialContext:
             ):
                 raise ValidationError(f"spatial {name} must be a finite number")
             object.__setattr__(self, name, float(value))
-        uncertainty = self.position_uncertainty_m
-        if uncertainty is not None:
-            if (
-                isinstance(uncertainty, bool)
-                or not isinstance(uncertainty, int | float)
-                or not math.isfinite(float(uncertainty))
-                or uncertainty < 0
-            ):
-                raise ValidationError(
-                    "spatial position_uncertainty_m must be a non-negative finite number"
-                )
-            object.__setattr__(self, "position_uncertainty_m", float(uncertainty))
+        if self.position_uncertainty_m is not None:
+            object.__setattr__(
+                self,
+                "position_uncertainty_m",
+                non_negative_finite(self.position_uncertainty_m, "spatial position_uncertainty_m"),
+            )
         supplied_orientation = self.orientation_xyzw
         if supplied_orientation is None:
             return
@@ -114,9 +110,7 @@ class ObservationContext:
 
     def __post_init__(self) -> None:
         if self.place_id is not None:
-            place = self.place_id
-            if not isinstance(place, str) or not place.strip() or place != place.strip():
-                raise ValidationError("place_id must be non-empty and trimmed")
+            trimmed_text(self.place_id, "place_id")
         if not isinstance(self.basis, EvidenceBasis):
             try:
                 object.__setattr__(self, "basis", EvidenceBasis(self.basis))
@@ -125,14 +119,14 @@ class ObservationContext:
         object.__setattr__(
             self,
             "source_id",
-            _optional_text(self.source_id, "observation source_id"),
+            optional_text(self.source_id, "observation source_id"),
         )
         object.__setattr__(
             self,
             "confidence",
             unit_interval(self.confidence, "observation confidence"),
         )
-        _require_named_interval(
+        require_interval(
             self.valid_from,
             self.valid_until,
             "valid_from",
@@ -169,33 +163,19 @@ class RetrievalScope:
     identity_id: str | None = None
 
     def __post_init__(self) -> None:
-        _require_aware(self.valid_at, "scope valid_at")
-        _require_aware(self.known_at, "scope known_at")
+        require_aware(self.valid_at, "scope valid_at")
+        require_aware(self.known_at, "scope known_at")
         if self.place_id is not None:
-            place = self.place_id
             # Matches the store's own rule and its SQLite CHECK, so a value that would be
             # rejected on the write path cannot be silently accepted on the read path.
-            if not isinstance(place, str) or not place.strip() or place != place.strip():
-                raise ValidationError("scope place_id must be non-empty and trimmed")
+            trimmed_text(self.place_id, "scope place_id")
         if self.identity_id is not None:
-            identity = self.identity_id
-            if (
-                not isinstance(identity, str)
-                or not identity.strip()
-                or identity != identity.strip()
-            ):
-                raise ValidationError("scope identity_id must be non-empty and trimmed")
+            trimmed_text(self.identity_id, "scope identity_id")
         if (self.near is None) != (self.radius_m is None):
             raise ValidationError("scope near and radius_m must be supplied together")
         if self.near is not None and not isinstance(self.near, SpatialContext):
             raise ValidationError("scope near must be a SpatialContext")
         if self.radius_m is not None:
-            radius = self.radius_m
-            if (
-                isinstance(radius, bool)
-                or not isinstance(radius, int | float)
-                or not math.isfinite(float(radius))
-                or radius < 0
-            ):
-                raise ValidationError("scope radius_m must be a non-negative finite number")
-            object.__setattr__(self, "radius_m", float(radius))
+            object.__setattr__(
+                self, "radius_m", non_negative_finite(self.radius_m, "scope radius_m")
+            )

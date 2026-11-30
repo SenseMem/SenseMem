@@ -138,6 +138,25 @@ def _probe_opencv_dependencies() -> None:
     assert all(hasattr(cv, name) for name in ("FaceDetectorYN", "FaceRecognizerSF", "VideoCapture"))
 
 
+def _probe_gazetteer_dependencies() -> None:
+    """Load the pyproj and shapely APIs used by the offline gazetteer."""
+    import pyproj
+    from shapely import transform, wkb
+    from shapely.geometry import Point
+
+    projection = pyproj.Transformer.from_pipeline(
+        "+proj=pipeline +step +proj=unitconvert +xy_in=deg +xy_out=rad "
+        "+step +proj=aeqd +lat_0=0 +lon_0=0 +ellps=WGS84 +units=m"
+    )
+
+    def project(x: Sequence[float], y: Sequence[float]) -> tuple[list[float], list[float]]:
+        return projection.transform(list(x), list(y))
+
+    point = wkb.loads(Point(0.0, 0.0).wkb)
+    projected = transform(point, project, interleaved=False)
+    assert not projected.is_empty
+
+
 def _probe_local_dependencies() -> None:
     """Load every third-party module the local backends resolve at first use.
 
@@ -248,6 +267,7 @@ MODULES: dict[str, tuple[str, ...]] = {
         "sensemem.models.openai_speech",
     ),
     "face": ("sensemem", "sensemem.models.opencv_face"),
+    "gazetteer": ("sensemem", "sensemem.infrastructure.local.gazetteer"),
     "local": (
         "sensemem.models.funasr",
         "sensemem.models.sentence_transformers",
@@ -262,6 +282,7 @@ LOADERS: dict[str, Callable[[], None]] = {
     "observability": _probe_telemetry_export,
     "openai": _probe_openai_adapter,
     "face": _probe_opencv_dependencies,
+    "gazetteer": _probe_gazetteer_dependencies,
     "local": _probe_local_dependencies,
     "server": _probe_server_surface,
     "mcp": _probe_mcp_tools,

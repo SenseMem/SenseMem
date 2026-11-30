@@ -1237,19 +1237,39 @@ async def test_ask_memory_does_not_gain_identity_binding_authority_from_percepti
 
 async def test_a_withheld_group_is_announced_and_its_tools_are_unknown() -> None:
     """A withheld tool must fail as unknown, and the instructions must say what is missing."""
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
     server = build_mcp_server(
         cast(Memory, FakeMemory()),
         identity_operations=False,
         embodied_operations=False,
         write_operations=False,
+        tracer=provider.get_tracer("test.mcp.withheld"),
     )
     async with Client(server) as client:
         refused = [
             await client.call_tool("add_memory", {"content": "x"}),
+            await client.call_tool("add_memory", {"unexpected": 1}),
             await client.call_tool("perceive_memory", {"memory_id": "memory_1"}),
+            await client.call_tool("register_identity", {"extra": "leak"}),
         ]
 
     assert all(result.is_error is True for result in refused)
+    for result in refused:
+        envelope = _error_envelope(result)
+        assert envelope["code"] == "validation_error"
+        assert envelope["reason"] == "unknown_field"
+        assert envelope["message"] == "tool does not exist"
+        assert envelope["issues"] == []
+    call_spans = [
+        span
+        for span in exporter.get_finished_spans()
+        if (span.attributes or {}).get("rpc.method") == "tools/call"
+    ]
+    assert len(call_spans) == len(refused)
+    assert all("rpc.service" not in (span.attributes or {}) for span in call_spans)
+    provider.shutdown()
     instructions = cast(str, server.instructions)
     assert "Identity operations are not exposed here" in instructions
     assert "Embodied operations are not exposed here" in instructions

@@ -487,6 +487,15 @@ def prepared_modalities(prepared: PreparedContent) -> frozenset[Modality]:
     return frozenset(values)
 
 
+def is_derived_only_text(prepared: PreparedContent) -> bool:
+    """Whether prepared content carries media plus derived text, with no original caller text."""
+    return (
+        bool(prepared.assets)
+        and any(kind not in {"text", "asset"} for kind, _text in prepared.canonical_parts)
+        and not any(kind == "text" and text.strip() for kind, text in prepared.canonical_parts)
+    )
+
+
 def encode_metadata(metadata: Mapping[str, object] | None) -> str:
     if metadata is None:
         return "{}"

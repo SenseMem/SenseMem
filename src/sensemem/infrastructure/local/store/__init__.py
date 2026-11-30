@@ -11,7 +11,6 @@ from sensemem.infrastructure.local.store._naming_projection import (
     NamingPreparationRequired,
     NamingProjection,
 )
-from sensemem.infrastructure.local.store._recall import RELATED_EDGES
 from sensemem.infrastructure.local.store._schema import SCHEMA_VERSION
 from sensemem.infrastructure.local.store.errors import (
     LocalStoreCapacityError,
@@ -22,6 +21,7 @@ from sensemem.infrastructure.local.store.errors import (
     UnsupportedSchemaError,
 )
 from sensemem.infrastructure.local.store.local_store import LocalStore
+from sensemem.infrastructure.local.store.recall import RELATED_EDGES
 from sensemem.infrastructure.local.store.rows import (
     IdentityLink,
     IndexCandidate,

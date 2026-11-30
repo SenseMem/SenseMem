@@ -137,7 +137,6 @@ async def test_borrowed_generation_router_preserves_routes_and_nested_model_owne
 
     text = Answerer("text", frozenset({Modality.TEXT}))
     image = Answerer("image", frozenset({Modality.TEXT, Modality.IMAGE}))
-    assert not isinstance(eval_backends._BorrowedGenerationBackend(text), GenerationRoutingBackend)
     router = GenerationRouter((text, image))
     resolved = MemoryComposition(
         tmp_path,
@@ -149,6 +148,7 @@ async def test_borrowed_generation_router_preserves_routes_and_nested_model_owne
         ModelConfig(),
         memory_config=MemorySpec.model_validate({"embedding": {"provider": "openai"}}),
     )
+    assert pool._plugins.answerer is router
     assert isinstance(pool._plugins.answerer, GenerationRoutingBackend)
     try:
         async with pool.memory(tmp_path / "unit") as memory:

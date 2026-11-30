@@ -7,9 +7,9 @@ import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from functools import wraps
+from importlib.metadata import version
 from time import perf_counter_ns
 from typing import Annotated, ParamSpec, TypeVar, cast
-from uuid import uuid4
 
 from mcp.server import MCPServer
 from mcp.server._otel import OpenTelemetryMiddleware
@@ -32,13 +32,20 @@ from sensemem.api.content import (
     Content,
     ContextBudgetInput,
     ContextSupplementInput,
+    Identifier,
     Limit,
     content_input,
     context_budget,
     context_supplements,
 )
 from sensemem.api.deliberation import deliberation_lifespan
-from sensemem.api.messages import error_message
+from sensemem.api.errors import (
+    ERROR_ENVELOPE_FIELDS,
+    ErrorEnvelope,
+    ErrorIssue,
+    error_envelope,
+    exception_envelope,
+)
 from sensemem.api.responses import (
     AnswerResponse,
     ContextBundleResponse,
@@ -67,12 +74,13 @@ from sensemem.types import AnswerPolicy, MemoryCategory
 
 _LOGGER = logging.getLogger(__name__)
 _MCP_TOTAL = "sensemem.transport.server_total_ms"
-_Identifier = Annotated[str, StringConstraints(min_length=1, pattern=r"^\S(?:.*\S)?$")]
 _Cursor = Annotated[str, StringConstraints(min_length=1)]
 # The advertised tool defaults are read from the SDK value, so the prose and the schema cannot
 # drift from `ContextBudget`.
 _BUDGET = ContextBudget()
 _READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=False)
+# Used for retrieval tools (may cache a spoken-query transcript) and reinforcement (accumulates
+# `access_count`, so a repeated call is not the same as one call).
 _NON_IDEMPOTENT_WRITE = ToolAnnotations(
     read_only_hint=False,
     destructive_hint=False,
@@ -83,14 +91,6 @@ _IDEMPOTENT_WRITE = ToolAnnotations(
     read_only_hint=False,
     destructive_hint=False,
     idempotent_hint=True,
-    open_world_hint=False,
-)
-# Reinforcement accumulates: each call raises `access_count` and moves the ranking factor, so a
-# repeated call is not the same as one call and the honest hint is `idempotent_hint=False`.
-_COUNTED_WRITE = ToolAnnotations(
-    read_only_hint=False,
-    destructive_hint=False,
-    idempotent_hint=False,
     open_world_hint=False,
 )
 _DELETE = ToolAnnotations(
@@ -106,42 +106,6 @@ _ERASE = ToolAnnotations(
     destructive_hint=True,
     idempotent_hint=False,
     open_world_hint=False,
-)
-_TOOL_ARGUMENTS = {
-    "add_memory": frozenset(
-        {"content", "occurred_at", "occurred_end", "metadata", "memory_type", "context"}
-    ),
-    "search_memories": frozenset(
-        {
-            "query",
-            "limit",
-            "memory_type",
-            "reference_at",
-            "occurred_from",
-            "occurred_until",
-            "scope",
-            "explain",
-        }
-    ),
-    "ask_memory": frozenset(
-        {"question", "limit", "memory_type", "reference_at", "scope", "answer_policy"}
-    ),
-    "compile_context": frozenset(
-        {"goal", "budget", "reference_at", "scope", "allow_partial_sources", "supplements"}
-    ),
-    "get_memory": frozenset({"memory_id"}),
-    "list_memories": frozenset({"limit", "cursor"}),
-    "delete_memory": frozenset({"memory_id"}),
-    "perceive_memory": frozenset({"memory_id", "kinds"}),
-    "register_identity": frozenset({"identity_id", "name", "relationship"}),
-    "get_identity": frozenset({"identity_id"}),
-    "unlink_identity": frozenset({"alias_id"}),
-    "forget_identity": frozenset({"identity_id"}),
-    "reinforce_memories": frozenset({"memory_ids"}),
-}
-# The error envelope MCP shares with REST.
-_ERROR_FIELDS = frozenset(
-    {"code", "reason", "retryable", "stage", "subject", "message", "trace_id", "issues"}
 )
 
 
@@ -196,7 +160,13 @@ def build_mcp_server(
     nothing ever reads. It is refused when no consolidation backend is configured, or when the
     interval is not a positive number of seconds.
     """
-    transport_telemetry = _request_telemetry(tracer or otel_trace.get_tracer("sensemem.api.mcp"))
+    # Populated from the tools actually registered on this server before returning, so withheld
+    # tools are absent from strict argument validation and telemetry alike.
+    tool_arguments: dict[str, frozenset[str]] = {}
+    transport_telemetry = _request_telemetry(
+        tracer or otel_trace.get_tracer("sensemem.api.mcp"),
+        tool_arguments,
+    )
     server: MCPServer[None] = MCPServer(
         "sensemem",
         title="SenseMem Memory",
@@ -211,14 +181,14 @@ def build_mcp_server(
             embodied_operations=embodied_operations,
             write_operations=write_operations,
         ),
-        version="0.3.0",
+        version=version("sensemem"),
         lifespan=(
             None if deliberate_every is None else deliberation_lifespan(memory, deliberate_every)
         ),
         middleware=[
             transport_telemetry,
             _request_admission(memory),
-            cast(ServerMiddleware[None], _strict_tool_arguments),
+            _strict_tool_arguments(tool_arguments),
         ],
     )
     # MCP 2 installs its generic OpenTelemetry middleware outside every user middleware. Keep the
@@ -366,7 +336,7 @@ def build_mcp_server(
     @server.tool(description=prompts.GET_MEMORY_DESCRIPTION, annotations=_READ_ONLY)
     @_stable_errors
     def get_memory(
-        memory_id: Annotated[_Identifier, Field(description=prompts.MEMORY_ID_DESCRIPTION)],
+        memory_id: Annotated[Identifier, Field(description=prompts.MEMORY_ID_DESCRIPTION)],
     ) -> MemoryResponse:
         return MemoryResponse.model_validate(memory.get(memory_id))
 
@@ -388,6 +358,12 @@ def build_mcp_server(
     _register_write_tools(server, memory, enabled=write_operations)
     _register_embodied_tools(server, memory, enabled=embodied_operations)
     _register_identity_tools(server, memory, enabled=identity_operations)
+    tool_arguments.update(
+        {
+            tool.name: frozenset(inspect.signature(tool.fn).parameters)
+            for tool in server._tool_manager.list_tools()
+        }
+    )
     return server
 
 
@@ -441,15 +417,17 @@ def _register_write_tools(server: MCPServer[None], memory: Memory, *, enabled: b
     @server.tool(description=prompts.DELETE_MEMORY_DESCRIPTION, annotations=_DELETE)
     @_stable_errors
     def delete_memory(
-        memory_id: Annotated[_Identifier, Field(description=prompts.MEMORY_ID_DESCRIPTION)],
+        memory_id: Annotated[Identifier, Field(description=prompts.MEMORY_ID_DESCRIPTION)],
     ) -> DeleteResponse:
         return DeleteResponse(deleted=memory.delete(memory_id))
 
-    @server.tool(description=prompts.REINFORCE_MEMORIES_DESCRIPTION, annotations=_COUNTED_WRITE)
+    @server.tool(
+        description=prompts.REINFORCE_MEMORIES_DESCRIPTION, annotations=_NON_IDEMPOTENT_WRITE
+    )
     @_stable_errors
     def reinforce_memories(
         memory_ids: Annotated[
-            tuple[_Identifier, ...],
+            tuple[Identifier, ...],
             Field(
                 min_length=1,
                 max_length=100,
@@ -472,7 +450,7 @@ def _register_embodied_tools(server: MCPServer[None], memory: Memory, *, enabled
     @server.tool(description=prompts.PERCEIVE_MEMORY_DESCRIPTION, annotations=_NON_IDEMPOTENT_WRITE)
     @_stable_errors
     def perceive_memory(
-        memory_id: Annotated[_Identifier, Field(description=prompts.MEMORY_ID_DESCRIPTION)],
+        memory_id: Annotated[Identifier, Field(description=prompts.MEMORY_ID_DESCRIPTION)],
         kinds: Annotated[
             frozenset[PerceptionKind] | None,
             Field(
@@ -506,10 +484,10 @@ def _register_identity_tools(
     @server.tool(description=prompts.REGISTER_IDENTITY_DESCRIPTION, annotations=_IDEMPOTENT_WRITE)
     @_stable_errors
     def register_identity(
-        identity_id: Annotated[_Identifier, Field(description=prompts.IDENTITY_ID_DESCRIPTION)],
-        name: Annotated[_Identifier, Field(description=prompts.PERSON_NAME_DESCRIPTION)],
+        identity_id: Annotated[Identifier, Field(description=prompts.IDENTITY_ID_DESCRIPTION)],
+        name: Annotated[Identifier, Field(description=prompts.PERSON_NAME_DESCRIPTION)],
         relationship: Annotated[
-            _Identifier | None, Field(description=prompts.RELATIONSHIP_DESCRIPTION)
+            Identifier | None, Field(description=prompts.RELATIONSHIP_DESCRIPTION)
         ] = None,
     ) -> RegisterResponse:
         memory.register_identity(identity_id, name, relationship=relationship)
@@ -518,7 +496,7 @@ def _register_identity_tools(
     @server.tool(description=prompts.GET_IDENTITY_DESCRIPTION, annotations=_READ_ONLY)
     @_stable_errors
     def get_identity(
-        identity_id: Annotated[_Identifier, Field(description=prompts.IDENTITY_ID_DESCRIPTION)],
+        identity_id: Annotated[Identifier, Field(description=prompts.IDENTITY_ID_DESCRIPTION)],
     ) -> IdentityResponse:
         return IdentityResponse(identity=memory.identity(identity_id))
 
@@ -526,7 +504,7 @@ def _register_identity_tools(
     @_stable_errors
     def unlink_identity(
         alias_id: Annotated[
-            _Identifier,
+            Identifier,
             Field(description=prompts.UNLINK_IDENTITY_ALIAS_ID_DESCRIPTION),
         ],
     ) -> UnlinkResponse:
@@ -535,13 +513,13 @@ def _register_identity_tools(
     @server.tool(description=prompts.FORGET_IDENTITY_DESCRIPTION, annotations=_ERASE)
     @_stable_errors
     def forget_identity(
-        identity_id: Annotated[_Identifier, Field(description=prompts.IDENTITY_ID_DESCRIPTION)],
+        identity_id: Annotated[Identifier, Field(description=prompts.IDENTITY_ID_DESCRIPTION)],
     ) -> ForgetResponse:
         return ForgetResponse(erasure=memory.forget_identity(identity_id))
 
 
 def _request_admission(memory: Memory) -> ServerMiddleware[None]:
-    slots = memory._execution.requests if isinstance(memory, Memory) else Capacity(32)
+    slots = memory._request_capacity() if isinstance(memory, Memory) else Capacity(32)
 
     async def admit(
         context: ServerRequestContext[None, object], call_next: CallNext
@@ -581,52 +559,64 @@ def _stable_errors(
     return guarded
 
 
-async def _strict_tool_arguments(
-    context: ServerRequestContext[None, object],
-    call_next: CallNext,
-) -> HandlerResult:
-    params = context.params or {}
-    if context.method == "tools/call":
-        allowed = _TOOL_ARGUMENTS.get(str(params.get("name", "")))
-        if allowed is None:
-            return _error_result("validation_error", "tool does not exist", reason="unknown_field")
-        arguments = params.get("arguments")
-        if isinstance(arguments, Mapping):
-            unknown = set(arguments).difference(allowed)
-            if unknown:
+def _strict_tool_arguments(
+    tool_arguments: Mapping[str, frozenset[str]],
+) -> ServerMiddleware[None]:
+    async def validate(
+        context: ServerRequestContext[None, object],
+        call_next: CallNext,
+    ) -> HandlerResult:
+        params = context.params or {}
+        if context.method == "tools/call":
+            allowed = tool_arguments.get(str(params.get("name", "")))
+            if allowed is None:
                 return _error_result(
-                    "validation_error",
-                    "tool arguments contain unknown fields",
-                    reason="unknown_field",
-                    issues=[
-                        {
-                            "location": ["arguments", name],
-                            "message": "Extra inputs are not permitted",
-                            "type": "extra_forbidden",
-                        }
-                        for name in sorted(unknown)
-                    ],
+                    "validation_error", "tool does not exist", reason="unknown_field"
                 )
-    result = await call_next(context)
-    if (
-        context.method == "tools/call"
-        and isinstance(result, dict)
-        and result.get("isError") is True
-    ):
-        # A tool body signals failure by raising, and the MCP runtime prefixes that message with
-        # "Error executing tool <name>: ". Re-emit the envelope on its own so one bare `json.loads`
-        # of the text works for every failure, including the recoverable ones an agent parses to
-        # decide whether to retry.
-        envelope = _stable_envelope(result)
-        return _envelope_result(
-            envelope
-            if envelope is not None
-            else _envelope("validation_error", "tool arguments are invalid", reason="input_invalid")
-        )
-    return result
+            arguments = params.get("arguments")
+            if isinstance(arguments, Mapping):
+                unknown = set(arguments).difference(allowed)
+                if unknown:
+                    return _error_result(
+                        "validation_error",
+                        "tool arguments contain unknown fields",
+                        reason="unknown_field",
+                        issues=tuple(
+                            ErrorIssue(
+                                location=("arguments", name),
+                                message="Extra inputs are not permitted",
+                                type="extra_forbidden",
+                            )
+                            for name in sorted(unknown)
+                        ),
+                    )
+        result = await call_next(context)
+        if (
+            context.method == "tools/call"
+            and isinstance(result, dict)
+            and result.get("isError") is True
+        ):
+            # A tool body signals failure by raising, and the MCP runtime prefixes that message with
+            # "Error executing tool <name>: ". Re-emit the envelope on its own so one bare
+            # `json.loads` of the text works for every failure, including the recoverable ones an
+            # agent parses to decide whether to retry.
+            envelope = _stable_envelope(result)
+            return _envelope_result(
+                envelope
+                if envelope is not None
+                else error_envelope(
+                    "validation_error", "tool arguments are invalid", reason="input_invalid"
+                )
+            )
+        return result
+
+    return cast(ServerMiddleware[None], validate)
 
 
-def _request_telemetry(tracer: Tracer) -> ServerMiddleware[None]:
+def _request_telemetry(
+    tracer: Tracer,
+    tool_arguments: Mapping[str, frozenset[str]],
+) -> ServerMiddleware[None]:
     async def observe(
         context: ServerRequestContext[None, object],
         call_next: CallNext,
@@ -640,7 +630,7 @@ def _request_telemetry(tracer: Tracer) -> ServerMiddleware[None]:
         }
         if context.method == "tools/call":
             service = params.get("name")
-            if isinstance(service, str) and service in _TOOL_ARGUMENTS:
+            if isinstance(service, str) and service in tool_arguments:
                 attributes["rpc.service"] = service
         started = perf_counter_ns()
         with tracer.start_as_current_span(
@@ -709,54 +699,19 @@ def _instructions(
 
 
 def _error_json(error: Exception) -> str:
-    return json.dumps(_tool_error(error), separators=(",", ":"))
+    return json.dumps(_tool_error(error).model_dump(mode="json"), separators=(",", ":"))
 
 
-def _tool_error(error: Exception) -> dict[str, object]:
-    if isinstance(error, SenseMemError):
-        return _envelope(
-            error.code,
-            error_message(error),
-            reason=error.reason,
-            retryable=error.retryable,
-            stage=error.stage,
-            # MCP runs in the owner process as the same user, so a subject naming local state is
-            # already visible to the caller. Unauthenticated REST withholds the same value.
-            subject=error.subject,
-        )
-    envelope = _envelope(
-        "internal_error",
-        "the memory operation failed unexpectedly",
-        reason="unexpected",
+def _tool_error(error: Exception) -> ErrorEnvelope:
+    # MCP runs in the owner process as the same user, so a subject naming local state is already
+    # visible to the caller. Unauthenticated REST withholds the same value.
+    return exception_envelope(
+        error,
+        redact_private_subject=False,
+        unexpected_message="the memory operation failed unexpectedly",
+        log_label="MCP tool",
+        logger=_LOGGER,
     )
-    _LOGGER.error(
-        "unhandled MCP tool error (%s)",
-        type(error).__name__,
-        extra={"trace_id": envelope["trace_id"]},
-    )
-    return envelope
-
-
-def _envelope(
-    code: str,
-    message: str,
-    *,
-    reason: str | None = None,
-    retryable: bool = False,
-    stage: str | None = None,
-    subject: str | None = None,
-    issues: Sequence[Mapping[str, object]] = (),
-) -> dict[str, object]:
-    return {
-        "code": code,
-        "reason": reason,
-        "retryable": retryable,
-        "stage": stage,
-        "subject": subject,
-        "message": message,
-        "trace_id": f"trace_{uuid4().hex}",
-        "issues": list(issues),
-    }
 
 
 def _error_result(
@@ -764,14 +719,17 @@ def _error_result(
     message: str,
     *,
     reason: str | None = None,
-    issues: Sequence[Mapping[str, object]] = (),
+    issues: Sequence[ErrorIssue] = (),
 ) -> CallToolResult:
-    return _envelope_result(_envelope(code, message, reason=reason, issues=issues))
+    return _envelope_result(error_envelope(code, message, reason=reason, issues=issues))
 
 
-def _envelope_result(envelope: Mapping[str, object]) -> CallToolResult:
+def _envelope_result(envelope: ErrorEnvelope | Mapping[str, object]) -> CallToolResult:
+    payload = (
+        envelope.model_dump(mode="json") if isinstance(envelope, ErrorEnvelope) else dict(envelope)
+    )
     return CallToolResult(
-        content=[TextContent(type="text", text=json.dumps(dict(envelope)))],
+        content=[TextContent(type="text", text=json.dumps(payload))],
         is_error=True,
     )
 
@@ -791,7 +749,7 @@ def _stable_envelope(result: Mapping[str, object]) -> dict[str, object] | None:
             continue
         if (
             isinstance(envelope, dict)
-            and set(envelope) == _ERROR_FIELDS
+            and set(envelope) == ERROR_ENVELOPE_FIELDS
             and envelope.get("code") in _STABLE_ERROR_CODES
             and isinstance(envelope.get("message"), str)
         ):

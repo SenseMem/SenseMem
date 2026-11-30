@@ -103,6 +103,12 @@ IDENTITY_NAMES_BOUND = "sensemem.identity.names_bound"
 IDENTITY_NAMES_REFUSED = "sensemem.identity.names_refused"
 
 TOKEN_MODALITIES = ("text", "image", "video", "audio", "unattributed")
+_TOKEN_COMPONENTS: tuple[tuple[str, str, str], ...] = (
+    ("input", "gen_ai.usage.input_tokens", TOKEN_INPUT_COMPLETE),
+    ("output", "gen_ai.usage.output_tokens", TOKEN_OUTPUT_COMPLETE),
+    ("cached_input", TOKEN_CACHED_INPUT, TOKEN_CACHED_INPUT_COMPLETE),
+    ("reasoning_output", TOKEN_REASONING_OUTPUT, TOKEN_REASONING_OUTPUT_COMPLETE),
+)
 
 
 @dataclass(slots=True)
@@ -110,15 +116,9 @@ class _ModelUsage:
     request_count: int = 0
     expected_requests: int = 0
     reported_requests: int = 0
-    input_tokens: int | None = None
-    output_tokens: int | None = None
     total_tokens: int | None = None
-    cached_input_tokens: int | None = None
-    reasoning_output_tokens: int | None = None
-    input_complete: bool | None = None
-    output_complete: bool | None = None
-    cached_input_complete: bool | None = None
-    reasoning_output_complete: bool | None = None
+    component_tokens: dict[str, int | None] = field(default_factory=dict)
+    component_complete: dict[str, bool | None] = field(default_factory=dict)
     input_by_modality: Mapping[str, int] = field(default_factory=dict)
     output_by_modality: Mapping[str, int] = field(default_factory=dict)
     audio_seconds: float | None = None
@@ -133,19 +133,14 @@ class _OperationUsage:
     request_count: int = 0
     expected_requests: int = 0
     reported_requests: int = 0
-    input_tokens: int = 0
-    output_tokens: int = 0
     total_tokens: int = 0
-    cached_input_tokens: int = 0
-    reasoning_output_tokens: int = 0
-    input_seen: bool = False
-    output_seen: bool = False
-    cached_input_seen: bool = False
-    reasoning_output_seen: bool = False
-    input_complete: bool = True
-    output_complete: bool = True
-    cached_input_complete: bool = True
-    reasoning_output_complete: bool = True
+    component_tokens: dict[str, int] = field(
+        default_factory=lambda: {name: 0 for name, _, _ in _TOKEN_COMPONENTS}
+    )
+    component_seen: set[str] = field(default_factory=set)
+    component_complete: dict[str, bool] = field(
+        default_factory=lambda: {name: True for name, _, _ in _TOKEN_COMPONENTS}
+    )
     total_complete: bool = True
     input_by_modality: dict[str, int] = field(default_factory=dict)
     output_by_modality: dict[str, int] = field(default_factory=dict)
@@ -156,23 +151,13 @@ class _OperationUsage:
             self.request_count += usage.request_count
             self.expected_requests += usage.expected_requests
             self.reported_requests += usage.reported_requests
-            if usage.input_tokens is not None:
-                self.input_tokens += usage.input_tokens
-                self.input_seen = True
-            if usage.output_tokens is not None:
-                self.output_tokens += usage.output_tokens
-                self.output_seen = True
-            if usage.cached_input_tokens is not None:
-                self.cached_input_tokens += usage.cached_input_tokens
-                self.cached_input_seen = True
-            if usage.reasoning_output_tokens is not None:
-                self.reasoning_output_tokens += usage.reasoning_output_tokens
-                self.reasoning_output_seen = True
-            if usage.expected_requests:
-                self.input_complete &= usage.input_complete is True
-                self.output_complete &= usage.output_complete is True
-                self.cached_input_complete &= usage.cached_input_complete is True
-                self.reasoning_output_complete &= usage.reasoning_output_complete is True
+            for name, _token_attr, _complete_attr in _TOKEN_COMPONENTS:
+                count = usage.component_tokens.get(name)
+                if count is not None:
+                    self.component_tokens[name] += count
+                    self.component_seen.add(name)
+                if usage.expected_requests:
+                    self.component_complete[name] &= usage.component_complete.get(name) is True
             self.total_tokens += usage.total_tokens or 0
             self.total_complete &= usage.reported_requests == 0 or usage.total_tokens is not None
             _sum_modalities(self.input_by_modality, usage.input_by_modality)
@@ -187,34 +172,14 @@ class _OperationUsage:
         span.set_attribute(TOKEN_COMPLETE, complete)
         if complete or (self.reported_requests and self.total_complete):
             span.set_attribute(TOKEN_TOTAL, self.total_tokens)
-        span.set_attribute(
-            TOKEN_INPUT_COMPLETE,
-            bool(self.expected_requests and self.input_seen and self.input_complete),
-        )
-        span.set_attribute(
-            TOKEN_OUTPUT_COMPLETE,
-            bool(self.expected_requests and self.output_seen and self.output_complete),
-        )
-        span.set_attribute(
-            TOKEN_CACHED_INPUT_COMPLETE,
-            bool(self.expected_requests and self.cached_input_seen and self.cached_input_complete),
-        )
-        span.set_attribute(
-            TOKEN_REASONING_OUTPUT_COMPLETE,
-            bool(
-                self.expected_requests
-                and self.reasoning_output_seen
-                and self.reasoning_output_complete
-            ),
-        )
-        if self.input_seen:
-            span.set_attribute("gen_ai.usage.input_tokens", self.input_tokens)
-        if self.output_seen:
-            span.set_attribute("gen_ai.usage.output_tokens", self.output_tokens)
-        if self.cached_input_seen:
-            span.set_attribute(TOKEN_CACHED_INPUT, self.cached_input_tokens)
-        if self.reasoning_output_seen:
-            span.set_attribute(TOKEN_REASONING_OUTPUT, self.reasoning_output_tokens)
+        for name, token_attr, complete_attr in _TOKEN_COMPONENTS:
+            seen = name in self.component_seen
+            span.set_attribute(
+                complete_attr,
+                bool(self.expected_requests and seen and self.component_complete[name]),
+            )
+            if seen:
+                span.set_attribute(token_attr, self.component_tokens[name])
         if self.audio_seconds:
             span.set_attribute(TOKEN_AUDIO_SECONDS, self.audio_seconds)
         _record_modalities(span, "input", self.input_by_modality)
@@ -384,15 +349,9 @@ def mark_model_requests(count: int, *, token_usage_expected: int | None = None) 
         usage.request_count = count
         usage.expected_requests = expected
         usage.reported_requests = 0
-        usage.input_tokens = None
-        usage.output_tokens = None
         usage.total_tokens = None
-        usage.cached_input_tokens = None
-        usage.reasoning_output_tokens = None
-        usage.input_complete = None
-        usage.output_complete = None
-        usage.cached_input_complete = None
-        usage.reasoning_output_complete = None
+        usage.component_tokens.clear()
+        usage.component_complete.clear()
         usage.input_by_modality = {}
         usage.output_by_modality = {}
         usage.audio_seconds = None
@@ -400,19 +359,11 @@ def mark_model_requests(count: int, *, token_usage_expected: int | None = None) 
     if not span.is_recording():
         return
     span.set_attribute(MODEL_REQUEST_COUNT, count)
-    span.set_attribute(
-        TOKEN_EXPECTED_REQUEST_COUNT,
-        expected,
-    )
+    span.set_attribute(TOKEN_EXPECTED_REQUEST_COUNT, expected)
     span.set_attribute(TOKEN_REPORTED_REQUEST_COUNT, 0)
     span.set_attribute(TOKEN_COMPLETE, expected == 0)
-    for name in (
-        TOKEN_INPUT_COMPLETE,
-        TOKEN_OUTPUT_COMPLETE,
-        TOKEN_CACHED_INPUT_COMPLETE,
-        TOKEN_REASONING_OUTPUT_COMPLETE,
-    ):
-        span.set_attribute(name, False)
+    for _name, _token_attr, complete_attr in _TOKEN_COMPONENTS:
+        span.set_attribute(complete_attr, False)
 
 
 def record_formation_refusals(count: int) -> None:
@@ -490,48 +441,34 @@ def record_model_usage(
 ) -> None:
     """Attach provider-reported usage to the current model span without estimation."""
     reported_all = expected_requests == reported_requests
-    component_states = (
-        (
-            TOKEN_INPUT_COMPLETE,
-            input_tokens,
-            input_tokens_complete,
-        ),
-        (
-            TOKEN_OUTPUT_COMPLETE,
-            output_tokens,
-            output_tokens_complete,
-        ),
-        (
-            TOKEN_CACHED_INPUT_COMPLETE,
-            cached_input_tokens,
-            cached_input_tokens_complete,
-        ),
-        (
-            TOKEN_REASONING_OUTPUT_COMPLETE,
-            reasoning_output_tokens,
-            reasoning_output_tokens_complete,
-        ),
-    )
-    resolved_states = tuple(
-        explicit
-        if explicit is not None
-        else bool(expected_requests and reported_all and value is not None)
-        for _name, value, explicit in component_states
-    )
+    component_values: dict[str, int | None] = {
+        "input": input_tokens,
+        "output": output_tokens,
+        "cached_input": cached_input_tokens,
+        "reasoning_output": reasoning_output_tokens,
+    }
+    explicit_complete: dict[str, bool | None] = {
+        "input": input_tokens_complete,
+        "output": output_tokens_complete,
+        "cached_input": cached_input_tokens_complete,
+        "reasoning_output": reasoning_output_tokens_complete,
+    }
+    resolved_complete: dict[str, bool | None] = {
+        name: (
+            explicit
+            if (explicit := explicit_complete[name]) is not None
+            else bool(expected_requests and reported_all and component_values[name] is not None)
+        )
+        for name, _token_attr, _complete_attr in _TOKEN_COMPONENTS
+    }
     usage = _CURRENT_MODEL_USAGE.get()
     if usage is not None:
         usage.request_count = request_count
         usage.expected_requests = expected_requests
         usage.reported_requests = reported_requests
-        usage.input_tokens = input_tokens
-        usage.output_tokens = output_tokens
         usage.total_tokens = total_tokens
-        usage.cached_input_tokens = cached_input_tokens
-        usage.reasoning_output_tokens = reasoning_output_tokens
-        usage.input_complete = resolved_states[0]
-        usage.output_complete = resolved_states[1]
-        usage.cached_input_complete = resolved_states[2]
-        usage.reasoning_output_complete = resolved_states[3]
+        usage.component_tokens = component_values
+        usage.component_complete = resolved_complete
         usage.input_by_modality = dict(input_by_modality or {})
         usage.output_by_modality = dict(output_by_modality or {})
         usage.audio_seconds = audio_seconds
@@ -546,18 +483,15 @@ def record_model_usage(
         expected_requests == reported_requests
         and (reported_requests == 0 or total_tokens is not None),
     )
-    for (name, _value, _explicit), complete in zip(component_states, resolved_states, strict=True):
-        span.set_attribute(name, complete)
-    if input_tokens is not None:
-        span.set_attribute("gen_ai.usage.input_tokens", input_tokens)
-    if output_tokens is not None:
-        span.set_attribute("gen_ai.usage.output_tokens", output_tokens)
+    for name, token_attr, complete_attr in _TOKEN_COMPONENTS:
+        complete = resolved_complete[name]
+        assert complete is not None
+        span.set_attribute(complete_attr, complete)
+        value = component_values[name]
+        if value is not None:
+            span.set_attribute(token_attr, value)
     if total_tokens is not None:
         span.set_attribute(TOKEN_TOTAL, total_tokens)
-    if cached_input_tokens is not None:
-        span.set_attribute(TOKEN_CACHED_INPUT, cached_input_tokens)
-    if reasoning_output_tokens is not None:
-        span.set_attribute(TOKEN_REASONING_OUTPUT, reasoning_output_tokens)
     if audio_seconds is not None:
         span.set_attribute(TOKEN_AUDIO_SECONDS, audio_seconds)
     _record_modalities(span, "input", input_by_modality or {})

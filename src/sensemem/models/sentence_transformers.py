@@ -7,7 +7,6 @@ import json
 import math
 import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import replace
 from functools import partial
 from importlib import import_module
 from pathlib import Path
@@ -18,7 +17,7 @@ from sensemem._validation import commit_revision, nonempty_text, optional_text, 
 from sensemem.capabilities import EmbeddingRoute
 from sensemem.exceptions import ModelError, ValidationError
 from sensemem.models._media import fetch_videos, load_mono_audio
-from sensemem.models.base import EmbedTask, ModelInput, _modalities
+from sensemem.models.base import EmbedTask, ModelInput, _modalities, prefix_model_input_text
 from sensemem.models.reranking import reranking_inputs, reranking_scores
 from sensemem.types import Modality
 
@@ -90,7 +89,13 @@ class SentenceTransformersEmbedder:
             raise ValidationError("dtype and modalities configure loading, not injected encoders")
         if dimension is not None:
             positive_int(dimension, "dimension")
-        self._revision = _resolve_revision(self._model_id, revision, encoder)
+        self._revision = (
+            commit_revision(_config_value(encoder, "_commit_hash"))
+            if revision is None and encoder is not None
+            else resolve_hf_revision(
+                self._model_id, revision, kind="embedding", require_local_extra=True
+            )
+        )
         self._lock = threading.RLock()
         self._closed = False
         recipe = _STANDARD_RECIPE
@@ -207,20 +212,7 @@ class SentenceTransformersEmbedder:
             if not isinstance(prompts, Mapping) or not isinstance(prefix := prompts.get(name), str):
                 raise ModelError("EmbeddingGemma 2 does not declare its retrieval prompts")
             # ST applies batch prompts to media too; this model prefixes text only.
-            batch = tuple(
-                ModelInput(
-                    text=prefix + value.text if value.text else "",
-                    assets=value.assets,
-                    parts=tuple(
-                        replace(part, value=prefix + part.value)
-                        if part.kind != "asset"
-                        and all(earlier.kind == "asset" for earlier in value.parts[:position])
-                        else part
-                        for position, part in enumerate(value.parts)
-                    ),
-                )
-                for value in batch
-            )
+            batch = tuple(prefix_model_input_text(value, prefix) for value in batch)
             encoding_kwargs["prompt"] = ""
         prepared = [self._prepare(value) for value in batch]
         mark_model_requests(1 if batch else 0, token_usage_expected=0)
@@ -321,21 +313,34 @@ class SentenceTransformersEmbedder:
         return supported
 
 
-def _resolve_revision(model_id: str, revision: str | None, encoder: _SentenceEncoder | None) -> str:
+def resolve_hf_revision(
+    model_id: str,
+    revision: str | None,
+    *,
+    kind: str,
+    stage: str | None = None,
+    require_local_extra: bool = False,
+) -> str:
+    """Resolve and validate an immutable Hugging Face commit revision."""
     if revision is not None:
         return commit_revision(revision)
-    if encoder is not None:
-        return commit_revision(_config_value(encoder, "_commit_hash"))
     try:
         hub = import_module("huggingface_hub")
     except ImportError:
+        if require_local_extra:
+            raise ModelError(
+                "Hugging Face Hub is unavailable; install SenseMem with the local extra",
+                stage=stage,
+            ) from None
         raise ModelError(
-            "Hugging Face Hub is unavailable; install SenseMem with the local extra"
+            f"failed to resolve an immutable {kind} model revision", stage=stage
         ) from None
     try:
         return commit_revision(hub.model_info(model_id).sha)
     except Exception:
-        raise ModelError("failed to resolve an immutable embedding model revision") from None
+        raise ModelError(
+            f"failed to resolve an immutable {kind} model revision", stage=stage
+        ) from None
 
 
 def _embeddinggemma2_precision(dtype: str, device: str | None) -> tuple[str, str | None]:
@@ -555,14 +560,7 @@ class SentenceTransformersReranker:
         self._device = optional_text(device, "device")
         self._batch_size = positive_int(batch_size, "batch_size")
         self._max_length = positive_int(max_length, "max_length")
-        if revision is None:
-            try:
-                revision = import_module("huggingface_hub").model_info(self._model_id).sha
-            except Exception:
-                raise ModelError(
-                    "failed to resolve an immutable reranking model revision"
-                ) from None
-        self._revision = commit_revision(revision)
+        self._revision = resolve_hf_revision(self._model_id, revision, kind="reranking")
         if encoder is None:
             try:
                 factory = cast(
@@ -620,6 +618,7 @@ class SentenceTransformersReranker:
             if self._closed:
                 raise ModelError("reranking backend is closed", stage="reranking")
             if not batch:
+                mark_model_requests(0, token_usage_expected=0)
                 return ()
             mark_model_requests(1, token_usage_expected=0)
             try:

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from sensemem.exceptions import ModelError, ValidationError
 from sensemem.models.base import ModelInput
+from sensemem.prompts import reranking as prompts
 from sensemem.types import Modality
 
 
@@ -53,3 +54,44 @@ def reranking_scores(values: object, expected_count: int) -> tuple[float, ...]:
             stage="reranking",
         )
     return scores
+
+
+def rerank_with_media_fusion(
+    query: ModelInput,
+    batch: Sequence[ModelInput],
+    *,
+    score_fn: Callable[[ModelInput, Sequence[ModelInput]], tuple[float, ...]],
+    media_candidates: int,
+    media_weight: float,
+) -> tuple[float, ...]:
+    """Score text first, then refine a top shortlist of media-bearing items in logit space."""
+    text_query = ModelInput(text=query.text or prompts.MEDIA_QUERY_FALLBACK)
+    scores = list(
+        score_fn(
+            text_query,
+            tuple(ModelInput(text=row.text or prompts.MEDIA_DOCUMENT_FALLBACK) for row in batch),
+        )
+    )
+    eligible = sorted(
+        (index for index, row in enumerate(batch) if row.assets or query.assets),
+        key=lambda index: (-scores[index], index),
+    )[:media_candidates]
+    if eligible:
+        from opentelemetry.trace import get_current_span
+
+        get_current_span().set_attribute("sensemem.reranking.media_candidates", len(eligible))
+        refined = score_fn(query, tuple(batch[index] for index in eligible))
+        for index, value in zip(eligible, refined, strict=True):
+            if not 0 <= scores[index] <= 1 or not 0 <= value <= 1:
+                raise ModelError(
+                    "fusion requires probability scores",
+                    reason="response_invalid",
+                    stage="reranking",
+                )
+            base = min(max(scores[index], 1e-7), 1 - 1e-7)
+            media = min(max(value, 1e-7), 1 - 1e-7)
+            logit = (1 - media_weight) * math.log(base / (1 - base)) + media_weight * math.log(
+                media / (1 - media)
+            )
+            scores[index] = 1 / (1 + math.exp(-logit))
+    return tuple(scores)

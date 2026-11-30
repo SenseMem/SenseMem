@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import cast
 
@@ -11,16 +11,20 @@ from opentelemetry.trace import Tracer
 from sensemem._telemetry import mark_model_requests
 from sensemem.content import AssetRef
 from sensemem.exceptions import ModelError, SenseMemError
-from sensemem.infrastructure.local.store import StoredAsset
+from sensemem.identity import SpeakerSegment
+from sensemem.infrastructure.local.store import StoredAsset, StoredMemory
 from sensemem.kernel.content import PreparedContent
 from sensemem.kernel.contracts import Backends
 from sensemem.kernel.derived import (
+    OperationAssets,
+    has_asset_section,
+    has_stream_description,
+    has_stream_transcript,
     speech_identity_text,
     transcript_sections,
     without_speech_identities,
 )
 from sensemem.kernel.hydration import Hydrator
-from sensemem.kernel.lifecycle import OperationAssets
 from sensemem.kernel.runtime import Storage, translate_storage_errors
 from sensemem.kernel.settings import ResolvedSettings
 from sensemem.kernel.tracing import Traced, record_identity_yield
@@ -218,9 +222,8 @@ class Speech(Traced):
             tuple(
                 asset
                 for asset in prepared.assets
-                if not any(
-                    f"[{kind}:{asset.asset_id}]\n" in prepared.text
-                    for kind in ("transcript", "speech identities")
+                if not has_asset_section(
+                    prepared.text, asset.asset_id, "transcript", "speech identities"
                 )
             ),
             operation,
@@ -361,3 +364,66 @@ class Speech(Traced):
             ):
                 raise ModelError("speech model returned invalid output", reason="response_invalid")
             return tuple(analyses)
+
+    def refresh_speech_contents(
+        self,
+        memories: Sequence[StoredMemory],
+        *,
+        speakers: Mapping[str | None, tuple[str, str | None]],
+        operation: OperationAssets,
+        update_operation: bool,
+        candidate_speech: Mapping[str, tuple[SpeakerSegment, ...]] | None = None,
+    ) -> tuple[tuple[StoredMemory, PreparedContent], ...]:
+        """Repaint stored speech identity sections for renamed or merged speakers."""
+        prepared: list[tuple[StoredMemory, PreparedContent]] = []
+        for memory in memories:
+            segments_by_asset: dict[str, tuple[SpeakerSegment, ...]] = {}
+            speech_assets = tuple(
+                asset for asset in memory.assets if asset.modality in {"audio", "video"}
+            )
+            with translate_storage_errors("read cached speaker recognition"):
+                for asset in speech_assets:
+                    segments = (
+                        candidate_speech.get(asset.asset_id)
+                        if candidate_speech is not None
+                        else self._store.media.read_speech(
+                            asset.asset_id, space_id=self._backends.transcription_space
+                        )
+                    )
+                    if segments is None:
+                        continue
+                    refreshed = tuple(
+                        replace(
+                            segment,
+                            speaker_id=identity[0],
+                            speaker_name=identity[1],
+                        )
+                        if (identity := speakers.get(segment.speaker_id)) is not None
+                        else segment
+                        for segment in segments
+                    )
+                    segments_by_asset[asset.asset_id] = refreshed
+                    if update_operation:
+                        operation.speech_segments[asset.asset_id] = refreshed
+                        operation.transcripts[asset.asset_id] = "\n".join(
+                            segment.text for segment in refreshed
+                        )
+            base = without_speech_identities(memory.content, tuple(segments_by_asset))
+            content = PreparedContent(
+                text=speech_identity_text(
+                    base,
+                    tuple(asset for asset in speech_assets if asset.asset_id in segments_by_asset),
+                    segments_by_asset,
+                ),
+                assets=memory.assets,
+                modality=Modality(memory.modality),
+                # Recovered section by section, not handed over as one string: the derived
+                # sections were embedded as their own atomic keys on the way in, and merging
+                # them here would key 2048-character windows of the whole document instead --
+                # on exactly the memories a stated name reindexes.
+                canonical_parts=tuple((part.kind, part.value) for part in memory.parts),
+                audio_transcript=has_stream_transcript(base, memory.assets),
+                visual_description=has_stream_description(base, memory.assets),
+            )
+            prepared.append((memory, content))
+        return tuple(prepared)
