@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import Literal
 
 from sensemem.content import Blob, ContentAtom, ContentPart
-from sensemem.context_values import ContextExcerpt, TextSpanPiece, TextSpanSelector
 from sensemem.exceptions import ValidationError
 from sensemem.infrastructure.local.store._codec import datetime_text, optional_datetime_text
 from sensemem.infrastructure.local.store.rows import (
@@ -26,10 +25,8 @@ from sensemem.infrastructure.local.store.rows import (
 )
 from sensemem.kernel.temporal import validated_occurred_at, validated_occurred_end
 from sensemem.models.base import ModelInput
-from sensemem.records import MemoryRecord, SearchHit
-from sensemem.semantics import RecordSemantics
 from sensemem.spatial import ObservationContext
-from sensemem.types import MemoryCategory, Modality, RecordKind
+from sensemem.types import MemoryCategory, Modality
 
 _MAX_METADATA_BYTES = 262_144
 
@@ -119,10 +116,7 @@ class PreparedMemory:
     occurred_at: datetime | None
     occurred_end: datetime | None
     memory_type: MemoryCategory
-    context: ObservationContext | RecordSemantics | None = None
-    # The record column, carried separately from context because both write paths need it and
-    # only an ObservationContext has one: a formed record's RecordSemantics deliberately has no
-    # place, so formation sets this from the observation it was formed from.
+    context: ObservationContext | None = None
     place_id: str | None = None
 
 
@@ -225,42 +219,6 @@ def observation_context_identity(context: ObservationContext) -> dict[str, objec
             "position_uncertainty_m": spatial.position_uncertainty_m,
         }
     return value
-
-
-def stored_memory_context(
-    memory: PreparedMemory,
-    *,
-    recorded_at: datetime,
-) -> RecordSemantics | None:
-    context = memory.context
-    if context is None or isinstance(context, RecordSemantics):
-        return context
-    return RecordSemantics(
-        kind=RecordKind.OBSERVATION,
-        basis=context.basis,
-        confidence=context.confidence,
-        valid_from=context.valid_from,
-        valid_until=context.valid_until,
-        recorded_at=recorded_at,
-        lineage_id=memory.memory_id,
-        source_id=context.source_id,
-        spatial=context.spatial,
-    )
-
-
-def observation_from_record(record: MemoryRecord) -> ObservationContext:
-    context = record.context
-    if context is None:
-        return ObservationContext(place_id=record.place_id)
-    return ObservationContext(
-        basis=context.basis,
-        source_id=context.source_id,
-        confidence=context.confidence,
-        valid_from=context.valid_from,
-        valid_until=context.valid_until,
-        spatial=context.spatial,
-        place_id=record.place_id,
-    )
 
 
 def media_hint(name: str | None, media_type: str | None) -> tuple[Modality, str]:
@@ -393,85 +351,6 @@ def text_selector_map(
         if selector not in selectors:
             selectors.append(selector)
     return {model_input: tuple(selectors) for model_input, selectors in grouped.items()}
-
-
-def verified_context_excerpt(
-    hit: SearchHit,
-    embedding_id: str,
-    stored: StoredTextSelector,
-) -> ContextExcerpt | None:
-    """Return a public excerpt only when every durable selector claim still verifies."""
-    if stored.recipe_version != _TEXT_SELECTOR_RECIPE:
-        return None
-    parent_digest = hashlib.sha256(hit.content.encode("utf-8")).hexdigest()
-    if parent_digest != stored.parent_content_sha256:
-        return None
-    pieces = []
-    for stored_piece in stored.pieces:
-        if stored_piece.end_codepoint > len(hit.content):
-            return None
-        source_text = hit.content[stored_piece.start_codepoint : stored_piece.end_codepoint]
-        if hashlib.sha256(source_text.encode("utf-8")).hexdigest() != stored_piece.piece_sha256:
-            return None
-        pieces.append(
-            TextSpanPiece(
-                role=stored_piece.role,
-                start_codepoint=stored_piece.start_codepoint,
-                end_codepoint=stored_piece.end_codepoint,
-                source_text=source_text,
-                sha256=stored_piece.piece_sha256,
-            )
-        )
-    context_pieces = tuple(piece.source_text for piece in pieces if piece.role == "context")
-    body_pieces = tuple(piece.source_text for piece in pieces if piece.role == "body")
-    if len(body_pieces) != 1 or len(context_pieces) > 1:
-        return None
-    embedding_input = (
-        body_pieces[0] if not context_pieces else f"{context_pieces[0]}\n\n{body_pieces[0]}"
-    )
-    if hashlib.sha256(embedding_input.encode("utf-8")).hexdigest() != stored.embedding_input_sha256:
-        return None
-    selector = TextSpanSelector(
-        parent_content_sha256=stored.parent_content_sha256,
-        embedding_input_sha256=stored.embedding_input_sha256,
-        recipe_version=stored.recipe_version,
-        pieces=tuple(pieces),
-    )
-    return ContextExcerpt(
-        source_memory_id=hit.id,
-        matched_index_id=embedding_id,
-        content=_excerpt_content(hit.content, pieces),
-        selector=selector,
-        score=hit.score,
-        created_at=hit.created_at,
-        occurred_at=hit.occurred_at,
-        occurred_end=hit.occurred_end,
-        memory_type=hit.memory_type,
-        context=hit.context,
-        place_id=hit.place_id,
-    )
-
-
-def _excerpt_content(parent: str, pieces: Sequence[TextSpanPiece]) -> str:
-    """Render ordered exact pieces with an explicit marker for every omitted range."""
-    intervals = sorted((piece.start_codepoint, piece.end_codepoint) for piece in pieces)
-    merged: list[tuple[int, int]] = []
-    for start, end in intervals:
-        if merged and start <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
-        else:
-            merged.append((start, end))
-    omission = "[… omitted source text …]"
-    rendered = []
-    cursor = 0
-    for start, end in merged:
-        if start > cursor:
-            rendered.append(omission)
-        rendered.append(parent[start:end])
-        cursor = end
-    if cursor < len(parent):
-        rendered.append(omission)
-    return " ".join(rendered)
 
 
 def asset_content(asset: StoredAsset) -> PreparedContent:

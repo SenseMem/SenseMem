@@ -11,8 +11,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from math import ceil
+from types import MappingProxyType
 
-from sensemem.context import EvidenceClosure, evidence_cost
 from sensemem.models.base import ModelInput
 from sensemem.prompts import recall as recall_prompts
 from sensemem.recall import (
@@ -24,6 +24,24 @@ from sensemem.records import AnswerResult, SearchHit
 from sensemem.types import Modality
 
 _RECALL_ATTEMPT_CHARS = 6_000
+_ASSET_EVIDENCE_CHARS: Mapping[Modality, int] = MappingProxyType(
+    {
+        Modality.IMAGE: 2_000,
+        Modality.AUDIO: 4_000,
+        Modality.VIDEO: 12_000,
+    }
+)
+_DEFAULT_ASSET_EVIDENCE_CHARS = 4_000
+
+
+def evidence_cost(hit: SearchHit) -> int:
+    """Return what grounding one hit costs, in characters of text-equivalent evidence."""
+    return len(hit.content) + sum(
+        _DEFAULT_ASSET_EVIDENCE_CHARS
+        if asset.modality is None
+        else _ASSET_EVIDENCE_CHARS.get(asset.modality, _DEFAULT_ASSET_EVIDENCE_CHARS)
+        for asset in hit.assets
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,39 +108,6 @@ def pack_grounding(
             added += 1 if from_expansion else 0
             media += 1 if from_expansion and hit.assets else 0
     return tuple(selected), added
-
-
-def close_grounding(
-    hits: Sequence[SearchHit],
-    closures: Sequence[EvidenceClosure],
-    required: Sequence[SearchHit],
-    budget_chars: int | None,
-) -> tuple[SearchHit, ...]:
-    """Admit assertions with their full provenance, preserving the mandatory raw window.
-
-    A soft budget may retain an oversized raw observation. It cannot admit a derived assertion
-    while leaving its sources out. Shared sources are charged once; existing evidence keeps its
-    selected order and newly hydrated sources follow it.
-    """
-    required_ids = {hit.id for hit in required}
-    selected = {
-        hit.id: hit
-        for hit in hits
-        if hit.id in required_ids and (hit.context is None or not hit.context.evidence_ids)
-    }
-    used = sum(evidence_cost(hit) for hit in selected.values())
-    for closure in closures:
-        additions = tuple(hit for hit in closure.members if hit.id not in selected)
-        cost = sum(evidence_cost(hit) for hit in additions)
-        if budget_chars is not None and used + cost > budget_chars:
-            continue
-        selected.update((hit.id, hit) for hit in additions)
-        used += cost
-    original_ids = {hit.id for hit in hits}
-    return (
-        *(hit for hit in hits if hit.id in selected),
-        *(hit for hit in selected.values() if hit.id not in original_ids),
-    )
 
 
 def semantic_hits(
@@ -256,7 +241,7 @@ def attempt_note(
             evidence.append(
                 {
                     "alias": f"R{len(evidence) + 1}",
-                    "source_id": None if hit.context is None else hit.context.source_id,
+                    "source_id": hit.stream_id,
                     "occurred_at": None if hit.occurred_at is None else hit.occurred_at.isoformat(),
                     "excerpt": hit.content[:1_500],
                     "excerpt_truncated": len(hit.content) > 1_500,

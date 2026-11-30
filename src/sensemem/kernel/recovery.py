@@ -10,7 +10,6 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from sensemem.exceptions import StorageError
-from sensemem.infrastructure.local.store._corroboration import EVIDENCE_RECIPE_KEY
 from sensemem.infrastructure.local.zvec_index import index_recipe_for
 from sensemem.kernel.contracts import Backends
 from sensemem.kernel.runtime import Storage, translate_storage_errors
@@ -120,9 +119,6 @@ class Recovery:
             STORE_METADATA_KEYS["transcription"]: self._backends.transcription_space,
             STORE_METADATA_KEYS["dimension"]: str(self._backends.embedding_dimension),
             STORE_METADATA_KEYS["index"]: self._settings.index_recipe,
-            EVIDENCE_RECIPE_KEY: (
-                "independent-v2" if self._settings.independent_evidence else "complete-v2"
-            ),
         }
         if self._backends.face_analyzer is not None:
             expected[STORE_METADATA_KEYS["face"]] = self._backends.face_space

@@ -10,7 +10,6 @@ from opentelemetry.trace import Tracer
 from sensemem._telemetry import mark_model_requests
 from sensemem.content import AssetRef
 from sensemem.exceptions import ModelError, SenseMemError
-from sensemem.identity import SpeakerSegment
 from sensemem.infrastructure.local.store.rows import StoredAsset, StoredMemory
 from sensemem.kernel.content import PreparedContent
 from sensemem.kernel.contracts import Backends
@@ -29,7 +28,7 @@ from sensemem.kernel.settings import ResolvedSettings
 from sensemem.kernel.tracing import Traced, record_identity_yield
 from sensemem.kernel.validation import MAX_TEXT_CHARACTERS
 from sensemem.models.base import SpeechBackend, TranscriptionBackend
-from sensemem.perception import SpeechAnalysis
+from sensemem.perception import SpeakerSegment, SpeechAnalysis
 from sensemem.types import Modality
 
 

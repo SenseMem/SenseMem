@@ -6,7 +6,6 @@ answer attempts and sends their evidence through the selected generation backend
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Generator, Sequence
 from contextlib import closing
 from dataclasses import dataclass, replace
@@ -38,8 +37,8 @@ from sensemem._telemetry import (
     mark_model_requests,
 )
 from sensemem.content import ContentInput
-from sensemem.context_values import ContextBudget
 from sensemem.exceptions import ModelError, SenseMemError, StorageError, ValidationError
+from sensemem.infrastructure.local.store.rows import StoredAsset
 from sensemem.kernel import grounding
 from sensemem.kernel.content import PreparedContent, memory_modality, prepared_modalities
 from sensemem.kernel.contracts import Backends, generation_model_name
@@ -52,7 +51,6 @@ from sensemem.kernel.derived import (
 )
 from sensemem.kernel.execution import ASYNC_QUEUE_TIME_MS, Execution
 from sensemem.kernel.hydration import Hydrator
-from sensemem.kernel.identity import Identities
 from sensemem.kernel.lifecycle import Lifecycle
 from sensemem.kernel.materialization import Materializer
 from sensemem.kernel.recall import Recall, RecallReads, RecallRequest
@@ -85,8 +83,6 @@ from sensemem.recall import RecallResult, fallback_recall_program
 from sensemem.records import AnswerChunk, AnswerResult, SearchHit
 from sensemem.spatial import RetrievalScope
 from sensemem.types import AnswerPolicy, MemoryCategory, Modality
-
-_LOGGER = logging.getLogger(__name__)
 
 # How many media rows an exhaustive plan may ground on, as a multiple of the window the caller
 # asked for. Media is the one kind of evidence whose grounding costs writes -- face and speech
@@ -121,7 +117,6 @@ class Answering(Traced):
         vision: Vision,
         retrieval: Retrieval,
         execution: Execution,
-        identities: Identities,
         recall: Recall,
     ) -> None:
         super().__init__(tracer)
@@ -136,7 +131,6 @@ class Answering(Traced):
         self._vision = vision
         self._retrieval = retrieval
         self._execution = execution
-        self._identities = identities
         self._recall = recall
 
     def ask(
@@ -150,7 +144,7 @@ class Answering(Traced):
         answer_policy: AnswerPolicy = "strict",
     ) -> AnswerResult:
         # Draining ask_stream() keeps one implementation of the whole path, so a buffered and
-        # a streamed answer cannot drift apart in grounding, abstention, or reinforcement.
+        # a streamed answer cannot drift apart in grounding or abstention.
         stream = self.ask_stream(
             question,
             limit=limit,
@@ -351,21 +345,6 @@ class Answering(Traced):
                     yield AnswerChunk(text=delta)
             used_ids = {hit.id for hit in result.hits}
             grounding = tuple(hit for hit in hits if hit.id in used_ids)
-            # Reinforcement is part of answering, so it stays inside the operation and runs
-            # before the terminal chunk: a caller that sees the result sees a settled store.
-            if not result.abstained:
-                self._reinforce_answered(grounding)
-            # An abstention is the answering plane reporting that the evidence did not support
-            # an answer, which is the same durable signal as an empty search: the memory the
-            # question needed is missing or unreachable.
-            self._retrieval.note_query_failure(
-                prepared.text,
-                failed=result.abstained,
-                operation="ask",
-                memory_types=pushed_memory_types(memory_type),
-                scope=scope,
-                reference_at=reference,
-            )
             return AnswerResult(
                 answer=result.answer,
                 hits=grounding,
@@ -430,7 +409,7 @@ class Answering(Traced):
                     visual_description=has_stream_description(hit.content, assets),
                 )
             )
-        self._identities.perceive(
+        self._perceive_assets(
             tuple(asset for prepared in prepared_hits for asset in prepared.assets),
             operation,
         )
@@ -449,6 +428,25 @@ class Answering(Traced):
                 )
             )
         return tuple(routed)
+
+    def _perceive_assets(
+        self,
+        assets: Sequence[StoredAsset],
+        operation: OperationAssets,
+    ) -> None:
+        """Recognize speech and face entities independently on selected answer assets."""
+        speech = self._speech.answer_speech_assets(assets)
+        faces = self._vision.answer_face_assets(assets)
+        if speech and faces:
+            with self._execution.overlap_speech(
+                self._speech.recognize, speech, operation
+            ) as pending:
+                self._vision.recognize(faces, operation)
+                pending.result()
+        elif speech:
+            self._speech.recognize(speech, operation)
+        elif faces:
+            self._vision.recognize(faces, operation)
 
     def _answer_rounds(
         self,
@@ -522,7 +520,6 @@ class Answering(Traced):
             hits, note = self._grounded_recall(program, context, defer_tail=semantic)
             if program is not None and semantic:
                 hits, note = self._ground_semantic_recall(program, reads, context, hits, note)
-        hits, note = self._close_answer_evidence(hits, note, context, program)
         sequence = program is not None and program.plan.shape == "sequence"
         if sequence:
             # Ordering is a presentation step after every budget/route decision. Predicate
@@ -594,59 +591,6 @@ class Answering(Traced):
         ) as deltas:
             result = yield from deltas
         return result, hits
-
-    def _close_answer_evidence(
-        self,
-        hits: tuple[SearchHit, ...],
-        note: str | None,
-        context: AnswerContext,
-        program: RecallResult | None,
-    ) -> tuple[tuple[SearchHit, ...], str | None]:
-        if not any(hit.context is not None and hit.context.evidence_ids for hit in hits):
-            return hits, note
-        # Deletion must not separate source hydration from operation-long media protection.
-        with self._write_lock:
-            closures, _ = self._hydrator.evidence_closures(
-                hits,
-                budget=ContextBudget(
-                    max_items=RERANK_CANDIDATES,
-                    memory_types=pushed_memory_types(context.memory_type),
-                ),
-                reference_at=context.reference,
-                scope=context.scope,
-            )
-            budget = grounding.effective_budget(
-                self._settings.evidence_budget,
-                self._settings.recall_set_budget,
-                use_recall_budget=program is not None
-                and (program.plan.exhaustive or self._settings.recall_query_expansion),
-            )
-            closed = grounding.close_grounding(
-                hits, closures, grounding.grounding_hits(context.ranked, context.limit), budget
-            )
-            leased_ids = {asset.asset_id for asset in context.assets.leased}
-            asset_ids = tuple({asset.id for hit in closed for asset in hit.assets} - leased_ids)
-            if asset_ids:
-                with translate_storage_errors("hydrate source media for answer generation"):
-                    stored = self._store.media.read_assets(asset_ids)
-                self._lifecycle.lease_assets(stored, context.assets.leased)
-        delivered = {hit.id for hit in closed}
-        if program is not None and program.plan.exhaustive and note is not None:
-            original_ids = {hit.id for hit in hits}
-            previous_omitted = sum(hit.id not in original_ids for hit in program.exhaustive)
-            omitted = sum(hit.id not in delivered for hit in program.exhaustive)
-            note = recall_prompts.update_recall_coverage(
-                note, program, previous_omitted=previous_omitted, omitted=omitted
-            )
-        withheld = sum(
-            hit.id not in delivered
-            for hit in hits
-            if hit.context is not None and hit.context.evidence_ids
-        )
-        if withheld:
-            warning = recall_prompts.withheld_evidence_note(withheld)
-            note = recall_prompts.append_note(note, warning)
-        return closed, note
 
     def _query_media_context(
         self, context: AnswerContext, reads: RecallReads
@@ -976,7 +920,7 @@ class Answering(Traced):
             )
         return hits, note
 
-    def _answer_chunks(  # noqa: C901 - streaming and non-streaming validation share one span
+    def _answer_chunks(
         self,
         question: ModelInput,
         hits: Sequence[SearchHit],
@@ -1004,52 +948,20 @@ class Answering(Traced):
         ):
             mark_model_requests(1)
             _record_generation_inputs(tuple(hits))
-            buffered = False
             try:
                 if isinstance(answerer, StreamingGenerationBackend):
-                    started = perf_counter()
-                    parts: list[str] = []
-                    stream = answerer.stream_answer(
-                        question, hits, answer_policy=answer_policy, exhaustive=exhaustive
+                    result = yield from self._stream_answer_chunks(
+                        question,
+                        hits,
+                        answerer=answerer,
+                        answer_policy=answer_policy,
+                        exhaustive=exhaustive,
                     )
-                    result: object = None
-                    try:
-                        while True:
-                            try:
-                                part = next(stream)
-                            except StopIteration as completed:
-                                result = completed.value
-                                break
-                            if not isinstance(part, str):
-                                raise ModelError(
-                                    "generation model returned an invalid answer chunk",
-                                    reason="response_invalid",
-                                )
-                            if part:
-                                if not parts and current_model_request_count():
-                                    trace.get_current_span().set_attribute(
-                                        MODEL_TTFT, perf_counter() - started
-                                    )
-                                parts.append(part)
-                                yield part
-                    finally:
-                        # This iterator owns the provider's streaming response. An abandoned
-                        # ask_stream() unwinds to here; close explicitly so releasing the
-                        # response does not depend on interpreter reference collection.
-                        stream.close()
-                    answer = "".join(parts)
-                    if not answer.strip():
-                        raise ModelError(
-                            "generation model returned an invalid answer", reason="response_invalid"
-                        )
-                else:
-                    result = answerer.answer(
-                        question, hits, answer_policy=answer_policy, exhaustive=exhaustive
-                    )
-                    buffered = True
-                if not isinstance(result, AnswerResult) or (
-                    not buffered and answer_policy == "strict" and result.answer != answer
-                ):
+                    return result
+                result = answerer.answer(
+                    question, hits, answer_policy=answer_policy, exhaustive=exhaustive
+                )
+                if not isinstance(result, AnswerResult):
                     raise ModelError(
                         "generation model returned an invalid answer", reason="response_invalid"
                     )
@@ -1063,24 +975,53 @@ class Answering(Traced):
                 raise ModelError(
                     "failed to generate a grounded answer", reason="model_failed"
                 ) from error
-            if buffered:
-                yield result.answer
+            yield result.answer
             return result
 
-    def _reinforce_answered(self, hits: Sequence[SearchHit]) -> None:
-        """Count backend-declared evidence use after a non-abstained answer.
-
-        The caller intersects the backend's result with the selected canonical hits. Declared
-        use is not verified factual support. Bookkeeping failure must not discard the generated
-        answer; disabling reinforce_on_answer keeps later rankings independent of this update.
-        """
-        if not hits or not self._settings.reinforce_on_answer:
-            return
+    def _stream_answer_chunks(
+        self,
+        question: ModelInput,
+        hits: Sequence[SearchHit],
+        *,
+        answerer: StreamingGenerationBackend,
+        answer_policy: AnswerPolicy,
+        exhaustive: bool,
+    ) -> Generator[str, None, AnswerResult]:
+        started = perf_counter()
+        parts: list[str] = []
+        stream = answerer.stream_answer(
+            question, hits, answer_policy=answer_policy, exhaustive=exhaustive
+        )
+        result: object = None
         try:
-            with self._write_lock, translate_storage_errors("reinforce answered memories"):
-                self._store.records.reinforce_memories(
-                    tuple(hit.id for hit in hits),
-                    accessed_at=datetime.now(timezone.utc),
-                )
-        except SenseMemError as error:
-            _LOGGER.debug("skipping answer reinforcement: %s", error.reason)
+            while True:
+                try:
+                    part = next(stream)
+                except StopIteration as completed:
+                    result = completed.value
+                    break
+                if not isinstance(part, str):
+                    raise ModelError(
+                        "generation model returned an invalid answer chunk",
+                        reason="response_invalid",
+                    )
+                if part:
+                    if not parts and current_model_request_count():
+                        trace.get_current_span().set_attribute(MODEL_TTFT, perf_counter() - started)
+                    parts.append(part)
+                    yield part
+        finally:
+            # This iterator owns the provider's streaming response. An abandoned
+            # ask_stream() unwinds to here; close explicitly so releasing the
+            # response does not depend on interpreter reference collection.
+            stream.close()
+        answer = "".join(parts)
+        if (
+            not answer.strip()
+            or not isinstance(result, AnswerResult)
+            or (answer_policy == "strict" and result.answer != answer)
+        ):
+            raise ModelError(
+                "generation model returned an invalid answer", reason="response_invalid"
+            )
+        return result

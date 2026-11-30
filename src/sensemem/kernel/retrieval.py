@@ -8,19 +8,12 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
 from itertools import chain
-from typing import Literal
 
 from opentelemetry.trace import Tracer
 
 from sensemem._telemetry import mark_model_requests
 from sensemem.candidate_sources import CandidateRequest
 from sensemem.content import ContentInput
-from sensemem.control import (
-    dump_query_failure,
-    normalize_query_failure_text,
-    query_failure_key,
-)
-from sensemem.control_values import QueryFailure
 from sensemem.exceptions import ModelError, SenseMemError
 from sensemem.infrastructure.local.scoring import max_cosine_part_scores, max_cosine_scores
 from sensemem.infrastructure.local.store.rows import IndexCandidate, StoredEmbedding, StoredMemory
@@ -202,18 +195,9 @@ class Retrieval(Traced):
                 capture_trace=explain,
             )
             self._speech.persist_transcripts(assets)
-            self.note_query_failure(
-                prepared.text,
-                failed=not outcome.hits,
-                memory_types=memory_types,
-                scope=scope,
-                reference_at=reference,
-                occurred_from=occurred_from,
-                occurred_until=occurred_until,
-            )
             return SearchResult(hits=outcome.hits, trace=outcome.trace)
 
-    def search_prepared(  # noqa: C901 - one shared retrieval plane
+    def search_prepared(
         self,
         prepared: PreparedContent,
         *,
@@ -234,10 +218,9 @@ class Retrieval(Traced):
             prepared, operation, capture_visual_matches=capture_visual_matches
         )
         prepared = query.prepared
-        vectors, focused_text, image_queries = query.vectors, query.text, query.image_queries
         pool = self._candidate_pool(
-            vectors,
-            query_text=focused_text,
+            query.vectors,
+            query_text=query.text,
             lexical_queries=query.lexical_queries,
             limit=limit,
             memory_types=memory_types,
@@ -283,194 +266,104 @@ class Retrieval(Traced):
                 candidate_limit=candidate_limit,
                 exhaustive=candidates.exhausted,
             )
+        return self._hydrate_and_rank(
+            prepared=prepared,
+            query=query,
+            parent_ids=parent_ids,
+            limit=limit,
+            candidate_limit=candidate_limit,
+            exhaustive=candidates.exhausted,
+            operation=operation,
+            memory_types=memory_types,
+            reference_at=reference_at,
+            temporal_range=temporal_range,
+            scope=scope,
+            require_unambiguous=require_unambiguous,
+            trace_candidates=trace_candidates,
+            index_ids_by_memory=index_ids_by_memory,
+            dense_relevance=dense_relevance,
+            dense_confidence=dense_confidence,
+            lexical_relevance_by_rank=lexical_relevance_by_rank,
+            lexical_matches=lexical_matches,
+            matched_dense_index_ids=matched_dense_index_ids,
+        )
+
+    def _hydrate_and_rank(
+        self,
+        *,
+        prepared: PreparedContent,
+        query: _QueryRepresentations,
+        parent_ids: tuple[str, ...],
+        limit: int,
+        candidate_limit: int,
+        exhaustive: bool,
+        operation: OperationAssets,
+        memory_types: frozenset[MemoryCategory] | None,
+        reference_at: datetime,
+        temporal_range: tuple[datetime, datetime] | None,
+        scope: RetrievalScope | None,
+        require_unambiguous: bool,
+        trace_candidates: list[RetrievalCandidateTrace] | None,
+        index_ids_by_memory: dict[str, tuple[str, ...]],
+        dense_relevance: dict[str, float],
+        dense_confidence: dict[str, float],
+        lexical_relevance_by_rank: dict[str, float],
+        lexical_matches: set[str],
+        matched_dense_index_ids: dict[str, str],
+    ) -> SearchOutcome:
         with ExitStack() as candidate_lease, ExitStack() as scoring_snapshot:
-            document_parts: Iterator[tuple[str, str, bytes]] | None = None
-            document_vectors: Iterator[tuple[str, tuple[float, ...]]] | None = None
-            with self._write_lock:
-                with (
-                    self._trace("sensemem.storage.hydrate", kind="stage"),
-                    translate_storage_errors("hydrate search results"),
-                ):
-                    memories = self._store.records.read_memories(
-                        parent_ids,
-                        valid_at=None if scope is None else scope.valid_at,
-                        known_at=None if scope is None else scope.known_at,
-                        near=None if scope is None else scope.near,
-                        radius_m=None if scope is None else scope.radius_m,
-                        place_id=None if scope is None else scope.place_id,
-                        identity_id=None if scope is None else scope.identity_id,
-                        active_only=True,
-                    )
-                kept = (
-                    None
-                    if memory_types is None
-                    else frozenset(memory_type.value for memory_type in memory_types)
-                )
-                eligible_memories = tuple(
-                    memory for memory in memories if kept is None or memory.memory_type in kept
-                )
-                image_matches = (
-                    self._image_matches(image_queries, eligible_memories) if image_queries else ()
-                )
-                # Deletion must not separate authoritative hydration from media protection.
-                # Candidates keep short leases; only winners retain them through the operation.
-                candidate_lease.enter_context(
-                    self._lifecycle.temporary_asset_lease(
-                        tuple(asset for memory in eligible_memories for asset in memory.assets)
-                    )
-                )
-                score_ids = tuple(
-                    memory.memory_id
-                    for memory in eligible_memories
-                    if self._settings.index_quantization is not IndexQuantization.NONE
-                    or (
-                        memory.memory_id in lexical_matches
-                        and memory.memory_id not in dense_relevance
-                    )
-                )
-                if score_ids and vectors:
-                    with translate_storage_errors("score search candidates"):
-                        # BEGIN is deferred: consume the first row under the deletion lock to
-                        # establish the WAL snapshot. Keep the stream bounded across SQL batches
-                        # and release its reader immediately after scoring, before lexical work.
-                        if self._settings.index_quantization is not IndexQuantization.NONE:
-                            parts = scoring_snapshot.enter_context(
-                                closing(
-                                    self._store.index.iter_memory_embedding_parts(
-                                        score_ids,
-                                        space_id=self._backends.space_id,
-                                        task=DOCUMENT_TASK,
-                                    )
-                                )
-                            )
-                            first_part = next(parts, None)
-                            document_parts = (
-                                iter(()) if first_part is None else chain((first_part,), parts)
-                            )
-                        else:
-                            stored_vectors = scoring_snapshot.enter_context(
-                                closing(
-                                    self._store.index.iter_memory_embedding_vectors(
-                                        score_ids,
-                                        space_id=self._backends.space_id,
-                                        task=DOCUMENT_TASK,
-                                    )
-                                )
-                            )
-                            first_vector = next(stored_vectors, None)
-                            document_vectors = (
-                                iter(())
-                                if first_vector is None
-                                else chain((first_vector,), stored_vectors)
-                            )
+            memories, eligible_memories, image_matches, score_ids = self._hydrate_candidates(
+                parent_ids=parent_ids,
+                scope=scope,
+                memory_types=memory_types,
+                image_queries=query.image_queries,
+                dense_relevance=dense_relevance,
+                lexical_matches=lexical_matches,
+                candidate_lease=candidate_lease,
+            )
+            document_parts, document_vectors = self._open_scoring_snapshot(
+                score_ids=score_ids,
+                vectors=query.vectors,
+                scoring_snapshot=scoring_snapshot,
+            )
             with self._trace("sensemem.retrieval.rank", kind="stage"):
-                extend_missing_memory_traces(
-                    trace_candidates,
-                    parent_ids,
-                    memories,
-                    index_ids_by_memory,
-                    dense_relevance,
-                    dense_confidence,
-                    lexical_relevance_by_rank,
-                    lexical_matches,
-                    retrieval_mode=self._settings.retrieval_mode,
-                )
-                if kept is not None:
-                    extend_memory_type_traces(
-                        trace_candidates,
-                        memories,
-                        kept,
-                        index_ids_by_memory,
-                        dense_relevance,
-                        dense_confidence,
-                        lexical_relevance_by_rank,
-                        lexical_matches,
-                        retrieval_mode=self._settings.retrieval_mode,
-                    )
-                memories = eligible_memories
-                if score_ids and vectors:
-                    with (
-                        self._trace("sensemem.retrieval.score_completion", kind="stage"),
-                        translate_storage_errors("score search candidates"),
-                    ):
-                        if document_parts is not None:
-                            part_scores = max_cosine_part_scores(
-                                vectors,
-                                document_parts,
-                                preferred_embeddings=matched_dense_index_ids,
-                            )
-                            for memory_id, (
-                                embedding_id,
-                                relevance,
-                                confidence,
-                            ) in part_scores.items():
-                                dense_relevance[memory_id] = relevance
-                                dense_confidence[memory_id] = confidence
-                                matched_dense_index_ids[memory_id] = embedding_id
-                        elif document_vectors is not None:
-                            completed = max_cosine_scores(vectors, document_vectors)
-                            for memory_id, (relevance, confidence) in completed.items():
-                                dense_relevance[memory_id] = relevance
-                                dense_confidence[memory_id] = confidence
-                with translate_storage_errors("score search candidates"):
-                    scoring_snapshot.close()
-                ranked, ranked_traces = rank_memories(
-                    memories,
-                    policy=self._ranking_policy,
-                    query=focused_text,
-                    hydrated=tuple(self._hydrator.ranking_memory(memory) for memory in memories),
+                self._record_filter_traces(
+                    trace_candidates=trace_candidates,
+                    parent_ids=parent_ids,
+                    memories=memories,
+                    memory_types=memory_types,
+                    index_ids_by_memory=index_ids_by_memory,
                     dense_relevance=dense_relevance,
                     dense_confidence=dense_confidence,
                     lexical_relevance_by_rank=lexical_relevance_by_rank,
                     lexical_matches=lexical_matches,
-                    lexical_queries=query.lexical_queries,
-                    index_ids_by_memory=index_ids_by_memory,
-                    retrieval_mode=self._settings.retrieval_mode,
+                )
+                self._complete_scores(
+                    vectors=query.vectors,
+                    score_ids=score_ids,
+                    document_parts=document_parts,
+                    document_vectors=document_vectors,
+                    dense_relevance=dense_relevance,
+                    dense_confidence=dense_confidence,
+                    matched_dense_index_ids=matched_dense_index_ids,
+                    scoring_snapshot=scoring_snapshot,
+                )
+                visible, ambiguous = self._rank_eligible(
+                    memories=eligible_memories,
+                    prepared=prepared,
+                    query=query,
+                    limit=limit,
                     reference_at=reference_at,
                     temporal_range=temporal_range,
-                    decay_half_life=self._settings.decay_half_life,
-                    capture_trace=trace_candidates is not None,
-                )
-                ranked = qualified_candidates(
-                    ranked,
-                    minimum_relevance=self._settings.minimum_relevance,
+                    require_unambiguous=require_unambiguous,
                     trace_candidates=trace_candidates,
-                    ranked_traces=ranked_traces,
+                    index_ids_by_memory=index_ids_by_memory,
+                    dense_relevance=dense_relevance,
+                    dense_confidence=dense_confidence,
+                    lexical_relevance_by_rank=lexical_relevance_by_rank,
+                    lexical_matches=lexical_matches,
                 )
-                ranked.sort(key=lambda item: (-item[1], item[0].memory_id))
-                ambiguous = require_unambiguous and retrieval_is_ambiguous(
-                    ranked,
-                    margin=self._settings.ambiguity_margin,
-                    temporal_range=temporal_range,
-                )
-                ranked, reranking_scores_by_id = self._rerank_candidates(
-                    focused_text, prepared, ranked, ranked_traces
-                )
-                if ambiguous:
-                    first, second = (row[0].memory_id for row in ranked[:2])
-                    if first in reranking_scores_by_id and second in reranking_scores_by_id:
-                        ambiguous = reranking_scores_by_id[first] <= reranking_scores_by_id[second]
-                extend_ranked_traces(
-                    trace_candidates,
-                    ranked_traces,
-                    ranked,
-                    limit=limit,
-                    ambiguous=ambiguous,
-                )
-                visible = () if ambiguous else ranked[:limit]
-                self._lifecycle.lease_assets(
-                    tuple(
-                        asset
-                        for memory, _score, _confidence, _lexical in visible
-                        for asset in memory.assets
-                    ),
-                    operation.leased,
-                )
-                operation.persisted.update(
-                    asset.asset_id
-                    for memory, _score, _confidence, _lexical in visible
-                    for asset in memory.assets
-                )
+                self._lease_winners(visible, operation)
         hits = tuple(
             self._hydrator.search_hit(memory, score)
             for memory, score, _confidence, _lexical in visible
@@ -479,7 +372,7 @@ class Retrieval(Traced):
             hits,
             trace_candidates,
             candidate_limit=candidate_limit,
-            exhaustive=candidates.exhausted,
+            exhaustive=exhaustive,
             ambiguous=ambiguous,
             matched_dense_index_ids={
                 hit.id: matched_dense_index_ids[hit.id]
@@ -488,6 +381,244 @@ class Retrieval(Traced):
             },
             image_retrieval_matches=image_matches,
         )
+
+    def _hydrate_candidates(
+        self,
+        *,
+        parent_ids: tuple[str, ...],
+        scope: RetrievalScope | None,
+        memory_types: frozenset[MemoryCategory] | None,
+        image_queries: tuple[tuple[str, tuple[float, ...]], ...],
+        dense_relevance: dict[str, float],
+        lexical_matches: set[str],
+        candidate_lease: ExitStack,
+    ) -> tuple[
+        tuple[StoredMemory, ...],
+        tuple[StoredMemory, ...],
+        tuple[VisualRetrievalMatch, ...],
+        tuple[str, ...],
+    ]:
+        with self._write_lock:
+            with (
+                self._trace("sensemem.storage.hydrate", kind="stage"),
+                translate_storage_errors("hydrate search results"),
+            ):
+                memories = self._store.records.read_memories(
+                    parent_ids,
+                    place_id=None if scope is None else scope.place_id,
+                    entity_id=None if scope is None else scope.identity_id,
+                    active_only=True,
+                )
+            kept = (
+                None
+                if memory_types is None
+                else frozenset(memory_type.value for memory_type in memory_types)
+            )
+            eligible = tuple(
+                memory for memory in memories if kept is None or memory.memory_type in kept
+            )
+            image_matches = self._image_matches(image_queries, eligible) if image_queries else ()
+            # Deletion must not separate authoritative hydration from media protection.
+            # Candidates keep short leases; only winners retain them through the operation.
+            candidate_lease.enter_context(
+                self._lifecycle.temporary_asset_lease(
+                    tuple(asset for memory in eligible for asset in memory.assets)
+                )
+            )
+            score_ids = tuple(
+                memory.memory_id
+                for memory in eligible
+                if self._settings.index_quantization is not IndexQuantization.NONE
+                or (memory.memory_id in lexical_matches and memory.memory_id not in dense_relevance)
+            )
+        return memories, eligible, image_matches, score_ids
+
+    def _open_scoring_snapshot(
+        self,
+        *,
+        score_ids: tuple[str, ...],
+        vectors: tuple[tuple[float, ...], ...],
+        scoring_snapshot: ExitStack,
+    ) -> tuple[
+        Iterator[tuple[str, str, bytes]] | None,
+        Iterator[tuple[str, tuple[float, ...]]] | None,
+    ]:
+        if not score_ids or not vectors:
+            return None, None
+        with self._write_lock, translate_storage_errors("score search candidates"):
+            # BEGIN is deferred: consume the first row under the deletion lock to
+            # establish the WAL snapshot. Keep the stream bounded across SQL batches
+            # and release its reader immediately after scoring, before lexical work.
+            if self._settings.index_quantization is not IndexQuantization.NONE:
+                parts = scoring_snapshot.enter_context(
+                    closing(
+                        self._store.index.iter_memory_embedding_parts(
+                            score_ids,
+                            space_id=self._backends.space_id,
+                            task=DOCUMENT_TASK,
+                        )
+                    )
+                )
+                first_part = next(parts, None)
+                return (iter(()) if first_part is None else chain((first_part,), parts)), None
+            stored_vectors = scoring_snapshot.enter_context(
+                closing(
+                    self._store.index.iter_memory_embedding_vectors(
+                        score_ids,
+                        space_id=self._backends.space_id,
+                        task=DOCUMENT_TASK,
+                    )
+                )
+            )
+            first_vector = next(stored_vectors, None)
+            return None, (
+                iter(()) if first_vector is None else chain((first_vector,), stored_vectors)
+            )
+
+    def _record_filter_traces(
+        self,
+        *,
+        trace_candidates: list[RetrievalCandidateTrace] | None,
+        parent_ids: tuple[str, ...],
+        memories: tuple[StoredMemory, ...],
+        memory_types: frozenset[MemoryCategory] | None,
+        index_ids_by_memory: dict[str, tuple[str, ...]],
+        dense_relevance: dict[str, float],
+        dense_confidence: dict[str, float],
+        lexical_relevance_by_rank: dict[str, float],
+        lexical_matches: set[str],
+    ) -> None:
+        extend_missing_memory_traces(
+            trace_candidates,
+            parent_ids,
+            memories,
+            index_ids_by_memory,
+            dense_relevance,
+            dense_confidence,
+            lexical_relevance_by_rank,
+            lexical_matches,
+            retrieval_mode=self._settings.retrieval_mode,
+        )
+        if memory_types is not None:
+            extend_memory_type_traces(
+                trace_candidates,
+                memories,
+                frozenset(memory_type.value for memory_type in memory_types),
+                index_ids_by_memory,
+                dense_relevance,
+                dense_confidence,
+                lexical_relevance_by_rank,
+                lexical_matches,
+                retrieval_mode=self._settings.retrieval_mode,
+            )
+
+    def _complete_scores(
+        self,
+        *,
+        vectors: tuple[tuple[float, ...], ...],
+        score_ids: tuple[str, ...],
+        document_parts: Iterator[tuple[str, str, bytes]] | None,
+        document_vectors: Iterator[tuple[str, tuple[float, ...]]] | None,
+        dense_relevance: dict[str, float],
+        dense_confidence: dict[str, float],
+        matched_dense_index_ids: dict[str, str],
+        scoring_snapshot: ExitStack,
+    ) -> None:
+        if score_ids and vectors:
+            with (
+                self._trace("sensemem.retrieval.score_completion", kind="stage"),
+                translate_storage_errors("score search candidates"),
+            ):
+                if document_parts is not None:
+                    part_scores = max_cosine_part_scores(
+                        vectors,
+                        document_parts,
+                        preferred_embeddings=matched_dense_index_ids,
+                    )
+                    for memory_id, (embedding_id, relevance, confidence) in part_scores.items():
+                        dense_relevance[memory_id] = relevance
+                        dense_confidence[memory_id] = confidence
+                        matched_dense_index_ids[memory_id] = embedding_id
+                elif document_vectors is not None:
+                    completed = max_cosine_scores(vectors, document_vectors)
+                    for memory_id, (relevance, confidence) in completed.items():
+                        dense_relevance[memory_id] = relevance
+                        dense_confidence[memory_id] = confidence
+        with translate_storage_errors("score search candidates"):
+            scoring_snapshot.close()
+
+    def _rank_eligible(
+        self,
+        *,
+        memories: tuple[StoredMemory, ...],
+        prepared: PreparedContent,
+        query: _QueryRepresentations,
+        limit: int,
+        reference_at: datetime,
+        temporal_range: tuple[datetime, datetime] | None,
+        require_unambiguous: bool,
+        trace_candidates: list[RetrievalCandidateTrace] | None,
+        index_ids_by_memory: dict[str, tuple[str, ...]],
+        dense_relevance: dict[str, float],
+        dense_confidence: dict[str, float],
+        lexical_relevance_by_rank: dict[str, float],
+        lexical_matches: set[str],
+    ) -> tuple[Sequence[tuple[StoredMemory, float, float, bool]], bool]:
+        ranked, ranked_traces = rank_memories(
+            memories,
+            policy=self._ranking_policy,
+            query=query.text,
+            hydrated=tuple(self._hydrator.ranking_memory(memory) for memory in memories),
+            dense_relevance=dense_relevance,
+            dense_confidence=dense_confidence,
+            lexical_relevance_by_rank=lexical_relevance_by_rank,
+            lexical_matches=lexical_matches,
+            lexical_queries=query.lexical_queries,
+            index_ids_by_memory=index_ids_by_memory,
+            retrieval_mode=self._settings.retrieval_mode,
+            reference_at=reference_at,
+            temporal_range=temporal_range,
+            decay_half_life=self._settings.decay_half_life,
+            capture_trace=trace_candidates is not None,
+        )
+        ranked = qualified_candidates(
+            ranked,
+            minimum_relevance=self._settings.minimum_relevance,
+            trace_candidates=trace_candidates,
+            ranked_traces=ranked_traces,
+        )
+        ranked.sort(key=lambda item: (-item[1], item[0].memory_id))
+        ambiguous = require_unambiguous and retrieval_is_ambiguous(
+            ranked,
+            margin=self._settings.ambiguity_margin,
+            temporal_range=temporal_range,
+        )
+        ranked, reranking_scores_by_id = self._rerank_candidates(
+            query.text, prepared, ranked, ranked_traces
+        )
+        if ambiguous:
+            first, second = (row[0].memory_id for row in ranked[:2])
+            if first in reranking_scores_by_id and second in reranking_scores_by_id:
+                ambiguous = reranking_scores_by_id[first] <= reranking_scores_by_id[second]
+        extend_ranked_traces(
+            trace_candidates,
+            ranked_traces,
+            ranked,
+            limit=limit,
+            ambiguous=ambiguous,
+        )
+        return (() if ambiguous else ranked[:limit]), ambiguous
+
+    def _lease_winners(
+        self,
+        visible: Sequence[tuple[StoredMemory, float, float, bool]],
+        operation: OperationAssets,
+    ) -> None:
+        assets = tuple(
+            asset for memory, _score, _confidence, _lexical in visible for asset in memory.assets
+        )
+        self._lifecycle.lease_assets(assets, operation.leased)
+        operation.persisted.update(asset.asset_id for asset in assets)
 
     def _prepare_query(
         self,
@@ -649,18 +780,13 @@ class Retrieval(Traced):
                 dict.fromkeys(document.memory_id for document in documents)
             )
             with translate_storage_errors("apply search scope"):
-                # Only the number of survivors decides whether to widen, so count them under
-                # the same predicates instead of hydrating content, media assets and typed
-                # context rows and calling len() on the records.
-                active_count = self._store.records.count_memories(
-                    candidate_parent_ids,
-                    valid_at=None if scope is None else scope.valid_at,
-                    known_at=None if scope is None else scope.known_at,
-                    near=None if scope is None else scope.near,
-                    radius_m=None if scope is None else scope.radius_m,
-                    place_id=None if scope is None else scope.place_id,
-                    identity_id=None if scope is None else scope.identity_id,
-                    active_only=True,
+                active_count = len(
+                    self._store.records.read_memories(
+                        candidate_parent_ids,
+                        place_id=None if scope is None else scope.place_id,
+                        entity_id=None if scope is None else scope.identity_id,
+                        active_only=True,
+                    )
                 )
             if active_count >= limit:
                 break
@@ -804,18 +930,8 @@ class Retrieval(Traced):
         return tuple(result)
 
     def _pushed_identity(self, scope: RetrievalScope | None) -> str | None:
-        """Resolve a scoped identity to the ID the index projection stores, or None.
-
-        A merge re-points every projected row onto the survivor, so a request naming a merged
-        alias has to be resolved before it can be pushed down. An unknown identity is pushed
-        unresolved: it matches nothing in the index, which is what SQLite decides too.
-        """
-        if scope is None or scope.identity_id is None:
-            return None
-        with translate_storage_errors("resolve a scoped identity"):
-            return (
-                self._store.identities.resolve_identity_id(scope.identity_id) or scope.identity_id
-            )
+        """Return the scoped entity identifier pushed down into the index, or None."""
+        return None if scope is None else scope.identity_id
 
     def _index_candidates(
         self,
@@ -856,42 +972,3 @@ class Retrieval(Traced):
             place_id=place_id,
             identity_id=identity_id,
         )
-
-    def note_query_failure(
-        self,
-        text: str,
-        *,
-        failed: bool,
-        memory_types: frozenset[MemoryCategory] | None = None,
-        scope: RetrievalScope | None = None,
-        reference_at: datetime | None = None,
-        occurred_from: datetime | None = None,
-        occurred_until: datetime | None = None,
-        operation: Literal["search", "compile", "ask"] = "search",
-    ) -> None:
-        """Record one empty recall, which is the whole of the QUERY_FAILURE signal.
-
-        The stored query is the owner's own words about their own memory, in their own memory
-        domain, and the table is capped on write so it stays a signal buffer rather than a
-        growing query log. A non-text query records nothing: there is nothing to compare two of
-        them by.
-        """
-        if not failed or not normalize_query_failure_text(text):
-            return
-        failure = QueryFailure(
-            query=text,
-            operation=operation,
-            memory_types=None if memory_types is None else tuple(sorted(memory_types)),
-            scope=scope,
-            reference_at=reference_at,
-            occurred_from=occurred_from,
-            occurred_until=occurred_until,
-        )
-        with self._write_lock, translate_storage_errors("record a query failure"):
-            self._store.control.record_query_failure(
-                text,
-                query_failure_key(failure),
-                failed_at=datetime.now(timezone.utc),
-                keep=self._settings.query_failure_history,
-                context_json=dump_query_failure(failure),
-            )

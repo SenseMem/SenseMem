@@ -25,7 +25,6 @@ from sensemem.kernel.content import (
     PreparedMemory,
     embedding_row_id,
     prepare_memory,
-    stored_memory_context,
     text_selector_map,
 )
 from sensemem.kernel.contracts import Backends, fallback_unsupported
@@ -40,9 +39,7 @@ from sensemem.kernel.derived import (
 )
 from sensemem.kernel.embedding import DOCUMENT_TASK, Embedding
 from sensemem.kernel.execution import Execution
-from sensemem.kernel.formation import Formation
 from sensemem.kernel.hydration import Hydrator
-from sensemem.kernel.identity import Identities
 from sensemem.kernel.lifecycle import Lifecycle
 from sensemem.kernel.materialization import Materializer
 from sensemem.kernel.processing import IngestionStages
@@ -61,10 +58,9 @@ from sensemem.kernel.validation import (
 from sensemem.kernel.vision import Vision
 from sensemem.perception import VisualDescription
 from sensemem.records import MemoryRecord, PendingCapture
-from sensemem.semantics import RecordSemantics
 from sensemem.spatial import ObservationContext
 from sensemem.stream_values import StreamInput
-from sensemem.types import MemoryCategory, Modality, RecordKind
+from sensemem.types import MemoryCategory, Modality
 
 STREAM_GROUP_ITEMS = 32
 
@@ -111,8 +107,6 @@ class Ingestion(Traced):
         embedding: Embedding,
         projection: Projection,
         vision: Vision,
-        formation: Formation,
-        identities: Identities,
         execution: Execution,
         processing: IngestionStages,
     ) -> None:
@@ -131,8 +125,6 @@ class Ingestion(Traced):
         self._embedding = embedding
         self._projection = projection
         self._vision = vision
-        self._formation = formation
-        self._identities = identities
         self._processing = processing
 
     def add(
@@ -172,8 +164,6 @@ class Ingestion(Traced):
             self._lifecycle.operation(model_work=True) as lease,
         ):
             assets = OperationAssets(lease)
-            if self._backends.former is not None and context is None:
-                context = ObservationContext()
             with self._trace("sensemem.content.prepare", kind="stage"):
                 prepared_content = self._materializer.materialize_content(content, assets.lease)
                 if transcript is not None:
@@ -191,9 +181,7 @@ class Ingestion(Traced):
                 memory_type=validated_memory_type(memory_type),
                 context=context,
             )
-            records, formation_through = self._add_prepared((prepared,), operation=assets)
-            self._formation.form_sources(records, operation=assets)
-            self._complete_formation(formation_through)
+            records = self._add_prepared((prepared,), operation=assets)
             return records[0]
 
     def add_many(
@@ -226,10 +214,6 @@ class Ingestion(Traced):
             occurrence_ends = _batch_values(occurred_end, len(batch), "occurred_end")
             metadata_values = _batch_values(metadata, len(batch), "metadata")
             context_values = _batch_values(context, len(batch), "context")
-            if self._backends.former is not None:
-                context_values = tuple(
-                    value if value is not None else ObservationContext() for value in context_values
-                )
             with self._trace("sensemem.content.prepare", kind="stage"):
                 prepared = tuple(
                     self._materializer.materialize_batch_item(
@@ -261,10 +245,7 @@ class Ingestion(Traced):
                 )
             if not prepared:
                 return ()
-            records, formation_through = self._add_prepared(prepared, operation=assets)
-            self._formation.form_sources(records, operation=assets)
-            self._complete_formation(formation_through)
-            return records
+            return self._add_prepared(prepared, operation=assets)
 
     def capture(
         self,
@@ -303,8 +284,6 @@ class Ingestion(Traced):
             self._lifecycle.operation() as lease,
         ):
             assets = OperationAssets(lease)
-            if self._backends.former is not None and context is None:
-                context = ObservationContext()
             with self._trace("sensemem.content.prepare", kind="stage"):
                 prepared_content = self._materializer.materialize_content(content, assets.lease)
                 # Folded in here, exactly as _add_one folds them, so a streaming FINAL that
@@ -365,11 +344,6 @@ class Ingestion(Traced):
                             created_at=now,
                             updated_at=now,
                             place_id=prepared.place_id,
-                            context=(
-                                None
-                                if refreshed
-                                else stored_memory_context(prepared, recorded_at=now)
-                            ),
                         ),
                     ),
                     enqueued_at=now,
@@ -575,11 +549,11 @@ class Ingestion(Traced):
 
     def _add_prepared(
         self, prepared: Sequence[PreparedMemory], *, operation: OperationAssets
-    ) -> tuple[tuple[MemoryRecord, ...], dict[str, datetime]]:
+    ) -> tuple[MemoryRecord, ...]:
         return retry_stale_operation(
             lambda: self._add_prepared_once(prepared, operation=operation),
             on_retry=lambda: self._reset_speech_plans(operation),
-            busy_message="identity state is busy; retry the write",
+            busy_message="entity state is busy; retry the write",
         )
 
     def _prepare_documents(
@@ -618,17 +592,10 @@ class Ingestion(Traced):
             tuple(memory.content for memory in memories),
             operation,
         )
-        self._identities.stage_speaker_names(described, operation)
         memories = [
             replace(
                 memory,
-                content=with_descriptions(
-                    memory.content,
-                    described,
-                    names_for=lambda asset_id: self._identities.known_speaker_names(
-                        asset_id, operation
-                    ),
-                ),
+                content=with_descriptions(memory.content, described),
             )
             for memory in memories
         ]
@@ -643,13 +610,7 @@ class Ingestion(Traced):
                 )
         memories = [self._embedding.prepare_document(memory, operation) for memory in memories]
         selector_maps = {
-            memory.memory_id: text_selector_map(
-                memory.content,
-                raw_observation=(
-                    not isinstance(memory.context, RecordSemantics)
-                    or memory.context.kind is RecordKind.OBSERVATION
-                ),
-            )
+            memory.memory_id: text_selector_map(memory.content, raw_observation=True)
             for memory in memories
         }
         embedding_parts = tuple(
@@ -685,7 +646,7 @@ class Ingestion(Traced):
         prepared: Sequence[PreparedMemory],
         *,
         operation: OperationAssets,
-    ) -> tuple[tuple[MemoryRecord, ...], dict[str, datetime]]:
+    ) -> tuple[MemoryRecord, ...]:
         unique = {memory.memory_id: memory for memory in prepared}
         ordered_ids = tuple(unique)
         with (
@@ -739,11 +700,6 @@ class Ingestion(Traced):
                     created_at=now,
                     updated_at=now,
                     place_id=memory.place_id,
-                    context=(
-                        None
-                        if memory.memory_id in refreshed
-                        else stored_memory_context(memory, recorded_at=now)
-                    ),
                 )
                 for memory in documents
             )
@@ -754,18 +710,11 @@ class Ingestion(Traced):
                 self._trace("sensemem.storage.write", kind="stage"),
                 translate_storage_errors("write memories"),
             ):
-                # With a former configured, the same transaction enqueues the formation this
-                # call still owes. add() deletes the row once it returns, so the row only
-                # outlives the commit when the process did not: the next settle() then
-                # finds an embedded record that owes formation and finishes it.
                 self._store.records.write_memories(
                     stored_memories,
                     stored_embeddings,
                     speech_plans=operation.speech_plans,
                     replace_embeddings=bool(refreshed),
-                    formation_pending_at=(
-                        stored_memories[0].created_at if self._backends.former is not None else None
-                    ),
                 )
         self._speech.complete_index(operation)
         with self._write_lock:
@@ -784,30 +733,9 @@ class Ingestion(Traced):
         rows_by_id = {memory.memory_id: memory for memory in authoritative}
         if rows_by_id.keys() != unique.keys():
             raise StorageError("written memories could not be read from SQLite", reason="io_failed")
-        # After the commit: the naming assertion reindexes
-        # every memory that mentions the person, and this write's own memory has to be one of
-        # them -- speaker_memory_ids joins through memory_assets, which exists only now.
-        self._identities.bind_speaker_names(operation)
-        return (
-            tuple(
-                self._hydrator.memory_record(rows_by_id[memory.memory_id]) for memory in prepared
-            ),
-            {memory.memory_id: memory.updated_at for memory in stored_memories},
+        return tuple(
+            self._hydrator.memory_record(rows_by_id[memory.memory_id]) for memory in prepared
         )
-
-    def _complete_formation(self, formation_through: Mapping[str, datetime]) -> None:
-        """Clear the queue rows _add_prepared wrote once formation has actually run.
-
-        A no-op without a former, and harmless for a record that was never enqueued or whose row
-        _settle_queued already removed: the delete simply matches nothing.
-        """
-        if self._backends.former is None or not formation_through:
-            return
-        with translate_storage_errors("complete formation"):
-            self._store.captures.complete_settlements(
-                formation_through,
-                through=True,
-            )
 
     def _settle_queued(
         self,
@@ -856,12 +784,7 @@ class Ingestion(Traced):
     def _settle_stored(
         self, rows: Sequence[StoredMemory], *, operation: OperationAssets
     ) -> tuple[tuple[str, ...], tuple[SenseMemError, ...]]:
-        if (
-            len(rows) > 1
-            and all(not row.assets for row in rows)
-            and self._backends.former is None
-            and not self._processing.enabled
-        ):
+        if len(rows) > 1 and all(not row.assets for row in rows) and not self._processing.enabled:
             try:
                 return self._settle_text_batch(rows)
             except ModelError as error:
@@ -972,7 +895,7 @@ class Ingestion(Traced):
                 try:
                     with translate_storage_errors("settle captured text"):
                         if row.memory_id in embedded or self._store.captures.settle_capture(
-                            replace(row, context=None, updated_at=now),
+                            replace(row, updated_at=now),
                             by_id.get(row.memory_id, ()),
                             enqueued_at=queued[row.memory_id],
                         ):
@@ -1015,13 +938,10 @@ class Ingestion(Traced):
             embedded = (
                 self._store.index.read_embedding(embedding_row_id(row.memory_id, 0)) is not None
             )
-        settled = row
         if not embedded:
             enriched = self._enrich_row(row, enqueued_at=enqueued_at, operation=operation)
             if enriched is None:
                 return False
-            settled = enriched
-        self._formation.form_sources((self._hydrator.memory_record(settled),), operation=operation)
         with self._write_lock:
             self._projection.drain()
         with translate_storage_errors("complete captured memory"):
@@ -1065,7 +985,7 @@ class Ingestion(Traced):
             # queue row survives it: formation is still owed, and a former failure below must
             # leave the record retryable rather than searchable but silently unformed.
             committed = self._store.captures.settle_capture(
-                replace(enriched, context=None),
+                enriched,
                 embeddings,
                 enqueued_at=enqueued_at,
                 speech_plans=operation.speech_plans,
@@ -1079,10 +999,7 @@ class Ingestion(Traced):
             if operation.speech_updates:
                 self._speech.persist_transcripts(operation)
             self._vision.persist_descriptions(operation)
-        # Same order as _add_prepared: after the commit, so the row this write just settled is
-        # one of the memories the naming assertion reindexes.
-        self._identities.bind_speaker_names(operation)
-        return enriched if committed else None
+        return enriched
 
     def _stage_stream_description(
         self,

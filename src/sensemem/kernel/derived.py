@@ -14,7 +14,6 @@ from dataclasses import dataclass, field, replace
 from typing import Literal
 
 from sensemem.exceptions import ModelError, ValidationError
-from sensemem.identity import FaceObservation, SpeakerSegment
 from sensemem.infrastructure.local.store.rows import (
     IndexDocument,
     SpeechPlan,
@@ -25,7 +24,7 @@ from sensemem.kernel.content import PreparedContent, PreparedMemory, is_derived_
 from sensemem.kernel.lifecycle import OperationLease
 from sensemem.kernel.validation import MAX_TEXT_CHARACTERS, validated_text
 from sensemem.models.base import ModelInput
-from sensemem.perception import SpeechAnalysis, VisualDescription
+from sensemem.perception import FaceObservation, SpeakerSegment, SpeechAnalysis, VisualDescription
 from sensemem.processing import StageResult
 from sensemem.types import MemoryCategory, Modality
 

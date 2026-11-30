@@ -49,12 +49,6 @@ RANK_FLOOR = 0.3
 RANK_CEILING = 1.5
 
 
-_DECAY_REINFORCEMENT_LIMIT = 20
-
-
-_CONFIRMATION_WEIGHT = 0.05
-
-
 _LEXICAL_NOISE_TERMS = frozenset(
     {
         "a",
@@ -563,14 +557,11 @@ def rank_memories(
         proposal = scores[memory_id]
         relevance = proposal.relevance
         final_score = proposal.score
-        # Gate query relevance, temporal proximity, and observation confidence. Reinforcement
-        # and retention affect ranking only; final_score can therefore fall below the gate.
+        # Gate query relevance and temporal proximity. Retention affects ranking only;
+        # final_score can therefore fall below the gate.
         gate_relevance = relevance
         if candidate.temporal_factor is not None:
             gate_relevance = bounded_scale(gate_relevance, candidate.temporal_factor)
-        if memory.context is not None:
-            final_score *= memory.context.confidence
-            gate_relevance *= memory.context.confidence
         ranked.append(
             (
                 memory,
@@ -633,13 +624,7 @@ def ranking_factors(
 ) -> tuple[float, float | None, float | None]:
     """Calculate independent history and temporal factors for a policy's candidate input."""
     ranking_reference = temporal_range[1] if temporal_range is not None else reference_at
-    confirmed_at = memory.last_accessed_at
-    confirmations = (
-        min(memory.access_count, _DECAY_REINFORCEMENT_LIMIT)
-        if confirmed_at is not None and confirmed_at <= ranking_reference
-        else 0
-    )
-    reinforcement_factor = 1.0 + _CONFIRMATION_WEIGHT * math.log2(1.0 + confirmations)
+    reinforcement_factor = 1.0
     temporal_factor = None
     if temporal_range is not None:
         temporal_factor = temporal_relevance(
@@ -649,16 +634,9 @@ def ranking_factors(
         )
     retention_factor = None
     if decay_half_life is not None:
-        decay_reference = ranking_reference
-        accessed_at = memory.last_accessed_at
         anchor = memory.occurred_end or memory.occurred_at or memory.updated_at
-        access_count = 0
-        if accessed_at is not None and accessed_at <= decay_reference:
-            anchor = accessed_at
-            access_count = confirmations
-        age = max(0.0, (decay_reference - anchor).total_seconds())
-        strength = 1.0 + math.log2(1.0 + min(access_count, _DECAY_REINFORCEMENT_LIMIT))
-        retention = 2.0 ** (-age / (decay_half_life.total_seconds() * strength))
+        age = max(0.0, (ranking_reference - anchor).total_seconds())
+        retention = 2.0 ** (-age / decay_half_life.total_seconds())
         retention_factor = RANK_FLOOR + (RANK_CEILING - RANK_FLOOR) * retention
     return reinforcement_factor, temporal_factor, retention_factor
 
