@@ -1,658 +1,123 @@
-"""The local example retains streamed A/V while model work remains asynchronous."""
+"""Tests for the SenseMem Live streaming AV memory example."""
 
 from __future__ import annotations
 
 import asyncio
-import sqlite3
-import time
-from collections import Counter
-from collections.abc import Callable, Sequence
-from contextlib import closing
-from datetime import datetime, timezone
-from io import BytesIO
+from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
-from threading import Event
-from typing import cast
 
-import av
-import numpy as np
 import pytest
-import uvicorn
-from _feature_support import TinyEmbedder
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
-from fixtures.live import GenerationStub
-from starlette.websockets import WebSocketDisconnect
 
-import examples.live.app as live_app
-import examples.live.media as live_media
-from examples.live import app as demo
-from examples.live import prompts as demo_prompts
-from examples.live.app import DemoStaticFiles, LiveRuntime, create_app
-from sensemem import (
-    AsyncMemory,
-    EmbedTask,
-    LiveWindowSnapshot,
-    Memory,
-    MemoryRecord,
-    MemorySettings,
-    MemorySpec,
-    ModelError,
-    ModelInput,
-    Page,
-    SenseMemError,
-    StorageError,
-    StreamChunk,
-)
-from sensemem.configuration import OpenAIGenerationConfig
+from examples.live.config import LiveDemoConfig
+from examples.live.engine import LiveMemoryEngine
+from examples.live.models import FrameInsight, MemoryExtraction
+
+_TINY_JPEG = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
 
 
-def _config(path: Path) -> MemorySpec:
-    return MemorySpec.model_validate({"data_dir": path, "embedding": {"provider": "openai"}})
-
-
-def _recording(seconds: int = 1) -> bytes:
-    encoded = BytesIO()
-    with av.open(
-        encoded,
-        "w",
-        format="mp4",
-        options={"movflags": "empty_moov+default_base_moof+frag_keyframe"},
-    ) as target:
-        video = target.add_stream("libvpx-vp9", rate=8)
-        video.width = video.height = 16
-        video.pix_fmt = "yuv420p"
-        video.gop_size = 8
-        audio = target.add_stream("libopus", rate=48_000)
-        audio.layout = "mono"
-        for index in range(seconds * 8):
-            pixels = np.zeros((16, 16, 3), dtype=np.uint8)
-            pixels[:, :, 0] = index * 25 % 256
-            for packet in video.encode(av.VideoFrame.from_ndarray(pixels, format="rgb24")):
-                target.mux(packet)
-        for packet in video.encode():
-            target.mux(packet)
-        sound = av.AudioFrame.from_ndarray(
-            np.zeros((1, seconds * 48_000), dtype=np.float32), format="flt"
+class _StubLiveModel:
+    async def analyze_frame(self, jpeg: bytes, previous_summary: str) -> FrameInsight:
+        del jpeg, previous_summary
+        return FrameInsight(
+            scene_summary="桌上有一个蓝色工具箱和一把银色钥匙",
+            keywords=("蓝色工具箱", "银色钥匙"),
+            changed=True,
         )
-        sound.sample_rate = 48_000
-        sound.pts = 0
-        for packet in audio.encode(sound):
-            target.mux(packet)
-        for packet in audio.encode():
-            target.mux(packet)
-    return encoded.getvalue()
 
-
-def _packets(data: bytes) -> list[tuple[str, bytes]]:
-    with av.open(BytesIO(data), mode="r") as source:
-        return [
-            (packet.stream.type, bytes(packet))
-            for packet in source.demux()
-            if packet.dts is not None
-        ]
-
-
-def _upload(
-    client: TestClient,
-    data: bytes,
-    *,
-    started_at: str = "2026-11-16T10:00:00Z",
-    fragment_size: int = 257,
-) -> dict[str, object]:
-    with client.websocket_connect("/api/media") as socket:
-        socket.send_json({"type": "start", "started_at": started_at})
-        for offset in range(0, len(data), fragment_size):
-            socket.send_bytes(data[offset : offset + fragment_size])
-        socket.send_json({"type": "end"})
-        return cast(dict[str, object], socket.receive_json())
-
-
-def _wait_until(predicate: Callable[[], bool]) -> None:
-    deadline = time.monotonic() + 5
-    while not predicate():
-        assert time.monotonic() < deadline, "background processing did not reach its expected state"
-        time.sleep(0.01)
-
-
-class ObservedMemory(AsyncMemory):
-    def __init__(self, memory: Memory) -> None:
-        super().__init__(memory)
-        self.finished = Event()
-
-    async def settle(
+    async def extract_memories(
         self,
         *,
-        limit: int = 100,
-        max_attempts: int = 3,
-        memory_ids: Sequence[str] | None = None,
-    ) -> int:
-        try:
-            count = await super().settle(
-                limit=limit, max_attempts=max_attempts, memory_ids=memory_ids
-            )
-        except SenseMemError:
-            self.finished.set()
-            raise
-        if count:
-            self.finished.set()
-        return count
+        user_text: str,
+        visual_summary: str,
+        assistant_text: str,
+    ) -> MemoryExtraction:
+        del visual_summary, assistant_text
+        return MemoryExtraction(memories=(f"事实记录: {user_text}",))
 
-    async def flush_stream(self, stream_id: str) -> MemoryRecord | None:
-        record = await super().flush_stream(stream_id)
-        if record is not None:
-            self.finished.set()
-        return record
-
-
-def test_frontend_assets_revalidate_without_reusing_changed_modules(tmp_path: Path) -> None:
-
-    with TestClient(
-        create_app(
-            _config(tmp_path / "memory"),
-            memory_factory=lambda config: (
-                AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())),
-                GenerationStub(),
-            ),
-        )
-    ) as client:
-        for path in ("/", "/app.js", "/memory-state.js", "/style.css"):
-            response = client.get(path)
-            assert response.status_code == 200
-            assert response.headers["cache-control"] == "no-cache"
-            unchanged = client.get(path, headers={"If-None-Match": response.headers["etag"]})
-            assert unchanged.status_code == 304
-            assert unchanged.headers["cache-control"] == "no-cache"
-
-    asset = tmp_path / "module.js"
-    asset.write_text("export const revision = 'before';", encoding="utf-8")
-    app = FastAPI()
-    app.mount("/", DemoStaticFiles(directory=tmp_path))
-    with TestClient(app) as client:
-        previous = client.get("/module.js")
-        asset.write_text("export const revision = 'after the update';", encoding="utf-8")
-        changed = client.get("/module.js", headers={"If-None-Match": previous.headers["etag"]})
-        assert changed.status_code == 200
-        assert changed.text == "export const revision = 'after the update';"
-        assert changed.headers["etag"] != previous.headers["etag"]
-        assert changed.headers["cache-control"] == "no-cache"
-
-
-def test_stream_capture_settle_recall_and_replay_share_one_owner(tmp_path: Path) -> None:
-
-    opened: list[ObservedMemory] = []
-
-    def factory(config: MemorySpec) -> tuple[AsyncMemory, GenerationStub]:
-        memory = ObservedMemory(
-            Memory(
-                config.data_dir,
-                embedder=TinyEmbedder(),
-                settings=MemorySettings(minimum_relevance=0),
-            )
-        )
-        opened.append(memory)
-        return memory, GenerationStub()
-
-    directory = tmp_path / "companion"
-    recording = _recording(seconds=2)
-    with TestClient(create_app(_config(directory), memory_factory=factory)) as client:
-        first_session = client.post("/api/session").json()
-        assert first_session["source_id"].startswith("live:")
-        assert client.post("/api/session").json() == first_session
-        assert len(opened) == 1
-        with pytest.raises(StorageError):
-            Memory(directory, embedder=TinyEmbedder())
-        with Memory(tmp_path / "independent", embedder=TinyEmbedder()) as separate:
-            separate.add("Independent memory")
-        assert _upload(client, recording) == {"type": "accepted"}
-        assert opened[0].finished.wait(5)
-        items = client.get("/api/memories").json()["items"]
-        assert len(items) == 1
-        memory_id = items[0]["id"]
-        assert datetime.fromisoformat(items[0]["occurred_at"]) == datetime(
-            2026, 11, 16, 10, tzinfo=timezone.utc
-        )
-        assert items[0]["occurred_end"] > items[0]["occurred_at"]
-        assert items[0]["pending"] is False
-        retained: list[tuple[str, bytes]] = []
-        for asset in items[0]["assets"]:
-            response = client.get(asset["url"])
-            assert response.status_code == 200
-            retained.extend(_packets(response.content))
-        assert Counter(retained) == Counter(_packets(recording))
-        found = client.post("/api/search", json={"query": "What did the camera record?"})
-        assert found.status_code == 200
-        assert [item["id"] for item in found.json()["hits"]] == [memory_id]
-        assert type(found.json()["memory_revision"]) is int
-        assert "Event on stream" in found.json()["context"]
-        assert client.delete("/api/session").status_code == 204
-        assert client.post("/api/session").status_code == 200
-        assert len(opened) == 1
-
-    with Memory(directory, embedder=TinyEmbedder()) as reopened:
-        assert reopened.get(memory_id).event_level.value == "atomic"
-        assert not reopened.pending_captures()
-
-
-def test_s2s_configuration_exposes_native_audio_context_and_tool_contract(tmp_path: Path) -> None:
-    with TestClient(
-        create_app(
-            _config(tmp_path),
-            memory_factory=lambda config: (
-                AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())),
-                GenerationStub(),
-            ),
-        )
-    ) as client:
-        config = client.get("/api/config").json()
-        assert config["realtime_ready"] is True
-        assert "frame_interval_ms" not in config
-        assert config["perception_ready"] is True
-        assert "chunk_seconds" not in config and "clip_seconds" not in config
-        session = config["session"]
-        assert session == {
-            "type": "realtime",
-            "instructions": demo_prompts.REALTIME_INSTRUCTIONS,
-            "output_modalities": ["audio"],
-            "extensions": ["speech_to_speech.input_audio_transcription.snapshot"],
-            "audio": {
-                "input": {
-                    "format": {"type": "audio/pcm", "rate": 24000},
-                    "transcription": {"language": "auto"},
-                    "turn_detection": {
-                        "type": "server_vad",
-                        "threshold": 0.35,
-                        "silence_duration_ms": 600,
-                        "create_response": False,
-                        "interrupt_response": True,
-                    },
-                },
-                "output": {"format": {"type": "audio/pcm", "rate": 24000}},
-            },
-            "tools": [
-                {
-                    "type": "function",
-                    "name": "search_memory",
-                    "description": demo_prompts.SEARCH_MEMORY_DESCRIPTION,
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "query": {"type": "string", "minLength": 1, "maxLength": 2000}
-                        },
-                        "required": ["query"],
-                        "additionalProperties": False,
-                    },
-                }
-            ],
-            "tool_choice": "auto",
-            "reasoning": {"effort": "none"},
-        }
-        assert config["realtime_model"] is None
-        assert config["speech_service"] == "speech-to-speech"
-        assert config["capabilities"] == {
-            "input_audio": True,
-            "input_video": False,
-            "output_audio": True,
-            "output_text": True,
-            "input_transcription": True,
-            "function_calling": True,
-            "dynamic_context": True,
-        }
-        assert config["memory_context_instructions"] == demo_prompts.MEMORY_CONTEXT_INSTRUCTIONS
-        assert (
-            config["recall_unavailable_instructions"]
-            == demo_prompts.RECALL_UNAVAILABLE_INSTRUCTIONS
-        )
-        assert (
-            config["context_unavailable_instructions"]
-            == demo_prompts.CONTEXT_UNAVAILABLE_INSTRUCTIONS
-        )
-        assert (
-            config["visual_unavailable_instructions"]
-            == demo_prompts.VISUAL_UNAVAILABLE_INSTRUCTIONS
-        )
-        assert config["proactive_instructions"] == demo_prompts.PROACTIVE_INSTRUCTIONS
-        assert client.post("/api/connect", content=b"obsolete transport").status_code in {404, 405}
-
-
-def test_local_speech_needs_no_modelbest_key_and_memory_credentials_remain_server_only(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-
-    monkeypatch.setenv("SENSEMEM_GENERATION_API_KEY", "fixture-memory-key")
-    monkeypatch.setenv("SENSEMEM_GENERATION_BASE_URL", "https://memory.example.test/api/v1")
-    monkeypatch.delenv("MAP_API_KEY", raising=False)
-    captured: list[MemorySpec] = []
-
-    def factory(config: MemorySpec) -> tuple[AsyncMemory, GenerationStub]:
-        captured.append(config)
-        return AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())), GenerationStub()
-
-    config = MemorySpec.model_validate(
-        {
-            "data_dir": tmp_path,
-            "embedding": {"provider": "openai"},
-            "generation": {"provider": "openai"},
-        }
-    )
-    with TestClient(create_app(config, memory_factory=factory)) as client:
-        public = client.get("/api/config")
-        assert public.json()["realtime_ready"] is True
-        assert "fixture-memory-key" not in public.text
-        assert "private provider body" not in public.text
-        assert client.post("/api/session").status_code == 200
-        generation = captured[0].generation
-        assert isinstance(generation, OpenAIGenerationConfig) and generation.api_key is not None
-        assert generation.api_key.get_secret_value() == "fixture-memory-key"
-        assert generation.base_url == "https://memory.example.test/api/v1"
-
-
-def test_call_start_returns_only_source_and_revision_without_reading_a_history_snapshot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-
-    with Memory(tmp_path, embedder=TinyEmbedder()) as memory:
-        retained_id = memory.add(
-            "Existing memory remains retained, not copied into session init."
-        ).id
-
-    async def history(_memory: AsyncMemory, *, limit: int = 100, cursor: str | None = None) -> Page:
-        raise AssertionError("Starting a call must not enumerate an initial history snapshot.")
-
-    monkeypatch.setattr(AsyncMemory, "list", history)
-    with TestClient(
-        create_app(
-            _config(tmp_path),
-            memory_factory=lambda config: (
-                AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())),
-                GenerationStub(),
-            ),
-        )
-    ) as client:
-        started = client.post("/api/session")
-        assert started.status_code == 200
-        issued = started.json()
-        assert set(issued) == {"source_id", "memory_revision"}
-        assert issued["source_id"].startswith("live:") and len(issued["source_id"]) == 37
-        assert type(issued["memory_revision"]) is int and issued["memory_revision"] >= 0
-        assert client.post("/api/session").json() == issued
-        assert client.delete("/api/session").status_code == 204
-        restarted = client.post("/api/session").json()
-        assert set(restarted) == {"source_id", "memory_revision"}
-        assert restarted["source_id"] != issued["source_id"]
-        assert restarted["memory_revision"] >= issued["memory_revision"]
-
-    with Memory(tmp_path, embedder=TinyEmbedder()) as reopened:
-        assert reopened.get(retained_id).content.startswith("Existing memory remains retained")
-
-
-def test_demo_opens_memory_at_startup_and_rejects_invalid_capture(tmp_path: Path) -> None:
-
-    opened: list[AsyncMemory] = []
-
-    def factory(config: MemorySpec) -> tuple[AsyncMemory, GenerationStub]:
-        memory = AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder()))
-        opened.append(memory)
-        return memory, GenerationStub()
-
-    with TestClient(create_app(_config(tmp_path), memory_factory=factory)) as client:
-        assert len(opened) == 1
-        assert client.get("/api/config").status_code == 200
-        assert client.get("/api/memories").status_code == 200
-        with client.websocket_connect("/api/media") as socket:
-            with pytest.raises(WebSocketDisconnect) as closed:
-                socket.receive_json()
-            assert closed.value.code == 1008
-        assert client.post("/api/chunks", content=b"old transport").status_code in {404, 405}
-        assert (
-            client.post("/api/search", json={"query": "x", "frame": "invalid"}).status_code == 422
-        )
-        assert client.post("/api/search", json={"query": 42}).status_code == 422
-        assert client.delete("/api/session").status_code == 204
-
-
-def test_demo_refuses_startup_with_an_unsupported_memory_schema(tmp_path: Path) -> None:
-
-    with Memory(tmp_path, embedder=TinyEmbedder()) as memory:
-        record = memory.add("Retained startup fixture")
-    with closing(sqlite3.connect(tmp_path / "state.sqlite3")) as connection:
-        version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-        connection.execute(f"PRAGMA user_version = {version - 1}")
-
-    def factory(config: MemorySpec) -> tuple[AsyncMemory, GenerationStub]:
-        return AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())), GenerationStub()
-
-    with (
-        pytest.raises(StorageError) as caught,
-        TestClient(create_app(_config(tmp_path), memory_factory=factory)),
-    ):
-        pytest.fail("the server must not accept requests without its memory runtime")
-    assert caught.value.reason == "schema_unsupported"
-    assert caught.value.stage == "open"
-    with closing(sqlite3.connect(tmp_path / "state.sqlite3")) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == version - 1
-        assert connection.execute("SELECT count(*) FROM memory_records").fetchone()[0] == 1
-        connection.execute(f"PRAGMA user_version = {version}")
-    with Memory(tmp_path, embedder=TinyEmbedder()) as memory:
-        assert memory.get(record.id).content == "Retained startup fixture"
-
-
-def test_entrypoint_bounds_connection_shutdown_before_draining_memory(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-
-    directory = tmp_path / "memory"
-    config_path = tmp_path / "config.json"
-    config_path.write_text(_config(directory).model_dump_json(), encoding="utf-8")
-    launched: list[tuple[str, int, bool, int]] = []
-
-    def factory(config: MemorySpec) -> tuple[AsyncMemory, GenerationStub]:
-        return AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())), GenerationStub()
-
-    def run(
-        app: FastAPI,
+    async def stream_reply(
+        self,
         *,
-        host: str,
-        port: int,
-        access_log: bool,
-        timeout_graceful_shutdown: int,
-    ) -> None:
-        launched.append((host, port, access_log, timeout_graceful_shutdown))
-        with TestClient(app) as client:
-            assert client.get("/api/memories").status_code == 200
+        user_text: str,
+        latest_jpeg: bytes | None,
+        visual_summary: str,
+        recalled_memories: Sequence[str],
+        history: Sequence[dict[str, str]],
+    ) -> AsyncIterator[str]:
+        del user_text, latest_jpeg, visual_summary, history
+        yield f"命中记忆: {recalled_memories[0] if recalled_memories else '无'}"
 
-    monkeypatch.setattr(demo, "open_event_memory", factory)
-    monkeypatch.setattr(uvicorn, "run", run)
-    assert demo.main(["--config", str(config_path), "--data-dir", str(directory)]) == 0
-    assert launched == [("127.0.0.1", 8787, False, 5)]
-    with Memory(directory, embedder=TinyEmbedder()) as memory:
-        assert memory.list().items == ()
+    async def transcribe_audio(self, audio_bytes: bytes, mime_type: str) -> str:
+        del audio_bytes, mime_type
+        return ""
 
-
-def test_empty_media_source_can_finish_without_a_model_call(tmp_path: Path) -> None:
-
-    with TestClient(
-        create_app(
-            _config(tmp_path),
-            memory_factory=lambda config: (
-                AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())),
-                GenerationStub(),
-            ),
-        )
-    ) as client:
-        assert client.post("/api/session").status_code == 200
-        assert _upload(client, b"") == {"type": "accepted"}
-        assert client.delete("/api/session").status_code == 204
-        assert client.get("/api/memories").json()["items"] == []
+    async def close(self) -> None:
+        return None
 
 
-def test_model_backlog_does_not_block_stream_acceptance_stop_or_reconnect(tmp_path: Path) -> None:
-
-    entered, release = Event(), Event()
-    opened: list[ObservedMemory] = []
-
-    class BlockingMemory(ObservedMemory):
-        def __init__(self, memory: Memory) -> None:
-            super().__init__(memory)
-            self.ingested = 0
-
-        async def ingest_chunk(
-            self, chunk: StreamChunk
-        ) -> tuple[LiveWindowSnapshot, MemoryRecord | None]:
-            self.ingested += 1
-            if self.ingested == 1:
-                entered.set()
-                assert await asyncio.to_thread(release.wait, 15), (
-                    "test did not release stream ingestion"
-                )
-            return await super().ingest_chunk(chunk)
-
-    def factory(config: MemorySpec) -> tuple[AsyncMemory, GenerationStub]:
-        memory = BlockingMemory(Memory(config.data_dir, embedder=TinyEmbedder()))
-        opened.append(memory)
-        return memory, GenerationStub()
-
-    recording = _recording(seconds=30)
-    with TestClient(create_app(_config(tmp_path), memory_factory=factory)) as client:
-        try:
-            assert client.post("/api/session").status_code == 200
-            started = time.monotonic()
-            assert _upload(client, recording, fragment_size=113) == {"type": "accepted"}
-            assert time.monotonic() - started < 5
-            assert entered.wait(2)
-            assert not release.is_set()
-            assert client.get("/api/memories").json()["processing"] is True
-            started = time.monotonic()
-            assert client.delete("/api/session").status_code == 204
-            assert client.post("/api/session").status_code == 200
-            assert time.monotonic() - started < 2
-            assert client.get("/api/memories").json()["processing"] is True
-            assert len(opened) == 1
-        finally:
-            release.set()
-        assert opened[0].finished.wait(5)
-        _wait_until(lambda: not client.get("/api/memories").json()["processing"])
-        items = client.get("/api/memories").json()["items"]
-        assert items
-        retained: list[tuple[str, bytes]] = []
-        for item in items:
-            for asset in item["assets"]:
-                retained.extend(_packets(client.get(asset["url"]).content))
-        assert Counter(retained) == Counter(_packets(recording))
+def test_default_embedding_uses_vllm_embeddinggemma2(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in (
+        "SENSEMEM_EMBEDDING_MODEL",
+        "SENSEMEM_EMBEDDING_DIMENSION",
+        "SENSEMEM_EMBEDDING_BASE_URL",
+        "SENSEMEM_EMBEDDING_API_KEY",
+        "SENSEMEM_EMBEDDING_REQUEST_FORMAT",
+        "SENSEMEM_LOCAL_EMBEDDER",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    config = LiveDemoConfig.from_env()
+    assert config.embedding_model == "google/embeddinggemma-2"
+    assert config.embedding_dimension == 768
+    assert config.embedding_base_url == "http://127.0.0.1:8000/v1"
+    assert config.embedding_api_key == "EMPTY"
+    assert config.embedding_request_format == "messages"
+    assert config.use_local_hash_embedder is False
 
 
-async def test_shutdown_finishes_deferred_capture_work(tmp_path: Path) -> None:
-
-    runtime = LiveRuntime(
-        _config(tmp_path),
-        lambda config: (
-            AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())),
-            GenerationStub(),
-        ),
-        "ws://realtime.example.test/v1/realtime",
+@pytest.mark.asyncio
+async def test_visual_prewarm_mid_speech_and_zero_ms_cache_hit(tmp_path: Path) -> None:
+    config = LiveDemoConfig(
+        data_dir=tmp_path / "live-store",
+        use_local_hash_embedder=True,
     )
-    memory = await runtime.open_memory()
-    record = await memory.capture("Remember the blue toolbox.")
-    runtime.work.set()
-    await asyncio.wait_for(runtime.close(), timeout=5)
-    with Memory(tmp_path, embedder=TinyEmbedder()) as reopened:
-        assert reopened.get(record.id).content == "Remember the blue toolbox."
-        assert not reopened.pending_captures()
+    engine = LiveMemoryEngine(config, model_client=_StubLiveModel())
+    events: list[dict[str, object]] = []
 
+    async def collector(payload: dict[str, object]) -> None:
+        events.append(payload)
 
-def test_failed_processing_is_visible_without_provider_exception_bodies(tmp_path: Path) -> None:
+    engine.subscribe(collector)
+    await engine.start()
+    try:
+        # 1. Stage 0: Visual frame arrives -> LiveWindow + async capture + visual pre-warming
+        await engine.ingest_video_frame(_TINY_JPEG, motion_score=0.5, force_analyze=True)
+        for _ in range(40):
+            if any(
+                e.get("type") == "recall" and e.get("trigger") == "visual_prewarm" for e in events
+            ):
+                break
+            await asyncio.sleep(0.05)
 
-    class FailingEmbedder(TinyEmbedder):
-        def embed(
-            self, inputs: Sequence[ModelInput], task: EmbedTask = EmbedTask.DOCUMENT
-        ) -> tuple[tuple[float, ...], ...]:
-            raise ModelError("private provider body", reason="rate_limited")
+        state = await engine.memory_state_payload()
+        assert state["live_chunks"] >= 1  # type: ignore[operator]
+        assert len(state["memories"]) >= 1  # type: ignore[arg-type]
 
-    memory = Memory(tmp_path, embedder=FailingEmbedder())
-    memory.capture("An observation waiting to become searchable.")
-    observed = ObservedMemory(memory)
-    with TestClient(
-        create_app(_config(tmp_path), memory_factory=lambda _config: (observed, GenerationStub()))
-    ) as client:
-        # Startup schedules one attempt; starting a call would schedule another retry.
-        assert observed.finished.wait(5)
-        response = client.get("/api/memories")
-        card = response.json()["items"][0]
-        assert card["pending"] is True
-        assert card["error"] == {
-            "code": "processing_failed",
-            "attempts": 1,
-            "awaiting": "enrichment",
-        }
-        assert "private provider body" not in response.text
+        # 2. Stage 1: Mid-speech speculative recall while user is still speaking
+        engine.schedule_recall("蓝色工具箱和银色钥匙", trigger="mid_speech")
+        for _ in range(40):
+            if engine.latest_recall is not None and engine.latest_recall.trigger == "mid_speech":
+                break
+            await asyncio.sleep(0.05)
 
+        assert engine.latest_recall is not None
+        assert engine.latest_recall.trigger == "mid_speech"
+        assert len(engine.latest_recall.hits) >= 1
 
-def test_historical_checkpoints_are_untouched_while_new_calls_commit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-
-    directory = tmp_path / "live-events"
-    directory.mkdir()
-    (directory / "old.json").write_text('{"streams": []}', encoding="utf-8")
-    (directory / "invalid.json").write_bytes(b"not a checkpoint")
-    historical = {path: path.read_bytes() for path in directory.rglob("*") if path.is_file()}
-    read_bytes = Path.read_bytes
-
-    def read_current_file(path: Path) -> bytes:
-        assert path not in historical, "the demo must not read historical event checkpoints"
-        return read_bytes(path)
-
-    monkeypatch.setattr(Path, "read_bytes", read_current_file)
-    opened: list[ObservedMemory] = []
-
-    def reopen(config: MemorySpec) -> tuple[AsyncMemory, GenerationStub]:
-        memory = ObservedMemory(Memory(config.data_dir, embedder=TinyEmbedder()))
-        opened.append(memory)
-        return memory, GenerationStub()
-
-    recording = _recording()
-    with TestClient(create_app(_config(tmp_path), memory_factory=reopen)) as client:
-        assert client.get("/api/memories").json()["items"] == []
-        assert client.post("/api/session").status_code == 200
-        _wait_until(lambda: not client.get("/api/memories").json()["processing"])
-        response = client.get("/api/memories").json()
-        assert "recovery_failed" not in response
-        assert response["processing"] is False
-        assert _upload(client, recording) == {"type": "accepted"}
-        assert opened[0].finished.wait(5)
-        items = client.get("/api/memories").json()["items"]
-        assert len(items) == 1
-        asset = client.get(items[0]["assets"][0]["url"])
-        assert Counter(_packets(asset.content)) == Counter(_packets(recording))
-        assert client.delete("/api/session").status_code == 204
-    assert {path: read_bytes(path) for path in historical} == historical
-
-    saved = items[0]["id"]
-    with TestClient(create_app(_config(tmp_path), memory_factory=reopen)) as client:
-        assert [item["id"] for item in client.get("/api/memories").json()["items"]] == [saved]
-        assert client.post("/api/session").status_code == 200
-    assert {path: read_bytes(path) for path in historical} == historical
-
-
-def test_native_capacity_failure_is_a_socket_error_and_not_an_acceptance(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-
-    monkeypatch.setattr(live_media, "MAX_BUFFER_BYTES", 1)
-    with TestClient(
-        live_app.create_app(
-            _config(tmp_path),
-            memory_factory=lambda config: (
-                AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())),
-                GenerationStub(),
-            ),
-        )
-    ) as client:
-        assert client.post("/api/session").status_code == 200
-        with client.websocket_connect("/api/media") as socket:
-            socket.send_json({"type": "start", "started_at": "2026-11-16T10:00:00Z"})
-            socket.send_bytes(_recording())
-            socket.send_json({"type": "end"})
-            assert socket.receive_json() == {"type": "error", "code": "capacity_exceeded"}
-            with pytest.raises(WebSocketDisconnect):
-                socket.receive_json()
+        # 3. Stage 2: Speech final reuses warm speculative recall with 0ms cache hit
+        outcome = await engine.handle_speech_final(text="蓝色工具箱和银色钥匙在哪")
+        recall_info = outcome["recall"]
+        assert isinstance(recall_info, dict)
+        assert recall_info["cache_hit"] is True
+        assert recall_info["latency_ms"] == 0.0
+        assert "蓝色工具箱" in str(outcome["assistant_text"])
+    finally:
+        await engine.close()

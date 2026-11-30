@@ -1,461 +1,467 @@
-import { Presence } from "./presence.js";
-import { CallSession } from "./session.js";
-import { groupRecords, hasNewlyFormedMemory, reconcileRecall, recordDescription, recordState, updateRecall } from "./memory-state.js";
-import { createMediaEvidence } from "./media-evidence.js";
-
 const $ = (id) => document.getElementById(id);
-const workspace = $("workspace");
-const video = $("local-video");
-const callButton = $("toggle-call");
-const micButton = $("toggle-mic");
-const cameraButton = $("toggle-camera");
-const memoryButton = $("toggle-memory");
-const tabs = [$("timeline-tab"), $("profile-tab"), $("retrieval-tab"), $("history-tab")];
-const timeFormat = new Intl.DateTimeFormat("zh-CN", {
-  month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
-});
-const kindLabels = {
-  observation: "共同经历", event: "事件", entity: "事物", state: "近况与偏好",
-  relation: "关系", affect: "此刻的感受", trait: "长期特征", response_policy: "相处方式",
+
+const wsDot = $("ws-dot");
+const modelPill = $("model-pill");
+const embedPill = $("embed-pill");
+const livePill = $("live-pill");
+const settlePill = $("settle-pill");
+const vadBadge = $("vad-badge");
+const camVideo = $("cam-video");
+const camPlaceholder = $("cam-placeholder");
+const captureCanvas = $("capture-canvas");
+const visionSummary = $("vision-summary");
+const visionLatency = $("vision-latency");
+const motionLabel = $("motion-label");
+const audioMeter = $("audio-meter");
+const motionMeter = $("motion-meter");
+const btnStartAv = $("btn-start-av");
+const btnSnap = $("btn-snap");
+const btnTts = $("btn-tts");
+const btnCompact = $("btn-compact");
+const memFilter = $("mem-filter");
+const interimBox = $("interim-box");
+const interimText = $("interim-text");
+const chatLog = $("chat-log");
+const textForm = $("text-form");
+const textInput = $("text-input");
+
+const recallTrigger = $("recall-trigger");
+const recallLatency = $("recall-latency");
+const recallCache = $("recall-cache");
+const recallCount = $("recall-count");
+const recallQuery = $("recall-query");
+const recallList = $("recall-list");
+const memCount = $("mem-count");
+const memList = $("mem-list");
+
+let ws = null;
+let mediaStream = null;
+let audioCtx = null;
+let analyser = null;
+let speechRec = null;
+let frameTimer = null;
+let vadTimer = null;
+let prevLuma = null;
+let avActive = false;
+let isSpeaking = false;
+let ttsEnabled = true;
+let cachedMemories = [];
+const activeTurnNodes = new Map();
+
+const TRIGGER_LABELS = {
+  visual_prewarm: "视觉预热 (开口前)",
+  vad_start: "起音触发 (VAD)",
+  mid_speech: "边说边查 (Mid-Speech)",
+  final: "最终确认 (Final)",
+  manual: "手动检索",
 };
-let call;
-let saved = [];
-let memoriesLoaded = false;
-let latestRecallCards = [];
-let selectedTab = 0;
-let refreshTask = null;
-let captureNoticeShown = false;
-let refreshQueued = false;
-let sensoryRecall = { revision: -1, query: "", status: "idle", hits: [], final: false };
-let feedbackReceipt = null;
-const detailsCache = new Map();
-const detailRequests = new Map();
-const presence = new Presence($("presence"), () => call?.getLevel() || 0);
-const recordList = document.createElement("div");
-recordList.className = "record-list";
-$("memory-content").replaceChildren(recordList);
 
-function createElement(tag, className, text) {
-  const node = document.createElement(tag);
-  if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
-  return node;
+function sendWs(payload) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(payload));
+  }
 }
 
-function showNotification(message, action) {
-  $("notice-text").textContent = message;
-  const button = $("notice-action");
-  button.hidden = !action;
-  button.textContent = action?.label || "";
-  button.onclick = action ? () => { $("notice").hidden = true; void action.run(); } : null;
-  $("notice").hidden = false;
-}
-
-async function requestJson(url, options) {
-  const response = await fetch(url, options);
-  if (!response.ok) throw new Error("操作未完成，请检查本地模型服务后重试。");
-  return response.json();
-}
-
-function setMemoryPanelVisible(visible) {
-  $("memory-rail").hidden = !visible;
-  workspace.classList.toggle("memory-hidden", !visible);
-  memoryButton.setAttribute("aria-expanded", String(visible));
-  if (!visible) $("memory-content").querySelectorAll("video, audio").forEach((media) => media.pause());
-}
-
-function renderCameraState() {
-  const enabled = call?.active && video.srcObject?.getVideoTracks()[0]?.enabled;
-  $("camera-empty").hidden = Boolean(enabled);
-  $("camera-empty").querySelector("span").textContent = call?.phase === "connecting"
-    ? "正在开启…" : call?.active ? "摄像头已关闭" : "摄像头未开启";
-}
-
-function renderCallState(phase) {
-  const messages = {
-    idle: ["未连接", "开始通话"], connecting: ["连接中", "取消连接"],
-    listening: ["聆听中", "结束通话"], thinking: ["回忆中", "结束通话"],
-    speaking: ["回应中", "结束通话"], stopping: ["保存中", "正在结束"],
+function connectWs() {
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  ws = new WebSocket(`${proto}//${location.host}/ws/live`);
+  ws.onopen = () => {
+    wsDot.classList.add("online");
   };
-  const [connection, button] = messages[phase];
-  $("connection-state").textContent = connection;
-  $("call-label").textContent = button;
-  const connected = ["listening", "thinking", "speaking"].includes(phase);
-  $("connection-dot").classList.toggle("connected", connected);
-  callButton.classList.toggle("active", connected);
-  callButton.setAttribute("aria-busy", String(phase === "connecting" || phase === "stopping"));
-  callButton.disabled = phase === "stopping";
-  micButton.disabled = cameraButton.disabled = !connected;
-  presence.setState(phase);
-  if (!connected) presence.setRecall(false);
-  if (phase === "connecting") {
-    feedbackReceipt = null;
-    sensoryRecall = { revision: -1, query: "", status: "idle", hits: [], final: false };
-    $("live-observation").hidden = true;
-    renderRecall();
-  }
-  if (phase === "idle") {
-    $("live-observation").hidden = true;
-    micButton.setAttribute("aria-pressed", "true");
-    cameraButton.setAttribute("aria-pressed", "true");
-    micButton.querySelector("span:last-child").textContent = "麦克风";
-  }
-  renderCameraState();
+  ws.onclose = () => {
+    wsDot.classList.remove("online");
+    setTimeout(connectWs, 1500);
+  };
+  ws.onmessage = (event) => {
+    const msg = JSON.parse(event.data);
+    handleServerMessage(msg);
+  };
 }
 
-function renderRecordingState(detail) {
-  const indicator = $("recording-indicator");
-  indicator.hidden = detail.state === "idle";
-  indicator.dataset.state = detail.state;
-  $("recording-label").textContent = {
-    recording: "正在记录", paused: "记忆录制已暂停", saved: "本次原片已保存",
-  }[detail.state] || "";
-  indicator.title = detail.reason || "";
-  $("capture-paused").hidden = detail.state !== "paused";
-  $("capture-paused").title = detail.reason || "";
-}
-
-function selectTab(index, focus = false) {
-  selectedTab = index;
-  tabs.forEach((tab, item) => {
-    tab.setAttribute("aria-selected", String(index === item));
-    tab.tabIndex = index === item ? 0 : -1;
-  });
-  $("memory-content").setAttribute("aria-labelledby", tabs[index].id);
-  recordList.querySelectorAll("video, audio").forEach((media) => media.pause());
-  recordList.replaceChildren();
-  renderMemories();
-  if (focus) tabs[index].focus();
-}
-
-function renderRecall() {
-  const displayed = sensoryRecall;
-  presence.setRecall(["listening", "thinking", "speaking"].includes(call?.phase)
-    && !displayed.final && ["searching", "listening", "ready"].includes(displayed.status));
-  const strip = $("recall-strip");
-  strip.hidden = displayed.status === "idle" || !displayed.query;
-  strip.dataset.status = displayed.status;
-  strip.dataset.final = String(displayed.final);
-  const delivered = feedbackReceipt?.status === "received" &&
-    displayed.hits.some(hit => feedbackReceipt.memory_ids.includes(hit.id));
-  $("recall-label").textContent = delivered ? "记忆已送入通话" : "正在回忆";
-  strip.title = delivered ? "模型已接收这些历史证据；接收回执不代表回答已正确采用。" : "异步查找相关经历";
-  $("recall-query").textContent = displayed.query;
-  $("recall-count").textContent = displayed.hits.length || displayed.status === "ready" || displayed.final ? String(displayed.hits.length) : "";
-  const announcement = delivered ? "历史证据已送入当前通话" : displayed.status === "ready" ? `找到 ${displayed.hits.length} 条相关记忆` : "";
-  if ($("recall-announcement").textContent !== announcement) $("recall-announcement").textContent = announcement;
-  if (selectedTab === 2) renderMemories();
-}
-
-function renderEmptyMemories() {
-  const displayed = sensoryRecall;
-  const empty = createElement("div", "memory-empty");
-  const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  icon.setAttribute("class", "icon");
-  icon.setAttribute("aria-hidden", "true");
-  const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
-  use.setAttribute("href", selectedTab === 2 ? "#icon-search" : selectedTab === 3 ? "#icon-history" : "#icon-memory");
-  icon.append(use);
-  empty.append(icon);
-  let text = ["还没有共同经历", "理解会随相处慢慢形成", "等待一次回忆", "还没有变化记录"][selectedTab];
-  if (selectedTab === 2 && displayed.query) text = displayed.status === "error" ? "召回未完成，请继续通话后重试"
-    : ["searching", "listening"].includes(displayed.status) ? "正在寻找相关经历" : "未找到相关记忆";
-  empty.append(createElement("p", "", text));
-  return empty;
-}
-
-function createTimestampElement(record) {
-  const time = createElement("time", "record-time");
-  const supplied = record.occurred_at || record.created_at;
-  if (supplied) {
-    time.dateTime = supplied;
-    time.textContent = timeFormat.format(new Date(supplied));
-  } else time.textContent = "保存的记忆";
-  return time;
-}
-
-function createOriginalContent(record) {
-  const fragment = document.createDocumentFragment();
-  if (record.dialogue) {
-    const info = createElement("details", "raw-record");
-    const states = { completed: "播放完成", interrupted: "已打断", stopped: "已停止", text_only: "仅字幕", generated: "已生成" };
-    const notes = [record.dialogue.user ? "输入：语音转写" : "", "回复：生成字幕", `状态：${states[record.dialogue.completion]}`];
-    info.append(createElement("summary", "", "记录信息"), createElement("p", "", notes.filter(Boolean).join(" · ")));
-    fragment.append(info);
-    return fragment;
-  }
-  if (!record.event_summary) return fragment;
-  const scope = record.event_summary_shared
-    ? `这段理解覆盖整段事件，由 ${record.event_summary_part_count} 段原片共享，尚未逐段核实。当前是第 ${record.event_summary_part_index + 1} 段。`
-    : "这是模型对本段事件的理解，尚未核实；请以原片为准。";
-  fragment.append(createElement("p", "detail-note", scope));
-  if (record.content) {
-    const raw = createElement("details", "raw-record");
-    raw.append(createElement("summary", "", "原始记录与采集信息"), createElement("p", "", record.content));
-    fragment.append(raw);
-  }
-  return fragment;
-}
-
-async function deleteMemoryRecord(url) {
-  await requestJson(url, { method: "DELETE" });
-  detailsCache.clear();
-  if (refreshTask) await refreshTask;
-  await refreshMemories();
-  showNotification("记忆已删除。");
-}
-
-function createRecordActions(record) {
-  const actions = createElement("div", "record-actions");
-  const url = `/api/memories/${encodeURIComponent(record.id)}`;
-  const remove = createElement("button", "quiet-button forget-button", "删除记忆");
-  remove.addEventListener("click", async () => {
-    remove.disabled = true;
-    try { await deleteMemoryRecord(url); }
-    catch (error) { showNotification(error.message); }
-    finally { remove.disabled = false; }
-  });
-  actions.append(remove);
-  return actions;
-}
-
-function createMemoryDetail(detail) {
-  const fragment = document.createDocumentFragment();
-  const record = detail.item;
-  if (record.error) fragment.append(createElement("p", "detail-note", "原片已保留，记忆分析尚未完成。请检查模型服务。"));
-  if (record.basis === "model_inference" && record.visible === false) fragment.append(createElement("p", "detail-note", record.kind === "trait"
-    ? "长期特征需要至少两组独立经历支持。" : "这条理解暂未用于召回。"));
-  fragment.append(createOriginalContent(record), createMediaEvidence(record.assets));
-  if (detail.evidence.length) {
-    const sources = createElement("section", "evidence-section");
-    sources.append(createElement("h3", "detail-title", "来源"));
-    for (const source of detail.evidence) {
-      const evidence = createElement("details", "source-evidence");
-      const summary = createElement("summary", "");
-      summary.append(createTimestampElement(source), document.createTextNode(` · ${source.dialogue ? "对话" : kindLabels[source.kind] || "共同经历"}`));
-      evidence.append(summary);
-      let loaded = false;
-      evidence.addEventListener("toggle", () => {
-        if (!evidence.open) evidence.querySelectorAll("video, audio").forEach((media) => media.pause());
-        else if (!loaded) {
-          loaded = true;
-          evidence.append(createElement("p", "", recordDescription(source)), createOriginalContent(source), createMediaEvidence(source.assets));
-        }
-      });
-      sources.append(evidence);
-    }
-    fragment.append(sources);
-  }
-  fragment.append(createRecordActions(record));
-  return fragment;
-}
-
-async function loadDetail(card) {
-  const id = card.dataset.memoryId;
-  if (card.dataset.loaded === "true") return;
-  const body = card.querySelector(".record-detail");
-  body.setAttribute("aria-busy", "true");
-  body.replaceChildren(createElement("p", "detail-loading", "正在取回原始证据…"));
+async function loadConfig() {
   try {
-    if (!detailsCache.has(id)) {
-      if (!detailRequests.has(id)) detailRequests.set(id, requestJson(`/api/memories/${encodeURIComponent(id)}`).finally(() => detailRequests.delete(id)));
-      detailsCache.set(id, await detailRequests.get(id));
+    const res = await fetch("/api/config");
+    const data = await res.json();
+    modelPill.textContent = `模型: ${data.chat_model}`;
+    embedPill.textContent = `检索: ${data.embedding_mode}`;
+  } catch {
+    modelPill.textContent = "配置加载失败";
+  }
+}
+
+function handleServerMessage(msg) {
+  if (msg.type === "vision_state") {
+    visionSummary.textContent = msg.summary || "摄像头观察中...";
+    visionLatency.textContent = `视觉分析：${msg.vision_ms} ms`;
+    if (!isSpeaking) {
+      vadBadge.textContent = "PRE-WARMED";
+      vadBadge.className = "vad-badge warm";
     }
-    body.replaceChildren(createMemoryDetail(detailsCache.get(id)));
-    card.dataset.loaded = "true";
-  } catch (error) {
-    const retry = createElement("button", "quiet-button", "重试");
-    retry.addEventListener("click", () => { void loadDetail(card); });
-    body.replaceChildren(createElement("p", "detail-note", "原始证据暂未取回。"), retry);
-  } finally { body.removeAttribute("aria-busy"); }
-}
-
-function updateCard(card, record) {
-  card.querySelector(".memory-description").textContent = recordDescription(record);
-  const status = recordState(record);
-  const badge = card.querySelector(".record-status");
-  badge.className = `record-status ${status.tone}`;
-  badge.textContent = status.label;
-  card.classList.toggle("inactive-memory", Boolean(record.forgotten_at || record.retired_at));
-  card.querySelector(".record-kind").textContent = kindLabels[record.kind] || "共同经历";
-  const scope = card.querySelector(".event-summary-scope");
-  scope.hidden = !record.event_summary_shared;
-  scope.textContent = record.event_summary_shared ? "整段事件的共享理解" : "";
-}
-
-function createMemoryCard(record) {
-  const card = createElement("details", "memory-item");
-  card.dataset.memoryId = record.id;
-  const summary = createElement("summary", "");
-  const meta = createElement("div", "record-meta");
-  meta.append(createTimestampElement(record), createElement("span", "record-status"));
-  const foot = createElement("div", "record-foot");
-  foot.append(createElement("span", "record-kind"), createElement("span", "event-summary-scope"));
-  if (record.assets.length) foot.append(createElement("span", "record-original", "原片"));
-  else if (record.evidence_ids?.length) foot.append(createElement("span", "record-original", `${record.evidence_ids.length} 个来源`));
-  summary.append(meta, createElement("p", "memory-description"), foot);
-  card.append(summary, createElement("div", "record-detail"));
-  updateCard(card, record);
-  card.addEventListener("toggle", () => {
-    if (card.open) void loadDetail(card);
-    else card.querySelectorAll("video, audio").forEach((media) => media.pause());
-  });
-  return card;
-}
-
-function renderMemories() {
-  const displayed = sensoryRecall;
-  const groups = groupRecords(saved);
-  const records = [groups.experiences, groups.profile, displayed.hits, groups.history][selectedTab];
-  const context = $("view-context");
-  const copy = selectedTab === 2 && displayed.query ? `召回：${displayed.query}` : "";
-  context.hidden = !copy;
-  context.replaceChildren(createElement("span", "", copy));
-  context.dataset.final = "false";
-  if (!records.length) {
-    recordList.replaceChildren(renderEmptyMemories());
     return;
   }
-  const retained = new Map([...recordList.querySelectorAll(":scope > .memory-item")].map((card) => [card.dataset.memoryId, card]));
-  recordList.querySelector(".memory-empty")?.remove();
-  const ids = new Set(records.map((record) => record.id));
-  for (const [id, card] of retained) if (!ids.has(id)) card.remove();
-  records.forEach((record, index) => {
-    const card = retained.get(record.id) || createMemoryCard(record);
-    updateCard(card, record);
-    // Keep a playing original attached when background memory settlement adds records.
-    if (recordList.children[index] !== card) recordList.insertBefore(card, recordList.children[index] || null);
-  });
+
+  if (msg.type === "recall") {
+    renderRecall(msg);
+    return;
+  }
+
+  if (msg.type === "memory_state") {
+    renderMemoryState(msg);
+    return;
+  }
+
+  if (msg.type === "assistant_start") {
+    appendUserMessage(msg.user_text);
+    const node = createAssistantMessage(msg.turn_id, msg.recall_ms, msg.cache_hit);
+    activeTurnNodes.set(msg.turn_id, node);
+    return;
+  }
+
+  if (msg.type === "assistant_delta") {
+    const node = activeTurnNodes.get(msg.turn_id);
+    if (node) {
+      node.body.textContent += msg.delta;
+      chatLog.scrollTop = chatLog.scrollHeight;
+    }
+    return;
+  }
+
+  if (msg.type === "assistant_done") {
+    activeTurnNodes.delete(msg.turn_id);
+    if (ttsEnabled && msg.text && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+      const utt = new SpeechSynthesisUtterance(msg.text);
+      utt.lang = "zh-CN";
+      window.speechSynthesis.speak(utt);
+    }
+    return;
+  }
 }
 
-function refreshMemories() {
-  if (refreshTask) return refreshTask;
-  refreshTask = (async () => {
+function renderRecall(msg) {
+  recallTrigger.textContent = TRIGGER_LABELS[msg.trigger] || msg.trigger;
+  recallTrigger.className = msg.cache_hit ? "trigger-badge hit" : "trigger-badge";
+  recallLatency.textContent = `${msg.latency_ms} ms`;
+  recallCache.textContent = msg.cache_hit ? "0ms 缓存命中" : "实时检索";
+  const hits = msg.hits || [];
+  recallCount.textContent = String(hits.length);
+  recallQuery.textContent = msg.query || "--";
+  renderCardList(recallList, hits, "暂无相关记忆命中");
+}
+
+function renderMemoryState(msg) {
+  livePill.textContent = `LiveWindow: ${msg.live_chunks} chunks`;
+  settlePill.textContent = `异步沉降队列: ${msg.pending_captures}`;
+  cachedMemories = msg.memories || [];
+  renderFilteredMemories();
+}
+
+function renderFilteredMemories() {
+  const filter = memFilter.value;
+  const items =
+    filter === "all"
+      ? cachedMemories
+      : cachedMemories.filter((item) => item.source === filter);
+  memCount.textContent = String(items.length);
+  renderCardList(memList, items, "暂无持久化记忆");
+}
+
+function renderCardList(container, items, emptyText) {
+  container.innerHTML = "";
+  if (!items.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty-tip";
+    empty.textContent = emptyText;
+    container.appendChild(empty);
+    return;
+  }
+  for (const item of items) {
+    const card = document.createElement("div");
+    card.className = `mem-card${item.is_live ? " is-live" : ""}`;
+    if (item.asset_url) {
+      const img = document.createElement("img");
+      img.className = "mem-thumb";
+      img.src = item.asset_url;
+      img.alt = "原图证据";
+      card.appendChild(img);
+    }
+    const body = document.createElement("div");
+    body.className = "mem-body";
+
+    const text = document.createElement("div");
+    text.className = "mem-text";
+    text.textContent = item.content;
+    body.appendChild(text);
+
+    const tags = document.createElement("div");
+    tags.className = "mem-tags";
+    if (item.is_live) {
+      tags.appendChild(makeChip("LIVE 热窗", "chip chip-live"));
+    }
+    if (item.memory_type) {
+      tags.appendChild(makeChip(item.memory_type, "chip"));
+    }
+    if (typeof item.score === "number") {
+      tags.appendChild(makeChip(`score ${item.score.toFixed(2)}`, "chip"));
+    }
+    if (item.source) {
+      tags.appendChild(makeChip(item.source, "chip"));
+    }
+    body.appendChild(tags);
+    card.appendChild(body);
+    container.appendChild(card);
+  }
+}
+
+function makeChip(text, cls) {
+  const span = document.createElement("span");
+  span.className = cls;
+  span.textContent = text;
+  return span;
+}
+
+function clearChatPlaceholder() {
+  const tip = chatLog.querySelector(".empty-tip");
+  if (tip) tip.remove();
+}
+
+function appendUserMessage(text) {
+  clearChatPlaceholder();
+  const div = document.createElement("div");
+  div.className = "msg msg-user";
+  div.textContent = text;
+  chatLog.appendChild(div);
+  chatLog.scrollTop = chatLog.scrollHeight;
+}
+
+function createAssistantMessage(turnId, recallMs, cacheHit) {
+  clearChatPlaceholder();
+  const div = document.createElement("div");
+  div.className = "msg msg-assistant";
+  div.dataset.turnId = turnId;
+  const meta = document.createElement("div");
+  meta.className = "msg-meta";
+  meta.textContent = cacheHit
+    ? "⚡ 0ms 复用预取记忆"
+    : `🔎 召回耗时 ${recallMs} ms`;
+  const body = document.createElement("div");
+  div.appendChild(meta);
+  div.appendChild(body);
+  chatLog.appendChild(div);
+  chatLog.scrollTop = chatLog.scrollHeight;
+  return { root: div, body };
+}
+
+// ---------------- Audio + Video Capture & Local VAD ----------------
+
+async function toggleAv() {
+  if (avActive) {
+    stopAv();
+    return;
+  }
+  try {
+    mediaStream = await navigator.mediaDevices.getUserMedia({
+      video: { width: 640, height: 360, facingMode: "user" },
+      audio: { echoCancellation: true, noiseSuppression: true },
+    });
+  } catch (err) {
+    alert(`无法打开摄像头/麦克风：${err.message}`);
+    return;
+  }
+
+  avActive = true;
+  camVideo.srcObject = mediaStream;
+  camPlaceholder.hidden = true;
+  btnStartAv.textContent = "停止音视频";
+  btnSnap.disabled = false;
+
+  startLocalVad(mediaStream);
+  startSpeechRecognition();
+  frameTimer = setInterval(() => captureAndSendFrame(false), 1200);
+  setTimeout(() => captureAndSendFrame(true), 600);
+}
+
+function stopAv() {
+  avActive = false;
+  if (frameTimer) clearInterval(frameTimer);
+  if (vadTimer) clearInterval(vadTimer);
+  frameTimer = null;
+  vadTimer = null;
+  if (speechRec) {
     try {
-      const result = await requestJson("/api/memories");
-      if (memoriesLoaded && hasNewlyFormedMemory(saved, result.items)) presence.pulseMemory();
-      memoriesLoaded = true;
-      saved = result.items;
-      const listed = new Set(saved.map((record) => record.id));
-      const recalled = sensoryRecall.candidates || sensoryRecall.hits;
-      const unknownIds = [...new Set(recalled.map((record) => record.id))].filter((id) => !listed.has(id));
-      const unknown = await Promise.allSettled(unknownIds.map((id) => requestJson(`/api/memories/${encodeURIComponent(id)}`)));
-      latestRecallCards = [...saved];
-      for (const item of unknown) {
-        if (item.status === "fulfilled") latestRecallCards.push(item.value.item);
-      }
-      // Unknown hits need a current SDK read after a mutation; failed reads withdraw them.
-      sensoryRecall = reconcileRecall(sensoryRecall, latestRecallCards, { excludeUnknown: true });
-      $("memory-progress").textContent = result.processing ? "正在形成" : "";
-      if (result.capture_failed && !captureNoticeShown) {
-        captureNoticeShown = true;
-        showNotification("原始音视频已保留，记忆分析尚未完成。请检查模型服务；通话可继续。");
-      }
-      saved.sort((a, b) => (b.occurred_at || b.created_at || "").localeCompare(a.occurred_at || a.created_at || ""));
-      $("memory-count").textContent = String(saved.filter((record) => !record.forgotten_at && !record.retired_at).length);
-      renderRecall();
-      if (selectedTab !== 2) renderMemories();
-    } catch (error) {
-      $("memory-count").textContent = "—";
-      showNotification("记忆暂不可用，请检查本地 Demo 服务。");
-    } finally {
-      refreshTask = null;
-      if (refreshQueued) { refreshQueued = false; queueMicrotask(() => { void refreshMemories(); }); }
+      speechRec.onend = null;
+      speechRec.stop();
+    } catch {}
+    speechRec = null;
+  }
+  if (audioCtx) {
+    audioCtx.close();
+    audioCtx = null;
+  }
+  if (mediaStream) {
+    mediaStream.getTracks().forEach((t) => t.stop());
+    mediaStream = null;
+  }
+  camVideo.srcObject = null;
+  camPlaceholder.hidden = false;
+  btnStartAv.textContent = "开启音视频";
+  btnSnap.disabled = true;
+  vadBadge.textContent = "IDLE";
+  vadBadge.className = "vad-badge";
+  audioMeter.style.width = "0%";
+  motionMeter.style.width = "0%";
+}
+
+function captureAndSendFrame(force) {
+  if (!avActive || camVideo.readyState < 2) return;
+  const w = 320;
+  const h = 180;
+  captureCanvas.width = w;
+  captureCanvas.height = h;
+  const ctx = captureCanvas.getContext("2d", { willReadFrequently: true });
+  ctx.drawImage(camVideo, 0, 0, w, h);
+
+  const imgData = ctx.getImageData(0, 0, w, h).data;
+  const luma = new Uint8Array(w * h);
+  let diffSum = 0;
+  for (let i = 0, p = 0; i < luma.length; i++, p += 4) {
+    const y = (imgData[p] * 77 + imgData[p + 1] * 150 + imgData[p + 2] * 29) >> 8;
+    luma[i] = y;
+    if (prevLuma) diffSum += Math.abs(y - prevLuma[i]);
+  }
+  const motion = prevLuma ? diffSum / (luma.length * 255) : 1.0;
+  prevLuma = luma;
+
+  const pct = Math.min(100, Math.round(motion * 400));
+  motionMeter.style.width = `${pct}%`;
+  motionLabel.textContent = `画面变化：${pct}%`;
+
+  const jpeg = captureCanvas.toDataURL("image/jpeg", 0.72);
+  sendWs({ type: "video_frame", jpeg, motion, force });
+}
+
+function startLocalVad(stream) {
+  audioCtx = new AudioContext();
+  const source = audioCtx.createMediaStreamSource(stream);
+  analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 512;
+  source.connect(analyser);
+  const buf = new Uint8Array(analyser.fftSize);
+  let silentFrames = 0;
+
+  vadTimer = setInterval(() => {
+    analyser.getByteTimeDomainData(buf);
+    let sum = 0;
+    for (let i = 0; i < buf.length; i++) {
+      const v = (buf[i] - 128) / 128;
+      sum += v * v;
     }
-  })();
-  return refreshTask;
+    const rms = Math.sqrt(sum / buf.length);
+    const pct = Math.min(100, Math.round(rms * 380));
+    audioMeter.style.width = `${pct}%`;
+
+    if (rms > 0.045) {
+      silentFrames = 0;
+      if (!isSpeaking) {
+        isSpeaking = true;
+        vadBadge.textContent = "SPEAKING";
+        vadBadge.className = "vad-badge speaking";
+        if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+        sendWs({ type: "vad_start" });
+      }
+    } else if (isSpeaking) {
+      silentFrames++;
+      if (silentFrames > 14) {
+        isSpeaking = false;
+        vadBadge.textContent = "PRE-WARMED";
+        vadBadge.className = "vad-badge warm";
+      }
+    }
+  }, 80);
 }
 
-function scheduleMemoryRefresh() {
-  if (refreshTask) refreshQueued = true;
-  else void refreshMemories();
+function startSpeechRecognition() {
+  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SpeechRec) return;
+  speechRec = new SpeechRec();
+  speechRec.lang = "zh-CN";
+  speechRec.continuous = true;
+  speechRec.interimResults = true;
+
+  speechRec.onresult = (event) => {
+    let interim = "";
+    for (let i = event.resultIndex; i < event.results.length; i++) {
+      const res = event.results[i];
+      const text = res[0].transcript.trim();
+      if (!text) continue;
+      if (res.isFinal) {
+        interimBox.hidden = true;
+        interimText.textContent = "";
+        sendWs({ type: "speech_final", text });
+      } else {
+        interim += text;
+      }
+    }
+    if (interim) {
+      interimBox.hidden = false;
+      interimText.textContent = interim;
+      sendWs({ type: "speech_partial", text: interim });
+    }
+  };
+
+  speechRec.onend = () => {
+    if (avActive) {
+      try {
+        speechRec.start();
+      } catch {}
+    }
+  };
+  try {
+    speechRec.start();
+  } catch {}
 }
 
-$("show-help").addEventListener("click", () => $("help-dialog").showModal());
-$("close-help").addEventListener("click", () => $("help-dialog").close());
-$("dismiss-notice").addEventListener("click", () => { $("notice").hidden = true; });
-$("close-memory").addEventListener("click", () => { setMemoryPanelVisible(false); memoryButton.focus(); });
-memoryButton.addEventListener("click", () => setMemoryPanelVisible($("memory-rail").hidden));
-$("recall-strip").addEventListener("click", () => { selectTab(2); setMemoryPanelVisible(true); tabs[2].focus(); });
-video.addEventListener("playing", renderCameraState);
-tabs.forEach((tab, index) => {
-  tab.addEventListener("click", () => selectTab(index));
-  tab.addEventListener("keydown", (event) => {
-    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-    event.preventDefault();
-    const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1
-      : (selectedTab + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
-    selectTab(next, true);
-  });
+// ---------------- UI Interactions ----------------
+
+btnStartAv.addEventListener("click", toggleAv);
+btnSnap.addEventListener("click", () => captureAndSendFrame(true));
+btnTts.addEventListener("click", () => {
+  ttsEnabled = !ttsEnabled;
+  btnTts.textContent = `语音播报: ${ttsEnabled ? "开" : "关"}`;
+  if (!ttsEnabled && "speechSynthesis" in window) {
+    window.speechSynthesis.cancel();
+  }
 });
-setMemoryPanelVisible(!matchMedia("(max-width: 900px)").matches);
 
-try {
-  const response = await fetch("/api/config");
-  if (!response.ok) throw new Error("无法连接本地 Demo 服务，请检查终端中的启动状态。");
-  const config = await response.json();
-  call = new CallSession({ video, audio: $("remote-audio"), config });
-  call.addEventListener("state", ({ detail }) => renderCallState(detail));
-  call.addEventListener("recording", ({ detail }) => renderRecordingState(detail));
-  call.addEventListener("perceptionreset", () => { $("live-observation").hidden = true; });
-  call.addEventListener("perception", ({ detail }) => {
-    $("live-observation").hidden = false;
-    $("live-observation").dataset.perceptionId = detail.perception_id;
-    $("observation-memory-state").textContent = "持续观察中";
-    $("observation-summary").textContent = detail.summary;
-    const end = new Date(detail.occurred_end);
-    $("observation-time").dateTime = detail.occurred_end;
-    $("observation-time").textContent = timeFormat.format(end);
-    $("observation-time").title = `${timeFormat.format(new Date(detail.occurred_at))} — ${timeFormat.format(end)}`;
-  });
-  call.addEventListener("visualmemory", ({ detail }) => {
-    if ($("live-observation").dataset.perceptionId === detail.perception_id) {
-      $("observation-memory-state").textContent = "本段画面已保存";
-    }
-  });
-  call.addEventListener("sensoryrecall", ({ detail }) => {
-    if (detail.status === "idle") feedbackReceipt = null;
-    sensoryRecall = detail.status === "idle"
-      ? { revision: -1, query: "", status: "idle", hits: [], final: false }
-      : reconcileRecall(updateRecall(sensoryRecall, { ...detail, final: false }), latestRecallCards);
-    renderRecall();
-  });
-  call.addEventListener("memoryfeedback", ({ detail }) => {
-    feedbackReceipt = detail;
-    renderRecall();
-  });
-  call.addEventListener("error", ({ detail }) => showNotification(detail));
-  call.addEventListener("caption", ({ detail }) => {
-    $("caption-role").hidden = false;
-    $("caption-role").textContent = detail.role === "user" ? "你" : "SenseMem";
-    $("caption-text").textContent = detail.text + (detail.interrupted ? "（已打断）" : "");
-  });
-  call.addEventListener("memorychange", scheduleMemoryRefresh);
-  callButton.addEventListener("click", async () => {
-    $("notice").hidden = true;
-    if (call.active) await call.stop();
-    else await call.start();
-  });
-  micButton.addEventListener("click", () => {
-    const enabled = call.toggleMic();
-    micButton.setAttribute("aria-pressed", String(enabled));
-    micButton.querySelector("span:last-child").textContent = enabled ? "麦克风" : "已静音";
-  });
-  cameraButton.addEventListener("click", () => {
-    const enabled = call.toggleCamera();
-    cameraButton.setAttribute("aria-pressed", String(enabled));
-    renderCallState(call.phase);
-  });
-  await refreshMemories();
-  const updates = new EventSource("/api/events");
-  updates.addEventListener("memory_changed", scheduleMemoryRefresh);
-  updates.addEventListener("open", scheduleMemoryRefresh);
-  window.addEventListener("pagehide", () => {
-    updates.close();
-    presence.destroy();
-    void call.stop({ unloading: true });
-  }, { once: true });
-} catch (error) {
-  callButton.disabled = true;
-  showNotification(error.message);
-}
+memFilter.addEventListener("change", renderFilteredMemories);
+
+btnCompact.addEventListener("click", async () => {
+  btnCompact.disabled = true;
+  try {
+    await fetch("/api/compact", { method: "POST" });
+  } finally {
+    btnCompact.disabled = false;
+  }
+});
+
+textInput.addEventListener("input", () => {
+  const val = textInput.value.trim();
+  if (val.length >= 2) {
+    vadBadge.textContent = "SPEAKING";
+    vadBadge.className = "vad-badge speaking";
+    sendWs({ type: "speech_partial", text: val });
+  }
+});
+
+textForm.addEventListener("submit", (e) => {
+  e.preventDefault();
+  const val = textInput.value.trim();
+  if (!val) return;
+  textInput.value = "";
+  vadBadge.textContent = "PRE-WARMED";
+  vadBadge.className = "vad-badge warm";
+  sendWs({ type: "speech_final", text: val });
+});
+
+loadConfig();
+connectWs();

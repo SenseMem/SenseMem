@@ -1,1 +1,1 @@
-"""Continuous browser audio/video example built on the public SenseMem SDK."""
+"""SenseMem Live: real-time audio/video streaming memory example."""

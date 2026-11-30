@@ -14,7 +14,6 @@ Build agents that remember across sessions and streams through one streaming-nat
 | I want to… | Read |
 | --- | --- |
 | Track what changed across live calls and check the source | [Best practices](best-practices.md) |
-| Replay timed audio/video, form events, and play recalled media | [Best practices notebook](../examples/best_practices.ipynb) |
 | Browse timelines, search live and stored events, and zoom into media | [Memory operations](api/python-memory.md#progressive-recall) |
 | Remember events, preferences, and time-bounded facts | [Memory types, time, and decay](memory-types-time-and-decay.md) |
 | Compact events, apply tiered retention, or manage entity clusters | [Memory management](memory-management.md) |

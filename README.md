@@ -85,25 +85,7 @@ The [quick start](docs/quickstart.md) takes you through persistence, grounded an
 
 ## Watch audio/video become memory
 
-Open the [best practices notebook](examples/best_practices.ipynb), configure its API key and model settings, and execute the cells from the beginning. Use the [repository environment](CONTRIBUTING.md#setup). The replay, event formation, retrieval, and progressive recall code runs directly in the notebook.
-
-The bundled 52-second Sintel trailer includes **14 prepared, timestamped audio/video input windows**. Each window pairs an independently playable MP4 with sound and synchronized WAV audio. Three async tasks accept these windows, form searchable events, and query the growing memory concurrently. `append()` durably accepts a window; `process()` asks the model to group consecutive windows into complete events. Each event retains its source interval, summary, and original media.
-
-After processing, the event table shows which input windows belong to each event. The notebook then combines semantic queries with `occurred_from` / `occurred_until` bounds:
-
-```python
-result = await async_memory.search(
-    text,
-    memory_type=MemoryCategory.EPISODIC,
-    occurred_from=start,
-    occurred_until=end,
-    limit=10,
-)
-```
-
-The notebook plays the matching original audio/video retrieved through `read_asset()`. Time filters return complete overlapping events, and the notebook also exercises an empty time window and an event's exclusive end boundary.
-
-The [included media](examples/media/README.md) contains the Sintel trailer and a public speech recording. Sintel is an animated film: © copyright Blender Foundation | durian.blender.org, [CC BY 3.0](https://durian.blender.org/sharing/).
+Run the [local audio/video demo](docs/live-demo.md) (`uv run --frozen python -m examples.live`) to connect a webcam and microphone directly to `LiveWindow`, vLLM-served `google/embeddinggemma-2`, async `capture()`/`settle()`, and speculative pre-speech and mid-speech recall.
 
 ## From stored evidence to agent recall
 
@@ -133,7 +115,6 @@ Deploy one owner per physical data directory. Share that owner through a transpo
 | --- | --- |
 | Store and retrieve your first memory | [Quick start](docs/quickstart.md) |
 | Track what changed across live calls and check the source | [Best practices](docs/best-practices.md) |
-| Run memory recipes and concurrent audio/video recall | [Best practices notebook](examples/best_practices.ipynb) |
 | Understand the memory model | [Core concepts](docs/concepts.md) |
 | Choose models and optional capabilities | [Configuration](docs/configuration.md) |
 | Integrate an agent or application | [SDK](docs/api/python-sdk.md) · [REST](docs/api/rest.md) · [MCP](docs/api/mcp.md) · [CLI](docs/api/cli.md) |

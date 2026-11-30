@@ -1,88 +1,39 @@
 # Continuous audio and video demo
 
-The live demo connects a browser microphone and camera to SenseMem streaming capture, live-window recall, and a [speech-to-speech](https://github.com/huggingface/speech-to-speech) Realtime server. SenseMem listens to user speech, observes timed camera frames, retrieves relevant history while input continues, and injects attributed text context into the speech session before it replies. Camera images stay inside SenseMem; the speech server receives only audio and SenseMem's text context.
+`examples/live` connects a browser microphone and camera directly to SenseMem's `LiveWindow`, async `capture()`/`settle()` pipeline, and speculative recall loop, backed by vLLM-served `google/embeddinggemma-2` and an OpenAI-compatible multimodal chat API.
 
 ## Run locally
 
-Start your speech-to-speech server in a separate terminal. Provide your gateway key in `OPENAI_API_KEY` and replace the base URL and model name with your configured endpoint:
-
-```bash
-speech-to-speech serve \
-  --device cuda --stt paraformer \
-  --qwen3_tts_model_name Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice \
-  --qwen3_tts_speaker Aiden --qwen3_tts_language auto \
-  --qwen3_tts_non_streaming_mode True \
-  --llm_backend chat-completions \
-  --responses_api_base_url https://api.example.com/v1 \
-  --model_name your-chat-model \
-  --enable_live_transcription --responses_api_stream \
-  --responses_api_reasoning_effort none \
-  --host 127.0.0.1 --port 8765 --thresh 0.35 --language auto
-```
-
-See the speech server's [LLM documentation](https://github.com/huggingface/speech-to-speech/blob/main/src/speech_to_speech/LLM/README.md) and [Realtime protocol](https://github.com/huggingface/speech-to-speech/blob/main/src/speech_to_speech/api/openai_realtime/README.md) for backend and event options.
-
-Install the required extras and start the SenseMem demo from the repository root:
+Install the required extras:
 
 ```bash
 uv sync --locked --default-index https://pypi.org/simple \
   --all-groups --extra openai --extra server
-export SENSEMEM_GENERATION_BASE_URL="https://api.example.com/v1"
-export SENSEMEM_GENERATION_API_KEY="replace-with-your-key"
-uv run --frozen python -m examples.live \
-  --config examples/live/config.example.json --data-dir .sensemem/live-demo
 ```
 
-To load credentials from a local environment file, use `uv run --env-file /path/to/your.env --frozen python -m examples.live ...`. Credentials are never sent to the browser.
+Start your vLLM `google/embeddinggemma-2` server (see [EmbeddingGemma 2 through vLLM](configuration/models.md#embeddinggemma-2-through-vllm)), then run the demo from the repository root:
 
-Open `http://localhost:8787`, grant microphone and camera permissions, and start a call. For remote development, forward port 8787 over SSH (`ssh -L 8787:127.0.0.1:8787 your-host`). Use headphones to reduce acoustic feedback.
+```bash
+export SENSEMEM_GENERATION_BASE_URL="https://api.example.com/v1"
+export SENSEMEM_GENERATION_API_KEY="replace-with-your-key"
+export SENSEMEM_CHAT_MODEL="gpt-4o-mini"
+export SENSEMEM_EMBEDDING_BASE_URL="http://127.0.0.1:8000/v1"
 
-The demo defaults to listening on `127.0.0.1:8787`, connecting to `ws://127.0.0.1:8765/v1/realtime` (override with `--realtime-url` or `SENSEMEM_REALTIME_URL`), and storing memory in `.sensemem/live-demo`. Start the speech server before placing a call.
+uv run --frozen python -m examples.live --data-dir .sensemem/live-demo
+```
 
-Update [the example config](../examples/live/config.example.json) with your multimodal embedding endpoint and multimodal generation model for event segmentation and original-media review. See [provider fields](configuration/providers.md) and [EmbeddingGemma 2 setup](configuration/models.md#embeddinggemma-2).
+Open `http://127.0.0.1:8787`, grant microphone and camera permissions, and click **开启音视频**.
 
-One physical `data_dir` has one live SenseMem owner. Reuse the directory to test persistence across calls, or pass a fresh `--data-dir` for an isolated session.
+For offline UI testing without a vLLM endpoint, pass `--local-embedder`.
 
-## Walkthrough
+## How it works
 
-1. **Capture observations.** Show an object (for example, placing keys into a container) and speak a fact you want remembered. Initial and changed visual windows commit through `AsyncCaptureStream(capture=True)` and settle in the background while the continuous recording streams into `AsyncEventStream`. Open any record in the experience panel to replay its original media.
-2. **Recall across calls.** Hide the object, start a new call on the same `data_dir`, and ask where you placed it. SenseMem retrieves matching records, reviews original media asynchronously, injects bounded `memory_feedback` context into the speech session, and shows supporting originals in the recall panel.
-3. **Browse timeline and zoom in.** Inspect hierarchical timeline entries and active live-window snapshots, and zoom into specific video/audio segments on demand.
-4. **Share a changing scene and interrupt.** Ask what is currently visible while holding up an object; timed JPEG frames feed live visual context and speculative retrieval. Speak during an agent reply to interrupt playback, cancel generation, and archive only the rendered audio prefix.
-
-## Implementation
-
-### Speech session and live context
-
-The browser connects to same-origin `WebSocket /api/realtime`, which FastAPI relays to the speech server. Server VAD uses `create_response=false` so final ASR waits for the matching SenseMem recall (and an unexpired visual observation when the camera is enabled) to be acknowledged via session instructions before requesting a reply. Retrieval and initial visual context use a 15-second wait bound and context acknowledgement uses a 5-second bound; on timeout, the reply proceeds without claiming missing memory or vision.
-
-Audio streams continuously as 24 kHz mono PCM16 via an AudioWorklet (`input_audio_buffer.append` / `response.output_audio.delta`). Completed user speech intervals with final ASR commit through `AsyncCaptureStream(capture=True)` as user-attributed WAV plus transcript, independently of longer audiovisual events.
-
-### Perception and speculative recall
-
-`WebSocket /api/perception` receives timed JPEG frames independently of audio. Meaningful visual changes commit through `AsyncCaptureStream(capture=True)` with the raw JPEGs as source media and the live summary separated in `interpretation`. Original audio, ASR hypotheses, and current frames drive live recall; a separate worker rehydrates active IDs and reviews original media before pushing bounded `memory_feedback` into the speech session. Agent-only replies from the current call are excluded from external-fact feedback to prevent self-reinforcing loops.
-
-### Continuous recording and dialogue archiving
-
-The browser `MediaRecorder` streams continuous MP4 bytes over `WebSocket /api/media`. The server remuxes independent fragmented MP4 codec groups and feeds them into `EventCapture`, which routes chunks through `AsyncMemory.ingest_chunk()` and `AsyncMemory.flush_stream()` while background `settle()` indexes captured records. Upload and codec buffers are bounded at 8 MiB, and committed records persist across restarts in `--data-dir`.
-
-Agent replies archive only the PCM prefix actually rendered by Web Audio via `POST /api/dialogue`, keeping assistant output, rendered audio status, and feedback receipts distinct from user observations.
-
-### Local application surface
-
-These routes belong to the demo application, separate from SenseMem's supported `/v1` product API:
-
-| Route | Purpose |
-| --- | --- |
-| `GET /api/config` | Local speech configuration and capabilities, without credentials. |
-| `POST /api/session`, `DELETE /api/session` | Start a call with source/revision, or stop the call's capture. |
-| `WebSocket /api/realtime` | Local speech-to-speech Realtime relay. |
-| `WebSocket /api/media` | Continuous MP4 acceptance into `AsyncEventStream`. |
-| `WebSocket /api/perception` | Independent timed-frame perception and sensory input. |
-| `WebSocket /api/recall` | Background recall, source-reviewed feedback, and candidate subscription. |
-| `GET /api/memories`, `GET /api/memories/{memory_id}`, `DELETE /api/memories/{memory_id}` | List, inspect, or delete memory records. |
-| `GET /api/memories/{memory_id}/assets/{asset_id}` | Integrity-checked original media belonging to a record. |
-| `GET /api/timeline`, `GET /api/live-window` | Browse hierarchical timeline entries and active live-window snapshots. |
-| `POST /api/events/{event_id}/zoom` | Extract high-resolution media slices for a timeline event. |
-| `GET /api/events`, `POST /api/search` | Live event stream notifications and ad-hoc search. |
-| `POST /api/dialogue` | Attributed agent text, rendered WAV prefix, and delivery receipts. |
+1. **Streaming video pre-warming:** Camera frames enter `LiveWindow` immediately via `ingest_chunk()`. When visual change is detected, the multimodal model summarizes the scene, writes an `EPISODIC` memory with the original JPEG via `capture()`, and pre-warms speculative recall before the user speaks.
+2. **Mid-speech speculative recall:** Local browser VAD (`vad_start`) and streaming interim speech (`speech_partial`) trigger latest-wins coalesced `search_events(..., include_live=True)` calls, displaying retrieval latency in milliseconds.
+3. **Zero-wait cache-hit reply:** When speech finishes (`speech_final`), a fresh matching speculative recall is reused at `0 ms` to ground the streamed multimodal reply, while background tasks asynchronously capture and `settle()` new memories.
+4. **Local application surface:**
+   - `GET /api/config`: Active model and embedding configuration without credentials.
+   - `GET /api/memories`: Current persisted memories, `LiveWindow` chunk counts, and pending `settle()` queue depth.
+   - `POST /api/compact`: Trigger `compact_events()`.
+   - `GET /api/assets/{memory_id}/{asset_id}`: Serve stored original image assets.
+   - `WebSocket /ws/live`: Bidirectional stream for video frames, VAD/ASR updates, speculative recall telemetry, and streamed replies.

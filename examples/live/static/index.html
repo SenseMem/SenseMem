@@ -1,113 +1,140 @@
 <!doctype html>
 <html lang="zh-CN">
   <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#f7f6f2">
-    <title>SenseMem · 实时对话</title>
-    <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-    <link rel="stylesheet" href="/style.css">
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>SenseMem Live · 音视频实时流式记忆</title>
+    <link rel="stylesheet" href="/style.css" />
     <script type="module" src="/app.js"></script>
   </head>
   <body>
-    <svg class="icon-definitions" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
-      <symbol id="icon-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 10.5V12a6.5 6.5 0 0 0 13 0v-1.5M12 18.5v3M9 21.5h6"/></symbol>
-      <symbol id="icon-camera" viewBox="0 0 24 24"><rect x="3" y="5.5" width="12.5" height="13" rx="3"/><path d="m15.5 10 5.5-3.5v11L15.5 14"/></symbol>
-      <symbol id="icon-memory" viewBox="0 0 24 24"><path d="m12 3-9 5 9 5 9-5-9-5ZM3 12l9 5 9-5M3 16l9 5 9-5"/></symbol>
-      <symbol id="icon-phone" viewBox="0 0 24 24"><path d="M8.4 3.5H5.6a2.1 2.1 0 0 0-2.1 2.3 16 16 0 0 0 14.7 14.7 2.1 2.1 0 0 0 2.3-2.1v-2.8l-4.4-2.2-2.2 2.2a12.1 12.1 0 0 1-5.5-5.5l2.2-2.2-2.2-4.4Z"/></symbol>
-      <symbol id="icon-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
-      <symbol id="icon-wave" viewBox="0 0 24 24"><path d="M3 10v4M7 6v12M12 2v20M17 6v12M21 10v4"/></symbol>
-      <symbol id="icon-frame" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="18" rx="3"/><circle cx="8" cy="8" r="1"/><path d="m2 17 6-6 5 5 4-3 5 5"/></symbol>
-      <symbol id="icon-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></symbol>
-      <symbol id="icon-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
-      <symbol id="icon-history" viewBox="0 0 24 24"><path d="M3 10a9 9 0 1 1 1 7M3 4v6h6M12 7v5l3 2"/></symbol>
-    </svg>
-    <div class="app-shell">
-      <header class="app-header">
-        <a class="wordmark" href="/" aria-label="SenseMem 首页"><img src="/wordmark.svg" width="194" height="44" alt="SenseMem"></a>
-        <div class="header-actions">
-          <span class="connection" aria-live="polite"><i id="connection-dot"></i><span id="connection-state">未连接</span></span>
-          <span class="capture-paused" id="capture-paused" hidden role="status">记忆录制暂停</span>
-          <button class="text-button" id="show-help">最佳实践</button>
+    <div class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-dot" id="ws-dot"></span>
+          <h1>SenseMem Live</h1>
+          <span class="subtitle">音视频实时流式记忆 · 开口即召回</span>
+        </div>
+        <div class="status-pills">
+          <span class="pill" id="model-pill">模型加载中...</span>
+          <span class="pill" id="embed-pill">Embedding...</span>
+          <span class="pill pill-accent" id="live-pill">LiveWindow: 0 chunks</span>
+          <span class="pill" id="settle-pill">异步沉降队列: 0</span>
         </div>
       </header>
 
-      <main class="workspace" id="workspace">
-        <section class="call-stage" aria-label="连续音视频通话">
-          <h1 class="sr-only">SenseMem 连续音视频通话</h1>
-          <div class="camera-widget">
-            <div class="camera-preview">
-              <video id="local-video" autoplay muted playsinline aria-label="实时摄像头画面"></video>
-              <div class="camera-empty" id="camera-empty">
-                <svg class="icon" aria-hidden="true"><use href="#icon-camera"/></svg>
-                <span>摄像头未开启</span>
+      <main class="grid">
+        <!-- Left Column: Real-time AV Stream + Conversation -->
+        <section class="panel panel-stream">
+          <div class="panel-head">
+            <h2>1. 实时音视频感知流</h2>
+            <span class="vad-badge" id="vad-badge">IDLE</span>
+          </div>
+
+          <div class="video-box">
+            <video id="cam-video" autoplay muted playsinline></video>
+            <canvas id="capture-canvas" hidden></canvas>
+            <div class="video-placeholder" id="cam-placeholder">摄像头未开启</div>
+            <div class="video-overlay">
+              <div class="vision-line" id="vision-summary">等待视觉帧输入...</div>
+              <div class="vision-meta">
+                <span id="vision-latency">视觉分析：--</span>
+                <span id="motion-label">画面变化：0%</span>
               </div>
             </div>
           </div>
-          <div class="presence-wrap"><canvas id="presence" aria-hidden="true"></canvas></div>
-          <div class="captions" aria-live="polite" aria-atomic="true">
-            <span id="caption-role" class="caption-role" hidden></span>
-            <p id="caption-text"></p>
+
+          <div class="meter-row">
+            <div class="meter-group">
+              <span>声波能量 (VAD)</span>
+              <div class="meter-bar"><div class="meter-fill" id="audio-meter"></div></div>
+            </div>
+            <div class="meter-group">
+              <span>帧变化度</span>
+              <div class="meter-bar"><div class="meter-fill meter-cyan" id="motion-meter"></div></div>
+            </div>
           </div>
-          <div class="recall-space">
-            <button class="recall-strip" id="recall-strip" hidden aria-controls="memory-rail">
-              <svg class="icon" aria-hidden="true"><use href="#icon-search"/></svg>
-              <span class="recall-copy"><span id="recall-label"></span><span id="recall-query"></span></span>
-              <span id="recall-count"></span>
-              <svg class="icon recall-chevron" aria-hidden="true"><use href="#icon-chevron"/></svg>
-            </button>
-            <span class="sr-only" id="recall-announcement" role="status"></span>
+
+          <div class="controls">
+            <button class="btn btn-primary" id="btn-start-av">开启音视频</button>
+            <button class="btn" id="btn-snap" disabled>立即抓帧</button>
+            <button class="btn" id="btn-tts" data-on="1">语音播报: 开</button>
           </div>
-          <div class="call-toolbar" aria-label="通话控制">
-            <button class="device-button" id="toggle-mic" aria-pressed="true" disabled>
-              <span class="round-icon"><svg class="icon" aria-hidden="true"><use href="#icon-mic"/></svg></span><span>麦克风</span>
-            </button>
-            <button class="device-button" id="toggle-camera" aria-pressed="true" disabled>
-              <span class="round-icon"><svg class="icon" aria-hidden="true"><use href="#icon-camera"/></svg></span><span>摄像头</span>
-            </button>
-            <button class="device-button call-button" id="toggle-call">
-              <span class="round-icon"><svg class="icon" aria-hidden="true"><use href="#icon-phone"/></svg></span><span id="call-label">开始通话</span>
-            </button>
-            <button class="device-button" id="toggle-memory" aria-expanded="true" aria-controls="memory-rail">
-              <span class="round-icon"><svg class="icon" aria-hidden="true"><use href="#icon-memory"/></svg></span><span>记忆</span>
-            </button>
+
+          <div class="live-transcript" id="interim-box" hidden>
+            <span class="tag-live">正在说</span>
+            <span id="interim-text"></span>
+          </div>
+
+          <div class="chat-log" id="chat-log">
+            <div class="empty-tip">
+              开启摄像头与麦克风，或在下方边打字边观察中栏的「开口即召回」过程。
+            </div>
+          </div>
+
+          <form class="text-bar" id="text-form">
+            <input
+              id="text-input"
+              type="text"
+              autocomplete="off"
+              placeholder="也可以直接输入（打字即模拟边说边查，回车触发 0ms 缓存命中回复）"
+            />
+            <button class="btn btn-primary" type="submit">发送</button>
+          </form>
+        </section>
+
+        <!-- Middle Column: Speculative Pre-Speech / Mid-Speech Recall Monitor -->
+        <section class="panel panel-recall">
+          <div class="panel-head">
+            <h2>2. 开口即召回监视器</h2>
+            <span class="trigger-badge" id="recall-trigger">等待触发</span>
+          </div>
+
+          <div class="telemetry-strip">
+            <div class="metric">
+              <span class="metric-label">检索耗时</span>
+              <strong class="metric-value" id="recall-latency">-- ms</strong>
+            </div>
+            <div class="metric">
+              <span class="metric-label">命中状态</span>
+              <strong class="metric-value" id="recall-cache">--</strong>
+            </div>
+            <div class="metric">
+              <span class="metric-label">命中条数</span>
+              <strong class="metric-value" id="recall-count">0</strong>
+            </div>
+          </div>
+
+          <div class="query-bar">
+            <span class="query-label">当前预取语境：</span>
+            <span class="query-text" id="recall-query">--</span>
+          </div>
+
+          <div class="card-list" id="recall-list">
+            <div class="empty-tip">画面变化或开口瞬间将自动预取相关记忆</div>
           </div>
         </section>
 
-        <aside class="memory-rail" id="memory-rail" aria-label="本地记忆与检索证据">
-          <header class="memory-header"><h2>记忆 <span id="memory-count">0</span></h2><span id="memory-progress" class="memory-progress" role="status"></span><button class="rail-close icon-button" id="close-memory" aria-label="收起记忆"><svg class="icon" aria-hidden="true"><use href="#icon-close"/></svg></button></header>
-          <section id="live-observation" class="live-observation" hidden aria-labelledby="observation-title">
-            <div><h3 id="observation-title">画面观察</h3><time id="observation-time"></time></div>
-            <p id="observation-summary"></p>
-            <span id="observation-memory-state">持续观察中</span>
-          </section>
-          <div class="memory-tabs" role="tablist" aria-label="记忆视图">
-            <button id="timeline-tab" role="tab" aria-selected="true" aria-controls="memory-content" tabindex="0">经历</button>
-            <button id="profile-tab" role="tab" aria-selected="false" aria-controls="memory-content" tabindex="-1">了解你</button>
-            <button id="retrieval-tab" role="tab" aria-selected="false" aria-controls="memory-content" tabindex="-1">召回</button>
-            <button id="history-tab" role="tab" aria-selected="false" aria-controls="memory-content" tabindex="-1">历史</button>
+        <!-- Right Column: Async SenseMem Memory Store -->
+        <section class="panel panel-memory">
+          <div class="panel-head">
+            <h2>3. 异步记忆库 <span class="count" id="mem-count">0</span></h2>
+            <div class="head-actions">
+              <select id="mem-filter" class="filter-select" aria-label="过滤记忆来源">
+                <option value="all">全部</option>
+                <option value="vision">视觉观察</option>
+                <option value="audio">语音记录</option>
+                <option value="distilled">提炼事实</option>
+              </select>
+              <button class="btn btn-sm" id="btn-compact">归约事件</button>
+            </div>
           </div>
-          <div class="view-context" id="view-context" hidden></div>
-          <div id="memory-content" class="memory-content" role="tabpanel" aria-labelledby="timeline-tab" tabindex="0">
-            <div class="memory-empty"><svg class="icon" aria-hidden="true"><use href="#icon-memory"/></svg><p>暂无记忆</p></div>
+
+          <div class="card-list" id="mem-list">
+            <div class="empty-tip">暂无持久化记忆</div>
           </div>
-          <footer class="memory-footer"><span class="recording-indicator" id="recording-indicator" hidden><i></i><span id="recording-label"></span></span><span>本地保存 · 原始证据可回看</span></footer>
-        </aside>
+        </section>
       </main>
     </div>
-    <div class="notice" id="notice" role="alert" hidden><p id="notice-text"></p><button class="notice-action" id="notice-action" hidden></button><button id="dismiss-notice" aria-label="关闭提示"><svg class="icon" aria-hidden="true"><use href="#icon-close"/></svg></button></div>
-    <audio id="remote-audio" autoplay></audio>
-    <dialog id="help-dialog" aria-labelledby="help-title">
-      <div class="dialog-heading"><h2 id="help-title">钥匙后来放哪儿了？</h2><button id="close-help" aria-label="关闭使用说明"><svg class="icon" aria-hidden="true"><use href="#icon-close"/></svg></button></div>
-      <p>准备一把钥匙、一个蓝盒和一个红袋。点击「开始通话」后，允许使用麦克风和摄像头。</p>
-      <ol>
-        <li><strong>第一次通话，放进蓝盒。</strong> 让镜头拍清楚放置动作，打开「经历」查看时间和原片。</li>
-        <li><strong>第二次通话，移进红袋。</strong> 在「经历」里确认两次放置各有一段来源。音视频写入后，后台会继续处理。</li>
-        <li><strong>第三次通话，移开镜头再问。</strong> 慢慢说「我最开始把钥匙放哪儿了？最后一次又放在哪儿？」留意「正在回忆」。点开「召回」，核对蓝盒和红袋各自对应的时间与原片。</li>
-      </ol>
-      <p><strong>试一个看不到的细节。</strong> 红袋底部保持朝下，问「红袋底部印着什么编号？」检查回答是否说明证据不足。</p>
-      <p class="help-note">音频、抽样画面和片段会交给已配置的模型服务处理。回放原片时可先静音麦克风。</p>
-    </dialog>
-    <noscript>请启用 JavaScript，以使用实时摄像头、语音和记忆交互。</noscript>
   </body>
 </html>

@@ -28,21 +28,9 @@ To try a reversible memory change, use **暂时遗忘** on an eligible record fr
 Inspect the operation in **历史**, and undo it there when offered. Compare the record's
 recall eligibility before and after the operation.
 
-## Watch a recording become events
+## Watch a live stream become memory
 
-Open the [Best practices notebook](../examples/best_practices.ipynb) from `examples/` so its
-`media/` paths resolve. Use a Jupyter kernel with the
-[repository environment](../CONTRIBUTING.md#setup), `ffmpeg` on `PATH`, and a configured
-generation endpoint that accepts audio and video. Set `BASE_URL` and `MODEL` in the configuration
-cell. Read `API_KEY` from the process environment to keep credentials out of the notebook file.
-
-The notebook sends 14 prepared windows of the Sintel trailer while event processing and
-retrieval are running. Watch the first searchable event appear, then inspect the table that maps
-events to input windows. Select a matching time range and play the retrieved original video
-with its audio. Run the same semantic query before the recording starts to see an empty result,
-then test the exclusive end of an actual detected event. Event boundaries and the order of
-processing and retrieval depend on the configured models and the run.
-See the [included recordings](../examples/media/README.md) for source and license information.
+Run the [local audio/video demo](live-demo.md) (`python -m examples.live`) to stream camera frames and speech into `LiveWindow`, inspect speculative recall latency before and during speech, and review original captured frames alongside persisted memories.
 
 ## Match the question to the evidence
 
