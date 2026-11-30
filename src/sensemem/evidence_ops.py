@@ -532,8 +532,10 @@ def _bind(  # noqa: C901 - validate one model-owned envelope once before typed e
         raise _invalid("operation format does not match its requested projection")
     if numeric != (proposal.measure is not None):
         raise _invalid("operation measure does not match its requested operation")
-    if not numeric and proposal.operation != "duration_delta" and (
-        proposal.values or proposal.contributions
+    if (
+        not numeric
+        and proposal.operation != "duration_delta"
+        and (proposal.values or proposal.contributions)
     ):
         raise _invalid("operation membership projection cannot execute numeric contributions")
     return _BoundOperation(visible, members, facts, numbers, locations, states)

@@ -202,7 +202,7 @@ def _observation_memory_id(identity: Mapping[str, object]) -> str:
 def observation_context_identity(context: ObservationContext) -> dict[str, object]:
     spatial = context.spatial
     value: dict[str, object] = {
-        "basis": context.basis.value,
+        "basis": context.basis,
         "source_id": context.source_id,
         "confidence": context.confidence,
         "valid_from": optional_datetime_text(context.valid_from),

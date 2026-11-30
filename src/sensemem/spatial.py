@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Literal
 
 from sensemem._validation import (
     non_negative_finite,
@@ -16,7 +17,9 @@ from sensemem._validation import (
     unit_interval,
 )
 from sensemem.exceptions import ValidationError
-from sensemem.types import EvidenceBasis, SpatialAnchor
+from sensemem.types import SpatialAnchor
+
+_VALID_BASES = frozenset({"observation", "user_statement", "model_inference", "response_feedback"})
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -96,7 +99,9 @@ class ObservationContext:
     The source's basis does not authorize a model's interpretation of extracted subclaims.
     """
 
-    basis: EvidenceBasis = EvidenceBasis.OBSERVATION
+    basis: Literal["observation", "user_statement", "model_inference", "response_feedback"] = (
+        "observation"
+    )
     source_id: str | None = None
     confidence: float = 1.0
     valid_from: datetime | None = None
@@ -111,11 +116,8 @@ class ObservationContext:
     def __post_init__(self) -> None:
         if self.place_id is not None:
             trimmed_text(self.place_id, "place_id")
-        if not isinstance(self.basis, EvidenceBasis):
-            try:
-                object.__setattr__(self, "basis", EvidenceBasis(self.basis))
-            except (TypeError, ValueError):
-                raise ValidationError("observation basis is invalid") from None
+        if not isinstance(self.basis, str) or self.basis not in _VALID_BASES:
+            raise ValidationError("observation basis is invalid")
         object.__setattr__(
             self,
             "source_id",

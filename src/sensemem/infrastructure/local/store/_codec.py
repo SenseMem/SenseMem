@@ -149,9 +149,7 @@ def asset_from_row(row: sqlite3.Row) -> StoredAsset:
             relative_path=row_text(row, "relative_path"),
             name=None if row["name"] is None else row_text(row, "name"),
             transcript=(None if row["transcript"] is None else row_text(row, "transcript")),
-            retention_tier=(
-                row_text(row, "retention_tier") if "retention_tier" in keys else "hot"
-            ),
+            retention_tier=(row_text(row, "retention_tier") if "retention_tier" in keys else "hot"),
             duration_ms=(
                 None
                 if "duration_ms" not in keys or row["duration_ms"] is None
@@ -166,13 +164,9 @@ def asset_from_row(row: sqlite3.Row) -> StoredAsset:
                 None if "parent_asset_id" not in keys else optional_row_text(row, "parent_asset_id")
             ),
             start_ms=(
-                None
-                if "start_ms" not in keys or row["start_ms"] is None
-                else int(row["start_ms"])
+                None if "start_ms" not in keys or row["start_ms"] is None else int(row["start_ms"])
             ),
-            end_ms=(
-                None if "end_ms" not in keys or row["end_ms"] is None else int(row["end_ms"])
-            ),
+            end_ms=(None if "end_ms" not in keys or row["end_ms"] is None else int(row["end_ms"])),
             created_at=parse_datetime(row_text(row, "created_at")),
         )
     except ValueError as error:

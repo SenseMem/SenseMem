@@ -12,7 +12,6 @@ from opentelemetry.trace import Tracer
 
 from sensemem._telemetry import EMBEDDING_PARTS_ELIDED, EMBEDDING_TASK, mark_model_requests
 from sensemem.exceptions import ModelError, SenseMemError
-from sensemem.infrastructure.local.store import NamingDocuments, NamingProjection
 from sensemem.infrastructure.local.store.rows import StoredEmbedding, StoredMemory
 from sensemem.kernel.content import (
     PreparedContent,
@@ -27,7 +26,6 @@ from sensemem.kernel.content import (
 from sensemem.kernel.contracts import Backends
 from sensemem.kernel.derived import (
     OperationAssets,
-    has_indexed_speech,
     prepared_from_stored,
     retrieval_content,
     route_input,
@@ -39,7 +37,7 @@ from sensemem.kernel.settings import ResolvedSettings
 from sensemem.kernel.speech import Speech
 from sensemem.kernel.tracing import Traced
 from sensemem.models.base import EmbedTask, ModelInput
-from sensemem.types import Modality, RecordKind
+from sensemem.types import Modality
 
 DOCUMENT_TASK = EmbedTask.DOCUMENT.value
 
@@ -295,20 +293,6 @@ class Embedding(Traced):
             content=self.with_transcript_fallback(content, operation),
         )
 
-    def prepare_naming_documents(
-        self, documents: NamingDocuments, operation: OperationAssets
-    ) -> NamingProjection:
-        """Compute a naming update after SQLite has rolled back its candidate mutation."""
-        refreshed = self._speech.refresh_speech_contents(
-            tuple(memory for memory in documents.memories if has_indexed_speech(memory)),
-            speakers={identity_id: (identity_id, name) for identity_id, name in documents.names},
-            operation=operation,
-            update_operation=True,
-            candidate_speech=dict(documents.speech),
-        )
-        memories, embeddings = self.embed_refreshed_memories(refreshed, operation)
-        return NamingProjection(documents, memories, embeddings)
-
     def embed_refreshed_memories(
         self,
         memories: Sequence[tuple[StoredMemory, PreparedContent]],
@@ -327,9 +311,7 @@ class Embedding(Traced):
         selector_maps = {
             memory.memory_id: text_selector_map(
                 content,
-                raw_observation=(
-                    memory.context is None or memory.context.kind is RecordKind.OBSERVATION
-                ),
+                raw_observation=(memory.event_level == "raw"),
             )
             for memory, content in prepared
         }

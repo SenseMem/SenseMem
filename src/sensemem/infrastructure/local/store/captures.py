@@ -55,7 +55,6 @@ class CaptureQueue:
         require_aware(enqueued_at, "enqueued_at")
         enqueued: list[str] = []
         with self._connections.transaction() as connection:
-            transaction_memory_ids: set[str] = set()
             for memory in supplied_memories:
                 if (
                     connection.execute(
@@ -76,9 +75,7 @@ class CaptureQueue:
                     connection,
                     memory,
                     supplied_embedding_ids=supplied_by_memory[memory.memory_id],
-                    transaction_memory_ids=transaction_memory_ids,
                 )
-                transaction_memory_ids.add(memory.memory_id)
                 enqueue_capture(connection, memory.memory_id, enqueued_at)
                 enqueued.append(memory.memory_id)
         return tuple(enqueued)

@@ -121,6 +121,7 @@ def event_content(
     media.require_inline_media_parts(parts)
     return parts
 
+
 def _ordered_content_payload(
     value: ModelInput | SearchHit, labels: Mapping[str, str]
 ) -> dict[str, object]:

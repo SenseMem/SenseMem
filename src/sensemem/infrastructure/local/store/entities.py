@@ -197,9 +197,7 @@ class EntityStore:
         state_json = (
             "{}"
             if state is None
-            else canonical_object_json(
-                json.dumps(dict(state), ensure_ascii=False, allow_nan=False)
-            )
+            else canonical_object_json(json.dumps(dict(state), ensure_ascii=False, allow_nan=False))
         )
         now = datetime_text(datetime.now(timezone.utc))
         with self._connections.transaction() as connection:

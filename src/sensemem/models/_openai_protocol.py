@@ -152,9 +152,6 @@ def schema_recipe(name: SchemaName) -> str:
         "schema": response_schema(name),
         "instruction": prompts.STRICT_JSON_INSTRUCTION,
     }
-    if name == "formation":
-        # The schema varies with each request; persist the strategy rather than one batch.
-        recipe["batch_envelope"] = "exact-item-count-and-input-aliases-v1"
     payload = json.dumps(recipe, sort_keys=True, separators=(",", ":"))
     return ":json-schema-v1:" + hashlib.sha256(payload.encode()).hexdigest()[:16]
 
@@ -279,29 +276,6 @@ def default_reasoning_recipe(
     version = f"sensemem-{label}-{version}"
     digest = hashlib.sha256(f"{version}:{payload}".encode()).hexdigest()[:16]
     return f"{model}:{version}:{digest}"
-
-
-def default_formation_space(
-    model: str,
-    *,
-    capabilities: frozenset[Modality],
-    seed: int | None,
-    temperature: float | None,
-    max_tokens: int | None,
-    extra_body: Mapping[str, object] | None,
-    image_max_pixels: int | None = None,
-) -> str:
-    recipe = default_reasoning_recipe(
-        model,
-        prompt=prompts.FORMATION_SYSTEM_PROMPT,
-        label="formation",
-        capabilities=capabilities,
-        seed=seed,
-        temperature=temperature,
-        max_tokens=max_tokens,
-        extra_body=extra_body,
-    )
-    return recipe if image_max_pixels is None else recipe + image_transport_recipe(image_max_pixels)
 
 
 def embedding_format(value: object) -> Literal["input", "messages"]:

@@ -25,7 +25,6 @@ from sensemem.infrastructure.local.store._schema import (
     create_schema,
     table_names,
     user_version,
-    validate_predicate_provenance,
 )
 from sensemem.infrastructure.local.store.errors import (
     LocalStoreCapacityError,
@@ -174,7 +173,6 @@ class Connections:
             elif missing_tables := REQUIRED_TABLES - tables:
                 names = ", ".join(sorted(missing_tables))
                 raise UnsupportedSchemaError(f"local schema is missing required tables: {names}")
-            validate_predicate_provenance(connection)
 
     def _open_connection(self, *, secure_delete: bool = False) -> sqlite3.Connection:
         # check_same_thread=False disables sqlite3's own guard, not the ownership rule it
