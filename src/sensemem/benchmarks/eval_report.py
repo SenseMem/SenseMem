@@ -27,8 +27,8 @@ from sensemem import (
 from sensemem.benchmarks._contracts import MODALITY_BY_SUFFIX
 from sensemem.benchmarks.artifact_io import encode_jsonl_bytes, replace_artifact_files
 from sensemem.benchmarks.baseline_prompts import (
+    ASSISTANT_SURFACE_PROMPT_VERSION,
     BLIND_PROMPT_VERSION,
-    COMPILE_SURFACE_PROMPT_VERSION,
     FULL_CONTEXT_PROMPT_VERSION,
 )
 from sensemem.benchmarks.eval_adapters import (
@@ -268,7 +268,6 @@ def build_results_document(
     memory_config: MemorySpec | None = None,
     resources: Mapping[str, object] | None = None,
     embedding_warmup_count: int | None = None,
-    operations_applied: int = 0,
 ) -> dict[str, object]:
     fallback_reference_at = arguments.fallback_reference_at
     task_rows = build_task_rows(
@@ -340,10 +339,6 @@ def build_results_document(
         "stream_answers": arguments.stream_answers,
         "recall_limit": arguments.recall_limit,
         "answer_policy_override": arguments.answer_policy,
-        "deliberation": {
-            "enabled": arguments.deliberate,
-            "operations_applied": operations_applied,
-        },
         "arms": _arm_provenance(arguments, memory_config),
         "measurement_protocol": _measurement_protocol(
             arguments,
@@ -441,14 +436,14 @@ def _arm_provenance(
     definitions: dict[str, object] = {
         DEFAULT_ARM: {
             "answers_from": (
-                "retrieved memories through Memory.ask, or the generator over Memory.compile's "
-                "rendered bundle on the tasks answer_surface maps to compile"
+                "retrieved memories through Memory.ask, or the generator over Memory.search "
+                "hits on the tasks answer_surface maps to assistant"
             ),
             "answer_surface": {task: task_answer_surface(task) for task in sorted(arguments.tasks)},
-            "compile_surface_prompt": COMPILE_SURFACE_PROMPT_VERSION,
+            "assistant_surface_prompt": ASSISTANT_SURFACE_PROMPT_VERSION,
             "retrieval": (
-                "Memory.ask in-answer ranked list; no second scoring search. None on a compile "
-                "task: Memory.compile exposes no ranked list"
+                "Memory.ask in-answer ranked list, or Memory.search hits on assistant tasks; "
+                "no second scoring search"
             ),
             "retrieval_candidate_limit": answer_candidate_limit,
             "retrieval_candidate_limit_basis": (
@@ -488,14 +483,14 @@ def _arm_provenance(
             "seed": arguments.seed,
             "official_metrics": False,
         },
-        "compile": {
-            "answers_from": "Memory.compile's rendered bundle",
-            "retrieval": "Memory.compile",
-            "prompt": FULL_CONTEXT_PROMPT_VERSION,
-            "budget_max_items": arguments.compile_max_items,
-            "budget_max_chars": arguments.compile_max_chars,
-            "budget_scope": "ContextBudget bundle; provider prompt and native media are separate",
-            "allow_partial_sources": arguments.compile_allow_partial_sources,
+        "progressive": {
+            "answers_from": (
+                "progressive recall via Memory.browse_timeline, Memory.search_events, and "
+                "Memory.zoom_in"
+            ),
+            "retrieval": "Memory.search_events",
+            "prompt": ASSISTANT_SURFACE_PROMPT_VERSION,
+            "recall_limit": arguments.recall_limit,
             "official_metrics": False,
         },
     }
@@ -503,9 +498,7 @@ def _arm_provenance(
         definition = cast(dict[str, object], definitions[name])
         if name == DEFAULT_ARM:
             definition["budget_chars"] = evidence_budget_chars
-            definition["budget_scope"] = (
-                "ask evidence selection; excludes prompt and media; compile caps are per task"
-            )
+            definition["budget_scope"] = "ask evidence selection; excludes prompt and media"
             definition["budget_by_task"] = {
                 task: (
                     {
@@ -514,9 +507,8 @@ def _arm_provenance(
                     }
                     if answers_through_ask(name, task)
                     else {
-                        "surface": "compile",
-                        "max_chars": arguments.compile_max_chars,
-                        "max_items": arguments.compile_max_items,
+                        "surface": "assistant",
+                        "recall_limit": arguments.recall_limit,
                     }
                 )
                 for task in sorted(arguments.tasks)
@@ -536,7 +528,7 @@ def _arm_provenance(
         "retrieval_candidate_limit": answer_candidate_limit,
         "retrieval_candidate_limit_arm": DEFAULT_ARM,
         "retrieval_candidate_source": (
-            "Memory.ask in-answer ranked list; none on a task answered through Memory.compile"
+            "Memory.ask in-answer ranked list, or Memory.search hits on assistant tasks"
         ),
         "search_e2e_limit": arguments.recall_limit,
         "answer_delivery": "streamed" if arguments.stream_answers else "buffered",

@@ -15,8 +15,8 @@ from sensemem import (
 )
 from sensemem.benchmarks.artifact_io import encode_json_bytes
 from sensemem.benchmarks.baseline_prompts import (
+    ASSISTANT_SURFACE_PROMPT_VERSION,
     BLIND_PROMPT_VERSION,
-    COMPILE_SURFACE_PROMPT_VERSION,
     FULL_CONTEXT_PROMPT_VERSION,
 )
 from sensemem.benchmarks.eval_adapters import (
@@ -147,9 +147,6 @@ def ingest_digest(
         "device": arguments.device or "auto",
         "ingest": arguments.ingest,
         "ingest_concurrency": arguments.ingest_concurrency,
-        # --deliberate applies consolidation operations to the store between chunks, so a store
-        # built with it holds different memories than one built without it.
-        "deliberate": arguments.deliberate,
         # Every unoverridden dataset and media path is resolved under this root, and two roots
         # can hold differently prepared copies of the same pinned corpus.
         "benchmarks_root": str(arguments.benchmarks_root),
@@ -194,10 +191,10 @@ def cache_namespace(
             task: task_answer_policy(task, arguments.answer_policy)
             for task in sorted(arguments.tasks)
         },
-        # The surface for the same reason: widening COMPILE_SURFACE_TASKS must not replay a
-        # task's cached ask answers as answers from the compiled bundle.
+        # The surface for the same reason: widening ASSISTANT_SURFACE_TASKS must not replay a
+        # task's cached ask answers as answers from the assistant surface.
         "answer_surface": {task: task_answer_surface(task) for task in sorted(arguments.tasks)},
-        "compile_surface_prompt": COMPILE_SURFACE_PROMPT_VERSION,
+        "assistant_surface_prompt": ASSISTANT_SURFACE_PROMPT_VERSION,
         "blind_prompt": BLIND_PROMPT_VERSION,
         "full_context_prompt": FULL_CONTEXT_PROMPT_VERSION,
         "full_context_chars": arguments.full_context_chars,
@@ -206,10 +203,6 @@ def cache_namespace(
         "ingest": arguments.ingest,
         "ingest_concurrency": arguments.ingest_concurrency,
         "stream_answers": arguments.stream_answers,
-        "deliberate": arguments.deliberate,
-        "compile_max_items": arguments.compile_max_items,
-        "compile_max_chars": arguments.compile_max_chars,
-        "compile_allow_partial_sources": arguments.compile_allow_partial_sources,
     }
     fallback_reference_at = arguments.fallback_reference_at
     if fallback_reference_at is not None:

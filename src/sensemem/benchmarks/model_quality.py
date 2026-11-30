@@ -212,7 +212,7 @@ def _run_case(
                 embedder=FixtureEmbedder() if embedder is None else embedder,
                 answerer=answerer,
                 tracer=tracer,
-                settings=MemorySettings(evidence_budget_chars=None, reinforce_on_answer=False),
+                settings=MemorySettings(evidence_budget_chars=None),
             ) as memory,
         ):
             memory.add(case.memory, occurred_at=_REFERENCE_AT)

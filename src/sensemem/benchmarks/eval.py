@@ -28,7 +28,6 @@ from typing import cast
 from opentelemetry.trace import Tracer
 
 from sensemem import (
-    ContextBudget,
     MemorySpec,
     Modality,
 )
@@ -188,10 +187,6 @@ def main(  # noqa: C901 - offline gates and evaluation share one CLI entry point
     except ValueError as error:
         parser.error(str(error))
     configure_logging(picked(parsed.verbosity, overrides.run.verbosity, "INFO"))
-    if parsed.deliberate and (memory_config is None or memory_config.consolidation is None):
-        # Refused rather than silently ignored: without a consolidation backend every round
-        # would raise, and a run that quietly skipped the loop would report a score for it.
-        parser.error("--deliberate requires a --config declaring a `consolidation` section")
     download = DownloadSettings.resolve(
         overrides.download,
         benchmarks_root=parsed.benchmarks_root,
@@ -204,14 +199,11 @@ def main(  # noqa: C901 - offline gates and evaluation share one CLI entry point
         return 0
     arguments = resolve_arguments(parser, parsed, download, overrides=overrides)
     if arguments.ingest_concurrency > 1 and (
-        memory_config is None
-        or memory_config.formation is not None
-        or memory_config.speech is not None
-        or memory_config.face is not None
+        memory_config is None or memory_config.speech is not None or memory_config.face is not None
     ):
         parser.error(
-            "--ingest-concurrency above 1 requires an explicit --config without formation, "
-            "speech, or face backends"
+            "--ingest-concurrency above 1 requires an explicit --config without "
+            "speech or face backends"
         )
     if parsed.check_integrity:
         manifest, manifest_directory = load_media_manifest(arguments.media_manifest)
@@ -322,7 +314,6 @@ def main(  # noqa: C901 - offline gates and evaluation share one CLI entry point
         batch_sizes,
         performance,
         memory_config=memory_config,
-        operations_applied=run_state.operations_applied,
         resources=resources,
         embedding_warmup_count=embedding_warmup_count,
     )
@@ -867,9 +858,6 @@ async def _run_all(
             name,
             generator=generator if name in generated_arms else None,
             seed=arguments.seed,
-            allow_partial_sources=(
-                arguments.compile_allow_partial_sources if name == "compile" else False
-            ),
         )
         for name in arguments.arms
     )
@@ -906,10 +894,6 @@ async def _run_arms(
     prefetch_speech: Callable[[Sequence[MemoryItem]], None] | None = None,
     run_state: IngestRunState | None = None,
 ) -> tuple[SampleResult, ...]:
-    compile_budget = ContextBudget(
-        max_items=arguments.compile_max_items,
-        max_chars=arguments.compile_max_chars,
-    )
     results: list[SampleResult] = []
     deferred_searches: list[SearchReplay] = []
     for task in tasks:
@@ -963,10 +947,8 @@ async def _run_arms(
                     predict_only=arguments.predict_only,
                     log_samples=arguments.log_samples,
                     full_context_chars=arguments.full_context_chars,
-                    compile_budget=compile_budget,
                     answer_policy=arguments.answer_policy,
                     ingest_mode=arguments.ingest,
-                    deliberate=arguments.deliberate,
                 ),
                 response_cache=response_cache,
                 arms=arms,

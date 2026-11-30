@@ -17,10 +17,6 @@ RUNNERS: dict[str, tuple[str, str]] = {
         "sensemem.benchmarks.ama_bench",
         "Export complete AMA-Bench results for its official leaderboard",
     ),
-    "control-plane": (
-        "sensemem.benchmarks.control_plane",
-        "Measure the slow loop's consolidation quality",
-    ),
     "eval": (
         "sensemem.benchmarks.eval",
         "Run pinned benchmark tasks with confidence intervals",
