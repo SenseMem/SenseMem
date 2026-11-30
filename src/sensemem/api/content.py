@@ -9,29 +9,24 @@ from __future__ import annotations
 
 import base64
 import binascii
-from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import timedelta
 from functools import cached_property
 from typing import Annotated, Literal, TypeAlias
 
 from pydantic import (
-    AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
     PrivateAttr,
     StringConstraints,
     TypeAdapter,
-    field_validator,
     model_validator,
 )
 from pydantic import ValidationError as PydanticValidationError
 
 from sensemem.content import AssetRef, Blob, ContentInput
-from sensemem.context_values import ContextBudget, ContextSupplement
 from sensemem.exceptions import ValidationError
-from sensemem.types import MemoryCategory, Modality
+from sensemem.types import Modality
 
 MAX_TEXT_CHARACTERS = 65_536
 # Bounds one decoded inline media value before any model or storage work. REST additionally caps
@@ -77,41 +72,12 @@ Seconds = Annotated[float, Field(gt=0.0)]
 Milliseconds = Annotated[int, Field(strict=True, ge=1)]
 # Zero is a real budget here -- a text-only bundle -- so this floor is not one.
 MediaItems = Annotated[int, Field(strict=True, ge=0)]
-# The published compilation defaults are the SDK value's, never a second copy of the numbers.
-_BUDGET = ContextBudget()
 
 
 class StrictModel(BaseModel):
     """Reject every field the public contract does not name."""
 
     model_config = ConfigDict(extra="forbid")
-
-
-class ContextSupplementInput(StrictModel):
-    """The shared temporary-evidence input used by REST and MCP compilation."""
-
-    content: Text
-    source: Source
-    observed_at: AwareDatetime | None = None
-    expires_at: AwareDatetime | None = None
-
-    @model_validator(mode="after")
-    def _expiry_follows_observation(self) -> ContextSupplementInput:
-        if (
-            self.observed_at is not None
-            and self.expires_at is not None
-            and self.expires_at <= self.observed_at
-        ):
-            raise ValueError("expires_at must follow observed_at")
-        return self
-
-
-def context_supplements(values: Sequence[ContextSupplementInput]) -> tuple[ContextSupplement, ...]:
-    """Decode already-validated transport values at the shared SDK boundary."""
-    return tuple(
-        ContextSupplement(item.content, item.source, item.observed_at, item.expires_at)
-        for item in values
-    )
 
 
 class InputText(StrictModel):
@@ -237,53 +203,6 @@ def _part_atom(part: InputPart) -> str | Blob | AssetRef:
         return part.text
     assert part._value is not None
     return part._value.blob if isinstance(part._value, _DecodedMedia) else part._value
-
-
-class ContextBudgetInput(StrictModel):
-    """Compilation bounds shared by REST and MCP context requests."""
-
-    max_chars: Chars = _BUDGET.max_chars
-    max_items: Limit = _BUDGET.max_items
-    # Grounded media parts, not their price: 0 compiles a text-only bundle, null lets
-    # max_chars alone decide.
-    max_media_items: MediaItems | None = None
-    memory_types: Annotated[list[MemoryCategory], Field(min_length=1)] | None = None
-    min_confidence: Confidence = _BUDGET.min_confidence
-    # ContextBudget.freshness is a timedelta; JSON carries the same bound as seconds.
-    freshness_seconds: Seconds | None = None
-    max_latency_ms: Milliseconds | None = None
-    selected_proofs: bool = False
-
-    @field_validator("freshness_seconds")
-    @classmethod
-    def validate_freshness_range(cls, value: float | None) -> float | None:
-        if value is None:
-            return None
-        try:
-            timedelta(seconds=value)
-        except OverflowError:
-            raise ValueError("freshness_seconds is outside the supported duration range") from None
-        return value
-
-
-def context_budget(request: ContextBudgetInput | None) -> ContextBudget | None:
-    """Translate the transport budget into the SDK value, which validates every bound."""
-    if request is None:
-        return None
-    return ContextBudget(
-        max_chars=request.max_chars,
-        max_items=request.max_items,
-        max_media_items=request.max_media_items,
-        memory_types=None if request.memory_types is None else frozenset(request.memory_types),
-        min_confidence=request.min_confidence,
-        freshness=(
-            None
-            if request.freshness_seconds is None
-            else timedelta(seconds=request.freshness_seconds)
-        ),
-        max_latency_ms=request.max_latency_ms,
-        selected_proofs=request.selected_proofs,
-    )
 
 
 def decode_base64(value: str) -> bytes:

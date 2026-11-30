@@ -1,4 +1,4 @@
-"""The typed MCP tool surface over one local memory boundary."""
+"""The typed MCP tool surface over one local SenseMem 2.0 Memory boundary."""
 
 from __future__ import annotations
 
@@ -9,16 +9,8 @@ from collections.abc import Callable, Mapping, Sequence
 from functools import wraps
 from importlib.metadata import version
 from time import perf_counter_ns
-from typing import Annotated, ParamSpec, TypeVar, cast
+from typing import TYPE_CHECKING, Annotated, ParamSpec, TypeVar, cast
 
-from mcp.server import MCPServer
-
-# MCP 2 exposes its default OTel middleware and trace extractor only from private _otel modules.
-from mcp.server._otel import OpenTelemetryMiddleware
-from mcp.server.context import CallNext, HandlerResult, ServerMiddleware, ServerRequestContext
-from mcp.server.mcpserver.exceptions import ToolError
-from mcp.shared._otel import extract_trace_context
-from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from opentelemetry import trace as otel_trace
 from opentelemetry.trace import SpanKind, StatusCode, Tracer
 from pydantic import (
@@ -30,15 +22,10 @@ from pydantic import (
 
 from sensemem.api.content import (
     Content,
-    ContextBudgetInput,
-    ContextSupplementInput,
     Identifier,
     Limit,
     content_input,
-    context_budget,
-    context_supplements,
 )
-from sensemem.api.deliberation import deliberation_lifespan
 from sensemem.api.errors import (
     ERROR_ENVELOPE_FIELDS,
     ErrorEnvelope,
@@ -48,66 +35,65 @@ from sensemem.api.errors import (
 )
 from sensemem.api.responses import (
     AnswerResponse,
-    ContextBundleResponse,
+    CompactionResponse,
     DeleteResponse,
-    ForgetResponse,
-    IdentityResponse,
+    LiveWindowResponse,
     MemoryResponse,
+    OperateResponse,
     PageResponse,
-    PerceptionResponse,
-    RegisterResponse,
-    ReinforceResponse,
+    RetentionResponse,
     SearchResponse,
-    UnlinkResponse,
+    TimelineResponse,
+    ZoomResponse,
+    zoom_response,
 )
 from sensemem.capabilities import MemoryCapabilities
-from sensemem.context_values import (
-    ContextBudget,
-)
 from sensemem.exceptions import SenseMemError, StorageError
-from sensemem.identity import (
-    PerceptionKind,
-)
 from sensemem.memory import Memory
 from sensemem.prompts import mcp as prompts
+from sensemem.records import RetentionPolicy
 from sensemem.spatial import ObservationContext, RetrievalScope
-from sensemem.types import AnswerPolicy, MemoryCategory
+from sensemem.types import AnswerPolicy, EventLevel, MemoryCategory, ZoomResolution
+
+if TYPE_CHECKING:
+    from mcp.server import MCPServer
+    from mcp.server.context import CallNext, HandlerResult, ServerMiddleware, ServerRequestContext
+    from mcp.types import CallToolResult, ToolAnnotations
 
 LOGGER = logging.getLogger(__name__)
 _MCP_TOTAL = "sensemem.transport.server_total_ms"
 _Cursor = Annotated[str, StringConstraints(min_length=1)]
-# The advertised tool defaults are read from the SDK value, so the prose and the schema cannot
-# drift from ContextBudget.
-_BUDGET = ContextBudget()
-_READ_ONLY = ToolAnnotations(read_only_hint=True, open_world_hint=False)
-# Used for retrieval tools (may cache a spoken-query transcript) and reinforcement (accumulates
-# `access_count`, so a repeated call is not the same as one call).
-_NON_IDEMPOTENT_WRITE = ToolAnnotations(
-    read_only_hint=False,
-    destructive_hint=False,
-    idempotent_hint=False,
-    open_world_hint=False,
+_TimelineLimit = Annotated[int, Field(strict=True, ge=1, le=1_000)]
+_GapSeconds = Annotated[float, Field(ge=0.0, allow_inf_nan=False)]
+_MinAtomic = Annotated[int, Field(strict=True, ge=1)]
+_StartMs = Annotated[int, Field(strict=True, ge=0)]
+_Fps = Annotated[float, Field(gt=0.0, allow_inf_nan=False)]
+_MaxFrames = Annotated[int, Field(strict=True, ge=1, le=64)]
+_NonNegInt = Annotated[int, Field(strict=True, ge=0)]
+_NonNegFloat = Annotated[float, Field(ge=0.0, allow_inf_nan=False)]
+
+_CAPTURE_DESCRIPTION = (
+    "Commit one memory immediately without calling any model; settle makes it searchable later."
 )
-_IDEMPOTENT_WRITE = ToolAnnotations(
-    read_only_hint=False,
-    destructive_hint=False,
-    idempotent_hint=True,
-    open_world_hint=False,
+_COMPACT_EVENTS_DESCRIPTION = (
+    "Idempotently compact uncompacted atomic events into episodes and day summaries."
 )
-_DELETE = ToolAnnotations(
-    read_only_hint=False,
-    destructive_hint=True,
-    idempotent_hint=True,
-    open_world_hint=False,
+_APPLY_RETENTION_DESCRIPTION = (
+    "Apply Hot -> Warm -> Cold tiered media retention under budget or TTL limits."
 )
-# Erasure is destructive and, unlike a delete, cannot be repeated: the second call reports the
-# person as unknown, so a retry after a dropped response is not the same call.
-_ERASE = ToolAnnotations(
-    read_only_hint=False,
-    destructive_hint=True,
-    idempotent_hint=False,
-    open_world_hint=False,
+
+_TOOLED_OPERATIONS = frozenset(
+    {
+        "ask",
+        "transcribe",
+        "browse_timeline",
+        "search_events",
+        "live_window",
+        "zoom_in",
+        "operate",
+    }
 )
+_WRITTEN_TOOLED_OPERATIONS = frozenset({"describe_vision", "compact_events", "apply_retention"})
 
 
 def _error_codes(root: type[SenseMemError]) -> frozenset[str]:
@@ -117,52 +103,48 @@ def _error_codes(root: type[SenseMemError]) -> frozenset[str]:
     return frozenset(codes)
 
 
-# Derived rather than listed. A hand-maintained set silently loses every new exception class to the
-# middleware's validation_error overwrite, which is how model_output_truncated was destroyed.
 _STABLE_ERROR_CODES = _error_codes(SenseMemError) | {"internal_error"}
 
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
 
 
+def _annotations() -> dict[str, ToolAnnotations]:
+    from mcp.types import ToolAnnotations
+
+    return {
+        "read_only": ToolAnnotations(read_only_hint=True, open_world_hint=False),
+        "non_idempotent_write": ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=False,
+        ),
+        "idempotent_write": ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ),
+        "delete": ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=True,
+            open_world_hint=False,
+        ),
+    }
+
+
 def build_mcp_server(
     memory: Memory,
     *,
-    identity_operations: bool = True,
-    embodied_operations: bool = True,
     write_operations: bool = True,
     tracer: Tracer | None = None,
-    deliberate_every: float | None = None,
 ) -> MCPServer[None]:
-    """Expose the typed agent tool surface without taking ownership of memory.
+    """Expose the 13-tool SenseMem 2.0 MCP surface without taking ownership of memory."""
+    from mcp.server import MCPServer
+    from mcp.server._otel import OpenTelemetryMiddleware
 
-    Every tool is one call on the injected Memory: the embodied and identity tools are
-    reachable here for the same reason the common-path tools are, because this server runs in the
-    process that holds it.
-
-    The three switches are the host's choice about which authority an agent holds. All default to
-    True, which is the published thirteen-tool surface; each False withholds its group by never
-    registering it, because a tool an agent cannot see is better than one it must be trusted not
-    to call, and the server instructions say which groups are missing.
-
-    - identity_operations: naming, reading, unlinking and erasing a person.
-    - embodied_operations: perceive_memory. Recognition keeps face and voice identities
-      separate. Only a host-authored SDK operation may confirm a binding.
-    - write_operations: add_memory, delete_memory and reinforce_memories.
-
-    With all three False the surface is exactly the five read tools -- search_memories,
-    ask_memory, compile_context, get_memory and list_memories -- which is
-    recall and compile alone.
-
-    deliberate_every is the same opt-in slow loop create_app takes, off by default: a
-    number of seconds after which this process runs consolidate() on the memory it serves, in
-    the server lifespan. No tool reaches the control plane, and one physical data_dir has one
-    live owner, so without it an MCP-only deployment records QUERY_FAILURE signals that
-    nothing ever reads. It is refused when no consolidation backend is configured, or when the
-    interval is not a positive number of seconds.
-    """
-    # Populated from the tools actually registered on this server before returning, so withheld
-    # tools are absent from strict argument validation and telemetry alike.
     tool_arguments: dict[str, frozenset[str]] = {}
     transport_telemetry = _request_telemetry(
         tracer or otel_trace.get_tracer("sensemem.api.mcp"),
@@ -172,29 +154,14 @@ def build_mcp_server(
         "sensemem",
         title="SenseMem Memory",
         description=prompts.SERVER_DESCRIPTION,
-        # Read once here because MCP fixes instructions at construction: an agent learns the
-        # configured composition when it connects instead of spending a tool call or discovering
-        # a missing backend by failing. /healthz reports the same view per request, so a
-        # composition swapped behind a long-lived server stays visible there.
-        instructions=_instructions(
-            memory.capabilities,
-            identity_operations=identity_operations,
-            embodied_operations=embodied_operations,
-            write_operations=write_operations,
-        ),
+        instructions=_instructions(memory.capabilities, write_operations=write_operations),
         version=version("sensemem"),
-        lifespan=(
-            None if deliberate_every is None else deliberation_lifespan(memory, deliberate_every)
-        ),
         middleware=[
             transport_telemetry,
             _request_admission(memory),
             _strict_tool_arguments(tool_arguments),
         ],
     )
-    # MCP 2 installs its generic OpenTelemetry middleware outside every user middleware. Keep the
-    # privacy-bounded SenseMem transport span as the sole server boundary: retaining both counts
-    # every request twice and lets the generic span publish arbitrary tool names and request IDs.
     server.middleware[:] = [
         transport_telemetry,
         *(
@@ -205,19 +172,75 @@ def build_mcp_server(
         ),
     ]
 
-    @server.tool(description=prompts.SEARCH_MEMORIES_DESCRIPTION, annotations=_NON_IDEMPOTENT_WRITE)
+    @server.resource(
+        "sensemem://memories/{memory_id}/assets/{asset_id}",
+        name="memory_asset",
+        description=prompts.MEMORY_ASSET_DESCRIPTION,
+        mime_type="application/octet-stream",
+    )
+    def read_memory_asset(memory_id: str, asset_id: str) -> bytes:
+        return memory.read_asset(memory_id, asset_id).data
+
+    annotations = _annotations()
+    _register_recall_tools(server, memory, annotations)
+    _register_read_tools(server, memory, annotations)
+    _register_write_tools(server, memory, annotations, enabled=write_operations)
+    tool_arguments.update(
+        {
+            tool.name: frozenset(inspect.signature(tool.fn).parameters)
+            for tool in server._tool_manager.list_tools()
+        }
+    )
+    return server
+
+
+def _register_recall_tools(
+    server: MCPServer[None],
+    memory: Memory,
+    annotations: Mapping[str, ToolAnnotations],
+) -> None:
+    read_only = annotations["read_only"]
+    non_idempotent = annotations["non_idempotent_write"]
+
+    @server.tool(description=prompts.BROWSE_TIMELINE_DESCRIPTION, annotations=read_only)
     @_stable_errors
-    def search_memories(
-        query: Annotated[Content, Field(description=prompts.QUERY_DESCRIPTION)],
-        limit: Annotated[
-            Limit,
-            Field(description=prompts.SEARCH_MEMORIES_LIMIT_DESCRIPTION),
-        ] = 10,
-        memory_type: Annotated[
-            MemoryCategory | None, Field(description=prompts.MEMORY_TYPE_FILTER_DESCRIPTION)
+    def browse_timeline(
+        start: Annotated[
+            AwareDatetime | None, Field(description=prompts.BROWSE_TIMELINE_START_DESCRIPTION)
         ] = None,
-        reference_at: Annotated[
-            AwareDatetime | None, Field(description=prompts.REFERENCE_AT_DESCRIPTION)
+        end: Annotated[
+            AwareDatetime | None, Field(description=prompts.BROWSE_TIMELINE_END_DESCRIPTION)
+        ] = None,
+        level: Annotated[
+            EventLevel | None, Field(description=prompts.EVENT_LEVEL_DESCRIPTION)
+        ] = None,
+        stream_id: Annotated[
+            Identifier | None, Field(description=prompts.STREAM_ID_DESCRIPTION)
+        ] = None,
+        include_live: Annotated[
+            bool, Field(strict=True, description=prompts.INCLUDE_LIVE_DESCRIPTION)
+        ] = True,
+        limit: Annotated[
+            _TimelineLimit, Field(description=prompts.BROWSE_TIMELINE_LIMIT_DESCRIPTION)
+        ] = 50,
+    ) -> TimelineResponse:
+        entries = memory.browse_timeline(
+            start=start,
+            end=end,
+            level=level,
+            stream_id=stream_id,
+            include_live=include_live,
+            limit=limit,
+        )
+        return TimelineResponse.model_validate({"entries": entries})
+
+    @server.tool(description=prompts.SEARCH_EVENTS_DESCRIPTION, annotations=non_idempotent)
+    @_stable_errors
+    def search_events(
+        query: Annotated[Content, Field(description=prompts.QUERY_DESCRIPTION)],
+        limit: Annotated[Limit, Field(description=prompts.SEARCH_EVENTS_LIMIT_DESCRIPTION)] = 10,
+        level: Annotated[
+            EventLevel | None, Field(description=prompts.EVENT_LEVEL_DESCRIPTION)
         ] = None,
         occurred_from: Annotated[
             AwareDatetime | None,
@@ -227,37 +250,84 @@ def build_mcp_server(
             AwareDatetime | None,
             Field(description=prompts.SEARCH_MEMORIES_OCCURRED_UNTIL_DESCRIPTION),
         ] = None,
-        scope: Annotated[
-            RetrievalScope | None, Field(description=prompts.SCOPE_DESCRIPTION)
+        stream_id: Annotated[
+            Identifier | None, Field(description=prompts.STREAM_ID_DESCRIPTION)
         ] = None,
-        explain: Annotated[
-            bool,
-            Field(description=prompts.SEARCH_MEMORIES_EXPLAIN_DESCRIPTION),
-        ] = False,
+        include_live: Annotated[
+            bool, Field(strict=True, description=prompts.INCLUDE_LIVE_DESCRIPTION)
+        ] = True,
     ) -> SearchResponse:
-        result = memory.search(
+        result = memory.search_events(
             content_input(query),
             limit=limit,
-            memory_type=memory_type,
-            reference_at=reference_at,
+            level=level,
             occurred_from=occurred_from,
             occurred_until=occurred_until,
-            scope=scope,
-            explain=explain,
+            stream_id=stream_id,
+            include_live=include_live,
         )
         return SearchResponse.model_validate(result)
 
-    @server.tool(description=prompts.ASK_MEMORY_DESCRIPTION, annotations=_NON_IDEMPOTENT_WRITE)
+    @server.tool(description=prompts.LIVE_WINDOW_DESCRIPTION, annotations=read_only)
     @_stable_errors
-    def ask_memory(
-        question: Annotated[
-            Content,
-            Field(description=prompts.ASK_MEMORY_QUESTION_DESCRIPTION),
+    def live_window(
+        stream_id: Annotated[
+            Identifier | None, Field(description=prompts.STREAM_ID_DESCRIPTION)
+        ] = None,
+    ) -> LiveWindowResponse:
+        snapshots = memory.live_window(stream_id=stream_id)
+        return LiveWindowResponse.model_validate({"snapshots": snapshots})
+
+    @server.tool(description=prompts.ZOOM_IN_DESCRIPTION, annotations=read_only)
+    @_stable_errors
+    def zoom_in(
+        event_id: Annotated[Identifier, Field(description=prompts.ZOOM_IN_EVENT_ID_DESCRIPTION)],
+        start_ms: Annotated[
+            _StartMs | None, Field(description=prompts.ZOOM_IN_START_MS_DESCRIPTION)
+        ] = None,
+        end_ms: Annotated[
+            _StartMs | None, Field(description=prompts.ZOOM_IN_END_MS_DESCRIPTION)
+        ] = None,
+        resolution: Annotated[
+            ZoomResolution, Field(description=prompts.ZOOM_IN_RESOLUTION_DESCRIPTION)
+        ] = ZoomResolution.CLIP,
+        fps: Annotated[_Fps, Field(description=prompts.ZOOM_IN_FPS_DESCRIPTION)] = 2.0,
+        max_frames: Annotated[
+            _MaxFrames, Field(description=prompts.ZOOM_IN_MAX_FRAMES_DESCRIPTION)
+        ] = 16,
+    ) -> ZoomResponse:
+        return zoom_response(
+            memory.zoom_in(
+                event_id,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                resolution=resolution,
+                fps=fps,
+                max_frames=max_frames,
+            )
+        )
+
+    @server.tool(description=prompts.OPERATE_DESCRIPTION, annotations=read_only)
+    @_stable_errors
+    def operate(
+        operation: Annotated[
+            str | dict[str, JsonValue],
+            Field(description=prompts.OPERATE_OPERATION_DESCRIPTION),
         ],
-        limit: Annotated[
-            Limit,
-            Field(description=prompts.ASK_MEMORY_LIMIT_DESCRIPTION),
-        ] = 5,
+        evidence_ids: Annotated[
+            tuple[Identifier, ...] | None,
+            Field(description=prompts.OPERATE_EVIDENCE_IDS_DESCRIPTION),
+        ] = None,
+        query: Annotated[str, Field(description=prompts.OPERATE_QUERY_DESCRIPTION)] = "",
+    ) -> OperateResponse:
+        outcome = memory.operate(operation, evidence_ids=evidence_ids, query=query)
+        return OperateResponse.model_validate(outcome)
+
+    @server.tool(description=prompts.ASK_MEMORY_DESCRIPTION, annotations=non_idempotent)
+    @_stable_errors
+    def ask(
+        question: Annotated[Content, Field(description=prompts.ASK_MEMORY_QUESTION_DESCRIPTION)],
+        limit: Annotated[Limit, Field(description=prompts.ASK_MEMORY_LIMIT_DESCRIPTION)] = 5,
         memory_type: Annotated[
             MemoryCategory | None, Field(description=prompts.MEMORY_TYPE_FILTER_DESCRIPTION)
         ] = None,
@@ -281,108 +351,47 @@ def build_mcp_server(
         )
         return AnswerResponse.model_validate(result)
 
-    # The same annotation search_memories carries, because it is the same side effect: the
-    # shared retrieval path may cache a transcript for spoken query media. Compiling stores no
-    # memory, but it is not read-only, so the honest hint is the one search already publishes.
-    @server.tool(description=prompts.COMPILE_CONTEXT_DESCRIPTION, annotations=_NON_IDEMPOTENT_WRITE)
-    @_stable_errors
-    def compile_context(
-        goal: Annotated[Content, Field(description=prompts.GOAL_DESCRIPTION)],
-        budget: Annotated[
-            ContextBudgetInput | None,
-            Field(
-                description=prompts.budget_description(
-                    max_chars=_BUDGET.max_chars, max_items=_BUDGET.max_items
-                )
-            ),
-        ] = None,
-        reference_at: Annotated[
-            AwareDatetime | None, Field(description=prompts.REFERENCE_AT_DESCRIPTION)
-        ] = None,
-        scope: Annotated[
-            RetrievalScope | None, Field(description=prompts.SCOPE_DESCRIPTION)
-        ] = None,
-        allow_partial_sources: Annotated[
-            bool,
-            Field(
-                strict=True,
-                description=prompts.COMPILE_CONTEXT_ALLOW_PARTIAL_SOURCES_DESCRIPTION,
-            ),
-        ] = False,
-        supplements: Annotated[
-            tuple[ContextSupplementInput, ...],
-            Field(description=prompts.COMPILE_CONTEXT_SUPPLEMENTS_DESCRIPTION),
-        ] = (),
-    ) -> ContextBundleResponse:
-        return ContextBundleResponse.model_validate(
-            memory.compile(
-                content_input(goal),
-                budget=context_budget(budget),
-                reference_at=reference_at,
-                scope=scope,
-                allow_partial_sources=allow_partial_sources,
-                supplements=context_supplements(supplements),
-            ).document()
-        )
 
-    @server.resource(
-        "sensemem://memories/{memory_id}/assets/{asset_id}",
-        name="memory_asset",
-        description=prompts.MEMORY_ASSET_DESCRIPTION,
-        mime_type="application/octet-stream",
-    )
-    def read_memory_asset(memory_id: str, asset_id: str) -> bytes:
-        return memory.read_asset(memory_id, asset_id).data
+def _register_read_tools(
+    server: MCPServer[None],
+    memory: Memory,
+    annotations: Mapping[str, ToolAnnotations],
+) -> None:
+    read_only = annotations["read_only"]
 
-    @server.tool(description=prompts.GET_MEMORY_DESCRIPTION, annotations=_READ_ONLY)
+    @server.tool(description=prompts.GET_MEMORY_DESCRIPTION, annotations=read_only)
     @_stable_errors
     def get_memory(
         memory_id: Annotated[Identifier, Field(description=prompts.MEMORY_ID_DESCRIPTION)],
     ) -> MemoryResponse:
         return MemoryResponse.model_validate(memory.get(memory_id))
 
-    @server.tool(description=prompts.LIST_MEMORIES_DESCRIPTION, annotations=_READ_ONLY)
+    @server.tool(description=prompts.LIST_MEMORIES_DESCRIPTION, annotations=read_only)
     @_stable_errors
     def list_memories(
-        limit: Annotated[
-            Limit,
-            Field(description=prompts.LIST_MEMORIES_LIMIT_DESCRIPTION),
-        ] = 100,
+        limit: Annotated[Limit, Field(description=prompts.LIST_MEMORIES_LIMIT_DESCRIPTION)] = 100,
         cursor: Annotated[
-            _Cursor | None,
-            Field(description=prompts.LIST_MEMORIES_CURSOR_DESCRIPTION),
+            _Cursor | None, Field(description=prompts.LIST_MEMORIES_CURSOR_DESCRIPTION)
         ] = None,
     ) -> PageResponse:
-        page = memory.list(limit=limit, cursor=cursor)
-        return PageResponse.model_validate(page)
-
-    _register_write_tools(server, memory, enabled=write_operations)
-    _register_embodied_tools(server, memory, enabled=embodied_operations)
-    _register_identity_tools(server, memory, enabled=identity_operations)
-    tool_arguments.update(
-        {
-            tool.name: frozenset(inspect.signature(tool.fn).parameters)
-            for tool in server._tool_manager.list_tools()
-        }
-    )
-    return server
+        return PageResponse.model_validate(memory.list(limit=limit, cursor=cursor))
 
 
-def _register_write_tools(server: MCPServer[None], memory: Memory, *, enabled: bool) -> None:
-    """Register the tools that mutate stored memory, unless the host withheld them.
-
-    Adding a record, deleting one, and moving the ranker are the three tools whose purpose is a
-    durable change. A host that wants an agent to consume context and nothing else builds the
-    server with write_operations=False. ask_memory stays: it is a recall surface, and the
-    reinforcement it records for the memories its answer cited is the owner's
-    reinforce_on_answer setting rather than a capability this switch grants.
-    """
+def _register_write_tools(
+    server: MCPServer[None],
+    memory: Memory,
+    annotations: Mapping[str, ToolAnnotations],
+    *,
+    enabled: bool,
+) -> None:
     if not enabled:
         return
+    idempotent = annotations["idempotent_write"]
+    delete = annotations["delete"]
 
-    @server.tool(description=prompts.ADD_MEMORY_DESCRIPTION, annotations=_IDEMPOTENT_WRITE)
+    @server.tool(description=prompts.ADD_MEMORY_DESCRIPTION, annotations=idempotent)
     @_stable_errors
-    def add_memory(
+    def remember(
         content: Annotated[Content, Field(description=prompts.CONTENT_DESCRIPTION)],
         occurred_at: Annotated[
             AwareDatetime | None,
@@ -400,10 +409,7 @@ def _register_write_tools(server: MCPServer[None], memory: Memory, *, enabled: b
             MemoryCategory,
             Field(description=prompts.ADD_MEMORY_MEMORY_TYPE_DESCRIPTION),
         ] = MemoryCategory.SEMANTIC,
-        context: Annotated[
-            ObservationContext | None,
-            Field(description=prompts.ADD_MEMORY_CONTEXT_DESCRIPTION),
-        ] = None,
+        context: ObservationContext | None = None,
     ) -> MemoryResponse:
         record = memory.add(
             content_input(content),
@@ -415,108 +421,84 @@ def _register_write_tools(server: MCPServer[None], memory: Memory, *, enabled: b
         )
         return MemoryResponse.model_validate(record)
 
-    @server.tool(description=prompts.DELETE_MEMORY_DESCRIPTION, annotations=_DELETE)
+    @server.tool(description=_CAPTURE_DESCRIPTION, annotations=idempotent)
+    @_stable_errors
+    def capture(
+        content: Annotated[Content, Field(description=prompts.CONTENT_DESCRIPTION)],
+        occurred_at: Annotated[
+            AwareDatetime | None,
+            Field(description=prompts.ADD_MEMORY_OCCURRED_AT_DESCRIPTION),
+        ] = None,
+        occurred_end: Annotated[
+            AwareDatetime | None,
+            Field(description=prompts.ADD_MEMORY_OCCURRED_END_DESCRIPTION),
+        ] = None,
+        metadata: Annotated[
+            dict[str, JsonValue] | None,
+            Field(description=prompts.ADD_MEMORY_METADATA_DESCRIPTION),
+        ] = None,
+        memory_type: Annotated[
+            MemoryCategory,
+            Field(description=prompts.ADD_MEMORY_MEMORY_TYPE_DESCRIPTION),
+        ] = MemoryCategory.SEMANTIC,
+        context: ObservationContext | None = None,
+    ) -> MemoryResponse:
+        record = memory.capture(
+            content_input(content),
+            occurred_at=occurred_at,
+            occurred_end=occurred_end,
+            metadata=metadata,
+            memory_type=memory_type,
+            context=context,
+        )
+        return MemoryResponse.model_validate(record)
+
+    @server.tool(description=prompts.DELETE_MEMORY_DESCRIPTION, annotations=delete)
     @_stable_errors
     def delete_memory(
         memory_id: Annotated[Identifier, Field(description=prompts.MEMORY_ID_DESCRIPTION)],
     ) -> DeleteResponse:
         return DeleteResponse(deleted=memory.delete(memory_id))
 
-    @server.tool(
-        description=prompts.REINFORCE_MEMORIES_DESCRIPTION, annotations=_NON_IDEMPOTENT_WRITE
-    )
+    @server.tool(description=_COMPACT_EVENTS_DESCRIPTION, annotations=idempotent)
     @_stable_errors
-    def reinforce_memories(
-        memory_ids: Annotated[
-            tuple[Identifier, ...],
-            Field(
-                min_length=1,
-                max_length=100,
-                description=prompts.REINFORCE_MEMORIES_MEMORY_IDS_DESCRIPTION,
-            ),
-        ],
-    ) -> ReinforceResponse:
-        return ReinforceResponse(reinforced=memory.reinforce(memory_ids))
-
-
-def _register_embodied_tools(server: MCPServer[None], memory: Memory, *, enabled: bool) -> None:
-    """Register the embodied tools, unless the host withheld them.
-
-    Recognition caches source-local observations. Binding a voice to a face requires an
-    explicit host-authored SDK operation and is never inferred by a tool call.
-    """
-    if not enabled:
-        return
-
-    @server.tool(description=prompts.PERCEIVE_MEMORY_DESCRIPTION, annotations=_NON_IDEMPOTENT_WRITE)
-    @_stable_errors
-    def perceive_memory(
-        memory_id: Annotated[Identifier, Field(description=prompts.MEMORY_ID_DESCRIPTION)],
-        kinds: Annotated[
-            frozenset[PerceptionKind] | None,
-            Field(
-                description=prompts.PERCEIVE_MEMORY_KINDS_DESCRIPTION,
-                min_length=1,
-            ),
+    def compact_events(
+        stream_id: Annotated[
+            Identifier | None, Field(description=prompts.STREAM_ID_DESCRIPTION)
         ] = None,
-    ) -> PerceptionResponse:
-        return PerceptionResponse.model_validate(memory.perceive(memory_id, kinds=kinds))
+        episode_gap_seconds: _GapSeconds = 300.0,
+        min_atomic_per_episode: _MinAtomic = 2,
+    ) -> CompactionResponse:
+        report = memory.compact_events(
+            stream_id=stream_id,
+            episode_gap_seconds=episode_gap_seconds,
+            min_atomic_per_episode=min_atomic_per_episode,
+        )
+        return CompactionResponse.model_validate(report)
 
-
-def _register_identity_tools(
-    server: MCPServer[None],
-    memory: Memory,
-    *,
-    enabled: bool,
-) -> None:
-    """Register the identity tools, unless the host withheld them.
-
-    Naming a person, splitting a wrong merge and erasing them are host authority, and every one
-    of them is recorded in the operation log: naming and splitting are reversible through
-    rollback(), and erasure leaves an irreversible row so the request stays auditable.
-    Reading who somebody is changes nothing and logs nothing. A host that does not want an agent
-    holding that authority builds the server with identity_operations=False, and then these
-    four tools are never registered at all -- an agent cannot call a tool it cannot see, which
-    is stronger than trusting it not to.
-    """
-    if not enabled:
-        return
-
-    @server.tool(description=prompts.REGISTER_IDENTITY_DESCRIPTION, annotations=_IDEMPOTENT_WRITE)
+    @server.tool(description=_APPLY_RETENTION_DESCRIPTION, annotations=idempotent)
     @_stable_errors
-    def register_identity(
-        identity_id: Annotated[Identifier, Field(description=prompts.IDENTITY_ID_DESCRIPTION)],
-        name: Annotated[Identifier, Field(description=prompts.PERSON_NAME_DESCRIPTION)],
-        relationship: Annotated[
-            Identifier | None, Field(description=prompts.RELATIONSHIP_DESCRIPTION)
-        ] = None,
-    ) -> RegisterResponse:
-        memory.register_identity(identity_id, name, relationship=relationship)
-        return RegisterResponse(registered=True)
-
-    @server.tool(description=prompts.GET_IDENTITY_DESCRIPTION, annotations=_READ_ONLY)
-    @_stable_errors
-    def get_identity(
-        identity_id: Annotated[Identifier, Field(description=prompts.IDENTITY_ID_DESCRIPTION)],
-    ) -> IdentityResponse:
-        return IdentityResponse(identity=memory.identity(identity_id))
-
-    @server.tool(description=prompts.UNLINK_IDENTITY_DESCRIPTION, annotations=_DELETE)
-    @_stable_errors
-    def unlink_identity(
-        alias_id: Annotated[
-            Identifier,
-            Field(description=prompts.UNLINK_IDENTITY_ALIAS_ID_DESCRIPTION),
-        ],
-    ) -> UnlinkResponse:
-        return UnlinkResponse(restored_identity_id=memory.unlink_identity(alias_id))
-
-    @server.tool(description=prompts.FORGET_IDENTITY_DESCRIPTION, annotations=_ERASE)
-    @_stable_errors
-    def forget_identity(
-        identity_id: Annotated[Identifier, Field(description=prompts.IDENTITY_ID_DESCRIPTION)],
-    ) -> ForgetResponse:
-        return ForgetResponse(erasure=memory.forget_identity(identity_id))
+    def apply_retention(
+        max_hot_bytes: _NonNegInt | None = None,
+        max_warm_bytes: _NonNegInt | None = None,
+        hot_ttl_seconds: _NonNegFloat | None = None,
+        warm_ttl_seconds: _NonNegFloat | None = None,
+        now: AwareDatetime | None = None,
+    ) -> RetentionResponse:
+        policy = (
+            None
+            if all(
+                value is None
+                for value in (max_hot_bytes, max_warm_bytes, hot_ttl_seconds, warm_ttl_seconds)
+            )
+            else RetentionPolicy(
+                max_hot_bytes=max_hot_bytes,
+                max_warm_bytes=max_warm_bytes,
+                hot_ttl_seconds=hot_ttl_seconds,
+                warm_ttl_seconds=warm_ttl_seconds,
+            )
+        )
+        return RetentionResponse.model_validate(memory.apply_retention(policy, now=now))
 
 
 def _request_admission(memory: Memory) -> ServerMiddleware[None]:
@@ -542,7 +524,7 @@ def _request_admission(memory: Memory) -> ServerMiddleware[None]:
         finally:
             slots.release()
 
-    return cast(ServerMiddleware[None], admit)
+    return cast("ServerMiddleware[None]", admit)
 
 
 def _stable_errors(
@@ -550,6 +532,8 @@ def _stable_errors(
 ) -> Callable[_P, _T]:
     @wraps(operation)
     def guarded(*args: _P.args, **kwargs: _P.kwargs) -> _T:
+        from mcp.server.mcpserver.exceptions import ToolError
+
         try:
             return operation(*args, **kwargs)
         except Exception as error:
@@ -569,38 +553,15 @@ def _strict_tool_arguments(
     ) -> HandlerResult:
         params = context.params or {}
         if context.method == "tools/call":
-            allowed = tool_arguments.get(str(params.get("name", "")))
-            if allowed is None:
-                return _error_result(
-                    "validation_error", "tool does not exist", reason="unknown_field"
-                )
-            arguments = params.get("arguments")
-            if isinstance(arguments, Mapping):
-                unknown = set(arguments).difference(allowed)
-                if unknown:
-                    return _error_result(
-                        "validation_error",
-                        "tool arguments contain unknown fields",
-                        reason="unknown_field",
-                        issues=tuple(
-                            ErrorIssue(
-                                location=("arguments", name),
-                                message="Extra inputs are not permitted",
-                                type="extra_forbidden",
-                            )
-                            for name in sorted(unknown)
-                        ),
-                    )
+            rejection = _validate_call_arguments(tool_arguments, params)
+            if rejection is not None:
+                return rejection
         result = await call_next(context)
         if (
             context.method == "tools/call"
             and isinstance(result, dict)
             and result.get("isError") is True
         ):
-            # A tool body signals failure by raising, and the MCP runtime prefixes that message with
-            # "Error executing tool <name>: ". Re-emit the envelope on its own so one bare
-            # `json.loads` of the text works for every failure, including the recoverable ones an
-            # agent parses to decide whether to retry.
             envelope = _stable_envelope(result)
             return _envelope_result(
                 envelope
@@ -611,13 +572,43 @@ def _strict_tool_arguments(
             )
         return result
 
-    return cast(ServerMiddleware[None], validate)
+    return cast("ServerMiddleware[None]", validate)
+
+
+def _validate_call_arguments(
+    tool_arguments: Mapping[str, frozenset[str]],
+    params: Mapping[str, object],
+) -> CallToolResult | None:
+    allowed = tool_arguments.get(str(params.get("name", "")))
+    if allowed is None:
+        return _error_result("validation_error", "tool does not exist", reason="unknown_field")
+    arguments = params.get("arguments")
+    if isinstance(arguments, Mapping):
+        unknown = set(arguments).difference(allowed)
+        if unknown:
+            return _error_result(
+                "validation_error",
+                "tool arguments contain unknown fields",
+                reason="unknown_field",
+                issues=tuple(
+                    ErrorIssue(
+                        location=("arguments", name),
+                        message="Extra inputs are not permitted",
+                        type="extra_forbidden",
+                    )
+                    for name in sorted(unknown)
+                ),
+            )
+    return None
 
 
 def _request_telemetry(
     tracer: Tracer,
     tool_arguments: Mapping[str, frozenset[str]],
 ) -> ServerMiddleware[None]:
+    from mcp.shared._otel import extract_trace_context
+    from mcp.types import CallToolResult
+
     async def observe(
         context: ServerRequestContext[None, object],
         call_next: CallNext,
@@ -655,46 +646,17 @@ def _request_telemetry(
                 span.set_status(StatusCode.ERROR)
             return result
 
-    return cast(ServerMiddleware[None], observe)
-
-
-# Which of MemoryCapabilities.operations one of the thirteen tools can actually reach, mirroring
-# app._ROUTED_OPERATIONS. Consolidation, cognitive forgetting and rollback stay with the owning
-# process (docs/architecture.md), so the greeting's prose and its JSON must agree that there is no
-# consolidate here; perceive reaches a tool only when the host opts in, and so do
-# formation and describe_vision, which run on the write path alone -- a read-only server has
-# no tool that forms, and none that captions a frame. transcribe stays unconditional: a read
-# tool transcribes the audio a caller asks its question with.
-_TOOLED_OPERATIONS = frozenset({"ask", "transcribe"})
-_EMBODIED_TOOLED_OPERATIONS = frozenset({"perceive"})
-_WRITTEN_TOOLED_OPERATIONS = frozenset({"formation", "describe_vision"})
+    return cast("ServerMiddleware[None]", observe)
 
 
 def _instructions(
     capabilities: MemoryCapabilities,
     *,
-    identity_operations: bool = True,
-    embodied_operations: bool = True,
     write_operations: bool = True,
 ) -> str:
-    """Render the declared capability view an agent reads when it connects.
-
-    The document is MemoryCapabilities.document() -- the same object /healthz serves and
-    sensemem doctor prints -- rather than a prose subset that used to omit every model
-    identity and every non-embedding modality set, narrowed to the operations this server's tools
-    serve so operations cannot name one an agent will not find. MCP fixes instructions at
-    construction, so this is a snapshot of the composition the server was built with; /healthz
-    is the live one.
-    """
-    served = (
-        _TOOLED_OPERATIONS
-        | (_EMBODIED_TOOLED_OPERATIONS if embodied_operations else frozenset())
-        | (_WRITTEN_TOOLED_OPERATIONS if write_operations else frozenset())
-    )
+    served = _TOOLED_OPERATIONS | (_WRITTEN_TOOLED_OPERATIONS if write_operations else frozenset())
     return prompts.server_instructions(
         capabilities.document(served=served),
-        identity_operations=identity_operations,
-        embodied_operations=embodied_operations,
         write_operations=write_operations,
     )
 
@@ -704,8 +666,6 @@ def _error_json(error: Exception) -> str:
 
 
 def _tool_error(error: Exception) -> ErrorEnvelope:
-    # MCP runs in the owner process as the same user, so a subject naming local state is already
-    # visible to the caller. Unauthenticated REST withholds the same value.
     return exception_envelope(
         error,
         redact_private_subject=False,
@@ -726,6 +686,8 @@ def _error_result(
 
 
 def _envelope_result(envelope: ErrorEnvelope | Mapping[str, object]) -> CallToolResult:
+    from mcp.types import CallToolResult, TextContent
+
     payload = (
         envelope.model_dump(mode="json") if isinstance(envelope, ErrorEnvelope) else dict(envelope)
     )

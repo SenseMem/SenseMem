@@ -1,7 +1,8 @@
-"""REST request and response contracts, independent of application routing."""
+"""REST request contracts, independent of application routing."""
 
 from __future__ import annotations
 
+import math
 from typing import Annotated
 
 from pydantic import (
@@ -13,27 +14,18 @@ from pydantic import (
 
 from sensemem.api.content import (
     Content,
-    ContextBudgetInput,
-    ContextSupplementInput,
+    Filename,
     Identifier,
     Limit,
+    MediaType,
     StrictModel,
+    decode_base64,
 )
-from sensemem.identity import (
-    ConsentState,
-    PerceptionKind,
-)
+from sensemem.content import Blob
 from sensemem.spatial import ObservationContext, RetrievalScope
-from sensemem.types import AnswerPolicy, MemoryCategory
+from sensemem.types import AnswerPolicy, EventLevel, MemoryCategory, ZoomResolution
 
-# The same identifier inside a request body, where PathParameter does not apply. Constrained
-# here rather than only in the SDK so a malformed ID fails validation on every route alike.
 _BodyMemoryId = Identifier
-# A bounded plain string for person-facing text -- a name or relationship label -- the same shape
-# the MCP register_identity tool's name/relationship arguments use. Named separately from
-# _BodyMemoryId so a future ID-specific tightening of that type cannot silently start rejecting
-# names too.
-_PersonText = Identifier
 
 
 class MemoryCreate(StrictModel):
@@ -75,28 +67,13 @@ class QueryRequest(StrictModel):
         return self
 
 
-class ReinforceRequest(StrictModel):
-    memory_ids: Annotated[list[_BodyMemoryId], Field(min_length=1, max_length=100)]
-
-
 class AnswerRequest(StrictModel):
     question: Content
     limit: Limit = 5
     memory_type: MemoryCategory | None = None
     reference_at: AwareDatetime | None = None
     scope: RetrievalScope | None = None
-    # Abstention is the caller's policy, not the server's: best_effort commits to the most
-    # likely answer and still reports abstained. The default keeps the refusal behaviour.
     answer_policy: AnswerPolicy = "strict"
-
-
-class ContextRequest(StrictModel):
-    goal: Content
-    budget: ContextBudgetInput | None = None
-    reference_at: AwareDatetime | None = None
-    scope: RetrievalScope | None = None
-    allow_partial_sources: Annotated[bool, Field(strict=True)] = False
-    supplements: tuple[ContextSupplementInput, ...] = ()
 
 
 class SettleRequest(StrictModel):
@@ -105,21 +82,100 @@ class SettleRequest(StrictModel):
     memory_ids: Annotated[list[_BodyMemoryId], Field(min_length=1, max_length=100)] | None = None
 
 
-class PerceptionRequest(StrictModel):
-    memory_id: _BodyMemoryId
-    kinds: Annotated[frozenset[PerceptionKind], Field(min_length=1)] | None = None
+class StreamMediaInput(StrictModel):
+    data_base64: str
+    media_type: MediaType
+    name: Filename | None = None
+
+    @model_validator(mode="after")
+    def validate_media(self) -> StreamMediaInput:
+        if self.media_type.endswith("/*") or self.media_type.split("/", 1)[0] not in {
+            "image",
+            "video",
+            "audio",
+        }:
+            raise ValueError("media_type must be a concrete image, video, or audio type")
+        decode_base64(self.data_base64)
+        return self
+
+    def blob(self) -> Blob:
+        return Blob(decode_base64(self.data_base64), self.media_type, self.name)
 
 
-class IdentityRegisterRequest(StrictModel):
-    identity_id: _BodyMemoryId
-    name: _PersonText
-    relationship: _PersonText | None = None
+class StreamChunkRequest(StrictModel):
+    stream_id: Identifier = "default"
+    occurred_at: AwareDatetime
+    occurred_end: AwareDatetime
+    text: str = ""
+    media: tuple[StreamMediaInput, ...] = ()
+    metadata: dict[str, JsonValue] = Field(default_factory=dict)
+    embedding: list[float] | None = None
+
+    @model_validator(mode="after")
+    def validate_chunk(self) -> StreamChunkRequest:
+        if self.occurred_end < self.occurred_at:
+            raise ValueError("occurred_end must not precede occurred_at")
+        if self.embedding is not None and (
+            not self.embedding or any(not math.isfinite(item) for item in self.embedding)
+        ):
+            raise ValueError("embedding must be a non-empty list of finite numbers")
+        return self
 
 
-class ConsentRequest(StrictModel):
-    state: ConsentState
-    note: _PersonText | None = None
+class CompactEventsRequest(StrictModel):
+    stream_id: Identifier | None = None
+    episode_gap_seconds: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] = 300.0
+    min_atomic_per_episode: Annotated[int, Field(strict=True, ge=1)] = 2
 
 
-class RetentionRequest(StrictModel):
-    dry_run: bool = False
+class SearchEventsRequest(StrictModel):
+    query: Content
+    limit: Limit = 10
+    level: EventLevel | None = None
+    occurred_from: AwareDatetime | None = None
+    occurred_until: AwareDatetime | None = None
+    stream_id: Identifier | None = None
+    include_live: Annotated[bool, Field(strict=True)] = True
+
+    @model_validator(mode="after")
+    def validate_occurrence_range(self) -> SearchEventsRequest:
+        if (
+            self.occurred_from is not None
+            and self.occurred_until is not None
+            and self.occurred_until <= self.occurred_from
+        ):
+            raise ValueError("occurred_until must be later than occurred_from")
+        return self
+
+
+class ZoomRequest(StrictModel):
+    start_ms: Annotated[int, Field(strict=True, ge=0)] | None = None
+    end_ms: Annotated[int, Field(strict=True, ge=0)] | None = None
+    resolution: ZoomResolution = ZoomResolution.CLIP
+    fps: Annotated[float, Field(gt=0.0, allow_inf_nan=False)] = 2.0
+    max_frames: Annotated[int, Field(strict=True, ge=1, le=64)] = 16
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> ZoomRequest:
+        if self.start_ms is not None and self.end_ms is not None and self.end_ms <= self.start_ms:
+            raise ValueError("end_ms must be greater than start_ms")
+        return self
+
+
+class OperateRequest(StrictModel):
+    operation: str | dict[str, JsonValue]
+    evidence_ids: list[_BodyMemoryId] | None = None
+    query: str = ""
+
+
+class RetentionApplyRequest(StrictModel):
+    max_hot_bytes: Annotated[int, Field(strict=True, ge=0)] | None = None
+    max_warm_bytes: Annotated[int, Field(strict=True, ge=0)] | None = None
+    hot_ttl_seconds: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
+    warm_ttl_seconds: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
+    now: AwareDatetime | None = None
+
+
+class EntityUpsertRequest(StrictModel):
+    label: Identifier | None = None
+    state: dict[str, JsonValue] | None = None

@@ -8,17 +8,19 @@ from collections.abc import AsyncGenerator, Awaitable, Generator
 from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from contextlib import suppress
 from contextvars import Context, copy_context
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-from fastapi import Request
-from fastapi.responses import StreamingResponse
 from opentelemetry import trace
 from opentelemetry.trace import StatusCode
-from starlette.types import Receive, Scope, Send
 
 from sensemem.api.errors import exception_response
 from sensemem.api.responses import AnswerResponse
 from sensemem.records import AnswerChunk, AnswerResult
+
+if TYPE_CHECKING:
+    from fastapi import Request
+    from fastapi.responses import StreamingResponse
+    from starlette.types import Receive, Scope, Send
 
 
 class _StreamExhausted:
@@ -67,12 +69,54 @@ async def stream_answer_response(
     if first is STREAM_EXHAUSTED:
         worker.shutdown(wait=False)
         raise RuntimeError("answer stream ended without a terminal result")
-    return AnswerStreamingResponse(
+    return _make_streaming_response(
         first,
         stream,
         worker=worker,
         context=context,
     )
+
+
+def _make_streaming_response(
+    first: AnswerChunk | _StreamExhausted,
+    rest: Generator[AnswerChunk, None, AnswerResult],
+    *,
+    worker: Executor,
+    context: Context,
+) -> StreamingResponse:
+    from fastapi.responses import StreamingResponse
+
+    class _AnswerStreamingResponse(StreamingResponse):
+        def __init__(self) -> None:
+            self._rest = rest
+            self._worker = worker
+            self._context = context
+            self._closed = False
+            self._events = _answer_events(
+                first, rest, worker=worker, context=context, close=self._close_stream
+            )
+            super().__init__(
+                self._events,
+                media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            )
+
+        async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                try:
+                    await self._events.aclose()
+                finally:
+                    await self._close_stream()
+
+        async def _close_stream(self) -> None:
+            if self._closed:
+                return
+            self._closed = True
+            await _close_answer_stream(self._rest, worker=self._worker, context=self._context)
+
+    return _AnswerStreamingResponse()
 
 
 async def _first_chunk_or_disconnect(
@@ -101,8 +145,6 @@ async def _first_chunk_or_disconnect(
             return pending_chunk.result()
         raise asyncio.CancelledError
     except BaseException:
-        # A running synchronous provider call cannot be interrupted safely. Queue close on its
-        # pinned worker so disconnects and task cancellation release the response after it returns.
         pending_chunk.add_done_callback(_discard_future_result)
         closing = loop.run_in_executor(worker, context.run, stream.close)
         closing.add_done_callback(_discard_future_result)
@@ -151,49 +193,6 @@ async def _answer_events(
         trace.get_current_span().set_status(StatusCode.ERROR)
         response = exception_response(error)
         yield _sse_event("error", json.loads(bytes(response.body)))
-
-
-class AnswerStreamingResponse(StreamingResponse):
-    """Own the prefetched synchronous stream for the complete ASGI send lifecycle."""
-
-    def __init__(
-        self,
-        first: AnswerChunk | _StreamExhausted,
-        rest: Generator[AnswerChunk, None, AnswerResult],
-        *,
-        worker: Executor,
-        context: Context,
-    ) -> None:
-        self._rest = rest
-        self._worker = worker
-        self._context = context
-        self._closed = False
-        self._events = _answer_events(
-            first, rest, worker=worker, context=context, close=self._close_stream
-        )
-        super().__init__(
-            self._events,
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        try:
-            await super().__call__(scope, receive, send)
-        finally:
-            # Starlette sends http.response.start before it enters the body iterator. Closing only
-            # in _answer_events therefore leaks the already-prefetched Memory operation whenever
-            # headers or the first body frame cannot be sent.
-            try:
-                await self._events.aclose()
-            finally:
-                await self._close_stream()
-
-    async def _close_stream(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        await _close_answer_stream(self._rest, worker=self._worker, context=self._context)
 
 
 async def _close_answer_stream(

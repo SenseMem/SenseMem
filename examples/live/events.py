@@ -1,4 +1,4 @@
-"""Share the configured native Omni model with SenseMem's semantic event stream."""
+"""Share the configured native Omni model with SenseMem's live event capture."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from examples.live import prompts as demo_prompts
 from sensemem import (
     AsyncMemory,
     DefaultQueryPolicy,
-    EventSegmentationBackend,
+    GenerationBackend,
     MemorySpec,
     Modality,
     ModelInput,
@@ -50,16 +50,14 @@ class LiveReviewQueryPolicy:
         self.ordinary.close()
 
 
-def open_event_memory(config: MemorySpec) -> tuple[AsyncMemory, EventSegmentationBackend]:
+def open_event_memory(config: MemorySpec) -> tuple[AsyncMemory, GenerationBackend]:
     """Open one SDK composition and pass original media directly to its Omni backend."""
     with ExitStack() as cleanup:
         composition = build_memory_composition(config)
         cleanup.callback(composition.close)
         generation = composition.plugins.answerer
-        if not isinstance(generation, EventSegmentationBackend):
-            raise ValidationError(
-                "the live example requires a generation backend with event segmentation"
-            )
+        if not isinstance(generation, GenerationBackend):
+            raise ValidationError("the live example requires a generation backend")
         required = frozenset({Modality.TEXT, Modality.IMAGE, Modality.AUDIO, Modality.VIDEO})
         if not required <= generation.generation_capabilities:
             raise ValidationError(

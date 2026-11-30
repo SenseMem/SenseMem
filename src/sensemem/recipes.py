@@ -25,9 +25,7 @@ from sensemem.models._openai_protocol import (
     DEFAULT_TRANSCRIPTION_MODEL,
 )
 from sensemem.models.base import (
-    ConsolidationBackend,
     EmbeddingBackend,
-    FormationBackend,
     GenerationBackend,
     SpeechBackend,
     TranscriptionBackend,
@@ -43,7 +41,7 @@ from sensemem.models.openai_embedding import OpenAIEmbedder
 from sensemem.models.openai_speech import OpenAITranscriber
 from sensemem.types import Modality
 
-Slot = Literal["embedder", "answerer", "former", "consolidator", "transcriber", "vision"]
+Slot = Literal["embedder", "answerer", "transcriber", "vision"]
 
 
 @runtime_checkable
@@ -58,17 +56,13 @@ OPENAI = "openai"
 # is the only bundled backend whose model is an argument rather than a pinned local revision.
 _SLOTS: Mapping[str, frozenset[str]] = {
     FUNASR: frozenset({"transcriber"}),
-    OPENAI: frozenset({"embedder", "answerer", "former", "consolidator", "transcriber", "vision"}),
+    OPENAI: frozenset({"embedder", "answerer", "transcriber", "vision"}),
 }
 _PARAMETERIZED = frozenset({OPENAI})
 _PROBES: Mapping[str, str] = {FUNASR: "import", OPENAI: "client"}
 _OPENAI_MODELS: Mapping[str, str] = {
     "embedder": DEFAULT_EMBEDDING_MODEL,
     "answerer": DEFAULT_GENERATION_MODEL,
-    # Formation proposes typed memories with the generation model, so it pins the same constant.
-    "former": DEFAULT_GENERATION_MODEL,
-    # So does the memory-management loop; both reason with the same completion controls.
-    "consolidator": DEFAULT_GENERATION_MODEL,
     "transcriber": DEFAULT_TRANSCRIPTION_MODEL,
     # Captioning is a chat completion over image parts, so it pins the generation constant too.
     "vision": DEFAULT_GENERATION_MODEL,
@@ -148,20 +142,6 @@ def answerer(name: str, *, load: bool = False) -> GenerationBackend:
     """Return the generation backend one recipe names; the caller owns and closes it."""
     _family, model = _resolve_slot(name, "answerer")
     selected = _OPENAI_MODELS["answerer"] if model is None else model
-    return _owned_openai(OpenAICompletion, generation_model=selected)
-
-
-def former(name: str, *, load: bool = False) -> FormationBackend:
-    """Return the formation backend one recipe names; the caller owns and closes it."""
-    _family, model = _resolve_slot(name, "former")
-    selected = _OPENAI_MODELS["former"] if model is None else model
-    return _owned_openai(OpenAICompletion, generation_model=selected)
-
-
-def consolidator(name: str, *, load: bool = False) -> ConsolidationBackend:
-    """Return the consolidation backend one recipe names; the caller owns and closes it."""
-    _family, model = _resolve_slot(name, "consolidator")
-    selected = _OPENAI_MODELS["consolidator"] if model is None else model
     return _owned_openai(OpenAICompletion, generation_model=selected)
 
 

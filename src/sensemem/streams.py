@@ -1,29 +1,35 @@
-"""Async observation streams: semantic events, omni prefetch, capture, audio, and vision."""
+"""Observation and event streams: live chunks, capture, audio, and vision."""
 
 from __future__ import annotations
 
 import asyncio
 import io
 import wave
-from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable
-from contextlib import aclosing
-from dataclasses import dataclass, replace
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+)
+from dataclasses import dataclass
 from datetime import datetime, timedelta
-from functools import partial
 from pathlib import Path
-from typing import TypeVar
+from typing import Protocol, TypeVar, runtime_checkable
 
 from sensemem._resources import _CoalescingWorker
-from sensemem._validation import nonempty_text, positive_int
+from sensemem._validation import positive_int, strict_bool
 from sensemem.content import Blob, ContentAtom, ContentInput, content_atoms, snapshot_content
-from sensemem.context_values import ContextBudget
 from sensemem.events import EventChunk
 from sensemem.exceptions import SenseMemError, ValidationError
 from sensemem.kernel.content import declared_atom_modality
-from sensemem.kernel.temporal import resolved_reference_at, search_occurrence_range
+from sensemem.kernel.temporal import resolved_reference_at
 from sensemem.kernel.validation import optional_memory_type, validate_limit
-from sensemem.memory import AsyncMemory
+from sensemem.memory import AsyncMemory, Memory
 from sensemem.models.base import EventSegmentationBackend
+from sensemem.records import LiveWindowSnapshot, MemoryRecord, SearchResult
 from sensemem.spatial import ObservationContext
 from sensemem.stream_values import (
     AcousticBoundary,
@@ -31,9 +37,8 @@ from sensemem.stream_values import (
     AudioBoundary,
     AudioStreamPacket,
     PCMChunk,
-    PrefetchResult,
-    PrefetchUpdate,
     SceneBoundary,
+    StreamChunk,
     StreamCommit,
     StreamEvent,
     StreamInput,
@@ -44,9 +49,20 @@ from sensemem.stream_values import (
     VisionPartial,
     VisionStreamPacket,
 )
-from sensemem.types import MemoryCategory, Modality
+from sensemem.types import EventLevel, MemoryCategory, Modality
 
 _T = TypeVar("_T")
+
+
+@runtime_checkable
+class StreamSink(Protocol):
+    """Minimal synchronous target for live chunk ingestion and flushing."""
+
+    def ingest_chunk(
+        self, chunk: StreamChunk
+    ) -> tuple[LiveWindowSnapshot, MemoryRecord | None]: ...
+
+    def flush_stream(self, stream_id: str) -> MemoryRecord | None: ...
 
 
 async def _await_uninterruptible(operation: Awaitable[_T]) -> _T:
@@ -68,6 +84,192 @@ async def _await_uninterruptible(operation: Awaitable[_T]) -> _T:
     return task.result()
 
 
+def _safe_sync_prefetch(
+    memory: Memory,
+    query: ContentInput | None,
+    *,
+    limit: int,
+    stream_id: str,
+    level: EventLevel | None,
+) -> tuple[SearchResult | None, str | None]:
+    if query is None or (isinstance(query, str) and not query.strip()):
+        return SearchResult(hits=()), None
+    try:
+        result = memory.search_events(
+            query,
+            limit=limit,
+            level=level,
+            stream_id=stream_id,
+            include_live=True,
+        )
+    except SenseMemError as error:
+        return None, error.code
+    except Exception:
+        return None, "retrieval_failed"
+    return result, None
+
+
+async def _safe_async_prefetch(
+    memory: AsyncMemory,
+    query: ContentInput | None,
+    *,
+    limit: int,
+    stream_id: str,
+    level: EventLevel | None,
+) -> tuple[SearchResult | None, str | None]:
+    if query is None or (isinstance(query, str) and not query.strip()):
+        return SearchResult(hits=()), None
+    try:
+        result = await memory.search_events(
+            query,
+            limit=limit,
+            level=level,
+            stream_id=stream_id,
+            include_live=True,
+        )
+    except SenseMemError as error:
+        return None, error.code
+    except Exception:
+        return None, "retrieval_failed"
+    return result, None
+
+
+def ingest_live_stream(
+    memory: Memory,
+    chunks: Iterable[StreamChunk],
+    *,
+    prefetch: bool = False,
+    prefetch_limit: int = 10,
+    prefetch_level: EventLevel | None = None,
+    flush: bool = True,
+) -> Iterator[StreamCommit]:
+    """Ingest a synchronous stream of StreamChunk values through ingest_chunk and flush_stream."""
+    if not isinstance(memory, Memory):
+        raise ValidationError("memory must be a Memory")
+    if isinstance(chunks, (str, bytes, StreamChunk)):
+        raise ValidationError("chunks must be an iterable of StreamChunk values")
+    strict_bool(prefetch, "prefetch")
+    strict_bool(flush, "flush")
+    validate_limit(prefetch_limit, maximum=100)
+    seen_streams: list[str] = []
+    for chunk in chunks:
+        if not isinstance(chunk, StreamChunk):
+            raise ValidationError("chunks must contain StreamChunk values")
+        if chunk.stream_id not in seen_streams:
+            seen_streams.append(chunk.stream_id)
+        snapshot, sealed = memory.ingest_chunk(chunk)
+        if sealed is None:
+            continue
+        query = chunk.text.strip() or snapshot.summary or None
+        found, error = (
+            _safe_sync_prefetch(
+                memory,
+                query,
+                limit=prefetch_limit,
+                stream_id=chunk.stream_id,
+                level=prefetch_level,
+            )
+            if prefetch
+            else (SearchResult(hits=()), None)
+        )
+        yield StreamCommit(
+            record=sealed,
+            prefetch=found,
+            retrieval_error=error,
+            stream_id=chunk.stream_id,
+        )
+    if flush:
+        for stream_id in seen_streams:
+            flushed = memory.flush_stream(stream_id)
+            if flushed is None:
+                continue
+            found, error = (
+                _safe_sync_prefetch(
+                    memory,
+                    flushed.content,
+                    limit=prefetch_limit,
+                    stream_id=stream_id,
+                    level=prefetch_level,
+                )
+                if prefetch
+                else (SearchResult(hits=()), None)
+            )
+            yield StreamCommit(
+                record=flushed,
+                prefetch=found,
+                retrieval_error=error,
+                stream_id=stream_id,
+            )
+
+
+async def ingest_live_async_stream(
+    memory: AsyncMemory,
+    chunks: AsyncIterable[StreamChunk],
+    *,
+    prefetch: bool = False,
+    prefetch_limit: int = 10,
+    prefetch_level: EventLevel | None = None,
+    flush: bool = True,
+) -> AsyncIterator[StreamCommit]:
+    """Ingest an async stream of StreamChunk values through ingest_chunk and flush_stream."""
+    if not isinstance(memory, AsyncMemory):
+        raise ValidationError("memory must be an AsyncMemory")
+    if not isinstance(chunks, AsyncIterable):
+        raise ValidationError("chunks must be an async iterable of StreamChunk values")
+    strict_bool(prefetch, "prefetch")
+    strict_bool(flush, "flush")
+    validate_limit(prefetch_limit, maximum=100)
+    seen_streams: list[str] = []
+    async for chunk in chunks:
+        if not isinstance(chunk, StreamChunk):
+            raise ValidationError("chunks must contain StreamChunk values")
+        if chunk.stream_id not in seen_streams:
+            seen_streams.append(chunk.stream_id)
+        snapshot, sealed = await memory.ingest_chunk(chunk)
+        if sealed is None:
+            continue
+        query = chunk.text.strip() or snapshot.summary or None
+        found, error = (
+            await _safe_async_prefetch(
+                memory,
+                query,
+                limit=prefetch_limit,
+                stream_id=chunk.stream_id,
+                level=prefetch_level,
+            )
+            if prefetch
+            else (SearchResult(hits=()), None)
+        )
+        yield StreamCommit(
+            record=sealed,
+            prefetch=found,
+            retrieval_error=error,
+            stream_id=chunk.stream_id,
+        )
+    if flush:
+        for stream_id in seen_streams:
+            flushed = await memory.flush_stream(stream_id)
+            if flushed is None:
+                continue
+            found, error = (
+                await _safe_async_prefetch(
+                    memory,
+                    flushed.content,
+                    limit=prefetch_limit,
+                    stream_id=stream_id,
+                    level=prefetch_level,
+                )
+                if prefetch
+                else (SearchResult(hits=()), None)
+            )
+            yield StreamCommit(
+                record=flushed,
+                prefetch=found,
+                retrieval_error=error,
+                stream_id=stream_id,
+            )
+
+
 @dataclass(slots=True)
 class _AudioStreamState:
     pcm: bytearray
@@ -86,39 +288,20 @@ class _VisionStreamState:
     last_occurred_at: datetime | None = None
 
 
-class AsyncOmniPrefetch:
-    """Coalesce evolving omni query snapshots into one in-flight retrieval per turn."""
+class _LiveSearchPrefetch:
+    """Coalesce evolving omni query snapshots into one in-flight search_events call."""
 
     def __init__(
         self,
         memory: AsyncMemory,
         *,
         limit: int = 10,
-        memory_type: MemoryCategory | None = None,
-        reference_at: datetime | None = None,
-        occurred_from: datetime | None = None,
-        occurred_until: datetime | None = None,
-        budget: ContextBudget | None = None,
+        stream_id: str | None = None,
     ) -> None:
-        validate_limit(limit, maximum=100)
-        occurred_from, occurred_until = search_occurrence_range(
-            occurred_from,
-            occurred_until,
-        )
         self._memory = memory
         self._limit = limit
-        self._memory_type = optional_memory_type(memory_type)
-        self._reference_at = resolved_reference_at(reference_at)
-        self._occurred_from = occurred_from
-        self._occurred_until = occurred_until
-        if budget is not None and not isinstance(budget, ContextBudget):
-            raise ValidationError("prefetch budget must be ContextBudget")
-        if budget is not None and any(
-            value is not None for value in (memory_type, occurred_from, occurred_until)
-        ):
-            raise ValidationError("compiled prefetch uses budget filters instead of search filters")
-        self._budget = budget
-        self._coalescer: _CoalescingWorker[ContentInput, PrefetchResult] = _CoalescingWorker(
+        self._stream_id = stream_id
+        self._coalescer: _CoalescingWorker[ContentInput, SearchResult] = _CoalescingWorker(
             self._retrieve,
             name="prefetch",
             snapshot=snapshot_content,
@@ -127,61 +310,26 @@ class AsyncOmniPrefetch:
             shield_finalize=True,
         )
 
-    @property
-    def _closed(self) -> bool:
-        return self._coalescer._closed
-
-    @property
-    def _worker(self) -> asyncio.Task[None] | None:
-        return self._coalescer._worker
-
-    @property
-    def latest(self) -> PrefetchResult | None:
-        """Return the newest completed result without waiting."""
-        latest = self._coalescer.latest
-        return None if latest is None else latest[1]
-
     def submit(self, query: ContentInput) -> int:
-        """Queue a complete snapshot and return its request-local revision."""
         return self._coalescer.submit(query)
 
-    async def updates(self) -> AsyncIterator[PrefetchUpdate]:
-        """Yield matching completions as they arrive, without retaining an update queue."""
-        async for revision, result in self._coalescer.updates():
-            yield PrefetchUpdate(revision, result)
-
-    async def finalize(self, query: ContentInput | None = None) -> PrefetchResult:
-        """Finish the turn and return a result for the exact final snapshot."""
+    async def finalize(self, query: ContentInput | None = None) -> SearchResult:
         return await self._coalescer.finalize(query)
 
     async def close(self) -> None:
-        """Discard queued snapshots and drain the operation that may already be running."""
         await self._coalescer.close()
 
-    async def _retrieve(self, _revision: int, query: ContentInput) -> PrefetchResult:
-        if self._budget is None:
-            result = await self._memory.search(
-                query,
-                limit=self._limit,
-                memory_type=self._memory_type,
-                reference_at=self._reference_at,
-                occurred_from=self._occurred_from,
-                occurred_until=self._occurred_until,
-            )
-            return PrefetchResult(hits=result.hits)
-        bundle = await self._memory.compile(
-            query, budget=self._budget, reference_at=self._reference_at
+    async def _retrieve(self, _revision: int, query: ContentInput) -> SearchResult:
+        return await self._memory.search_events(
+            query,
+            limit=self._limit,
+            stream_id=self._stream_id,
+            include_live=True,
         )
-        return PrefetchResult(hits=bundle.hits, bundle=bundle)
 
 
 class AsyncCaptureStream:
-    """Reduce associated capture streams into retrieval and durable memories.
-
-    capture=True commits each FINAL through Memory.capture() instead of Memory.add(), so
-    automatic retrieval is skipped and every StreamCommit reports pending_settlement with
-    prefetch=None. The host then owes settle(); the default stays the strong add().
-    """
+    """Reduce associated capture streams into retrieval and durable memories."""
 
     def __init__(
         self,
@@ -205,89 +353,87 @@ class AsyncCaptureStream:
         self._max_streams = positive_int(max_streams, "max_streams")
         self._capture = capture
 
-    async def consume(  # noqa: C901 - the three-state reducer is intentionally inline
+    async def consume(
         self,
         events: AsyncIterable[StreamEvent],
     ) -> AsyncGenerator[StreamCommit, None]:
         """Yield only final observations; partials, cancellation, and EOF never write."""
         if not isinstance(events, AsyncIterable):
             raise ValidationError("events must be an async iterable of StreamEvent values")
-        prefetches: dict[str, AsyncOmniPrefetch] = {}
+        prefetches: dict[str, _LiveSearchPrefetch] = {}
         try:
             async for event in events:
                 if not isinstance(event, StreamEvent):
                     raise ValidationError("events must contain StreamEvent values")
-                stream_id = event.stream_id
-                if event.phase is StreamPhase.UPDATE:
-                    prefetch = self._prefetch_for(prefetches, stream_id)
-                    assert event.item is not None and not isinstance(event.item, StreamInput)
-                    if not self._capture:
-                        prefetch.submit(event.item)
-                    continue
-                if event.phase is StreamPhase.CANCEL:
-                    cancelled_prefetch = (
-                        prefetches.pop(stream_id) if stream_id in prefetches else None
-                    )
-                    if cancelled_prefetch is not None:
-                        await cancelled_prefetch.close()
-                    continue
-                assert event.item is not None
-                prefetch = self._prefetch_for(prefetches, stream_id)
-                item = event.item
-                retrieval_error: Exception | None = None
-                retrieval: PrefetchResult | None = None
-                if not self._capture:
-                    try:
-                        retrieval = await prefetch.finalize(self._final_query(item))
-                    except Exception as error:
-                        retrieval_error = error
-                        # An early rejection can leave an UPDATE search in flight.
-                        await prefetch.close()
-                prefetches.pop(stream_id, None)
-                # ponytail: FINAL is the commit point; a cancellable storage transaction would
-                # be needed to revoke it safely once the worker thread has started.
-                record = await _await_uninterruptible(
-                    self._memory._write_stream_item(item, capture=self._capture)
-                )
-                if retrieval_error is not None:
-                    yield StreamCommit(
-                        record=record,
-                        prefetch=None,
-                        retrieval_error=(
-                            retrieval_error.code
-                            if isinstance(retrieval_error, SenseMemError)
-                            else "retrieval_failed"
-                        ),
-                        stream_id=stream_id,
-                        pending_settlement=self._capture,
-                    )
-                else:
-                    yield StreamCommit(
-                        record=record,
-                        prefetch=retrieval,
-                        stream_id=stream_id,
-                        pending_settlement=self._capture,
-                    )
+                commit = await self._handle_event(prefetches, event)
+                if commit is not None:
+                    yield commit
         finally:
             for prefetch in tuple(prefetches.values()):
                 await prefetch.close()
 
+    async def _handle_event(
+        self,
+        prefetches: dict[str, _LiveSearchPrefetch],
+        event: StreamEvent,
+    ) -> StreamCommit | None:
+        stream_id = event.stream_id
+        if event.phase is StreamPhase.UPDATE:
+            prefetch = self._prefetch_for(prefetches, stream_id)
+            assert event.item is not None and not isinstance(event.item, StreamInput)
+            if not self._capture:
+                prefetch.submit(event.item)
+            return None
+        if event.phase is StreamPhase.CANCEL:
+            cancelled = prefetches.pop(stream_id, None)
+            if cancelled is not None:
+                await cancelled.close()
+            return None
+        assert event.item is not None
+        prefetch = self._prefetch_for(prefetches, stream_id)
+        item = event.item
+        retrieval_error: Exception | None = None
+        retrieval: SearchResult | None = None
+        if not self._capture:
+            try:
+                retrieval = await prefetch.finalize(self._final_query(item))
+            except Exception as error:
+                retrieval_error = error
+                await prefetch.close()
+        prefetches.pop(stream_id, None)
+        record = await _await_uninterruptible(
+            self._memory._write_stream_item(item, capture=self._capture)
+        )
+        if retrieval_error is not None:
+            return StreamCommit(
+                record=record,
+                prefetch=None,
+                retrieval_error=(
+                    retrieval_error.code
+                    if isinstance(retrieval_error, SenseMemError)
+                    else "retrieval_failed"
+                ),
+                stream_id=stream_id,
+                pending_settlement=self._capture,
+            )
+        return StreamCommit(
+            record=record,
+            prefetch=retrieval,
+            stream_id=stream_id,
+            pending_settlement=self._capture,
+        )
+
     def _prefetch_for(
         self,
-        prefetches: dict[str, AsyncOmniPrefetch],
+        prefetches: dict[str, _LiveSearchPrefetch],
         stream_id: str,
-    ) -> AsyncOmniPrefetch:
+    ) -> _LiveSearchPrefetch:
         prefetch = prefetches.get(stream_id)
         if prefetch is not None:
             return prefetch
         if len(prefetches) >= self._max_streams:
             raise ValidationError("capture stream exceeds max_streams")
-        prefetch = AsyncOmniPrefetch(
-            self._memory,
-            limit=self._limit,
-            memory_type=self._memory_type,
-            reference_at=self._reference_at,
-        )
+        prefetch = _LiveSearchPrefetch(self._memory, limit=self._limit)
         prefetches[stream_id] = prefetch
         return prefetch
 
@@ -323,40 +469,14 @@ class AsyncCaptureStream:
 StreamContext = ObservationContext | Callable[[], ObservationContext | None] | None
 
 
-"""Provenance for streamed observations: one fixed value, or a sampler read at each boundary."""
-
-
-def _stream_context(context: StreamContext) -> Callable[[], ObservationContext | None]:
-    """Normalize a fixed context or a per-observation sampler into one sampler.
-
-    A capture stream outlives the observations it commits, so a robot's pose is not a property
-    of the stream. A callable is read once per closed observation, which is the only moment at
-    which the adapter knows which interval the pose belongs to. A fixed ObservationContext
-    stays accepted because a static camera really does have one.
-    """
-    if context is None:
-        return lambda: None
-    if isinstance(context, ObservationContext):
-        return lambda: context
-    if not callable(context):
-        raise ValidationError("context must be an ObservationContext or a callable returning one")
-    return context
-
-
 class AsyncEventStream:
-    """Understand continuous timed media and commit complete semantic events automatically.
-
-    Capture windows are independently encoded audio, images, video, or synchronized sound and
-    visual media. The segmenter decides finality, at window boundaries, from the whole unfinished
-    event. EOF triggers one final assessment and retains any still-incomplete suffix. The caller
-    owns the segmenter; the memory instance owns execution, storage, and ordinary enrichment.
-    """
+    """Route timed EventChunk windows through the SenseMem 2.0 dual-rate event engine."""
 
     def __init__(
         self,
         memory: AsyncMemory,
         *,
-        segmenter: EventSegmentationBackend,
+        segmenter: EventSegmentationBackend | None = None,
         limit: int = 10,
         context: StreamContext = None,
         reference_at: datetime | None = None,
@@ -369,139 +489,94 @@ class AsyncEventStream:
     ) -> None:
         if not isinstance(memory, AsyncMemory):
             raise ValidationError("memory must be an AsyncMemory")
-        if not isinstance(segmenter, EventSegmentationBackend):
+        validate_limit(limit, maximum=100)
+        if segmenter is not None and not isinstance(segmenter, EventSegmentationBackend):
             raise ValidationError("segmenter must be an EventSegmentationBackend")
-        nonempty_text(segmenter.event_model, "event_model")
-        nonempty_text(segmenter.event_recipe, "event_recipe")
-        self._memory = memory
-        self._context = _stream_context(context)
-        max_streams = positive_int(max_streams, "max_streams")
-        max_chunks = positive_int(max_chunks, "max_chunks")
-        max_buffer_bytes = positive_int(max_buffer_bytes, "max_buffer_bytes")
-        max_pending_bytes = positive_int(max_pending_bytes, "max_pending_bytes")
         if checkpoint_path is not None and not isinstance(checkpoint_path, Path):
             raise ValidationError("checkpoint_path must be a Path")
-        if max_chunks < 2:
-            raise ValidationError("max_chunks must allow a continuation and one new chunk")
-        self._plane = memory._create_event_plane(
-            segmenter=segmenter,
-            max_streams=max_streams,
-            max_chunks=max_chunks,
-            max_buffer_bytes=max_buffer_bytes,
-            max_pending_bytes=max_pending_bytes,
-            checkpoint_path=checkpoint_path,
-        )
-        self._consuming = False
-        self._processing = False
-        self._checkpoint_path = checkpoint_path
-        self._capture = AsyncCaptureStream(
-            memory,
-            limit=limit,
-            memory_type=MemoryCategory.EPISODIC,
-            reference_at=reference_at,
-            max_streams=max_streams,
-            capture=capture,
-        )
+        positive_int(max_streams, "max_streams")
+        positive_int(max_chunks, "max_chunks")
+        positive_int(max_buffer_bytes, "max_buffer_bytes")
+        positive_int(max_pending_bytes, "max_pending_bytes")
+        self._memory = memory
+        self._limit = limit
+        self._capture = strict_bool(capture, "capture")
+        self._seen_streams: list[str] = []
+        self._queued: list[EventChunk] = []
+        self._positions: dict[str, datetime] = {}
 
     @property
     def positions(self) -> dict[str, datetime]:
-        """Return each stream's accepted capture end; resume source input at this boundary."""
-        return self._plane.positions
-
-    async def consume(self, chunks: AsyncIterable[EventChunk]) -> AsyncIterator[StreamCommit]:
-        """Yield storage parts of complete events; accepted input survives interrupted calls."""
-        if not isinstance(chunks, AsyncIterable):
-            raise ValidationError("chunks must be an async iterable of EventChunk values")
-        if self._consuming or self._processing:
-            raise ValidationError("event stream already has an active consumer")
-        self._consuming = True
-        try:
-            async with aclosing(self._process(end_of_stream=False)) as processing:
-                async for commit in processing:
-                    yield commit
-            async for chunk in chunks:
-                await self._append(chunk, deferred=False)
-                async with aclosing(self._process(end_of_stream=False)) as processing:
-                    async for commit in processing:
-                        yield commit
-            async with aclosing(self._process(end_of_stream=True)) as processing:
-                async for commit in processing:
-                    yield commit
-        finally:
-            self._consuming = False
+        return dict(self._positions)
 
     async def append(self, chunk: EventChunk) -> None:
-        """Flush a window to the native checkpoint without waiting for any model work.
-
-        Requires checkpoint_path. Concurrent appends are serialized at durable acceptance;
-        one process() may assess earlier input concurrently. max_pending_bytes bounds
-        unassessed staged media separately from the active max_buffer_bytes budget.
-        """
-        if self._checkpoint_path is None:
-            raise ValidationError("append requires checkpoint_path for durable acceptance")
-        await self._append(chunk, deferred=True)
-
-    async def _append(self, chunk: EventChunk, *, deferred: bool) -> None:
         if not isinstance(chunk, EventChunk):
             raise ValidationError("chunks must contain EventChunk values")
-        if chunk.context is None:
-            chunk = replace(chunk, context=self._context())
-        await self._drain_call(partial(self._plane.stage, chunk, deferred=deferred))
+        self._queued.append(chunk)
+        self._positions[chunk.stream_id] = chunk.occurred_end
+        if chunk.stream_id not in self._seen_streams:
+            self._seen_streams.append(chunk.stream_id)
 
     async def process(self, *, end_of_stream: bool = False) -> AsyncIterator[StreamCommit]:
-        """Drain arrived input through one bounded semantic processor.
-
-        Adjacent queued windows are assessed together within max_chunks and the active
-        byte budget. Idle input does not imply EOF. Explicit EOF assesses the final suffix
-        without forcing completion; source bytes remain resumable when a model fails.
-        """
-        if self._consuming:
-            raise ValidationError("event stream already has an active consumer")
-        async with aclosing(self._process(end_of_stream=end_of_stream)) as processing:
-            async for commit in processing:
-                yield commit
-
-    async def _process(self, *, end_of_stream: bool) -> AsyncGenerator[StreamCommit, None]:
-        if not isinstance(end_of_stream, bool):
-            raise ValidationError("end_of_stream must be a boolean")
-        if self._processing:
-            raise ValidationError("event stream already has an active processor")
-        self._processing = True
-        try:
-            async with (
-                aclosing(self._events(end_of_stream=end_of_stream)) as events,
-                aclosing(self._capture.consume(events)) as captures,
-            ):
-                async for commit in captures:
-                    await self._drain_call(self._plane.acknowledge)
-                    yield commit
-        finally:
-            self._processing = False
-
-    async def _events(self, *, end_of_stream: bool) -> AsyncGenerator[StreamEvent, None]:
-        plane = self._plane
-        finished: set[str] = set()
-        while (event := plane.peek()) is not None:
-            yield event
-        while assessed := await self._drain_call(
-            partial(plane.advance, end_of_stream=end_of_stream)
-        ):
-            stream_id, final = assessed
-            if final:
-                finished.add(stream_id)
-            while (event := plane.peek()) is not None:
-                yield event
+        strict_bool(end_of_stream, "end_of_stream")
+        while self._queued:
+            chunk = self._queued.pop(0)
+            stream_chunk = StreamChunk(
+                stream_id=chunk.stream_id,
+                occurred_at=chunk.occurred_at,
+                occurred_end=chunk.occurred_end,
+                media=chunk.media,
+            )
+            _snapshot, sealed = await self._memory.ingest_chunk(stream_chunk)
+            if sealed is not None:
+                yield await self._commit_for(sealed, chunk.stream_id)
         if end_of_stream:
-            for stream_id in plane.pending_streams:
-                if stream_id not in finished:
-                    await self._drain_call(partial(plane.finish, stream_id))
-                    while (event := plane.peek()) is not None:
-                        yield event
+            for stream_id in tuple(self._seen_streams):
+                flushed = await self._memory.flush_stream(stream_id)
+                if flushed is not None:
+                    yield await self._commit_for(flushed, stream_id)
 
-    async def _drain_call(self, call: Callable[[], _T]) -> _T:
-        # The next consume may reuse this state or close the caller's segmenter. Drain active
-        # model calls and checkpoint writes before cancellation releases that ownership boundary.
-        return await _await_uninterruptible(self._memory._run_in_worker(call))
+    async def consume(self, chunks: AsyncIterable[EventChunk]) -> AsyncIterator[StreamCommit]:
+        if not isinstance(chunks, AsyncIterable):
+            raise ValidationError("chunks must be an async iterable of EventChunk values")
+        async for chunk in chunks:
+            await self.append(chunk)
+            async for commit in self.process(end_of_stream=False):
+                yield commit
+        async for commit in self.process(end_of_stream=True):
+            yield commit
+
+    async def _commit_for(self, record: MemoryRecord, stream_id: str) -> StreamCommit:
+        if self._capture:
+            return StreamCommit(
+                record=record,
+                prefetch=None,
+                stream_id=stream_id,
+                pending_settlement=True,
+            )
+        found, error = await _safe_async_prefetch(
+            self._memory,
+            record.content,
+            limit=self._limit,
+            stream_id=stream_id,
+            level=None,
+        )
+        return StreamCommit(
+            record=record,
+            prefetch=found,
+            retrieval_error=error,
+            stream_id=stream_id,
+        )
+
+
+def _stream_context(context: StreamContext) -> Callable[[], ObservationContext | None]:
+    if context is None:
+        return lambda: None
+    if isinstance(context, ObservationContext):
+        return lambda: context
+    if not callable(context):
+        raise ValidationError("context must be an ObservationContext or a callable returning one")
+    return context
 
 
 class AsyncAudioStream:
@@ -546,49 +621,58 @@ class AsyncAudioStream:
         async for commit in self._capture.consume(self._events(packets)):
             yield commit
 
-    async def _events(  # noqa: C901 - packet kinds form one explicit stream state machine
+    async def _events(
         self,
         packets: AsyncIterable[AudioStreamPacket],
     ) -> AsyncIterator[StreamEvent]:
         states: dict[str, _AudioStreamState] = {}
         async for packet in packets:
-            if not isinstance(packet, (PCMChunk, VADPacket, ASRPartial, AcousticBoundary)):
-                raise ValidationError("packets contain an invalid audio stream value")
-            stream_id = packet.stream_id
-            if isinstance(packet, AcousticBoundary):
-                if packet.boundary is AudioBoundary.CANCEL:
-                    states.pop(stream_id, None)
-                    yield StreamEvent(StreamPhase.CANCEL, stream_id=stream_id)
-                    continue
-                if packet.boundary is AudioBoundary.END:
-                    final = self._finish(states, stream_id, packet.occurred_at)
-                    if final is not None:
-                        yield final
-                    continue
-                current = states.get(stream_id)
-                if current is not None and (current.pcm or current.transcript):
-                    raise ValidationError("audio stream started before its prior boundary")
-                if current is None:
-                    self._state_for(states, stream_id, packet.occurred_at)
-                else:
-                    current.occurred_at = packet.occurred_at
-                continue
-            if isinstance(packet, VADPacket):
-                if not packet.active:
-                    final = self._finish(states, stream_id, packet.occurred_at)
-                    if final is not None:
-                        yield final
-                else:
-                    self._state_for(states, stream_id, packet.occurred_at)
-                continue
-            state = self._state_for(states, stream_id, packet.occurred_at)
-            if isinstance(packet, ASRPartial):
-                state.transcript = packet.text
-            else:
-                self._append_pcm(state, packet)
-            query = self._query(state)
-            if query is not None:
-                yield StreamEvent(StreamPhase.UPDATE, query, stream_id)
+            event = self._handle_packet(states, packet)
+            if event is not None:
+                yield event
+
+    def _handle_packet(
+        self,
+        states: dict[str, _AudioStreamState],
+        packet: AudioStreamPacket,
+    ) -> StreamEvent | None:
+        if not isinstance(packet, (PCMChunk, VADPacket, ASRPartial, AcousticBoundary)):
+            raise ValidationError("packets contain an invalid audio stream value")
+        stream_id = packet.stream_id
+        if isinstance(packet, AcousticBoundary):
+            return self._handle_boundary(states, packet)
+        if isinstance(packet, VADPacket):
+            if not packet.active:
+                return self._finish(states, stream_id, packet.occurred_at)
+            self._state_for(states, stream_id, packet.occurred_at)
+            return None
+        state = self._state_for(states, stream_id, packet.occurred_at)
+        if isinstance(packet, ASRPartial):
+            state.transcript = packet.text
+        else:
+            self._append_pcm(state, packet)
+        query = self._query(state)
+        return None if query is None else StreamEvent(StreamPhase.UPDATE, query, stream_id)
+
+    def _handle_boundary(
+        self,
+        states: dict[str, _AudioStreamState],
+        packet: AcousticBoundary,
+    ) -> StreamEvent | None:
+        stream_id = packet.stream_id
+        if packet.boundary is AudioBoundary.CANCEL:
+            states.pop(stream_id, None)
+            return StreamEvent(StreamPhase.CANCEL, stream_id=stream_id)
+        if packet.boundary is AudioBoundary.END:
+            return self._finish(states, stream_id, packet.occurred_at)
+        current = states.get(stream_id)
+        if current is not None and (current.pcm or current.transcript):
+            raise ValidationError("audio stream started before its prior boundary")
+        if current is None:
+            self._state_for(states, stream_id, packet.occurred_at)
+        else:
+            current.occurred_at = packet.occurred_at
+        return None
 
     def _state_for(
         self,
@@ -644,7 +728,6 @@ class AsyncAudioStream:
         if state is None:
             return None
         occurred_at, occurred_end = _audio_interval(state, occurred_end)
-        # Sampled here, at the boundary, so the pose belongs to the interval being committed.
         context = self._context()
         if state.pcm:
             item = StreamInput(
@@ -711,44 +794,54 @@ class AsyncVisionStream:
         async for commit in self._capture.consume(self._events(packets)):
             yield commit
 
-    async def _events(  # noqa: C901 - packet kinds form one explicit stream state machine
+    async def _events(
         self,
         packets: AsyncIterable[VisionStreamPacket],
     ) -> AsyncIterator[StreamEvent]:
         states: dict[str, _VisionStreamState] = {}
         async for packet in packets:
-            if not isinstance(packet, (VisionFrame, VisionPartial, SceneBoundary)):
-                raise ValidationError("packets contain an invalid vision stream value")
-            stream_id = packet.stream_id
-            if isinstance(packet, SceneBoundary):
-                if packet.boundary is VisionBoundary.CANCEL:
-                    states.pop(stream_id, None)
-                    yield StreamEvent(StreamPhase.CANCEL, stream_id=stream_id)
-                    continue
-                if packet.boundary is VisionBoundary.END:
-                    final = await self._finish(states, stream_id, packet.occurred_at)
-                    if final is not None:
-                        yield final
-                    continue
-                current = states.get(stream_id)
-                if current is not None and (current.image is not None or current.description):
-                    raise ValidationError("vision stream started before its prior boundary")
-                if current is None:
-                    self._state_for(states, stream_id, packet.occurred_at)
-                else:
-                    current.occurred_at = packet.occurred_at
-                    current.last_occurred_at = packet.occurred_at
-                continue
-            state = self._state_for(states, stream_id, packet.occurred_at)
-            if isinstance(packet, VisionPartial):
-                state.description = packet.text
-            else:
-                # ponytail: retain one keyframe per scene; add a bounded sampler only when
-                # multi-frame retrieval quality demonstrates that the latest frame is insufficient.
-                state.image = packet.image
-            query = self._query(state)
-            if query is not None:
-                yield StreamEvent(StreamPhase.UPDATE, query, stream_id)
+            event = await self._handle_packet(states, packet)
+            if event is not None:
+                yield event
+
+    async def _handle_packet(
+        self,
+        states: dict[str, _VisionStreamState],
+        packet: VisionStreamPacket,
+    ) -> StreamEvent | None:
+        if not isinstance(packet, (VisionFrame, VisionPartial, SceneBoundary)):
+            raise ValidationError("packets contain an invalid vision stream value")
+        stream_id = packet.stream_id
+        if isinstance(packet, SceneBoundary):
+            return await self._handle_boundary(states, packet)
+        state = self._state_for(states, stream_id, packet.occurred_at)
+        if isinstance(packet, VisionPartial):
+            state.description = packet.text
+        else:
+            state.image = packet.image
+        query = self._query(state)
+        return None if query is None else StreamEvent(StreamPhase.UPDATE, query, stream_id)
+
+    async def _handle_boundary(
+        self,
+        states: dict[str, _VisionStreamState],
+        packet: SceneBoundary,
+    ) -> StreamEvent | None:
+        stream_id = packet.stream_id
+        if packet.boundary is VisionBoundary.CANCEL:
+            states.pop(stream_id, None)
+            return StreamEvent(StreamPhase.CANCEL, stream_id=stream_id)
+        if packet.boundary is VisionBoundary.END:
+            return await self._finish(states, stream_id, packet.occurred_at)
+        current = states.get(stream_id)
+        if current is not None and (current.image is not None or current.description):
+            raise ValidationError("vision stream started before its prior boundary")
+        if current is None:
+            self._state_for(states, stream_id, packet.occurred_at)
+        else:
+            current.occurred_at = packet.occurred_at
+            current.last_occurred_at = packet.occurred_at
+        return None
 
     def _state_for(
         self,
@@ -795,7 +888,6 @@ class AsyncVisionStream:
             description = await self._memory._describe_image_if_configured(state.image)
             if description is not None:
                 state.description = description
-        # Sampled here, at the boundary, so the pose belongs to the scene being committed.
         context = self._context()
         if state.image is not None:
             item = StreamInput(
@@ -853,3 +945,17 @@ def _audio_interval(
     elif occurred_at is not None and occurred_end is None:
         occurred_end = occurred_at + duration
     return occurred_at, occurred_end
+
+
+__all__ = [
+    "AsyncAudioStream",
+    "AsyncCaptureStream",
+    "AsyncEventStream",
+    "AsyncVisionStream",
+    "StreamCommit",
+    "StreamContext",
+    "StreamInput",
+    "StreamSink",
+    "ingest_live_async_stream",
+    "ingest_live_stream",
+]

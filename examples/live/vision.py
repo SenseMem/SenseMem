@@ -31,9 +31,7 @@ from examples.live.recall import LiveRecall
 from examples.live.visual_memory import VisualMemoryCapture
 from sensemem import (
     AsyncMemory,
-    AsyncOmniPrefetch,
     Blob,
-    ContextBudget,
     GenerationBackend,
     SenseMemError,
     ValidationError,
@@ -351,19 +349,14 @@ class LiveVision:
                 "hits": [],
             }
             await self.recall.publish(event)
-            helper = AsyncOmniPrefetch(
-                self.memory, budget=ContextBudget(max_chars=64_000, max_items=4, max_media_items=8)
-            )
             try:
-                helper.submit(tuple(parts))
-                result = await helper.finalize()
+                result = await self.memory.search_events(tuple(parts), limit=4, include_live=True)
                 if (
                     self.closed
                     or revision != self.memory_revision
                     or camera_epoch != self.camera_epoch
                 ):
                     continue
-                assert result.bundle is not None
                 hits = await memory_cards(self.memory, result.hits)
                 if (
                     self.closed
@@ -376,7 +369,7 @@ class LiveVision:
                         "query": parts[0],
                         "input_occurred_at": occurred_at.isoformat(),
                         "input_occurred_end": occurred_end.isoformat(),
-                        "historical_recall": result.bundle.render(),
+                        "historical_recall": "\n\n".join(hit.content for hit in result.hits),
                     },
                     ensure_ascii=False,
                 )
@@ -394,8 +387,6 @@ class LiveVision:
             except SenseMemError:
                 if not self.closed:
                     await self.recall.publish({**event, "status": "error"})
-            finally:
-                await helper.close()
 
     async def close(self) -> None:
         self.closed = True

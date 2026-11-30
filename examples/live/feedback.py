@@ -175,10 +175,7 @@ class MemoryFeedback:
                 record = await self.memory.get(memory_id)
             except MemoryNotFoundError:
                 continue
-            context = record.context
-            if record.forgotten_at is not None or (
-                context is not None and (not context.visible or context.retired_at is not None)
-            ):
+            if record.forgotten_at is not None:
                 continue
             try:
                 metadata = _Metadata.model_validate(record.metadata)
@@ -192,7 +189,7 @@ class MemoryFeedback:
                     or dialogue.origin in {"realtime", "proactive", "perception"}
                 )
             )
-            if agent and context is not None and context.source_id == self.source_id:
+            if agent and record.stream_id == self.source_id:
                 continue
             role = (
                 "Agent record"

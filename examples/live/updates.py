@@ -13,10 +13,15 @@ from pydantic import ValidationError as PydanticValidationError
 
 from examples.live.memories import EventSummary, memory_cards
 from examples.live.recall import LiveRecall
-from sensemem import AsyncMemory, AsyncOmniPrefetch, ContextBudget, SenseMemError, StreamCommit
+from sensemem import AsyncMemory, Modality, SenseMemError, StreamCommit
 
 Trigger = Literal["visual", "audio", "memory"]
 EventModality = Literal["audio", "image", "video"]
+_EVENT_MODALITIES: dict[Modality, EventModality] = {
+    Modality.AUDIO: "audio",
+    Modality.IMAGE: "image",
+    Modality.VIDEO: "video",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,10 +103,9 @@ class LiveUpdates:
             return
         if self.latest is not None and boundary.event_id == self.latest.event_id:
             return
-        context = commit.record.context
         group = self.parts.setdefault(
             boundary.event_id,
-            _Parts(boundary, None if context is None else context.source_id),
+            _Parts(boundary, commit.record.stream_id or commit.stream_id),
         )
         group.evidence[boundary.part_index] = commit.record.id
         if len(group.evidence) != boundary.part_count:
@@ -124,6 +128,25 @@ class LiveUpdates:
         try:
             window = _VisualWindow.model_validate(record.metadata.get("visual_observation"))
         except PydanticValidationError:
+            if record.occurred_at is None:
+                return
+            modalities: tuple[EventModality, ...] = tuple(
+                event_mod
+                for asset in record.assets
+                if asset.modality is not None
+                and (event_mod := _EVENT_MODALITIES.get(asset.modality)) is not None
+            )
+            self._enqueue(
+                LiveEvent(
+                    event_id=record.id,
+                    source_id=record.stream_id or commit.stream_id,
+                    evidence_ids=(record.id,),
+                    summary=record.content,
+                    occurred_at=record.occurred_at,
+                    occurred_end=record.occurred_end or record.occurred_at,
+                    modalities=modalities or ("video",),
+                )
+            )
             return
         summary = "\n".join(
             part.value for part in record.parts if part.kind == "model_interpretation"
@@ -133,7 +156,7 @@ class LiveUpdates:
         self._enqueue(
             LiveEvent(
                 event_id=window.perception_id,
-                source_id=None if record.context is None else record.context.source_id,
+                source_id=record.stream_id or commit.stream_id,
                 evidence_ids=(record.id,),
                 summary=summary,
                 occurred_at=record.occurred_at,
@@ -226,16 +249,14 @@ class LiveUpdates:
                 await asyncio.gather(self._context(work), self._assess(work))
 
     async def _context(self, work: _Work) -> None:
-        helper = AsyncOmniPrefetch(
-            self.memory,
-            budget=ContextBudget(max_chars=64_000, max_items=4, max_media_items=8),
-        )
-        helper.submit(work.event.summary)
         try:
-            result = await helper.finalize()
+            result = await self.memory.search_events(
+                work.event.summary,
+                limit=4,
+                include_live=True,
+            )
             if not self._current(work):
                 return
-            assert result.bundle is not None
             hits = await memory_cards(self.memory, result.hits)
             if not self._current(work):
                 return
@@ -244,7 +265,7 @@ class LiveUpdates:
                     "type": "context",
                     "event_id": work.event.event_id,
                     "evidence_ids": list(work.event.evidence_ids),
-                    "context": result.bundle.render(),
+                    "context": "\n\n".join(hit.content for hit in result.hits),
                     "hits": hits,
                     "memory_revision": work.revision,
                 }
@@ -255,8 +276,6 @@ class LiveUpdates:
                 await self.recall.publish(
                     {"type": "error", "code": "context_failed", "memory_revision": work.revision}
                 )
-        finally:
-            await helper.close()
 
     async def _assess(self, work: _Work) -> None:
         assert self.assessor is not None

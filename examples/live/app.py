@@ -37,18 +37,14 @@ from examples.live.user_audio import UserAudioCapture
 from examples.live.vision import LiveVision
 from examples.live.visual_memory import VisualMemoryCapture
 from sensemem import (
-    AsyncEventStream,
     AsyncMemory,
-    ContextBudget,
-    EventSegmentationBackend,
     GenerationBackend,
     MemoryNotFoundError,
     MemoryRecord,
     MemorySpec,
-    ObservationContext,
     PluginConfig,
-    PrefetchResult,
     SearchHit,
+    SearchResult,
     SenseMemError,
     StreamCommit,
     ValidationError,
@@ -60,7 +56,7 @@ SSE_KEEPALIVE_SECONDS = 15
 GRACEFUL_SHUTDOWN_SECONDS = 5
 DEFAULT_LIVE_HOST = "127.0.0.1"
 DEFAULT_LIVE_PORT = 8787
-MemoryFactory = Callable[[MemorySpec], tuple[AsyncMemory, EventSegmentationBackend]]
+MemoryFactory = Callable[[MemorySpec], tuple[AsyncMemory, GenerationBackend]]
 
 
 class DemoStaticFiles(StaticFiles):
@@ -124,7 +120,7 @@ class LiveRuntime:
         self.work = asyncio.Event()
         self.closing = False
         self.worker: asyncio.Task[None] | None = None
-        self.segmenter: EventSegmentationBackend | None = None
+        self.generation: GenerationBackend | None = None
         self.capture: EventCapture | None = None
         self.source_id: str | None = None
         self.finishing: set[EventCapture] = set()
@@ -171,17 +167,14 @@ class LiveRuntime:
 
     def observe(self, commit: StreamCommit) -> None:
         self.memory_changed(schedule=False)
-        if (
-            self.updates is not None
-            and commit.record.context is not None
-            and commit.record.context.source_id == self.source_id
+        if self.updates is not None and (
+            commit.record.stream_id == self.source_id or commit.stream_id == self.source_id
         ):
             self.updates.observe(commit)
 
     def observe_visual(self, commit: StreamCommit) -> None:
         self.memory_changed()
-        context = commit.record.context
-        if context is None or context.source_id != self.source_id:
+        if commit.record.stream_id != self.source_id and commit.stream_id != self.source_id:
             return
         if self.updates is not None:
             self.updates.observe(commit)
@@ -209,11 +202,7 @@ class LiveRuntime:
         if event.source_id != self.source_id or recall is None:
             return None
         observations = [await memory.get(memory_id) for memory_id in event.evidence_ids]
-        if any(
-            record.forgotten_at is not None
-            or (record.context is not None and record.context.retired_at is not None)
-            for record in observations
-        ):
+        if any(record.forgotten_at is not None for record in observations):
             return None
         assets = [
             await memory.read_asset(record.id, asset.id)
@@ -322,10 +311,6 @@ class LiveRuntime:
                     return None
                 if (
                     current.forgotten_at is not None
-                    or (
-                        current.context is not None
-                        and (not current.context.visible or current.context.retired_at is not None)
-                    )
                     or not current.content.startswith(source.content)
                     or any(asset not in current.assets for asset in source.assets)
                 ):
@@ -338,7 +323,7 @@ class LiveRuntime:
         """Open the shared memory and its deferred-work loop once."""
         async with self.lock:
             if self.memory is None:
-                memory, self.segmenter = await asyncio.to_thread(self.memory_factory, self.config)
+                memory, self.generation = await asyncio.to_thread(self.memory_factory, self.config)
                 self.memory = memory
                 self.worker = asyncio.create_task(self._process_pending_memories(memory))
                 self.work.set()
@@ -356,20 +341,12 @@ class LiveRuntime:
                 self.latest_dialogue = None
                 self.updates = LiveUpdates(memory, self.recall, self.assess_event)
                 self.updates.memory_changed(self.memory_revision)
-            assert self.segmenter is not None
-            directory = self.config.data_dir / "live-events"
             if self.capture is None:
                 capture_id = uuid4().hex
                 self.source_id = f"live:{capture_id}"
                 self.capture = EventCapture(
-                    AsyncEventStream(
-                        memory,
-                        segmenter=self.segmenter,
-                        max_chunks=4,
-                        capture=True,
-                        context=ObservationContext(source_id=self.source_id),
-                        checkpoint_path=directory / f"{capture_id}.json",
-                    ),
+                    memory,
+                    self.source_id,
                     self.work,
                     observe=self.observe,
                     changed=self.state_changed,
@@ -420,12 +397,10 @@ class LiveRuntime:
                     if not settled:
                         break
                     self.memory_changed(schedule=False)
-                if self.config.consolidation is not None and not self.closing:
+                if not self.closing:
                     try:
-                        report = await memory.consolidate_pending(
-                            limit=16, max_rounds=1, idle=self.capture is None
-                        )
-                        if report.operations:
+                        report = await memory.compact_events()
+                        if report.episodes_created or report.days_created:
                             self.memory_changed(schedule=False)
                         self.maintenance_failed = False
                     except SenseMemError:
@@ -564,18 +539,13 @@ def create_app(  # noqa: C901 - one literal example route registry
 ) -> FastAPI:
     """Build the local example and validate its memory runtime during startup."""
     configured: dict[str, object] = {}
-    for slot, backend in (
-        ("generation", config.generation),
-        ("formation", config.formation),
-        ("consolidation", config.consolidation),
-    ):
-        if backend is None or isinstance(backend, PluginConfig):
-            continue
-        configured[slot] = backend.model_copy(
+    if config.generation is not None and not isinstance(config.generation, PluginConfig):
+        configured["generation"] = config.generation.model_copy(
             update={
-                "api_key": backend.api_key
+                "api_key": config.generation.api_key
                 or SecretStr(os.environ.get("SENSEMEM_GENERATION_API_KEY", "")),
-                "base_url": os.environ.get("SENSEMEM_GENERATION_BASE_URL") or backend.base_url,
+                "base_url": os.environ.get("SENSEMEM_GENERATION_BASE_URL")
+                or config.generation.base_url,
             }
         )
     config = config.model_copy(update=configured)
@@ -596,12 +566,11 @@ def create_app(  # noqa: C901 - one literal example route registry
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.include_router(memory_router(runtime.open_memory, runtime.memory_changed))
 
-    async def present(result: PrefetchResult) -> dict[str, object]:
-        assert result.bundle is not None
+    async def present(result: SearchResult, query: str = "") -> dict[str, object]:
         return {
-            "context": result.bundle.render(),
+            "context": "\n\n".join(hit.content for hit in result.hits),
             "hits": await memory_cards(await runtime.open_memory(), result.hits),
-            "query": result.bundle.goal,
+            "query": query,
             "source_id": runtime.source_id,
             "memory_revision": runtime.memory_revision,
         }
@@ -644,10 +613,10 @@ def create_app(  # noqa: C901 - one literal example route registry
             "visual_unavailable_instructions": demo_prompts.VISUAL_UNAVAILABLE_INSTRUCTIONS,
             "proactive_instructions": demo_prompts.PROACTIVE_INSTRUCTIONS,
             "perception_instructions": demo_prompts.PERCEPTION_RESPONSE_INSTRUCTIONS,
-            "perception_ready": isinstance(runtime.segmenter, GenerationBackend),
+            "perception_ready": isinstance(runtime.generation, GenerationBackend),
             "realtime_ready": bool(runtime.realtime_url),
-            "formation_enabled": runtime.config.formation is not None,
-            "maintenance_enabled": runtime.config.consolidation is not None,
+            "formation_enabled": False,
+            "maintenance_enabled": True,
         }
 
     @app.post("/api/session")
@@ -754,14 +723,20 @@ def create_app(  # noqa: C901 - one literal example route registry
                 runtime.vision is not None
                 or runtime.recall is None
                 or runtime.source_id is None
-                or not isinstance(runtime.segmenter, GenerationBackend)
+                or not isinstance(runtime.generation, GenerationBackend)
             ):
                 await socket.accept()
                 await socket.close(code=1008)
                 return
+            model_id = (
+                None
+                if runtime.config.generation is None
+                or isinstance(runtime.config.generation, PluginConfig)
+                else runtime.config.generation.model
+            )
             vision = runtime.vision = LiveVision(
                 await runtime.open_memory(),
-                runtime.segmenter,
+                runtime.generation,
                 runtime.recall,
                 runtime.source_id,
                 runtime.visual_initiatives,
@@ -770,7 +745,7 @@ def create_app(  # noqa: C901 - one literal example route registry
                     runtime.source_id,
                     committed=runtime.observe_visual,
                     changed=runtime.state_changed,
-                    model_id=runtime.segmenter.event_model,
+                    model_id=model_id,
                 ),
             )
             vision.invalidate(runtime.memory_revision)
@@ -905,30 +880,24 @@ def create_app(  # noqa: C901 - one literal example route registry
             raise HTTPException(422, "Invalid memory query.") from None
         memory = await runtime.open_memory()
         revision = runtime.memory_revision
-        result = None
+        result: SearchResult | None = None
         if runtime.recall is not None and supplied.turn_id is not None:
             result = await runtime.recall.finalize(
                 supplied.turn_id, supplied.query, transcript=supplied.transcript
             )
         if revision != runtime.memory_revision:
             result = None
+        query = supplied.transcript if supplied.transcript is not None else supplied.query
         if result is None:
             revision = runtime.memory_revision
-            query = supplied.transcript if supplied.transcript is not None else supplied.query
             if not query.strip():
                 raise HTTPException(422, "The authoritative transcript is empty.")
-            bundle = await memory.compile(
-                query, budget=ContextBudget(max_chars=64_000, max_items=4, max_media_items=8)
-            )
-            result = PrefetchResult(bundle.hits, bundle)
+            result = await memory.search_events(query, limit=4, include_live=True)
         evidence_revision = revision
         sources = result.hits
-        rendered = await present(result)
+        rendered = await present(result, query=query)
         if runtime.config.generation is not None and any(hit.assets for hit in result.hits):
-            assert result.bundle is not None
-            # Use the SDK's grounding and native media transport, rather than treating a
-            # segmented synopsis as if it had rechecked the original audio and video.
-            reviewed = await memory.ask(result.bundle.goal, limit=4)
+            reviewed = await memory.ask(query, limit=4)
             sources = (*sources, *reviewed.hits)
             rendered["hits"] = await memory_cards(memory, reviewed.hits)
             rendered["media_review"] = {

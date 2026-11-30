@@ -1,30 +1,26 @@
-"""Present the native memory record, source graph, and reversible operation log."""
+"""Present SenseMem 2.0 memory cards, hierarchical event lineage, and progressive zoom."""
 
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Literal, Self
 from urllib.parse import quote
-from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
+from fastapi import APIRouter
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 from pydantic import ValidationError as PydanticValidationError
 
 from sensemem import (
     AsyncMemory,
-    EvidenceBasis,
-    MemoryIntent,
-    MemoryOperation,
-    MemoryOperationRecord,
+    MemoryNotFoundError,
     MemoryRecord,
-    ObservationContext,
     PendingCapture,
-    RecordKind,
     SearchHit,
+    ZoomResolution,
 )
+from sensemem.api.responses import ZoomResponse, zoom_response
 
 from .dialogue import DialogueAssistant, DialogueUser
 
@@ -93,24 +89,14 @@ class MemoryCard(BaseModel):
     dialogue: DialogueCard | None
     modality: str
     memory_type: str
+    event_level: str
+    retention_tier: str
     kind: str
     basis: str
-    confidence: float | None
     visible: bool
-    retired_at: datetime | None
     forgotten_at: datetime | None
     source_id: str | None
-    lineage_id: str | None
-    supersedes_id: str | None
     evidence_ids: tuple[str, ...]
-    subject: str | None
-    predicate: str | None
-    value: str | None
-    model_id: str | None
-    recipe: str | None
-    can_correct: bool
-    can_confirm: bool
-    needs_corroboration: bool
     event_summary: str | None
     event_summary_scope: Literal["local", "event"] | None
     event_summary_verified: Literal[False] = False
@@ -122,87 +108,18 @@ class MemoryCard(BaseModel):
     event_summary_occurred_end: datetime | None
 
 
-class OperationCard(BaseModel):
-    id: int
-    intent: str
-    applied_at: datetime
-    rolled_back_at: datetime | None
-    evidence_ids: tuple[str, ...]
-    target_ids: tuple[str, ...]
-    created_ids: tuple[str, ...]
-    changed_ids: tuple[str, ...]
-    forgotten_ids: tuple[str, ...]
-    rationale: str | None
-    model_id: str | None
-    recipe: str | None
-    superseded: tuple[tuple[str, int], ...]
-    trigger: str
-    can_rollback: bool
-
-
 class MemoryDetail(BaseModel):
     item: MemoryCard
     evidence: list[MemoryCard]
-    versions: list[MemoryCard]
-    operations: list[OperationCard]
 
 
-class CorrectionInput(BaseModel):
+class ZoomInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    content: str = Field(strict=True, min_length=1, max_length=4000)
-
-    @field_validator("content")
-    @classmethod
-    def meaningful_content(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("a correction must contain text")
-        return value.strip()
-
-
-class MemoryChange(BaseModel):
-    item: MemoryCard
-    operation: OperationCard
-
-
-class ForgetResult(BaseModel):
-    operation: OperationCard | None
-
-
-class RollbackResult(BaseModel):
-    restored: bool
-
-
-class OperationList(BaseModel):
-    items: list[OperationCard]
-
-
-def operation_card(record: MemoryOperationRecord) -> OperationCard:
-    operation = record.operation
-    return OperationCard(
-        id=record.operation_id,
-        intent=operation.intent.value,
-        applied_at=record.applied_at,
-        rolled_back_at=record.rolled_back_at,
-        evidence_ids=operation.evidence_ids,
-        target_ids=operation.target_ids,
-        created_ids=record.created_ids,
-        changed_ids=record.changed_ids,
-        forgotten_ids=record.forgotten_ids,
-        rationale=operation.rationale,
-        model_id=record.model_id,
-        recipe=record.recipe,
-        superseded=record.superseded,
-        trigger=record.trigger.value,
-        can_rollback=record.rolled_back_at is None
-        and operation.identity is None
-        and operation.intent
-        in {
-            MemoryIntent.CONSOLIDATE,
-            MemoryIntent.CORRECT,
-            MemoryIntent.REINFORCE,
-            MemoryIntent.FORGET,
-        },
-    )
+    start_ms: int | None = Field(default=None, ge=0)
+    end_ms: int | None = Field(default=None, ge=0)
+    resolution: ZoomResolution = ZoomResolution.CLIP
+    fps: float = Field(default=2.0, gt=0.0)
+    max_frames: int = Field(default=16, ge=1, le=64)
 
 
 async def _cards(
@@ -216,28 +133,15 @@ async def _cards(
         waiting.update((item.memory_id, item) for item in pending)
     cards: list[MemoryCard] = []
     for record in records:
-        context = record.context
         item = waiting.get(record.id)
-        derived = context is not None and context.kind is not RecordKind.OBSERVATION
         summary = None
-        if not derived and (metadata := record.metadata.get("event_segmentation")) is not None:
-            # Application metadata is unknown input; keep the original record available.
+        if (metadata := record.metadata.get("event_segmentation")) is not None:
             with suppress(PydanticValidationError):
                 summary = EventSummary.model_validate(metadata)
         dialogue = None
-        if not derived and (metadata := record.metadata.get("dialogue")) is not None:
+        if (metadata := record.metadata.get("dialogue")) is not None:
             with suppress(PydanticValidationError):
                 dialogue = DialogueCard.model_validate(metadata)
-        editable = (
-            derived
-            and context is not None
-            and context.retired_at is None
-            and record.forgotten_at is None
-            and not (
-                context.identity_id is not None
-                and (context.kind is RecordKind.ENTITY or context.predicate == "consent")
-            )
-        )
         cards.append(
             MemoryCard(
                 id=record.id,
@@ -267,29 +171,14 @@ async def _cards(
                 dialogue=dialogue,
                 modality=record.modality.value,
                 memory_type=record.memory_type.value,
-                kind=RecordKind.OBSERVATION.value if context is None else context.kind.value,
-                basis=EvidenceBasis.OBSERVATION.value if context is None else context.basis.value,
-                confidence=None if context is None else context.confidence,
-                visible=context is None or context.visible,
-                retired_at=None if context is None else context.retired_at,
+                event_level=record.event_level.value,
+                retention_tier=record.retention_tier.value,
+                kind=record.event_level.value,
+                basis="observation",
+                visible=record.forgotten_at is None,
                 forgotten_at=record.forgotten_at,
-                source_id=None if context is None else context.source_id,
-                lineage_id=None if context is None else context.lineage_id,
-                supersedes_id=None if context is None else context.supersedes_id,
-                evidence_ids=() if context is None else context.evidence_ids,
-                subject=None if context is None else context.subject,
-                predicate=None if context is None else context.predicate,
-                value=None if context is None else context.value,
-                model_id=None if context is None else context.model_id,
-                recipe=None if context is None else context.recipe,
-                can_correct=editable,
-                can_confirm=editable,
-                needs_corroboration=context is not None
-                and context.kind is RecordKind.TRAIT
-                and context.basis is EvidenceBasis.MODEL_INFERENCE
-                and not context.visible
-                and context.retired_at is None
-                and record.forgotten_at is None,
+                source_id=record.stream_id,
+                evidence_ids=record.source_event_ids,
                 event_summary=None if summary is None else summary.summary,
                 event_summary_scope=None
                 if summary is None
@@ -316,127 +205,89 @@ async def memory_cards(
 
 async def memory_detail(memory: AsyncMemory, memory_id: str) -> MemoryDetail:
     selected = await memory.get(memory_id)
-    lineage = None if selected.context is None else selected.context.lineage_id
-    versions = [selected]
-    if lineage is not None:
-        versions = []
-        cursor: str | None = None
-        while True:
-            page = await memory.list(limit=100, cursor=cursor)
-            versions.extend(
-                record
-                for record in page.items
-                if record.context is not None and record.context.lineage_id == lineage
-            )
-            if page.next_cursor is None:
-                break
-            cursor = page.next_cursor
-    versions.sort(key=lambda record: (record.created_at, record.id))
-    exported = await memory.export(memory_ids=tuple(record.id for record in versions))
-    operations = {row.operation_id: row for row in exported.operations}
-    # A correction's counterevidence belongs to its operation, not the withdrawn claim.
-    # Walk both native links so an older interpretation still opens the original testimony.
-    seen = {record.id for record in versions}
-    frontier = {
-        source
-        for record in versions
-        if record.context is not None
-        for source in record.context.evidence_ids
-    } | {source for row in exported.operations for source in row.operation.evidence_ids}
     evidence: list[MemoryRecord] = []
-    while frontier - seen:
-        ids = tuple(sorted(frontier - seen))
-        seen.update(ids)
-        exported_sources = await memory.export(memory_ids=ids)
-        sources = exported_sources.records
-        operations.update((row.operation_id, row) for row in exported_sources.operations)
-        evidence.extend(sources)
-        frontier = {
-            source
-            for record in sources
-            if record.context is not None
-            for source in record.context.evidence_ids
-        } | {source for row in exported_sources.operations for source in row.operation.evidence_ids}
+    for source_id in selected.source_event_ids:
+        with suppress(MemoryNotFoundError):
+            evidence.append(await memory.get(source_id))
     evidence.sort(key=lambda record: (record.created_at, record.id))
     return MemoryDetail(
         item=(await _cards(memory, (selected,)))[0],
         evidence=await _cards(memory, evidence),
-        versions=await _cards(memory, versions),
-        operations=[operation_card(operations[key]) for key in sorted(operations)],
     )
 
 
 def memory_router(
     open_memory: Callable[[], Awaitable[AsyncMemory]], on_change: Callable[[], object]
 ) -> APIRouter:
-    """Mount local demo controls; every durable effect is a public SDK operation."""
+    """Mount local demo controls; every durable effect is a SenseMem 2.0 SDK operation."""
     router = APIRouter()
 
     @router.get("/api/memories/{memory_id}")
     async def detail(memory_id: str) -> MemoryDetail:
         return await memory_detail(await open_memory(), memory_id)
 
-    @router.get("/api/operations")
-    async def operations() -> OperationList:
-        return OperationList(
-            items=[operation_card(row) for row in await (await open_memory()).operations()]
-        )
-
-    async def change(memory_id: str, content: str | None) -> MemoryChange:
-        memory = await open_memory()
-        target = await memory.get(memory_id)
-        card = (await _cards(memory, (target,)))[0]
-        if not card.can_correct:
-            raise HTTPException(409, "This memory is not a current, editable interpretation.")
-        confirmation = content is None
-        source = await memory.capture(
-            f"User confirmed this memory is still accurate\n{target.content}"
-            if content is None
-            else content,
-            occurred_at=datetime.now(timezone.utc),
-            context=ObservationContext(
-                basis=EvidenceBasis.RESPONSE_FEEDBACK
-                if confirmation
-                else EvidenceBasis.USER_STATEMENT,
-                source_id=f"demo-{'confirmation' if confirmation else 'correction'}-{uuid4().hex}",
-            ),
-        )
-        try:
-            operation = await memory.apply(
-                MemoryOperation(
-                    intent=MemoryIntent.REINFORCE if confirmation else MemoryIntent.CORRECT,
-                    target_ids=(memory_id,),
-                    evidence_ids=(source.id,),
-                    rationale="User confirmed this memory in the demo."
-                    if confirmation
-                    else "User submitted a correction in the demo. Original experience retained.",
-                )
-            )
-        finally:
-            # A captured statement remains real evidence even if the chosen target moved.
+    @router.delete("/api/memories/{memory_id}")
+    async def delete_memory(memory_id: str) -> dict[str, bool]:
+        deleted = await (await open_memory()).delete(memory_id)
+        if deleted:
             on_change()
-        return MemoryChange(
-            item=(await _cards(memory, (source,)))[0], operation=operation_card(operation)
+        return {"deleted": deleted}
+
+    @router.get("/api/timeline")
+    async def timeline(limit: int = 50, include_live: bool = True) -> dict[str, object]:
+        entries = await (await open_memory()).browse_timeline(
+            include_live=include_live, limit=limit
         )
+        return {
+            "entries": [
+                {
+                    "id": entry.id,
+                    "level": entry.level.value,
+                    "stream_id": entry.stream_id,
+                    "occurred_at": entry.occurred_at.isoformat(),
+                    "occurred_end": None
+                    if entry.occurred_end is None
+                    else entry.occurred_end.isoformat(),
+                    "summary": entry.summary,
+                    "thumbnail_asset_id": entry.thumbnail_asset_id,
+                    "retention_tier": entry.retention_tier.value,
+                    "source_event_ids": list(entry.source_event_ids),
+                    "is_live": entry.is_live,
+                }
+                for entry in entries
+            ]
+        }
 
-    @router.post("/api/memories/{memory_id}/corrections")
-    async def correct(memory_id: str, supplied: CorrectionInput) -> MemoryChange:
-        return await change(memory_id, supplied.content)
+    @router.get("/api/live-window")
+    async def live_window(stream_id: str | None = None) -> dict[str, object]:
+        snapshots = await (await open_memory()).live_window(stream_id=stream_id)
+        return {
+            "snapshots": [
+                {
+                    "stream_id": snap.stream_id,
+                    "open_event_id": snap.open_event_id,
+                    "started_at": snap.started_at.isoformat(),
+                    "updated_at": snap.updated_at.isoformat(),
+                    "chunk_count": snap.chunk_count,
+                    "summary": snap.summary,
+                    "recent_text": snap.recent_text,
+                    "asset_ids": list(snap.asset_ids),
+                    "duration_ms": snap.duration_ms,
+                }
+                for snap in snapshots
+            ]
+        }
 
-    @router.post("/api/memories/{memory_id}/confirmations")
-    async def confirm(memory_id: str) -> MemoryChange:
-        return await change(memory_id, None)
-
-    @router.post("/api/memories/{memory_id}/forget")
-    async def forget(memory_id: str) -> ForgetResult:
-        operation = await (await open_memory()).forget((memory_id,))
-        on_change()
-        return ForgetResult(operation=None if operation is None else operation_card(operation))
-
-    @router.post("/api/operations/{operation_id}/rollback")
-    async def rollback(operation_id: int) -> RollbackResult:
-        restored = await (await open_memory()).rollback(operation_id)
-        on_change()
-        return RollbackResult(restored=restored)
+    @router.post("/api/events/{event_id}/zoom")
+    async def zoom(event_id: str, request: ZoomInput) -> ZoomResponse:
+        result = await (await open_memory()).zoom_in(
+            event_id,
+            start_ms=request.start_ms,
+            end_ms=request.end_ms,
+            resolution=request.resolution,
+            fps=request.fps,
+            max_frames=request.max_frames,
+        )
+        return zoom_response(result)
 
     return router

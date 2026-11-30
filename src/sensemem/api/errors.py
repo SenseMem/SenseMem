@@ -34,7 +34,6 @@ _PRIVATE_SUBJECT_CODES = frozenset({"index_unavailable", "internal_error", "stor
 MESSAGE_BY_CODE: Mapping[str, str] = {
     "validation_error": "input is invalid",
     "memory_not_found": "memory does not exist",
-    "identity_not_found": "identity does not exist",
     "model_error": "model operation failed",
     "model_output_truncated": "model operation failed",
     "storage_error": "memory storage is unavailable",
@@ -44,7 +43,6 @@ MESSAGE_BY_CODE: Mapping[str, str] = {
 # Classify known reasons consistently across endpoints; unclassified errors use STATUS_BY_CODE.
 REASON_STATUS: Mapping[str, int] = {
     "memory_not_found": int(HTTPStatus.NOT_FOUND),
-    "identity_not_found": int(HTTPStatus.NOT_FOUND),
     # The request body and one inline media value are the same condition seen from two sides, and
     # both are fixed by sending less, so both say 413 rather than blaming the provider with 502.
     "payload_too_large": int(HTTPStatus.REQUEST_ENTITY_TOO_LARGE),
@@ -83,7 +81,6 @@ STATUS_BY_CODE: Mapping[str, int] = {
     "internal_error": int(HTTPStatus.INTERNAL_SERVER_ERROR),
     "validation_error": int(HTTPStatus.UNPROCESSABLE_ENTITY),
     "memory_not_found": int(HTTPStatus.NOT_FOUND),
-    "identity_not_found": int(HTTPStatus.NOT_FOUND),
     "model_error": int(HTTPStatus.BAD_GATEWAY),
     "model_output_truncated": int(HTTPStatus.BAD_GATEWAY),
     "storage_error": int(HTTPStatus.SERVICE_UNAVAILABLE),

@@ -1,11 +1,11 @@
-"""Temporary, revision-bound recall while the speech service is still transcribing."""
+"""Temporary, revision-bound event recall while the speech service is still transcribing."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
 import binascii
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import Literal
@@ -16,17 +16,49 @@ from pydantic import ValidationError as PydanticValidationError
 
 from sensemem import (
     AsyncMemory,
-    AsyncOmniPrefetch,
     Blob,
     ContentInput,
-    ContextBudget,
-    PrefetchResult,
+    SearchResult,
     SenseMemError,
     ValidationError,
 )
+from sensemem._resources import _CoalescingWorker
+from sensemem.content import snapshot_content
 
-Presenter = Callable[[PrefetchResult], Awaitable[dict[str, object]]]
+Presenter = Callable[[SearchResult], Awaitable[dict[str, object]]]
 Sender = Callable[[dict[str, object]], Awaitable[None]]
+
+
+class _EventPrefetch:
+    """Coalesce evolving omni query snapshots into one search_events call per turn."""
+
+    def __init__(self, memory: AsyncMemory, *, limit: int = 4) -> None:
+        self._memory = memory
+        self._limit = limit
+        self._coalescer: _CoalescingWorker[ContentInput, SearchResult] = _CoalescingWorker(
+            self._search,
+            name="live-recall",
+            snapshot=snapshot_content,
+            cancel_on_close=False,
+            discard_stale_results=False,
+            shield_finalize=True,
+        )
+
+    def submit(self, query: ContentInput) -> int:
+        return self._coalescer.submit(query)
+
+    async def updates(self) -> AsyncIterator[tuple[int, SearchResult]]:
+        async for revision, result in self._coalescer.updates():
+            yield revision, result
+
+    async def finalize(self, query: ContentInput | None = None) -> SearchResult:
+        return await self._coalescer.finalize(query)
+
+    async def close(self) -> None:
+        await self._coalescer.close()
+
+    async def _search(self, _revision: int, query: ContentInput) -> SearchResult:
+        return await self._memory.search_events(query, limit=self._limit, include_live=True)
 
 
 class RecallInput(BaseModel):
@@ -59,14 +91,14 @@ class RecallInput(BaseModel):
 
 @dataclass(slots=True)
 class _Turn:
-    prefetch: AsyncOmniPrefetch
+    prefetch: _EventPrefetch
     watcher: asyncio.Task[None]
     offset: int = 0
     revision: int = 0
     final_text: str | None = None
     text: str = ""
     snapshot: ContentInput = ""
-    finalization: asyncio.Task[PrefetchResult] | None = None
+    finalization: asyncio.Task[SearchResult] | None = None
     completion: asyncio.Task[None] | None = None
     delivered: bool = False
 
@@ -100,7 +132,6 @@ class LiveRecall:
 
     @property
     def latest_text(self) -> str:
-        """Keep real input available while obsolete retrieval drains after a memory write."""
         current = self.turns.get(self.current_turn or "")
         if current is not None:
             return current.text
@@ -121,14 +152,12 @@ class LiveRecall:
                     self.sender = None
 
     async def publish(self, message: dict[str, object]) -> None:
-        """Serialize native event pushes with ordinary speculative recall delivery."""
         if not self.closed:
             if self.observer is not None:
                 self.observer(message)
             await self._send(message)
 
     async def serve(self, socket: WebSocket, present: Presenter) -> None:
-        """Bind the call's single recall socket; inference never blocks its receive loop."""
         await socket.accept()
         if self.closed or self.sender is not None:
             await socket.close(code=1008)
@@ -149,11 +178,9 @@ class LiveRecall:
             self.sender = None
 
     async def update(self, supplied: RecallInput) -> None:
-        """Submit real text/image input and publish its revision before it can complete."""
         if self.closed:
             raise ValidationError("live recall is closed")
         if not supplied.text.strip() and supplied.image is None:
-            # An empty authoritative transcript retracts, rather than finalizes, a partial.
             if supplied.type == "final":
                 await self._retract(supplied.turn_id)
             return
@@ -163,12 +190,10 @@ class LiveRecall:
         if turn is not None and turn.finalization is not None:
             if supplied.type != "final" or snapshot == turn.snapshot:
                 return
-            # A corrected authoritative final withdraws its older completion immediately.
             self.turns.pop(supplied.turn_id)
             self._retire_later(turn)
             turn = None
         if turn is None:
-            # Only a short, request-local tail is needed for late tool calls from prior turns.
             if len(self.turns) == 8:
                 oldest = self.turns.pop(next(iter(self.turns)))
                 self._retire_later(oldest)
@@ -193,7 +218,6 @@ class LiveRecall:
                 owner=(supplied.turn_id, turn),
             )
         if supplied.type == "final" and turn.completion is None:
-            # Exact final recall runs beside speech generation; no tool call is needed.
             turn.completion = asyncio.create_task(self._complete(supplied.turn_id, turn))
 
     async def _retract(self, turn_id: str) -> None:
@@ -209,10 +233,7 @@ class LiveRecall:
             await self._send({"type": "cleared", "turn_id": turn_id})
 
     def _new_turn(self, turn_id: str) -> _Turn:
-        helper = AsyncOmniPrefetch(
-            self.memory,
-            budget=ContextBudget(max_chars=64_000, max_items=4, max_media_items=8),
-        )
+        helper = _EventPrefetch(self.memory, limit=4)
         turn = _Turn(
             helper,
             asyncio.create_task(self._watch(turn_id, helper)),
@@ -228,8 +249,8 @@ class LiveRecall:
         with suppress(SenseMemError):
             await self.finalize(turn_id, turn.text)
 
-    async def _watch(self, turn_id: str, prefetch: AsyncOmniPrefetch) -> None:
-        async for update in prefetch.updates():
+    async def _watch(self, turn_id: str, prefetch: _EventPrefetch) -> None:
+        async for revision, result in prefetch.updates():
             turn = self.turns.get(turn_id)
             if (
                 turn is None
@@ -240,16 +261,15 @@ class LiveRecall:
             ):
                 continue
             try:
-                rendered = await self.presenter(update.result)
+                rendered = await self.presenter(result)
             except SenseMemError:
                 await self._send(
                     {"type": "error", "turn_id": turn_id, "code": "recall_failed", "final": False},
                     owner=(turn_id, turn),
                 )
                 continue
-            # Hydration can yield to a newer ASR hypothesis or a newer user turn.
             if (
-                turn.revision != update.revision
+                turn.revision != revision
                 or turn_id != self.current_turn
                 or turn.finalization is not None
             ):
@@ -259,7 +279,7 @@ class LiveRecall:
                     **rendered,
                     "type": "result",
                     "turn_id": turn_id,
-                    "revision": turn.offset + update.revision,
+                    "revision": turn.offset + revision,
                     "query": turn.text,
                     "input_final": turn.final_text is not None,
                     "final": False,
@@ -273,8 +293,8 @@ class LiveRecall:
         fallback_query: str,
         *,
         transcript: str | None = None,
-    ) -> PrefetchResult | None:
-        """Deliver exact authoritative input, reusing a matching compiled completion."""
+    ) -> SearchResult | None:
+        """Deliver exact authoritative input, reusing a matching search_events completion."""
         turn = self.turns.get(turn_id)
         if turn is None or self.closed:
             return None
@@ -289,7 +309,6 @@ class LiveRecall:
             text = turn.final_text if turn.final_text is not None else fallback_query
             if not text.strip():
                 raise ValidationError("the final transcript is empty")
-            # A visual snapshot remains visual at finality; ordinary speech queries stay text.
             query: ContentInput = (
                 (text, *turn.snapshot[-1:]) if isinstance(turn.snapshot, tuple) else text
             )
@@ -314,8 +333,7 @@ class LiveRecall:
         await self._deliver_final(turn_id, turn, result)
         return result if self.turns.get(turn_id) is turn else None
 
-    async def _deliver_final(self, turn_id: str, turn: _Turn, result: PrefetchResult) -> None:
-        """Publish one exact completion even when HTTP and background callers share it."""
+    async def _deliver_final(self, turn_id: str, turn: _Turn, result: SearchResult) -> None:
         if (
             self.turns.get(turn_id) is turn
             and turn_id == self.current_turn
@@ -339,7 +357,6 @@ class LiveRecall:
                 )
 
     def invalidate(self, *, refresh: bool = False) -> None:
-        """Withdraw context, optionally resubmitting the latest real input without waiting."""
         turn_id = self.current_turn
         latest = self.turns.get(turn_id) if turn_id is not None else None
         for previous_id, turn in self.turns.items():
@@ -363,7 +380,6 @@ class LiveRecall:
             self.refreshing = asyncio.create_task(self._refresh_latest())
 
     async def _refresh_latest(self) -> None:
-        # Repeated memory changes replace one pending snapshot while its old call drains.
         while (supplied := self._refresh) is not None and not self.closed:
             if self._refresh_wait is not None:
                 await asyncio.shield(self._refresh_wait)
@@ -395,7 +411,6 @@ class LiveRecall:
         await turn.watcher
 
     async def close(self) -> None:
-        """Detach delivery, discard queued hypotheses, and drain native SDK operations."""
         self.closed = True
         self.sender = None
         self.invalidate()

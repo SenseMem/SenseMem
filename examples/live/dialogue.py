@@ -13,7 +13,6 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, PrivateAttr, m
 from sensemem import (
     AsyncMemory,
     Blob,
-    EvidenceBasis,
     MemoryCategory,
     MemoryRecord,
     ObservationContext,
@@ -208,7 +207,7 @@ async def capture_dialogue(
         occurred_end=supplied.completed_at,
         memory_type=MemoryCategory.EPISODIC,
         # This observes who said what; the Agent's claims are not user statements.
-        context=ObservationContext(source_id=supplied.source_id, basis=EvidenceBasis.OBSERVATION),
+        context=ObservationContext(source_id=supplied.source_id, basis="observation"),
         metadata={
             "dialogue": {
                 **supplied.model_dump(mode="json", exclude={"playback": {"pcm_s16le"}}),
