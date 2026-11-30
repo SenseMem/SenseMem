@@ -3,11 +3,14 @@ const $ = (id) => document.getElementById(id);
 const wsDot = $("ws-dot");
 const modelPill = $("model-pill");
 const embedPill = $("embed-pill");
+const streamPill = $("stream-pill");
 const livePill = $("live-pill");
 const settlePill = $("settle-pill");
 const vadBadge = $("vad-badge");
 const camVideo = $("cam-video");
 const camPlaceholder = $("cam-placeholder");
+const recIndicator = $("rec-indicator");
+const recLabel = $("rec-label");
 const captureCanvas = $("capture-canvas");
 const visionSummary = $("vision-summary");
 const visionLatency = $("vision-latency");
@@ -15,9 +18,10 @@ const motionLabel = $("motion-label");
 const audioMeter = $("audio-meter");
 const motionMeter = $("motion-meter");
 const btnStartAv = $("btn-start-av");
-const btnSnap = $("btn-snap");
+const btnFlushClip = $("btn-flush-clip");
 const btnTts = $("btn-tts");
 const btnCompact = $("btn-compact");
+const btnClear = $("btn-clear");
 const memFilter = $("mem-filter");
 const interimBox = $("interim-box");
 const interimText = $("interim-text");
@@ -34,14 +38,28 @@ const recallList = $("recall-list");
 const memCount = $("mem-count");
 const memList = $("mem-list");
 
+const zoomDialog = $("zoom-dialog");
+const zoomMeta = $("zoom-meta");
+const zoomFrames = $("zoom-frames");
+const btnCloseZoom = $("btn-close-zoom");
+
+const CLIP_MS = 3000;
+
 let ws = null;
 let mediaStream = null;
 let audioCtx = null;
 let analyser = null;
 let speechRec = null;
-let frameTimer = null;
+let speechRecorder = null;
+let speechAudioChunks = [];
+let recorder = null;
+let clipTimer = null;
+let motionTimer = null;
 let vadTimer = null;
 let prevLuma = null;
+let clipPeakMotion = 0.0;
+let clipForceNext = false;
+let clipStartedAt = 0;
 let avActive = false;
 let isSpeaking = false;
 let ttsEnabled = true;
@@ -49,7 +67,7 @@ let cachedMemories = [];
 const activeTurnNodes = new Map();
 
 const TRIGGER_LABELS = {
-  visual_prewarm: "视觉预热 (开口前)",
+  video_prewarm: "视频流预热 (开口前)",
   vad_start: "起音触发 (VAD)",
   mid_speech: "边说边查 (Mid-Speech)",
   final: "最终确认 (Final)",
@@ -90,9 +108,15 @@ async function loadConfig() {
 }
 
 function handleServerMessage(msg) {
+  if (msg.type === "stream_stats") {
+    const track = msg.has_audio ? "音+视" : "视频";
+    streamPill.textContent = `${track}流: ${msg.clip_count} 段 (${msg.clip_kb} KB)`;
+    return;
+  }
+
   if (msg.type === "vision_state") {
-    visionSummary.textContent = msg.summary || "摄像头观察中...";
-    visionLatency.textContent = `视觉分析：${msg.vision_ms} ms`;
+    visionSummary.textContent = msg.summary || "连续视频流观察中...";
+    visionLatency.textContent = `视频理解：${msg.vision_ms} ms`;
     if (!isSpeaking) {
       vadBadge.textContent = "PRE-WARMED";
       vadBadge.className = "vad-badge warm";
@@ -152,6 +176,9 @@ function renderRecall(msg) {
 function renderMemoryState(msg) {
   livePill.textContent = `LiveWindow: ${msg.live_chunks} chunks`;
   settlePill.textContent = `异步沉降队列: ${msg.pending_captures}`;
+  if (typeof msg.clip_count === "number" && msg.clip_count > 0) {
+    streamPill.textContent = `视频流: ${msg.clip_count} 段`;
+  }
   cachedMemories = msg.memories || [];
   renderFilteredMemories();
 }
@@ -163,7 +190,7 @@ function renderFilteredMemories() {
       ? cachedMemories
       : cachedMemories.filter((item) => item.source === filter);
   memCount.textContent = String(items.length);
-  renderCardList(memList, items, "暂无持久化记忆");
+  renderCardList(memList, items, "暂无持久化视频记忆");
 }
 
 function renderCardList(container, items, emptyText) {
@@ -179,11 +206,22 @@ function renderCardList(container, items, emptyText) {
     const card = document.createElement("div");
     card.className = `mem-card${item.is_live ? " is-live" : ""}`;
     if (item.asset_url) {
-      const img = document.createElement("img");
-      img.className = "mem-thumb";
-      img.src = item.asset_url;
-      img.alt = "原图证据";
-      card.appendChild(img);
+      if (item.asset_media_type && item.asset_media_type.startsWith("video/")) {
+        const vid = document.createElement("video");
+        vid.className = "mem-thumb";
+        vid.src = item.asset_url;
+        vid.controls = true;
+        vid.muted = true;
+        vid.playsInline = true;
+        vid.preload = "metadata";
+        card.appendChild(vid);
+      } else {
+        const img = document.createElement("img");
+        img.className = "mem-thumb";
+        img.src = item.asset_url;
+        img.alt = "原图证据";
+        card.appendChild(img);
+      }
     }
     const body = document.createElement("div");
     body.className = "mem-body";
@@ -207,9 +245,49 @@ function renderCardList(container, items, emptyText) {
     if (item.source) {
       tags.appendChild(makeChip(item.source, "chip"));
     }
+    if (
+      item.id &&
+      (item.is_live || (item.asset_media_type && item.asset_media_type.startsWith("video/")))
+    ) {
+      const zoomBtn = document.createElement("button");
+      zoomBtn.className = "btn-zoom";
+      zoomBtn.textContent = "🔍 Zoom-In 拆帧";
+      zoomBtn.addEventListener("click", () => openZoomIn(item.id, item.content));
+      tags.appendChild(zoomBtn);
+    }
     body.appendChild(tags);
     card.appendChild(body);
     container.appendChild(card);
+  }
+}
+
+async function openZoomIn(eventId, label) {
+  zoomMeta.textContent = `正在对 ${eventId} 执行 SenseMem PyAV 高帧率抽帧...`;
+  zoomFrames.innerHTML = "";
+  zoomDialog.showModal();
+  try {
+    const res = await fetch(`/api/events/${encodeURIComponent(eventId)}/zoom`, {
+      method: "POST",
+    });
+    if (!res.ok) {
+      zoomMeta.textContent = `拆帧失败 (${res.status})`;
+      return;
+    }
+    const data = await res.json();
+    const frames = data.frames || [];
+    zoomMeta.textContent = `${label.slice(0, 48)} · Tier: ${data.retention_tier} · 共 ${frames.length} 帧`;
+    if (!frames.length) {
+      zoomFrames.innerHTML = '<div class="empty-tip">该事件没有可拆帧的视频轨道</div>';
+      return;
+    }
+    for (const url of frames) {
+      const img = document.createElement("img");
+      img.src = url;
+      img.alt = "Zoom-In 关键帧";
+      zoomFrames.appendChild(img);
+    }
+  } catch (err) {
+    zoomMeta.textContent = `拆帧出错: ${err.message}`;
   }
 }
 
@@ -252,16 +330,40 @@ function createAssistantMessage(turnId, recallMs, cacheHit) {
   return { root: div, body };
 }
 
-// ---------------- Audio + Video Capture & Local VAD ----------------
+// ---------------- Continuous Video Stream (MediaRecorder) + Local VAD ----------------
+
+function pickSupportedVideoMime() {
+  const candidates = [
+    "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+    "video/mp4",
+    "video/webm;codecs=vp8,opus",
+    "video/webm",
+  ];
+  for (const mime of candidates) {
+    if (typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(mime)) {
+      return mime;
+    }
+  }
+  return "";
+}
 
 async function toggleAv() {
   if (avActive) {
     stopAv();
     return;
   }
+  if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+    alert(
+      "浏览器禁止在非 HTTPS 的远程 IP 页面调用摄像头/麦克风。\n\n" +
+        "请在 Mac 终端使用 SSH 端口转发：\n" +
+        `ssh -L ${location.port || 8787}:127.0.0.1:${location.port || 8787} <user>@<server>\n` +
+        `然后用 http://localhost:${location.port || 8787} 打开即可。`,
+    );
+    return;
+  }
   try {
     mediaStream = await navigator.mediaDevices.getUserMedia({
-      video: { width: 640, height: 360, facingMode: "user" },
+      video: { width: 480, height: 270, frameRate: 15, facingMode: "user" },
       audio: { echoCancellation: true, noiseSuppression: true },
     });
   } catch (err) {
@@ -272,21 +374,99 @@ async function toggleAv() {
   avActive = true;
   camVideo.srcObject = mediaStream;
   camPlaceholder.hidden = true;
-  btnStartAv.textContent = "停止音视频";
-  btnSnap.disabled = false;
+  recIndicator.hidden = false;
+  btnStartAv.textContent = "停止音视频流";
+  btnFlushClip.disabled = false;
 
   startLocalVad(mediaStream);
   startSpeechRecognition();
-  frameTimer = setInterval(() => captureAndSendFrame(false), 1200);
-  setTimeout(() => captureAndSendFrame(true), 600);
+  startMotionSampler();
+  startNextVideoClip(true);
+}
+
+function startNextVideoClip(forceFirst) {
+  if (!avActive || !mediaStream) return;
+  const mime = pickSupportedVideoMime();
+  const options = mime
+    ? { mimeType: mime, videoBitsPerSecond: 450_000, audioBitsPerSecond: 64_000 }
+    : { videoBitsPerSecond: 450_000 };
+
+  let rec;
+  try {
+    rec = new MediaRecorder(mediaStream, options);
+  } catch {
+    rec = new MediaRecorder(mediaStream);
+  }
+  recorder = rec;
+  const chunks = [];
+  clipStartedAt = performance.now();
+  clipPeakMotion = 0.0;
+  if (forceFirst) clipForceNext = true;
+
+  recLabel.textContent = `REC ${mime.includes("mp4") ? "MP4" : "WebM"} 连续流`;
+
+  rec.ondataavailable = (ev) => {
+    if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+  };
+
+  rec.onstop = () => {
+    const durationMs = Math.max(500, Math.round(performance.now() - clipStartedAt));
+    const motion = clipPeakMotion;
+    const force = clipForceNext;
+    clipForceNext = false;
+
+    if (chunks.length > 0) {
+      const blob = new Blob(chunks, { type: rec.mimeType || mime || "video/webm" });
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        if (typeof reader.result === "string") {
+          sendWs({
+            type: "video_clip",
+            data: reader.result,
+            media_type: blob.type || "video/webm",
+            duration_ms: durationMs,
+            motion,
+            force,
+          });
+        }
+      };
+      reader.readAsDataURL(blob);
+    }
+
+    if (avActive) {
+      startNextVideoClip(false);
+    }
+  };
+
+  rec.start();
+  if (clipTimer) clearTimeout(clipTimer);
+  clipTimer = setTimeout(() => {
+    if (rec.state === "recording") rec.stop();
+  }, CLIP_MS);
+}
+
+function flushCurrentClipNow() {
+  if (!avActive || !recorder || recorder.state !== "recording") return;
+  clipForceNext = true;
+  if (clipTimer) clearTimeout(clipTimer);
+  recorder.stop();
 }
 
 function stopAv() {
   avActive = false;
-  if (frameTimer) clearInterval(frameTimer);
+  if (clipTimer) clearTimeout(clipTimer);
+  if (motionTimer) clearInterval(motionTimer);
   if (vadTimer) clearInterval(vadTimer);
-  frameTimer = null;
+  clipTimer = null;
+  motionTimer = null;
   vadTimer = null;
+  if (recorder && recorder.state !== "inactive") {
+    try {
+      recorder.onstop = null;
+      recorder.stop();
+    } catch {}
+  }
+  recorder = null;
   if (speechRec) {
     try {
       speechRec.onend = null;
@@ -304,40 +484,88 @@ function stopAv() {
   }
   camVideo.srcObject = null;
   camPlaceholder.hidden = false;
-  btnStartAv.textContent = "开启音视频";
-  btnSnap.disabled = true;
+  recIndicator.hidden = true;
+  btnStartAv.textContent = "开启音视频流";
+  btnFlushClip.disabled = true;
   vadBadge.textContent = "IDLE";
   vadBadge.className = "vad-badge";
   audioMeter.style.width = "0%";
   motionMeter.style.width = "0%";
 }
 
-function captureAndSendFrame(force) {
-  if (!avActive || camVideo.readyState < 2) return;
-  const w = 320;
-  const h = 180;
-  captureCanvas.width = w;
-  captureCanvas.height = h;
-  const ctx = captureCanvas.getContext("2d", { willReadFrequently: true });
-  ctx.drawImage(camVideo, 0, 0, w, h);
+function startMotionSampler() {
+  motionTimer = setInterval(() => {
+    if (!avActive || camVideo.readyState < 2) return;
+    const w = 160;
+    const h = 90;
+    captureCanvas.width = w;
+    captureCanvas.height = h;
+    const ctx = captureCanvas.getContext("2d", { willReadFrequently: true });
+    ctx.drawImage(camVideo, 0, 0, w, h);
+    const data = ctx.getImageData(0, 0, w, h).data;
+    const luma = new Uint8Array(w * h);
+    let diffSum = 0;
+    for (let i = 0, p = 0; i < luma.length; i++, p += 4) {
+      const y = (data[p] * 77 + data[p + 1] * 150 + data[p + 2] * 29) >> 8;
+      luma[i] = y;
+      if (prevLuma && prevLuma.length === luma.length) {
+        diffSum += Math.abs(y - prevLuma[i]);
+      }
+    }
+    const motion = prevLuma && prevLuma.length === luma.length ? diffSum / (luma.length * 255) : 0;
+    prevLuma = luma;
+    if (motion > clipPeakMotion) clipPeakMotion = motion;
+    const pct = Math.min(100, Math.round(motion * 500));
+    motionMeter.style.width = `${pct}%`;
+    motionLabel.textContent = `动作变化：${pct}%`;
+  }, 350);
+}
 
-  const imgData = ctx.getImageData(0, 0, w, h).data;
-  const luma = new Uint8Array(w * h);
-  let diffSum = 0;
-  for (let i = 0, p = 0; i < luma.length; i++, p += 4) {
-    const y = (imgData[p] * 77 + imgData[p + 1] * 150 + imgData[p + 2] * 29) >> 8;
-    luma[i] = y;
-    if (prevLuma) diffSum += Math.abs(y - prevLuma[i]);
+function startSpeechAudioCapture() {
+  if (!mediaStream) return;
+  const audioTracks = mediaStream.getAudioTracks();
+  if (!audioTracks.length) return;
+  speechAudioChunks = [];
+  const audioOnly = new MediaStream(audioTracks);
+  try {
+    speechRecorder = new MediaRecorder(audioOnly);
+  } catch {
+    speechRecorder = null;
+    return;
   }
-  const motion = prevLuma ? diffSum / (luma.length * 255) : 1.0;
-  prevLuma = luma;
+  speechRecorder.ondataavailable = (ev) => {
+    if (ev.data && ev.data.size > 0) speechAudioChunks.push(ev.data);
+  };
+  speechRecorder.start();
+}
 
-  const pct = Math.min(100, Math.round(motion * 400));
-  motionMeter.style.width = `${pct}%`;
-  motionLabel.textContent = `画面变化：${pct}%`;
-
-  const jpeg = captureCanvas.toDataURL("image/jpeg", 0.72);
-  sendWs({ type: "video_frame", jpeg, motion, force });
+function takeSpeechAudioDataUrl() {
+  return new Promise((resolve) => {
+    const rec = speechRecorder;
+    speechRecorder = null;
+    if (!rec || rec.state === "inactive") {
+      resolve(null);
+      return;
+    }
+    rec.onstop = () => {
+      if (!speechAudioChunks.length) {
+        resolve(null);
+        return;
+      }
+      const mime = rec.mimeType || "audio/webm";
+      const blob = new Blob(speechAudioChunks, { type: mime });
+      speechAudioChunks = [];
+      const reader = new FileReader();
+      reader.onloadend = () =>
+        resolve(typeof reader.result === "string" ? { data: reader.result, mime } : null);
+      reader.readAsDataURL(blob);
+    };
+    try {
+      rec.stop();
+    } catch {
+      resolve(null);
+    }
+  });
 }
 
 function startLocalVad(stream) {
@@ -367,6 +595,7 @@ function startLocalVad(stream) {
         vadBadge.textContent = "SPEAKING";
         vadBadge.className = "vad-badge speaking";
         if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+        startSpeechAudioCapture();
         sendWs({ type: "vad_start" });
       }
     } else if (isSpeaking) {
@@ -375,6 +604,19 @@ function startLocalVad(stream) {
         isSpeaking = false;
         vadBadge.textContent = "PRE-WARMED";
         vadBadge.className = "vad-badge warm";
+        // If browser has no SpeechRecognition, send raw speech audio directly for native audio recall!
+        if (!speechRec) {
+          takeSpeechAudioDataUrl().then((captured) => {
+            if (captured) {
+              sendWs({
+                type: "speech_final",
+                text: "",
+                audio: captured.data,
+                audio_mime: captured.mime,
+              });
+            }
+          });
+        }
       }
     }
   }, 80);
@@ -397,7 +639,14 @@ function startSpeechRecognition() {
       if (res.isFinal) {
         interimBox.hidden = true;
         interimText.textContent = "";
-        sendWs({ type: "speech_final", text });
+        takeSpeechAudioDataUrl().then((captured) => {
+          sendWs({
+            type: "speech_final",
+            text,
+            audio: captured ? captured.data : null,
+            audio_mime: captured ? captured.mime : "audio/webm",
+          });
+        });
       } else {
         interim += text;
       }
@@ -424,7 +673,7 @@ function startSpeechRecognition() {
 // ---------------- UI Interactions ----------------
 
 btnStartAv.addEventListener("click", toggleAv);
-btnSnap.addEventListener("click", () => captureAndSendFrame(true));
+btnFlushClip.addEventListener("click", flushCurrentClipNow);
 btnTts.addEventListener("click", () => {
   ttsEnabled = !ttsEnabled;
   btnTts.textContent = `语音播报: ${ttsEnabled ? "开" : "关"}`;
@@ -433,6 +682,7 @@ btnTts.addEventListener("click", () => {
   }
 });
 
+btnCloseZoom.addEventListener("click", () => zoomDialog.close());
 memFilter.addEventListener("change", renderFilteredMemories);
 
 btnCompact.addEventListener("click", async () => {
@@ -444,12 +694,25 @@ btnCompact.addEventListener("click", async () => {
   }
 });
 
+btnClear.addEventListener("click", async () => {
+  btnClear.disabled = true;
+  try {
+    await fetch("/api/memories", { method: "DELETE" });
+  } finally {
+    btnClear.disabled = false;
+  }
+});
+
+let inputDebounce = null;
 textInput.addEventListener("input", () => {
   const val = textInput.value.trim();
+  if (inputDebounce) clearTimeout(inputDebounce);
   if (val.length >= 2) {
     vadBadge.textContent = "SPEAKING";
     vadBadge.className = "vad-badge speaking";
-    sendWs({ type: "speech_partial", text: val });
+    inputDebounce = setTimeout(() => {
+      sendWs({ type: "speech_partial", text: val });
+    }, 120);
   }
 });
 

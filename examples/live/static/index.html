@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>SenseMem Live · 音视频实时流式记忆</title>
+    <title>SenseMem Live · 连续音视频流式记忆</title>
     <link rel="stylesheet" href="/style.css" />
     <script type="module" src="/app.js"></script>
   </head>
@@ -13,21 +13,22 @@
         <div class="brand">
           <span class="brand-dot" id="ws-dot"></span>
           <h1>SenseMem Live</h1>
-          <span class="subtitle">音视频实时流式记忆 · 开口即召回</span>
+          <span class="subtitle">连续音视频流 · 原生视频向量索引 · 开口即召回 · Zoom-In 原片回看</span>
         </div>
         <div class="status-pills">
           <span class="pill" id="model-pill">模型加载中...</span>
           <span class="pill" id="embed-pill">Embedding...</span>
+          <span class="pill pill-accent" id="stream-pill">视频流: 0 段</span>
           <span class="pill pill-accent" id="live-pill">LiveWindow: 0 chunks</span>
           <span class="pill" id="settle-pill">异步沉降队列: 0</span>
         </div>
       </header>
 
       <main class="grid">
-        <!-- Left Column: Real-time AV Stream + Conversation -->
+        <!-- Left Column: Continuous AV Stream + Conversation -->
         <section class="panel panel-stream">
           <div class="panel-head">
-            <h2>1. 实时音视频感知流</h2>
+            <h2>1. 连续音视频流 (MediaRecorder → MP4)</h2>
             <span class="vad-badge" id="vad-badge">IDLE</span>
           </div>
 
@@ -35,11 +36,15 @@
             <video id="cam-video" autoplay muted playsinline></video>
             <canvas id="capture-canvas" hidden></canvas>
             <div class="video-placeholder" id="cam-placeholder">摄像头未开启</div>
+            <div class="rec-indicator" id="rec-indicator" hidden>
+              <span class="rec-dot"></span>
+              <span id="rec-label">REC 3s 视频流</span>
+            </div>
             <div class="video-overlay">
-              <div class="vision-line" id="vision-summary">等待视觉帧输入...</div>
+              <div class="vision-line" id="vision-summary">等待连续视频流片段...</div>
               <div class="vision-meta">
-                <span id="vision-latency">视觉分析：--</span>
-                <span id="motion-label">画面变化：0%</span>
+                <span id="vision-latency">视频理解：--</span>
+                <span id="motion-label">动作变化：0%</span>
               </div>
             </div>
           </div>
@@ -50,14 +55,14 @@
               <div class="meter-bar"><div class="meter-fill" id="audio-meter"></div></div>
             </div>
             <div class="meter-group">
-              <span>帧变化度</span>
+              <span>动作幅度 (触发关键片段)</span>
               <div class="meter-bar"><div class="meter-fill meter-cyan" id="motion-meter"></div></div>
             </div>
           </div>
 
           <div class="controls">
-            <button class="btn btn-primary" id="btn-start-av">开启音视频</button>
-            <button class="btn" id="btn-snap" disabled>立即抓帧</button>
+            <button class="btn btn-primary" id="btn-start-av">开启音视频流</button>
+            <button class="btn" id="btn-flush-clip" disabled>立即封存当前片段</button>
             <button class="btn" id="btn-tts" data-on="1">语音播报: 开</button>
           </div>
 
@@ -68,7 +73,7 @@
 
           <div class="chat-log" id="chat-log">
             <div class="empty-tip">
-              开启摄像头与麦克风，或在下方边打字边观察中栏的「开口即召回」过程。
+              开启音视频流后，对着镜头做一个动作或展示物体，再直接开口提问「我刚才做了什么动作？」体验原视频流理解与开口即召回。
             </div>
           </div>
 
@@ -77,7 +82,7 @@
               id="text-input"
               type="text"
               autocomplete="off"
-              placeholder="也可以直接输入（打字即模拟边说边查，回车触发 0ms 缓存命中回复）"
+              placeholder="也可以直接打字（边打字边模拟开口召回，回车触发回复）"
             />
             <button class="btn btn-primary" type="submit">发送</button>
           </form>
@@ -111,30 +116,43 @@
           </div>
 
           <div class="card-list" id="recall-list">
-            <div class="empty-tip">画面变化或开口瞬间将自动预取相关记忆</div>
+            <div class="empty-tip">视频流发现动作变化或开口瞬间，将自动预取相关历史视频记忆</div>
           </div>
         </section>
 
-        <!-- Right Column: Async SenseMem Memory Store -->
+        <!-- Right Column: Async SenseMem Memory Store with Video Playback & Zoom-In -->
         <section class="panel panel-memory">
           <div class="panel-head">
-            <h2>3. 异步记忆库 <span class="count" id="mem-count">0</span></h2>
+            <h2>3. 异步视频记忆库 <span class="count" id="mem-count">0</span></h2>
             <div class="head-actions">
               <select id="mem-filter" class="filter-select" aria-label="过滤记忆来源">
                 <option value="all">全部</option>
-                <option value="vision">视觉观察</option>
+                <option value="video">视频事件</option>
                 <option value="audio">语音记录</option>
                 <option value="distilled">提炼事实</option>
               </select>
-              <button class="btn btn-sm" id="btn-compact">归约事件</button>
+              <button class="btn btn-sm" id="btn-compact">归约</button>
+              <button class="btn btn-sm btn-danger" id="btn-clear">清空</button>
             </div>
           </div>
 
           <div class="card-list" id="mem-list">
-            <div class="empty-tip">暂无持久化记忆</div>
+            <div class="empty-tip">暂无持久化视频记忆</div>
           </div>
         </section>
       </main>
     </div>
+
+    <!-- SenseMem Zoom-In High-FPS Frame Inspection Modal -->
+    <dialog class="zoom-dialog" id="zoom-dialog">
+      <div class="zoom-head">
+        <div>
+          <h3>SenseMem Zoom-In · 高帧率原片拆帧</h3>
+          <span class="zoom-meta" id="zoom-meta"></span>
+        </div>
+        <button class="btn btn-sm" id="btn-close-zoom">关闭</button>
+      </div>
+      <div class="zoom-frames" id="zoom-frames"></div>
+    </dialog>
   </body>
 </html>
