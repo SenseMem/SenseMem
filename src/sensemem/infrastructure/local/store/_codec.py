@@ -20,19 +20,14 @@ from sensemem.infrastructure.local.store.rows import (
     IndexDocument,
     StoredAsset,
     StoredEmbedding,
+    StoredEntity,
     StoredMemory,
     require_aware,
 )
-from sensemem.semantics import AffectWitness, RecordSemantics
 
 _CONTENT_PARTS = TypeAdapter(tuple[ContentPart, ...])
-_AFFECT_WITNESSES = TypeAdapter(tuple[AffectWitness, ...])
 
 SQLITE_PARAMETER_BATCH = 900
-
-# NFKC casefold as a SQL function, so a substring predicate folds both sides the same way.
-# SQLite's own `lower()` is ASCII-only, and a term that differs from the content only by an
-# accent or a full-width digit would silently match nothing.
 RECALL_FOLD_FUNCTION = "sensemem_fold"
 
 _T = TypeVar("_T")
@@ -52,14 +47,6 @@ def batched_ids(
         batch = values[offset : offset + size]
         if batch:
             yield batch, ", ".join("?" for _item in batch)
-
-
-def affect_witnesses_json(witnesses: tuple[AffectWitness, ...]) -> str:
-    return _AFFECT_WITNESSES.dump_json(witnesses).decode("utf-8")
-
-
-def affect_witnesses_from_json(value: str) -> tuple[AffectWitness, ...]:
-    return _AFFECT_WITNESSES.validate_json(value, strict=True)
 
 
 def prepare_write_batch(
@@ -87,23 +74,32 @@ def prepare_write_batch(
     return supplied_memories, supplied_embeddings, supplied_by_memory
 
 
+def entity_from_row(row: sqlite3.Row) -> StoredEntity:
+    try:
+        return StoredEntity(
+            entity_id=row_text(row, "entity_id"),
+            label=optional_row_text(row, "label"),
+            state_json=row_text(row, "state_json"),
+            created_at=parse_datetime(row_text(row, "created_at")),
+            updated_at=parse_datetime(row_text(row, "updated_at")),
+        )
+    except ValueError as error:
+        raise StoredDataError("stored entity is invalid") from error
+
+
 def memory_from_row(
     row: sqlite3.Row,
     *,
     assets: tuple[StoredAsset, ...] = (),
-    context: RecordSemantics | None = None,
+    source_event_ids: tuple[str, ...] = (),
 ) -> StoredMemory:
-    # Ranking repeatedly hydrates the same small text records. Key by the complete SQLite
-    # row, including access/forgetting state, so any changed column misses immediately.
-    # Media leases and scoped semantic contexts remain on the uncached path. Bound retained
-    # text to 1024 x 2048 characters (at most 8 MiB of UTF-8 payload, plus row/object overhead).
     if (
         not assets
-        and context is None
+        and not source_event_ids
         and len(row_text(row, "content")) + len(row_text(row, "metadata_json")) <= 2_048
     ):
         return _text_memory_from_row(row)
-    return _memory_from_row(row, assets=assets, context=context)
+    return _memory_from_row(row, assets=assets, source_event_ids=source_event_ids)
 
 
 @lru_cache(maxsize=1_024)
@@ -115,7 +111,7 @@ def _memory_from_row(
     row: sqlite3.Row,
     *,
     assets: tuple[StoredAsset, ...] = (),
-    context: RecordSemantics | None = None,
+    source_event_ids: tuple[str, ...] = (),
 ) -> StoredMemory:
     try:
         return StoredMemory(
@@ -124,23 +120,25 @@ def _memory_from_row(
             parts=_CONTENT_PARTS.validate_json(row_text(row, "parts_json")),
             modality=row_text(row, "modality"),
             memory_type=row_text(row, "memory_type"),
+            event_level=row_text(row, "event_level"),
+            stream_id=optional_row_text(row, "stream_id"),
+            source_event_ids=source_event_ids,
+            retention_tier=row_text(row, "retention_tier"),
             place_id=optional_row_text(row, "place_id"),
             assets=assets,
             metadata_json=row_text(row, "metadata_json"),
             occurred_at=optional_datetime_from_row(row, "occurred_at"),
             occurred_end=optional_datetime_from_row(row, "occurred_end"),
-            last_accessed_at=optional_datetime_from_row(row, "last_accessed_at"),
-            access_count=int(row["access_count"]),
             created_at=parse_datetime(row_text(row, "created_at")),
             updated_at=parse_datetime(row_text(row, "updated_at")),
             forgotten_at=optional_datetime_from_row(row, "forgotten_at"),
-            context=context,
         )
     except ValueError as error:
         raise StoredDataError("stored memory is invalid") from error
 
 
 def asset_from_row(row: sqlite3.Row) -> StoredAsset:
+    keys = row.keys()
     try:
         return StoredAsset(
             asset_id=row_text(row, "asset_id"),
@@ -151,6 +149,30 @@ def asset_from_row(row: sqlite3.Row) -> StoredAsset:
             relative_path=row_text(row, "relative_path"),
             name=None if row["name"] is None else row_text(row, "name"),
             transcript=(None if row["transcript"] is None else row_text(row, "transcript")),
+            retention_tier=(
+                row_text(row, "retention_tier") if "retention_tier" in keys else "hot"
+            ),
+            duration_ms=(
+                None
+                if "duration_ms" not in keys or row["duration_ms"] is None
+                else int(row["duration_ms"])
+            ),
+            keyframe_index_json=(
+                None
+                if "keyframe_index_json" not in keys
+                else optional_row_text(row, "keyframe_index_json")
+            ),
+            parent_asset_id=(
+                None if "parent_asset_id" not in keys else optional_row_text(row, "parent_asset_id")
+            ),
+            start_ms=(
+                None
+                if "start_ms" not in keys or row["start_ms"] is None
+                else int(row["start_ms"])
+            ),
+            end_ms=(
+                None if "end_ms" not in keys or row["end_ms"] is None else int(row["end_ms"])
+            ),
             created_at=parse_datetime(row_text(row, "created_at")),
         )
     except ValueError as error:
@@ -180,7 +202,7 @@ def embedding_from_row(row: sqlite3.Row) -> StoredEmbedding:
 
 def index_document_from_row(
     row: sqlite3.Row,
-    identity_ids: Mapping[str, tuple[str, ...]],
+    entity_ids: Mapping[str, tuple[str, ...]],
 ) -> IndexDocument:
     return IndexDocument(
         embedding=embedding_from_row(row),
@@ -190,7 +212,7 @@ def index_document_from_row(
         occurred_at=optional_datetime_from_row(row, "occurred_at"),
         occurred_end=optional_datetime_from_row(row, "occurred_end"),
         place_id=optional_row_text(row, "place_id"),
-        identity_ids=identity_ids.get(row_text(row, "memory_id"), ()),
+        entity_ids=entity_ids.get(row_text(row, "memory_id"), ()),
     )
 
 
@@ -248,34 +270,31 @@ def normalized_vector(values: Sequence[float], name: str) -> tuple[float, ...]:
     normalized = tuple(float(value) for value in values)
     if not normalized or any(not math.isfinite(value) for value in normalized):
         raise ValueError(f"{name} must contain finite values")
-    magnitude = math.sqrt(math.fsum(value * value for value in normalized))
-    if magnitude == 0.0:
-        raise ValueError(f"{name} must not be a zero vector")
-    return tuple(value / magnitude for value in normalized)
+    norm = math.sqrt(sum(value * value for value in normalized))
+    if norm <= 0:
+        raise ValueError(f"{name} must have non-zero magnitude")
+    return tuple(value / norm for value in normalized)
 
 
 def datetime_text(value: datetime) -> str:
-    require_aware(value, "datetime")
-    return value.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    require_aware(value, "timestamp")
+    return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def optional_datetime_text(value: datetime | None) -> str | None:
     return None if value is None else datetime_text(value)
 
 
-def parse_datetime(value: str) -> datetime:
-    try:
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        require_aware(parsed, "stored datetime")
-        return parsed
-    except ValueError as error:
-        raise StoredDataError("stored datetime is invalid") from error
-
-
 def optional_datetime_from_row(row: sqlite3.Row, column: str) -> datetime | None:
     value = row[column]
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        raise StoredDataError(f"stored {column} is not text")
-    return parse_datetime(value)
+    return None if value is None else parse_datetime(row_text(row, column))
+
+
+def parse_datetime(value: str) -> datetime:
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as error:
+        raise StoredDataError("stored timestamp is invalid") from error
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise StoredDataError("stored timestamp has no timezone")
+    return parsed

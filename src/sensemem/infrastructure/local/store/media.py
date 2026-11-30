@@ -1,4 +1,4 @@
-"""Media descriptors and the analyses cached on them: transcripts, descriptions, speech, faces."""
+"""Media descriptors, cached analyses, and multi-tier asset lifecycle."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import sqlite3
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 
-from sensemem.identity import FaceObservation, SpeakerSegment
 from sensemem.infrastructure.local.store._codec import (
     SQLITE_PARAMETER_BATCH,
     asset_from_row,
@@ -16,22 +15,27 @@ from sensemem.infrastructure.local.store._codec import (
     row_text,
 )
 from sensemem.infrastructure.local.store._connections import Connections
-from sensemem.infrastructure.local.store._identity import (
-    FACE_EXEMPLAR_LIMIT,
-    VOICE_EXEMPLAR_LIMIT,
-    delete_unobserved_identities,
-    match_identities,
+from sensemem.infrastructure.local.store.entities import (
+    delete_unobserved_entities,
+    match_or_create_entity,
 )
 from sensemem.infrastructure.local.store.errors import StaleOperationError
-from sensemem.infrastructure.local.store.index import queue_asset_identity_projection
+from sensemem.infrastructure.local.store.index import queue_asset_entity_projection
 from sensemem.infrastructure.local.store.rows import (
+    RETENTION_TIERS,
     SpeechPlan,
     StoredAsset,
     require_aware,
     require_identifier,
     validated_sha256,
 )
-from sensemem.perception import FaceAnalysis, SpeechAnalysis
+from sensemem.perception import FaceAnalysis, FaceObservation, SpeakerSegment, SpeechAnalysis
+
+_ASSET_COLUMNS = """
+    asset_id, modality, mime_type, size_bytes, sha256,
+    relative_path, name, transcript, retention_tier,
+    duration_ms, keyframe_index_json, parent_asset_id, created_at
+"""
 
 
 def write_asset(connection: sqlite3.Connection, asset: StoredAsset) -> None:
@@ -39,8 +43,9 @@ def write_asset(connection: sqlite3.Connection, asset: StoredAsset) -> None:
         """
         INSERT INTO media_assets (
             asset_id, modality, mime_type, size_bytes, sha256,
-            relative_path, name, transcript, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            relative_path, name, transcript, retention_tier,
+            duration_ms, keyframe_index_json, parent_asset_id, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (asset_id) DO NOTHING
         """,
         (
@@ -52,28 +57,21 @@ def write_asset(connection: sqlite3.Connection, asset: StoredAsset) -> None:
             asset.relative_path,
             asset.name,
             asset.transcript,
+            asset.retention_tier,
+            asset.duration_ms,
+            asset.keyframe_index_json,
+            asset.parent_asset_id,
             datetime_text(asset.created_at),
         ),
     )
     row = connection.execute(
-        """
-        SELECT asset_id, modality, mime_type, size_bytes, sha256,
-               relative_path, name, transcript, created_at
-        FROM media_assets
-        WHERE asset_id = ?
-        """,
+        f"SELECT {_ASSET_COLUMNS} FROM media_assets WHERE asset_id = ?",
         (asset.asset_id,),
     ).fetchone()
     if row is None:
         raise RuntimeError("asset upsert did not produce a row")
     stored = asset_from_row(row)
-    immutable = (
-        "modality",
-        "mime_type",
-        "size_bytes",
-        "sha256",
-        "relative_path",
-    )
+    immutable = ("modality", "mime_type", "size_bytes", "sha256", "relative_path")
     if any(getattr(stored, field) != getattr(asset, field) for field in immutable):
         raise ValueError(f"asset {asset.asset_id!r} conflicts with stored metadata")
     name = stored.name if stored.name is not None else asset.name
@@ -98,7 +96,8 @@ def read_unreferenced_assets(
         rows = connection.execute(
             f"""
             SELECT a.asset_id, a.modality, a.mime_type, a.size_bytes, a.sha256,
-                   a.relative_path, a.name, a.transcript, a.created_at
+                   a.relative_path, a.name, a.transcript, a.retention_tier,
+                   a.duration_ms, a.keyframe_index_json, a.parent_asset_id, a.created_at
             FROM media_assets AS a
             WHERE a.asset_id IN ({placeholders})
               AND NOT EXISTS (
@@ -111,16 +110,13 @@ def read_unreferenced_assets(
     return tuple(found[asset_id] for asset_id in asset_ids if asset_id in found)
 
 
-def _read_speech(
-    connection: sqlite3.Connection,
-    asset_id: str,
-) -> tuple[SpeakerSegment, ...]:
+def _read_speech(connection: sqlite3.Connection, asset_id: str) -> tuple[SpeakerSegment, ...]:
     rows = connection.execute(
         """
-        SELECT s.start_ms, s.end_ms, s.transcript, s.speaker_id,
-               i.name AS speaker_name, s.identity_score
+        SELECT s.start_ms, s.end_ms, s.transcript, s.entity_id,
+               e.label AS speaker_name, s.identity_score
         FROM speech_segments AS s
-        LEFT JOIN identities AS i ON i.identity_id = s.speaker_id
+        LEFT JOIN entities AS e ON e.entity_id = s.entity_id
         WHERE s.asset_id = ?
         ORDER BY s.position
         """,
@@ -132,7 +128,7 @@ def _read_speech(
             start_ms=int(row["start_ms"]),
             end_ms=int(row["end_ms"]),
             text=row_text(row, "transcript"),
-            speaker_id=(None if row["speaker_id"] is None else row_text(row, "speaker_id")),
+            speaker_id=(None if row["entity_id"] is None else row_text(row, "entity_id")),
             speaker_name=(None if row["speaker_name"] is None else row_text(row, "speaker_name")),
             identity_score=(
                 None if row["identity_score"] is None else float(row["identity_score"])
@@ -142,16 +138,13 @@ def _read_speech(
     )
 
 
-def _read_faces(
-    connection: sqlite3.Connection,
-    asset_id: str,
-) -> tuple[FaceObservation, ...]:
+def _read_faces(connection: sqlite3.Connection, asset_id: str) -> tuple[FaceObservation, ...]:
     rows = connection.execute(
         """
         SELECT f.observed_at_ms, f.box_x, f.box_y, f.box_width, f.box_height,
-               f.identity_id, i.name AS identity_name, f.identity_score
+               f.entity_id, e.label AS entity_name, f.identity_score
         FROM face_observations AS f
-        JOIN identities AS i ON i.identity_id = f.identity_id
+        JOIN entities AS e ON e.entity_id = f.entity_id
         WHERE f.asset_id = ?
         ORDER BY f.position
         """,
@@ -167,45 +160,13 @@ def _read_faces(
                 float(row["box_width"]),
                 float(row["box_height"]),
             ),
-            identity_id=row_text(row, "identity_id"),
-            identity_name=(
-                None if row["identity_name"] is None else row_text(row, "identity_name")
-            ),
+            identity_id=row_text(row, "entity_id"),
+            identity_name=(None if row["entity_name"] is None else row_text(row, "entity_name")),
             identity_score=(
                 None if row["identity_score"] is None else float(row["identity_score"])
             ),
         )
         for row in rows
-    )
-
-
-def _match_speakers(
-    connection: sqlite3.Connection,
-    speakers: dict[str, tuple[float, ...]],
-    *,
-    model_id: str,
-    space_id: str,
-    minimum_similarity: float,
-    minimum_margin: float,
-    now: datetime,
-    preferred_identity: str | None = None,
-    new_identities: Mapping[str, str] | None = None,
-) -> dict[str, tuple[str, float | None]]:
-    observations = {label: (vector,) for label, vector in speakers.items()}
-    claim_groups = dict.fromkeys(observations, 0)
-    return match_identities(
-        connection,
-        observations,
-        claim_groups=claim_groups,
-        modality="voice",
-        model_id=model_id,
-        space_id=space_id,
-        minimum_similarity=minimum_similarity,
-        minimum_margin=minimum_margin,
-        exemplar_limit=VOICE_EXEMPLAR_LIMIT,
-        now=now,
-        preferred_identity=preferred_identity,
-        new_identities=new_identities,
     )
 
 
@@ -218,15 +179,11 @@ def _write_speech(
     space_id: str,
     minimum_similarity: float,
     minimum_margin: float,
-    preferred_identity: str | None = None,
-    new_identities: Mapping[str, str] | None = None,
     now: datetime | None = None,
 ) -> tuple[SpeakerSegment, ...]:
     validated_sha256(asset_id)
     require_identifier(model_id, "speech model_id")
     require_identifier(space_id, "speech space_id")
-    if preferred_identity is not None:
-        require_identifier(preferred_identity, "preferred_identity")
     speakers = {speaker.speaker_label: speaker.values for speaker in analysis.speakers}
     if len(speakers) != len(analysis.speakers):
         raise ValueError("speaker labels must be unique within one analysis")
@@ -237,7 +194,7 @@ def _write_speech(
     if 0 in dimensions or len(dimensions) > 1:
         raise ValueError("speaker exemplars must share one non-zero dimension")
     normalized = {
-        label: normalized_vector(values, "speaker exemplar")
+        label: (normalized_vector(values, "speaker exemplar"),)
         for label, values in speakers.items()
         if label in labels
     }
@@ -258,16 +215,15 @@ def _write_speech(
     ):
         raise ValueError("speech analysis requires a stored media asset")
 
-    identities = _match_speakers(
+    entities = match_or_create_entity(
         connection,
         normalized,
+        modality="voice",
         model_id=model_id,
         space_id=space_id,
         minimum_similarity=float(minimum_similarity),
         minimum_margin=float(minimum_margin),
         now=now,
-        preferred_identity=preferred_identity,
-        new_identities=new_identities,
     )
     connection.execute("DELETE FROM speech_analyses WHERE asset_id = ?", (asset_id,))
     connection.execute(
@@ -280,8 +236,7 @@ def _write_speech(
     connection.executemany(
         """
         INSERT INTO speech_segments (
-            asset_id, position, start_ms, end_ms, transcript,
-            speaker_id, identity_score
+            asset_id, position, start_ms, end_ms, transcript, entity_id, identity_score
         ) VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
         (
@@ -291,8 +246,8 @@ def _write_speech(
                 turn.start_ms,
                 turn.end_ms,
                 turn.text,
-                None if turn.speaker_label is None else identities[turn.speaker_label][0],
-                None if turn.speaker_label is None else identities[turn.speaker_label][1],
+                None if turn.speaker_label is None else entities[turn.speaker_label][0],
+                None if turn.speaker_label is None else entities[turn.speaker_label][1],
             )
             for position, turn in enumerate(analysis.turns)
         ),
@@ -301,12 +256,12 @@ def _write_speech(
         "UPDATE media_assets SET transcript = ? WHERE asset_id = ?",
         (transcript, asset_id),
     )
-    queue_asset_identity_projection(connection, asset_id)
+    queue_asset_entity_projection(connection, asset_id)
     return _read_speech(connection, asset_id)
 
 
 def commit_speech_plans(connection: sqlite3.Connection, plans: Sequence[SpeechPlan]) -> None:
-    """Recheck identity matches in the same SQLite transaction as records and vectors."""
+    """Recheck speaker clusters in the same SQLite transaction as records and vectors."""
     for plan in plans:
         actual = _write_speech(
             connection,
@@ -316,39 +271,27 @@ def commit_speech_plans(connection: sqlite3.Connection, plans: Sequence[SpeechPl
             space_id=plan.space_id,
             minimum_similarity=plan.minimum_similarity,
             minimum_margin=plan.minimum_margin,
-            new_identities=dict(plan.identities),
         )
         if actual != plan.segments:
-            raise StaleOperationError("speech identity matches changed before commit")
+            raise StaleOperationError("speech entity matches changed before commit")
 
 
 class MediaAnalyses:
-    """Asset descriptors and the cached analyses keyed on them."""
+    """Asset descriptors, cached analyses, and retention-tier transitions."""
 
-    def __init__(
-        self,
-        *,
-        connections: Connections,
-    ) -> None:
+    def __init__(self, *, connections: Connections) -> None:
         self._connections = connections
 
     def read_asset(self, asset_id: str) -> StoredAsset | None:
-        """Return one persisted asset descriptor, including a cached transcript."""
         validated_sha256(asset_id)
         with self._connections.connection() as connection:
             row = connection.execute(
-                """
-                SELECT asset_id, modality, mime_type, size_bytes, sha256,
-                       relative_path, name, transcript, created_at
-                FROM media_assets
-                WHERE asset_id = ?
-                """,
+                f"SELECT {_ASSET_COLUMNS} FROM media_assets WHERE asset_id = ?",
                 (asset_id,),
             ).fetchone()
         return None if row is None else asset_from_row(row)
 
     def read_assets(self, asset_ids: Sequence[str]) -> tuple[StoredAsset, ...]:
-        """Resolve existing assets in caller order, preserving repeated IDs."""
         if not asset_ids:
             return ()
         for asset_id in asset_ids:
@@ -361,12 +304,7 @@ class MediaAnalyses:
                 placeholders = ", ".join("?" for _asset_id in batch)
                 rows.extend(
                     connection.execute(
-                        f"""
-                        SELECT asset_id, modality, mime_type, size_bytes, sha256,
-                               relative_path, name, transcript, created_at
-                        FROM media_assets
-                        WHERE asset_id IN ({placeholders})
-                        """,
+                        f"SELECT {_ASSET_COLUMNS} FROM media_assets WHERE asset_id IN ({placeholders})",
                         tuple(batch),
                     ).fetchall()
                 )
@@ -374,22 +312,16 @@ class MediaAnalyses:
         return tuple(by_id[asset_id] for asset_id in asset_ids if asset_id in by_id)
 
     def write_asset(self, asset: StoredAsset) -> None:
-        """Persist one media descriptor without attaching it to a memory."""
         with self._connections.transaction() as connection:
             write_asset(connection, asset)
 
-    def read_unreferenced_assets(
-        self,
-        asset_ids: Sequence[str],
-    ) -> tuple[StoredAsset, ...]:
-        """Return supplied asset rows that no memory currently references."""
+    def read_unreferenced_assets(self, asset_ids: Sequence[str]) -> tuple[StoredAsset, ...]:
         for asset_id in asset_ids:
             validated_sha256(asset_id)
         with self._connections.connection() as connection:
             return read_unreferenced_assets(connection, tuple(dict.fromkeys(asset_ids)))
 
     def set_asset_transcripts(self, values: Sequence[tuple[str, str]]) -> int:
-        """Cache a batch of transcripts in one durable SQLite transaction."""
         supplied = tuple(values)
         if len({asset_id for asset_id, _text in supplied}) != len(supplied):
             raise ValueError("asset transcript IDs must be unique")
@@ -407,16 +339,8 @@ class MediaAnalyses:
         return cursor.rowcount
 
     def read_visual_descriptions(
-        self,
-        asset_ids: Sequence[str],
-        *,
-        space_id: str,
+        self, asset_ids: Sequence[str], *, space_id: str
     ) -> dict[str, str]:
-        """Return the cached caption for every supplied asset described in this vision space.
-
-        Batched because the write path describes a whole add_many at once, and an asset with no
-        caption in this space is simply absent rather than an error: a miss is the normal state.
-        """
         require_identifier(space_id, "vision space_id")
         for asset_id in asset_ids:
             validated_sha256(asset_id)
@@ -448,12 +372,6 @@ class MediaAnalyses:
         model_id: str,
         space_id: str,
     ) -> int:
-        """Cache derived captions for stored assets in one durable SQLite transaction.
-
-        An asset already described in this space keeps its stored caption: the point of the row is
-        that two ingests of one picture build the same document, so a concurrent writer that
-        described the same bytes first wins and the later caption is dropped.
-        """
         require_identifier(model_id, "vision model_id")
         require_identifier(space_id, "vision space_id")
         for asset_id, description in descriptions.items():
@@ -478,13 +396,7 @@ class MediaAnalyses:
             )
         return cursor.rowcount
 
-    def read_speech(
-        self,
-        asset_id: str,
-        *,
-        space_id: str,
-    ) -> tuple[SpeakerSegment, ...] | None:
-        """Return cached speaker turns, including an empty completed analysis."""
+    def read_speech(self, asset_id: str, *, space_id: str) -> tuple[SpeakerSegment, ...] | None:
         validated_sha256(asset_id)
         require_identifier(space_id, "speech space_id")
         with self._connections.connection() as connection:
@@ -503,14 +415,9 @@ class MediaAnalyses:
         *,
         model_id: str,
         space_id: str,
-        # Provenance and calibration live on MemorySettings.speaker_similarity/speaker_margin in
-        # plugins.py; every product call site passes them, so treat these literals as a test
-        # convenience and not as a settled threshold.
         minimum_similarity: float = 0.78,
         minimum_margin: float = 0.05,
-        preferred_identity: str | None = None,
     ) -> tuple[SpeakerSegment, ...]:
-        """Persist one analysis and match its CAM++ exemplars to local identities."""
         with self._connections.transaction() as connection:
             return _write_speech(
                 connection,
@@ -520,7 +427,6 @@ class MediaAnalyses:
                 space_id=space_id,
                 minimum_similarity=minimum_similarity,
                 minimum_margin=minimum_margin,
-                preferred_identity=preferred_identity,
             )
 
     def plan_speech(
@@ -532,14 +438,12 @@ class MediaAnalyses:
         minimum_similarity: float,
         minimum_margin: float,
     ) -> tuple[SpeechPlan, ...]:
-        """Preview one batch against current identity state, leaving no durable changes."""
         plans = []
         with self._connections.transaction() as connection:
             connection.execute("SAVEPOINT speech_plan")
             try:
                 for asset, analysis in values:
                     write_asset(connection, asset)
-                    now = datetime.now(timezone.utc)
                     segments = _write_speech(
                         connection,
                         asset.asset_id,
@@ -548,9 +452,8 @@ class MediaAnalyses:
                         space_id=space_id,
                         minimum_similarity=minimum_similarity,
                         minimum_margin=minimum_margin,
-                        now=now,
                     )
-                    identities = tuple(
+                    entities = tuple(
                         {
                             turn.speaker_label: segment.speaker_id
                             for turn, segment in zip(analysis.turns, segments, strict=True)
@@ -562,7 +465,7 @@ class MediaAnalyses:
                             asset,
                             analysis,
                             segments,
-                            identities,
+                            entities,
                             model_id,
                             space_id,
                             minimum_similarity,
@@ -575,12 +478,10 @@ class MediaAnalyses:
         return tuple(plans)
 
     def has_face_analyses(self) -> bool:
-        """Whether any face representation exists, including an empty completed analysis."""
         with self._connections.connection() as connection:
             return connection.execute("SELECT 1 FROM face_analyses LIMIT 1").fetchone() is not None
 
     def has_transcription_derivations(self) -> bool:
-        """Whether a transcription recipe has contributed any durable output."""
         with self._connections.connection() as connection:
             return (
                 connection.execute(
@@ -590,13 +491,7 @@ class MediaAnalyses:
                 is not None
             )
 
-    def read_faces(
-        self,
-        asset_id: str,
-        *,
-        space_id: str,
-    ) -> tuple[FaceObservation, ...] | None:
-        """Return cached face observations, including an empty completed analysis."""
+    def read_faces(self, asset_id: str, *, space_id: str) -> tuple[FaceObservation, ...] | None:
         validated_sha256(asset_id)
         require_identifier(space_id, "face space_id")
         with self._connections.connection() as connection:
@@ -616,26 +511,14 @@ class MediaAnalyses:
         model_id: str,
         space_id: str,
         analysis_space_id: str | None = None,
-        # See write_speech: MemorySettings.face_similarity/face_margin own these values.
         minimum_similarity: float = 0.363,
         minimum_margin: float = 0.05,
-        preferred_identity: str | None = None,
     ) -> tuple[FaceObservation, ...]:
-        """Persist detected faces and match them against durable identity exemplars.
-
-        preferred_identity lets a caller enroll this modality into an identity that lacks it,
-        for a single unambiguous observation. The product write path deliberately does not use it:
-        adopting an asset's lone voice for its lone face is a cross-modal claim made from one
-        asset, which Memory instead routes through corroborated linking so that it is recorded,
-        observable, and reversible. Pass it only where that claim is already established.
-        """
         validated_sha256(asset_id)
         require_identifier(model_id, "face model_id")
         require_identifier(space_id, "face space_id")
         selected_analysis_space = space_id if analysis_space_id is None else analysis_space_id
         require_identifier(selected_analysis_space, "face analysis_space_id")
-        if preferred_identity is not None:
-            require_identifier(preferred_identity, "preferred_identity")
         dimensions = {len(face.values) for face in analysis.faces}
         if 0 in dimensions or len(dimensions) > 1:
             raise ValueError("face exemplars must share one non-zero dimension")
@@ -643,7 +526,6 @@ class MediaAnalyses:
             face.face_label: (normalized_vector(face.values, "face exemplar"),)
             for face in analysis.faces
         }
-        claim_groups = {face.face_label: face.observed_at_ms for face in analysis.faces}
         now = datetime.now(timezone.utc)
         with self._connections.transaction() as connection:
             cached = connection.execute(
@@ -660,18 +542,15 @@ class MediaAnalyses:
                 is None
             ):
                 raise ValueError("face analysis requires a stored media asset")
-            matches = match_identities(
+            matches = match_or_create_entity(
                 connection,
                 observations,
-                claim_groups=claim_groups,
                 modality="face",
                 model_id=model_id,
                 space_id=space_id,
                 minimum_similarity=float(minimum_similarity),
                 minimum_margin=float(minimum_margin),
-                exemplar_limit=FACE_EXEMPLAR_LIMIT,
                 now=now,
-                preferred_identity=preferred_identity,
             )
             connection.execute("DELETE FROM face_analyses WHERE asset_id = ?", (asset_id,))
             connection.execute(
@@ -685,7 +564,7 @@ class MediaAnalyses:
                 """
                 INSERT INTO face_observations (
                     asset_id, position, observed_at_ms, box_x, box_y,
-                    box_width, box_height, identity_id, identity_score
+                    box_width, box_height, entity_id, identity_score
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
@@ -700,18 +579,16 @@ class MediaAnalyses:
                     for position, face in enumerate(analysis.faces)
                 ),
             )
-            queue_asset_identity_projection(connection, asset_id)
+            queue_asset_entity_projection(connection, asset_id)
             return _read_faces(connection, asset_id)
 
     def list_unreferenced_assets(self, *, limit: int = 100) -> tuple[StoredAsset, ...]:
-        """List asset rows eligible for physical garbage collection."""
         if not 1 <= limit <= 10_000:
             raise ValueError("limit must be between 1 and 10000")
         with self._connections.connection() as connection:
             rows = connection.execute(
-                """
-                SELECT a.asset_id, a.modality, a.mime_type, a.size_bytes, a.sha256,
-                       a.relative_path, a.name, a.transcript, a.created_at
+                f"""
+                SELECT {_ASSET_COLUMNS}
                 FROM media_assets AS a
                 WHERE NOT EXISTS (
                     SELECT 1 FROM memory_assets AS ma WHERE ma.asset_id = a.asset_id
@@ -723,35 +600,44 @@ class MediaAnalyses:
             ).fetchall()
         return tuple(asset_from_row(row) for row in rows)
 
-    def asset_retention_candidates(
+    def tier_byte_totals(self) -> dict[str, int]:
+        """Return total size_bytes currently held in each retention_tier."""
+        totals = {"hot": 0, "warm": 0, "cold": 0}
+        with self._connections.connection() as connection:
+            rows = connection.execute(
+                "SELECT retention_tier, COALESCE(SUM(size_bytes), 0) AS total "
+                "FROM media_assets GROUP BY retention_tier"
+            ).fetchall()
+        for row in rows:
+            tier = row_text(row, "retention_tier")
+            if tier in totals:
+                totals[tier] = int(row["total"])
+        return totals
+
+    def list_assets_by_tier(
         self,
+        tier: str,
         *,
         created_before: datetime | None = None,
-        limit: int = 100,
+        limit: int = 500,
     ) -> tuple[StoredAsset, ...]:
-        """List stored assets oldest first, so a retention window can be expressed.
-
-        Media is the overwhelming majority of storage growth, so retention is a cost and
-        privacy mechanism. This is the read half only: it reports what a policy could drop,
-        never drops anything, and includes assets a memory still references -- memory_assets
-        holds those under RESTRICT, so dropping one is a separate decision with its own
-        contract. Use list_unreferenced_assets for the already-collectable subset.
-        """
+        if tier not in RETENTION_TIERS:
+            raise ValueError("retention_tier must be hot, warm, or cold")
         if not 1 <= limit <= 10_000:
             raise ValueError("limit must be between 1 and 10000")
         if created_before is not None:
             require_aware(created_before, "created_before")
         with self._connections.connection() as connection:
             rows = connection.execute(
-                """
-                SELECT asset_id, modality, mime_type, size_bytes, sha256,
-                       relative_path, name, transcript, created_at
+                f"""
+                SELECT {_ASSET_COLUMNS}
                 FROM media_assets
-                WHERE ? IS NULL OR created_at < ?
+                WHERE retention_tier = ? AND (? IS NULL OR created_at < ?)
                 ORDER BY created_at, asset_id
                 LIMIT ?
                 """,
                 (
+                    tier,
                     optional_datetime_text(created_before),
                     optional_datetime_text(created_before),
                     limit,
@@ -760,7 +646,6 @@ class MediaAnalyses:
         return tuple(asset_from_row(row) for row in rows)
 
     def asset_memory_ids(self, asset_ids: Sequence[str]) -> tuple[str, ...]:
-        """Return every memory that references any of these assets, oldest memory first."""
         selected = tuple(dict.fromkeys(asset_ids))
         for asset_id in selected:
             validated_sha256(asset_id)
@@ -784,20 +669,77 @@ class MediaAnalyses:
                 )
         return tuple(dict.fromkeys(found))
 
+    def transition_memory_to_warm(
+        self,
+        memory_id: str,
+        warm_assets: Sequence[StoredAsset],
+    ) -> tuple[StoredAsset, ...]:
+        """Atomically swap a memory's hot media links for warm proxy assets in SQLite."""
+        require_identifier(memory_id, "memory_id")
+        now = datetime_text(datetime.now(timezone.utc))
+        with self._connections.transaction() as connection:
+            old_ids = [
+                row_text(row, "asset_id")
+                for row in connection.execute(
+                    "SELECT asset_id FROM memory_assets WHERE memory_id = ? ORDER BY position",
+                    (memory_id,),
+                ).fetchall()
+            ]
+            for asset in warm_assets:
+                write_asset(connection, asset)
+            connection.execute("DELETE FROM memory_assets WHERE memory_id = ?", (memory_id,))
+            connection.executemany(
+                "INSERT INTO memory_assets (memory_id, position, asset_id) VALUES (?, ?, ?)",
+                ((memory_id, pos, asset.asset_id) for pos, asset in enumerate(warm_assets)),
+            )
+            modality = _derive_modality(warm_assets)
+            connection.execute(
+                """
+                UPDATE memory_records
+                SET retention_tier = 'warm', modality = ?, updated_at = ?
+                WHERE memory_id = ?
+                """,
+                (modality, now, memory_id),
+            )
+            new_ids = {asset.asset_id for asset in warm_assets}
+            candidates = tuple(dict.fromkeys(aid for aid in old_ids if aid not in new_ids))
+            return read_unreferenced_assets(connection, candidates)
+
+    def transition_memory_to_cold(self, memory_id: str) -> tuple[StoredAsset, ...]:
+        """Atomically strip warm/hot media links from a memory and mark it cold."""
+        require_identifier(memory_id, "memory_id")
+        now = datetime_text(datetime.now(timezone.utc))
+        with self._connections.transaction() as connection:
+            old_ids = [
+                row_text(row, "asset_id")
+                for row in connection.execute(
+                    "SELECT asset_id FROM memory_assets WHERE memory_id = ? ORDER BY position",
+                    (memory_id,),
+                ).fetchall()
+            ]
+            connection.execute("DELETE FROM memory_assets WHERE memory_id = ?", (memory_id,))
+            connection.execute(
+                """
+                UPDATE memory_records
+                SET retention_tier = 'cold', modality = 'text', updated_at = ?
+                WHERE memory_id = ?
+                """,
+                (now, memory_id),
+            )
+            return read_unreferenced_assets(connection, tuple(dict.fromkeys(old_ids)))
+
     def delete_asset_if_unreferenced(self, asset_id: str) -> bool:
-        """Delete one unreferenced descriptor after its CAS file has been removed."""
         validated_sha256(asset_id)
         with self._connections.transaction() as connection:
-            # Read before the delete cascades the observations away: these are the only
-            # identities this asset can have orphaned.
             observed = tuple(
-                row_text(row, "identity_id")
+                row_text(row, "entity_id")
                 for row in connection.execute(
                     """
-                    SELECT identity_id FROM face_observations WHERE asset_id = ?
+                    SELECT entity_id FROM face_observations
+                    WHERE asset_id = ? AND entity_id IS NOT NULL
                     UNION
-                    SELECT speaker_id FROM speech_segments
-                    WHERE asset_id = ? AND speaker_id IS NOT NULL
+                    SELECT entity_id FROM speech_segments
+                    WHERE asset_id = ? AND entity_id IS NOT NULL
                     """,
                     (asset_id, asset_id),
                 ).fetchall()
@@ -813,5 +755,14 @@ class MediaAnalyses:
                 (asset_id,),
             )
             if cursor.rowcount > 0:
-                delete_unobserved_identities(connection, observed)
+                delete_unobserved_entities(connection, observed)
         return cursor.rowcount > 0
+
+
+def _derive_modality(assets: Sequence[StoredAsset]) -> str:
+    kinds = {asset.modality for asset in assets}
+    if not kinds:
+        return "text"
+    if len(kinds) == 1:
+        return next(iter(kinds))
+    return "omni"

@@ -63,13 +63,6 @@ class MemoryNotFoundError(SenseMemError, LookupError):
     default_reason = "memory_not_found"
 
 
-class IdentityNotFoundError(SenseMemError, LookupError):
-    """Raised when a local face or voice identity does not exist."""
-
-    code = "identity_not_found"
-    default_reason = "identity_not_found"
-
-
 class ModelError(SenseMemError):
     """Raised when a configured model cannot complete an operation."""
 

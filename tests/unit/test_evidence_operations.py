@@ -11,7 +11,7 @@ from typing import Literal, cast
 import pytest
 from pydantic import ValidationError as PydanticValidationError
 
-from sensemem.models._evidence_operations import (
+from sensemem.evidence_ops import (
     EVIDENCE_OPERATION_PARAMETERS,
     EVIDENCE_OPERATION_TOOL_NAME,
     EvidenceAnchor,

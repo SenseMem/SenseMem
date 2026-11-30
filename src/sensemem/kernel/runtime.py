@@ -16,11 +16,6 @@ from sensemem.exceptions import IndexUnavailableError, StorageError
 from sensemem.infrastructure.local._lock import DataDirectoryInUseError
 from sensemem.infrastructure.local.assets import AssetStore, AssetStoreError
 from sensemem.infrastructure.local.scoring import InvalidVectorError
-from sensemem.infrastructure.local.store import (
-    NamingDocuments,
-    NamingPreparationRequired,
-    NamingProjection,
-)
 from sensemem.infrastructure.local.store.errors import (
     LocalStoreCapacityError,
     StaleOperationError,
@@ -160,36 +155,11 @@ def translate_index_errors(action: str) -> Iterator[None]:
 
 @dataclass(frozen=True, slots=True)
 class Storage:
-    """The authoritative store, the media store, and the process-local locks over them.
-
-    SQLite serializes its own writers; these locks order what SQLite cannot see. write_lock
-    protects outbox application, destructive operations, index replacement, final record and
-    asset hydration, and add-time speaker identity updates, whose identity changes must roll
-    back with a failed add. formation_lock serializes the formation backend's proposals per
-    source. Settlement and formation claim their own individual source IDs.
-    """
+    """The authoritative store, the media store, and the process-local lock over them."""
 
     store: LocalStore
     assets: AssetStore
     write_lock: RLock
-    formation_lock: RLock
-
-
-def commit_with_naming(
-    commit: Callable[..., _T],
-    *,
-    write_lock: RLock,
-    prepare: Callable[[NamingDocuments], NamingProjection],
-    error_action: str,
-) -> _T:
-    """Commit under `write_lock`, preparing naming vectors outside it if SQLite requests them."""
-    try:
-        with write_lock, translate_storage_errors(error_action):
-            return commit()
-    except NamingPreparationRequired as pending_naming:
-        prepared_naming = prepare(pending_naming.documents)
-        with write_lock, translate_storage_errors(error_action):
-            return commit(naming_projection=prepared_naming)
 
 
 def retry_stale_operation(

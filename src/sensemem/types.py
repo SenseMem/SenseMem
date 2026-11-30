@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from enum import Enum
-from types import MappingProxyType
 from typing import Literal, TypeAlias
 
 
@@ -26,35 +24,30 @@ class MemoryCategory(str, Enum):
     PROCEDURAL = "procedural"
 
 
-class EvidenceBasis(str, Enum):
-    """How a source or derived memory became known."""
+class EventLevel(str, Enum):
+    """Hierarchical granularity of a stored or live memory event."""
 
-    OBSERVATION = "observation"
-    USER_STATEMENT = "user_statement"
-    MODEL_INFERENCE = "model_inference"
-    RESPONSE_FEEDBACK = "response_feedback"
-
-
-class RecordKind(str, Enum):
-    """The typed semantic role maintained for a memory record."""
-
-    OBSERVATION = "observation"
-    ENTITY = "entity"
-    EVENT = "event"
+    RAW = "raw"
+    ATOMIC = "atomic"
+    EPISODE = "episode"
+    DAY = "day"
     STATE = "state"
-    RELATION = "relation"
-    AFFECT = "affect"
-    TRAIT = "trait"
-    RESPONSE_POLICY = "response_policy"
 
 
-CATEGORY_BY_KIND: Mapping[RecordKind, MemoryCategory] = MappingProxyType(
-    {
-        RecordKind.EVENT: MemoryCategory.EPISODIC,
-        RecordKind.AFFECT: MemoryCategory.EPISODIC,
-        RecordKind.RESPONSE_POLICY: MemoryCategory.PROCEDURAL,
-    }
-)
+class RetentionTier(str, Enum):
+    """Storage lifecycle tier for multi-resolution audio-visual assets."""
+
+    HOT = "hot"
+    WARM = "warm"
+    COLD = "cold"
+
+
+class ZoomResolution(str, Enum):
+    """Target fidelity when zooming into a timeline event."""
+
+    CLIP = "clip"
+    AUDIO = "audio"
+    HIGH_FPS_FRAMES = "high_fps_frames"
 
 
 class SpatialAnchor(str, Enum):

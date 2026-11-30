@@ -1,16 +1,17 @@
-"""Memory records: writing, reading, listing, forgetting, and physical deletion."""
+"""Memory records: writing, reading, listing, timeline queries, and cascade deletion."""
 
 from __future__ import annotations
 
 import json
 import sqlite3
 from collections.abc import Collection, Iterable, Sequence
-from datetime import datetime, timezone
+from datetime import datetime
 
 from sensemem.infrastructure.local.store._cache import ReadCache
 from sensemem.infrastructure.local.store._codec import (
     SQLITE_PARAMETER_BATCH,
     asset_from_row,
+    batched_ids,
     datetime_text,
     memory_from_row,
     optional_datetime_text,
@@ -18,31 +19,6 @@ from sensemem.infrastructure.local.store._codec import (
     row_text,
 )
 from sensemem.infrastructure.local.store._connections import Connections
-from sensemem.infrastructure.local.store._identity import (
-    dependent_naming_identities,
-    displaced_naming_versions,
-    reproject_identities,
-    reproject_named_identities,
-)
-from sensemem.infrastructure.local.store._lineage import (
-    active_evidence_dependent_closure,
-    deletion_cascade,
-    grounded_affected_memory_ids,
-    rebuild_reconciled_lineage,
-    refresh_evidence_projection,
-    restamp_dependent_evidence,
-    restore_memory_versions,
-    retire_evidence_clauses_for_source,
-    set_forgotten,
-    version_retired,
-    write_memory_context,
-)
-from sensemem.infrastructure.local.store._selection import (
-    identity_scope,
-    memory_in_scope,
-    read_memory_contexts,
-    select_memory_contexts,
-)
 from sensemem.infrastructure.local.store.errors import LocalStoreCapacityError
 from sensemem.infrastructure.local.store.index import queue_memory_embeddings, write_embeddings
 from sensemem.infrastructure.local.store.media import (
@@ -51,6 +27,8 @@ from sensemem.infrastructure.local.store.media import (
     write_asset,
 )
 from sensemem.infrastructure.local.store.rows import (
+    EVENT_LEVELS,
+    RETENTION_TIERS,
     SpeechPlan,
     StoredAsset,
     StoredEmbedding,
@@ -59,10 +37,14 @@ from sensemem.infrastructure.local.store.rows import (
     require_identifier,
     require_optional_identifier,
 )
-from sensemem.spatial import SpatialContext
-from sensemem.types import EvidenceBasis, RecordKind
 
 MAX_PENDING_CAPTURES = 10_000
+
+_MEMORY_COLUMNS = """
+    memory_id, content, parts_json, modality, memory_type,
+    event_level, stream_id, retention_tier, metadata_json,
+    occurred_at, occurred_end, created_at, updated_at, place_id, forgotten_at
+"""
 
 
 def enqueue_capture(connection: sqlite3.Connection, memory_id: str, enqueued_at: datetime) -> None:
@@ -90,221 +72,27 @@ def enqueue_capture(connection: sqlite3.Connection, memory_id: str, enqueued_at:
     )
 
 
-def read_memories(
+def _read_source_event_ids(
     connection: sqlite3.Connection,
     memory_ids: Sequence[str],
-    *,
-    valid_at: datetime | None = None,
-    known_at: datetime | None = None,
-    near: SpatialContext | None = None,
-    radius_m: float | None = None,
-    place_id: str | None = None,
-    identity_id: str | None = None,
-    active_only: bool = False,
-    retained_ids: Collection[str] = (),
-) -> tuple[StoredMemory, ...]:
-    """Hydrate scoped records inside the caller's authoritative read snapshot."""
-    if not memory_ids:
-        return ()
-    for memory_id in memory_ids:
-        require_identifier(memory_id, "memory_id")
-    require_optional_identifier(place_id, "place_id")
-    require_optional_identifier(identity_id, "identity_id")
-    place_clause = "" if place_id is None else "AND place_id = ?"
-    place_parameters: tuple[object, ...] = () if place_id is None else (place_id,)
-    rows: list[sqlite3.Row] = []
-    identity_clause, identity_parameters = identity_scope(connection, identity_id)
-    if identity_clause is None:
-        return ()
-    for offset in range(0, len(memory_ids), SQLITE_PARAMETER_BATCH):
-        batch = memory_ids[offset : offset + SQLITE_PARAMETER_BATCH]
-        placeholders = ", ".join("?" for _memory_id in batch)
-        rows.extend(
-            connection.execute(
-                f"""
-                SELECT memory_id, content, parts_json, modality, memory_type, metadata_json,
-                       occurred_at, occurred_end, last_accessed_at, access_count,
-                       created_at, updated_at, place_id, forgotten_at
-                FROM memory_records
-                WHERE memory_id IN ({placeholders})
-                {place_clause}
-                {identity_clause}
-                """,
-                (*batch, *place_parameters, *identity_parameters),
-            ).fetchall()
-        )
-    # Related rows cannot make a parent excluded by the authoritative SQL filter visible.
-    selected_ids = tuple(row_text(row, "memory_id") for row in rows)
-    assets_by_memory = _read_memory_assets(connection, selected_ids)
-    contexts, semantic_ids = read_memory_contexts(
-        connection,
-        selected_ids,
-        valid_at=valid_at,
-        known_at=known_at,
-        near=near,
-        radius_m=radius_m,
-        active_only=active_only,
-    )
-    by_id = {
-        memory_id: memory_from_row(
-            row,
-            assets=assets_by_memory.get(memory_id, ()),
-            context=contexts.get(memory_id),
-        )
-        for memory_id, row in zip(selected_ids, rows, strict=True)
-        if memory_in_scope(
-            row,
-            active_only=active_only,
-            known_at=known_at,
-            near=near,
-            semantic_ids=semantic_ids,
-            scoped_ids=contexts.keys(),
-            retained_ids=retained_ids,
-        )
-    }
-    return tuple(by_id[memory_id] for memory_id in memory_ids if memory_id in by_id)
-
-
-def replace_memory_embeddings(
-    connection: sqlite3.Connection,
-    memories: Sequence[StoredMemory],
-    embeddings: Sequence[StoredEmbedding],
-    embedding_ids: dict[str, set[str]],
-) -> None:
-    for memory in memories:
-        if (
-            connection.execute(
-                "SELECT 1 FROM memory_records WHERE memory_id = ?",
-                (memory.memory_id,),
-            ).fetchone()
-            is None
-        ):
-            raise ValueError("replacement embeddings require an existing memory")
-        connection.execute(
-            "DELETE FROM embeddings WHERE memory_id = ?",
-            (memory.memory_id,),
-        )
-        write_memory(
-            connection,
-            memory,
-            supplied_embedding_ids=embedding_ids[memory.memory_id],
-        )
-    write_embeddings(connection, embeddings)
-
-
-def write_memory(
-    connection: sqlite3.Connection,
-    memory: StoredMemory,
-    *,
-    supplied_embedding_ids: set[str],
-    transaction_memory_ids: set[str] | None = None,
-    superseded: list[tuple[str, int]] | None = None,
-    write_context_evidence: bool = True,
-    context_recorded_at: datetime | None = None,
-) -> bool:
-    existing = connection.execute(
-        """
-        SELECT content, modality, memory_type, metadata_json, occurred_at, occurred_end,
-               place_id
-        FROM memory_records
-        WHERE memory_id = ?
-        """,
-        (memory.memory_id,),
-    ).fetchone()
-    existing_asset_ids = tuple(
-        row_text(row, "asset_id")
-        for row in connection.execute(
-            """
-            SELECT asset_id
-            FROM memory_assets
-            WHERE memory_id = ?
-            ORDER BY position
+) -> dict[str, tuple[str, ...]]:
+    unique_ids = tuple(dict.fromkeys(memory_ids))
+    if not unique_ids:
+        return {}
+    collected: dict[str, list[str]] = {memory_id: [] for memory_id in unique_ids}
+    for batch, placeholders in batched_ids(unique_ids):
+        rows = connection.execute(
+            f"""
+            SELECT memory_id, source_id
+            FROM memory_sources
+            WHERE memory_id IN ({placeholders})
+            ORDER BY memory_id, position
             """,
-            (memory.memory_id,),
+            tuple(batch),
         ).fetchall()
-    )
-    supplied_asset_ids = tuple(asset.asset_id for asset in memory.assets)
-    reactivating = memory.context is not None and version_retired(connection, memory.memory_id)
-    index_content_changed = existing is not None and (
-        row_text(existing, "content") != memory.content
-        or row_text(existing, "modality") != memory.modality
-        or row_text(existing, "memory_type") != memory.memory_type
-        or row_text(existing, "metadata_json") != memory.metadata_json
-        or existing["occurred_at"] != optional_datetime_text(memory.occurred_at)
-        or existing["occurred_end"] != optional_datetime_text(memory.occurred_end)
-        or existing_asset_ids != supplied_asset_ids
-        # The index carries place_id as a filter field, so relabelling a room is a change
-        # to the indexed document even though none of its text moved.
-        or existing["place_id"] != memory.place_id
-    )
-    connection.execute(
-        """
-        INSERT INTO memory_records (
-            memory_id, content, parts_json, modality, memory_type, metadata_json,
-            occurred_at, occurred_end, last_accessed_at, access_count, created_at, updated_at,
-            place_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT (memory_id) DO UPDATE SET
-            content = excluded.content,
-            parts_json = excluded.parts_json,
-            modality = excluded.modality,
-            memory_type = excluded.memory_type,
-            metadata_json = excluded.metadata_json,
-            occurred_at = excluded.occurred_at,
-            occurred_end = excluded.occurred_end,
-            updated_at = MAX(memory_records.updated_at, excluded.updated_at),
-            place_id = excluded.place_id
-        """,
-        (
-            memory.memory_id,
-            memory.content,
-            json.dumps([{"kind": part.kind, "value": part.value} for part in memory.parts]),
-            memory.modality,
-            memory.memory_type,
-            memory.metadata_json,
-            optional_datetime_text(memory.occurred_at),
-            optional_datetime_text(memory.occurred_end),
-            optional_datetime_text(memory.last_accessed_at),
-            memory.access_count,
-            datetime_text(memory.created_at),
-            datetime_text(memory.updated_at),
-            memory.place_id,
-        ),
-    )
-    for asset in memory.assets:
-        write_asset(connection, asset)
-    if existing_asset_ids != supplied_asset_ids:
-        connection.execute(
-            "DELETE FROM memory_assets WHERE memory_id = ?",
-            (memory.memory_id,),
-        )
-        connection.executemany(
-            """
-            INSERT INTO memory_assets (memory_id, position, asset_id)
-            VALUES (?, ?, ?)
-            """,
-            (
-                (memory.memory_id, position, asset_id)
-                for position, asset_id in enumerate(supplied_asset_ids)
-            ),
-        )
-    if index_content_changed or reactivating:
-        queue_memory_embeddings(
-            connection,
-            memory.memory_id,
-            exclude=supplied_embedding_ids,
-        )
-    if memory.context is not None:
-        write_memory_context(
-            connection,
-            memory.memory_id,
-            memory.context,
-            transaction_memory_ids=transaction_memory_ids,
-            superseded=superseded,
-            write_evidence=write_context_evidence,
-            recorded_at=context_recorded_at,
-        )
-    return existing is None
+        for row in rows:
+            collected[row_text(row, "memory_id")].append(row_text(row, "source_id"))
+    return {memory_id: tuple(ids) for memory_id, ids in collected.items()}
 
 
 def _read_memory_assets(
@@ -320,9 +108,10 @@ def _read_memory_assets(
         placeholders = ", ".join("?" for _memory_id in batch)
         rows = connection.execute(
             f"""
-            SELECT ma.memory_id, ma.position,
+            SELECT ma.memory_id, ma.position, ma.start_ms, ma.end_ms,
                    a.asset_id, a.modality, a.mime_type, a.size_bytes, a.sha256,
-                   a.relative_path, a.name, a.transcript, a.created_at
+                   a.relative_path, a.name, a.transcript, a.retention_tier,
+                   a.duration_ms, a.keyframe_index_json, a.parent_asset_id, a.created_at
             FROM memory_assets AS ma
             JOIN media_assets AS a ON a.asset_id = ma.asset_id
             WHERE ma.memory_id IN ({placeholders})
@@ -335,11 +124,202 @@ def _read_memory_assets(
     return {memory_id: tuple(assets) for memory_id, assets in collected.items()}
 
 
-def delete_memory(  # noqa: C901 - one atomic dependency and lineage teardown
+def read_memories(
+    connection: sqlite3.Connection,
+    memory_ids: Sequence[str],
+    *,
+    place_id: str | None = None,
+    entity_id: str | None = None,
+    active_only: bool = False,
+    retained_ids: Collection[str] = (),
+) -> tuple[StoredMemory, ...]:
+    """Hydrate scoped records inside the caller's authoritative read snapshot."""
+    if not memory_ids:
+        return ()
+    for memory_id in memory_ids:
+        require_identifier(memory_id, "memory_id")
+    require_optional_identifier(place_id, "place_id")
+    require_optional_identifier(entity_id, "entity_id")
+    place_clause = "" if place_id is None else "AND place_id = ?"
+    place_parameters: tuple[object, ...] = () if place_id is None else (place_id,)
+    entity_clause = ""
+    entity_parameters: tuple[object, ...] = ()
+    if entity_id is not None:
+        entity_clause = """
+            AND memory_id IN (
+                SELECT ma.memory_id FROM memory_assets AS ma
+                WHERE ma.asset_id IN (
+                    SELECT asset_id FROM face_observations WHERE entity_id = ?
+                    UNION
+                    SELECT asset_id FROM speech_segments WHERE entity_id = ?
+                )
+            )
+        """
+        entity_parameters = (entity_id, entity_id)
+    rows: list[sqlite3.Row] = []
+    for batch, placeholders in batched_ids(memory_ids):
+        rows.extend(
+            connection.execute(
+                f"""
+                SELECT {_MEMORY_COLUMNS}
+                FROM memory_records
+                WHERE memory_id IN ({placeholders})
+                {place_clause}
+                {entity_clause}
+                """,
+                (*batch, *place_parameters, *entity_parameters),
+            ).fetchall()
+        )
+    selected_ids = tuple(row_text(row, "memory_id") for row in rows)
+    assets_by_memory = _read_memory_assets(connection, selected_ids)
+    sources_by_memory = _read_source_event_ids(connection, selected_ids)
+    retained = set(retained_ids)
+    by_id: dict[str, StoredMemory] = {}
+    for memory_id, row in zip(selected_ids, rows, strict=True):
+        if active_only and row["forgotten_at"] is not None and memory_id not in retained:
+            continue
+        by_id[memory_id] = memory_from_row(
+            row,
+            assets=assets_by_memory.get(memory_id, ()),
+            source_event_ids=sources_by_memory.get(memory_id, ()),
+        )
+    return tuple(by_id[memory_id] for memory_id in memory_ids if memory_id in by_id)
+
+
+def write_memory(
+    connection: sqlite3.Connection,
+    memory: StoredMemory,
+    *,
+    supplied_embedding_ids: set[str],
+) -> bool:
+    existing = connection.execute(
+        """
+        SELECT content, modality, memory_type, event_level, stream_id, retention_tier,
+               metadata_json, occurred_at, occurred_end, place_id
+        FROM memory_records
+        WHERE memory_id = ?
+        """,
+        (memory.memory_id,),
+    ).fetchone()
+    existing_asset_ids = tuple(
+        row_text(row, "asset_id")
+        for row in connection.execute(
+            "SELECT asset_id FROM memory_assets WHERE memory_id = ? ORDER BY position",
+            (memory.memory_id,),
+        ).fetchall()
+    )
+    supplied_asset_ids = tuple(asset.asset_id for asset in memory.assets)
+    index_content_changed = existing is not None and (
+        row_text(existing, "content") != memory.content
+        or row_text(existing, "modality") != memory.modality
+        or row_text(existing, "memory_type") != memory.memory_type
+        or row_text(existing, "metadata_json") != memory.metadata_json
+        or existing["occurred_at"] != optional_datetime_text(memory.occurred_at)
+        or existing["occurred_end"] != optional_datetime_text(memory.occurred_end)
+        or existing_asset_ids != supplied_asset_ids
+        or existing["place_id"] != memory.place_id
+    )
+    connection.execute(
+        """
+        INSERT INTO memory_records (
+            memory_id, content, parts_json, modality, memory_type,
+            event_level, stream_id, retention_tier, metadata_json,
+            occurred_at, occurred_end, created_at, updated_at, place_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (memory_id) DO UPDATE SET
+            content = excluded.content,
+            parts_json = excluded.parts_json,
+            modality = excluded.modality,
+            memory_type = excluded.memory_type,
+            event_level = excluded.event_level,
+            stream_id = excluded.stream_id,
+            retention_tier = excluded.retention_tier,
+            metadata_json = excluded.metadata_json,
+            occurred_at = excluded.occurred_at,
+            occurred_end = excluded.occurred_end,
+            updated_at = MAX(memory_records.updated_at, excluded.updated_at),
+            place_id = excluded.place_id
+        """,
+        (
+            memory.memory_id,
+            memory.content,
+            json.dumps([{"kind": part.kind, "value": part.value} for part in memory.parts]),
+            memory.modality,
+            memory.memory_type,
+            memory.event_level,
+            memory.stream_id,
+            memory.retention_tier,
+            memory.metadata_json,
+            optional_datetime_text(memory.occurred_at),
+            optional_datetime_text(memory.occurred_end),
+            datetime_text(memory.created_at),
+            datetime_text(memory.updated_at),
+            memory.place_id,
+        ),
+    )
+    for asset in memory.assets:
+        write_asset(connection, asset)
+    if existing_asset_ids != supplied_asset_ids:
+        connection.execute("DELETE FROM memory_assets WHERE memory_id = ?", (memory.memory_id,))
+        connection.executemany(
+            """
+            INSERT INTO memory_assets (memory_id, position, asset_id, start_ms, end_ms)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                (memory.memory_id, position, asset.asset_id, asset.start_ms, asset.end_ms)
+                for position, asset in enumerate(memory.assets)
+            ),
+        )
+    connection.execute("DELETE FROM memory_sources WHERE memory_id = ?", (memory.memory_id,))
+    if memory.source_event_ids:
+        connection.executemany(
+            "INSERT INTO memory_sources (memory_id, source_id, position) VALUES (?, ?, ?)",
+            (
+                (memory.memory_id, source_id, position)
+                for position, source_id in enumerate(dict.fromkeys(memory.source_event_ids))
+            ),
+        )
+    if index_content_changed:
+        queue_memory_embeddings(connection, memory.memory_id, exclude=supplied_embedding_ids)
+    return existing is None
+
+
+def _dependent_cascade(connection: sqlite3.Connection, root_id: str) -> tuple[str, ...]:
+    """Find derived events whose sole remaining sources are deleted."""
+    removed: list[str] = [root_id]
+    removed_set = {root_id}
+    frontier = [root_id]
+    while frontier:
+        next_frontier: list[str] = []
+        for batch, placeholders in batched_ids(frontier):
+            candidates = [
+                row_text(row, "memory_id")
+                for row in connection.execute(
+                    f"SELECT DISTINCT memory_id FROM memory_sources WHERE source_id IN ({placeholders})",
+                    tuple(batch),
+                ).fetchall()
+            ]
+            for cand in candidates:
+                if cand in removed_set:
+                    continue
+                remaining = connection.execute(
+                    "SELECT source_id FROM memory_sources WHERE memory_id = ?",
+                    (cand,),
+                ).fetchall()
+                if remaining and all(row_text(r, "source_id") in removed_set for r in remaining):
+                    removed.append(cand)
+                    removed_set.add(cand)
+                    next_frontier.append(cand)
+        frontier = next_frontier
+    return tuple(removed)
+
+
+def delete_memory(
     connection: sqlite3.Connection,
     memory_id: str,
 ) -> tuple[bool, tuple[StoredAsset, ...]]:
-    """Delete one memory inside the caller's transaction; see delete_memory_with_assets."""
+    """Delete one memory and cascade any derived events whose sources are all removed."""
     if (
         connection.execute(
             "SELECT 1 FROM memory_records WHERE memory_id = ?", (memory_id,)
@@ -347,147 +327,32 @@ def delete_memory(  # noqa: C901 - one atomic dependency and lineage teardown
         is None
     ):
         return False, ()
-    now = datetime.now(timezone.utc)
-    changed_at = now
-    affected = active_evidence_dependent_closure(connection, memory_id)
-    clause_changes = retire_evidence_clauses_for_source(
-        connection,
-        memory_id,
-        retired_at=changed_at,
-    )
-    if clause_changes:
-        changed_at = max(changed_at, *clause_changes.values())
-    grounded = grounded_affected_memory_ids(
-        connection,
-        affected,
-        excluding=(memory_id,),
-    )
-    unsupported = tuple(dependent_id for dependent_id in affected if dependent_id not in grounded)
-    for source_memory_id in unsupported:
-        downstream_changes = retire_evidence_clauses_for_source(
-            connection,
-            source_memory_id,
-            retired_at=changed_at,
+    removed_ids = _dependent_cascade(connection, memory_id)
+    linked_ids: list[str] = []
+    for batch, placeholders in batched_ids(removed_ids):
+        linked_ids.extend(
+            row_text(row, "asset_id")
+            for row in connection.execute(
+                f"SELECT asset_id FROM memory_assets WHERE memory_id IN ({placeholders})",
+                tuple(batch),
+            ).fetchall()
         )
-        for dependent_id, dependent_changed_at in downstream_changes.items():
-            clause_changes[dependent_id] = max(
-                clause_changes.get(dependent_id, dependent_changed_at),
-                dependent_changed_at,
-            )
-        if downstream_changes:
-            changed_at = max(changed_at, *downstream_changes.values())
-    removed_ids = (memory_id, *unsupported)
-    surviving_dependents = tuple(
-        dependent_id for dependent_id in clause_changes if dependent_id not in removed_ids
-    )
-    for dependent_id in surviving_dependents:
-        refresh_evidence_projection(
-            connection,
-            dependent_id,
-            clause_changes[dependent_id],
-        )
-
-    reconciled: set[tuple[str, str]] = set()
-    # Losing only part of a STATE's support can change which later revision is strong enough
-    # to replace it, even when the assertion itself survives the deletion.
-    for source_memory_id in (*removed_ids, *affected):
-        semantic = connection.execute(
-            """
-            SELECT lineage_id, kind, basis
-            FROM memory_semantics WHERE memory_id = ?
-            """,
-            (source_memory_id,),
-        ).fetchone()
-        if semantic is not None and (
-            row_text(semantic, "kind") == RecordKind.STATE.value
-            or (
-                source_memory_id in removed_ids
-                and row_text(semantic, "kind") == RecordKind.TRAIT.value
-                and row_text(semantic, "basis") == EvidenceBasis.USER_STATEMENT.value
-            )
-        ):
-            reconciled.add((row_text(semantic, "lineage_id"), row_text(semantic, "kind")))
-    # Read before deletion: a derived naming assertion may be several dependency hops from
-    # the requested source. Every unsupported node must stop feeding the identity projection.
-    named_identities = dependent_naming_identities(
-        connection,
-        (*removed_ids, *surviving_dependents),
-    )
-    displaced = [
-        candidate
-        for removed_id in removed_ids
-        for candidate in displaced_naming_versions(connection, removed_id)
-    ]
-    linked_ids = [
-        row_text(row, "asset_id")
-        for removed_id in removed_ids
-        for row in connection.execute(
-            """
-            SELECT asset_id FROM memory_assets
-            WHERE memory_id = ? ORDER BY position
-            """,
+    deleted_any = False
+    for removed_id in reversed(removed_ids):
+        cursor = connection.execute(
+            "DELETE FROM memory_records WHERE memory_id = ?",
             (removed_id,),
-        ).fetchall()
-    ]
-    restamp_dependent_evidence(connection, surviving_dependents, changed_at)
-    # A surviving assertion may have another complete source clause. Its copied quotations
-    # must still lose the text of a physically erased source, including retired evidence.
-    for removed_id in removed_ids:
-        connection.execute(
-            """
-            UPDATE memory_semantics SET affect_witnesses_json = (
-                SELECT json_group_array(json(w.value))
-                FROM json_each(memory_semantics.affect_witnesses_json) AS w
-                WHERE json_extract(w.value, '$.source_id') <> ?
-            )
-            WHERE affect_witnesses_json <> '[]' AND memory_id IN (
-                SELECT memory_id FROM memory_evidence_clause_members WHERE source_memory_id = ?
-            )
-            """,
-            (removed_id, removed_id),
         )
-    for removed_id in removed_ids:
-        if removed_id != memory_id:
-            connection.execute(
-                "DELETE FROM memory_records WHERE memory_id = ?",
-                (removed_id,),
-            )
-    cursor = connection.execute(
-        "DELETE FROM memory_records WHERE memory_id = ?",
-        (memory_id,),
-    )
-    for lineage_id, kind in sorted(reconciled):
-        rebuild_reconciled_lineage(
-            connection,
-            lineage_id,
-            kind,
-            changed_at=changed_at,
-        )
-    restore_memory_versions(
-        connection,
-        tuple(
-            candidate
-            for candidate in dict.fromkeys(displaced)
-            if version_retired(connection, candidate)
-        ),
-        recorded_at=changed_at,
-    )
-    reproject_identities(connection, named_identities)
-    unreferenced = read_unreferenced_assets(
-        connection,
-        tuple(dict.fromkeys(linked_ids)),
-    )
-    return cursor.rowcount > 0, unreferenced
+        if removed_id == memory_id:
+            deleted_any = cursor.rowcount > 0
+    unreferenced = read_unreferenced_assets(connection, tuple(dict.fromkeys(linked_ids)))
+    return deleted_any, unreferenced
 
 
 class MemoryRecords:
-    """Authoritative memory rows and everything keyed on them."""
+    """Authoritative memory rows, hierarchy source links, and timeline queries."""
 
-    def __init__(
-        self,
-        *,
-        connections: Connections,
-    ) -> None:
+    def __init__(self, *, connections: Connections) -> None:
         self._connections = connections
         self._read_cache: ReadCache[StoredMemory] = ReadCache(1_024)
 
@@ -496,11 +361,6 @@ class MemoryRecords:
         memory: StoredMemory,
         embeddings: Iterable[StoredEmbedding] = (),
     ) -> bool:
-        """Create or update a memory and its supplied embeddings atomically.
-
-        Returns true when this call created the memory. Updating memory content queues every
-        existing vector again because indexed text is derived from the authoritative row.
-        """
         return self.write_memories((memory,), embeddings)[0]
 
     def write_memories(
@@ -512,28 +372,14 @@ class MemoryRecords:
         speech_plans: Sequence[SpeechPlan] = (),
         replace_embeddings: bool = False,
     ) -> tuple[bool, ...]:
-        """Create or update a batch with one commit and one durability sync.
-
-        formation_pending_at enqueues each written memory for the follow-up work the caller has
-        not done yet, in the same transaction that makes the record durable. The strong add()
-        path uses it so a crash between this commit and formation leaves a queue row the next
-        settle() finds, instead of a searchable record nothing will ever form. The row carries
-        no state of its own: a queued record that already has vectors owes formation only, which
-        is what read_embedding tells the settler.
-
-        replace_embeddings withdraws every previous key before writing the supplied set, so
-        refreshing a derivation cannot leave keys for a longer, obsolete interpretation.
-        """
         supplied_memories, supplied_embeddings, supplied_by_memory = prepare_write_batch(
-            memories,
-            embeddings,
+            memories, embeddings
         )
         if not supplied_memories:
             return ()
         if formation_pending_at is not None:
             require_aware(formation_pending_at, "formation_pending_at")
         with self._connections.transaction() as connection:
-            transaction_memory_ids: set[str] = set()
             created_flags = []
             for memory in supplied_memories:
                 if replace_embeddings:
@@ -545,72 +391,37 @@ class MemoryRecords:
                         connection,
                         memory,
                         supplied_embedding_ids=supplied_by_memory[memory.memory_id],
-                        transaction_memory_ids=transaction_memory_ids,
                     )
                 )
-                transaction_memory_ids.add(memory.memory_id)
                 if formation_pending_at is not None:
                     enqueue_capture(connection, memory.memory_id, formation_pending_at)
             commit_speech_plans(connection, speech_plans)
             write_embeddings(connection, supplied_embeddings)
-            reproject_named_identities(
-                connection,
-                tuple(memory.memory_id for memory in supplied_memories),
-            )
         return tuple(created_flags)
 
     def read_memory(self, memory_id: str) -> StoredMemory | None:
-        """Return one memory, or none when it does not exist."""
         require_identifier(memory_id, "memory_id")
         with self._connections.read_transaction() as connection:
             row = connection.execute(
-                """
-                SELECT memory_id, content, parts_json, modality, memory_type, metadata_json,
-                       occurred_at, occurred_end, last_accessed_at, access_count,
-                       created_at, updated_at, place_id, forgotten_at
-                FROM memory_records
-                WHERE memory_id = ?
-                """,
+                f"SELECT {_MEMORY_COLUMNS} FROM memory_records WHERE memory_id = ?",
                 (memory_id,),
             ).fetchone()
-            assets = () if row is None else _read_memory_assets(connection, (memory_id,))[memory_id]
-            contexts, _semantic_ids = read_memory_contexts(connection, (memory_id,))
-        return (
-            None
-            if row is None
-            else memory_from_row(row, assets=assets, context=contexts.get(memory_id))
-        )
+            if row is None:
+                return None
+            assets = _read_memory_assets(connection, (memory_id,))[memory_id]
+            sources = _read_source_event_ids(connection, (memory_id,))[memory_id]
+        return memory_from_row(row, assets=assets, source_event_ids=sources)
 
     def read_memories(
         self,
         memory_ids: Sequence[str],
         *,
-        valid_at: datetime | None = None,
-        known_at: datetime | None = None,
-        near: SpatialContext | None = None,
-        radius_m: float | None = None,
         place_id: str | None = None,
-        identity_id: str | None = None,
+        entity_id: str | None = None,
         active_only: bool = False,
         retained_ids: Collection[str] = (),
     ) -> tuple[StoredMemory, ...]:
-        """Hydrate existing memories with one query and preserve input ranking.
-
-        place_id scopes the slate to one symbolic place. It is a hard filter, unlike near/
-        radius_m which the caller applies to metric pose, and it is applied in SQL so a scoped
-        hydration reads only the rows it returns.
-
-        identity_id scopes it to one person, accepting a merged alias, and is a hard filter for
-        the same reason: it is the authoritative answer the search index only approximates.
-        """
-        cacheable = (
-            active_only
-            and not retained_ids
-            and all(
-                value is None
-                for value in (valid_at, known_at, near, radius_m, place_id, identity_id)
-            )
-        )
+        cacheable = active_only and not retained_ids and place_id is None and entity_id is None
         generation = self._connections.read_generation if cacheable else None
         if generation is not None:
             self._connections.require_open()
@@ -621,101 +432,23 @@ class MemoryRecords:
             memories = read_memories(
                 connection,
                 memory_ids,
-                valid_at=valid_at,
-                known_at=known_at,
-                near=near,
-                radius_m=radius_m,
                 place_id=place_id,
-                identity_id=identity_id,
+                entity_id=entity_id,
                 active_only=active_only,
                 retained_ids=retained_ids,
             )
         if generation is not None and generation == self._connections.read_generation:
-            # Context validity can change with time alone; media needs fresh lease coordination.
-            # Only plain text without semantic context is reusable (at most 8 MiB of UTF-8
-            # content/metadata per directory, plus object overhead). A concurrent commit stops
-            # this snapshot from populating the cache.
             self._read_cache.put(
                 (
                     (memory.memory_id, memory)
                     for memory in memories
                     if not memory.assets
-                    and memory.context is None
+                    and not memory.source_event_ids
                     and len(memory.content) + len(memory.metadata_json) <= 2_048
                 ),
                 generation=generation,
             )
         return memories
-
-    def count_memories(
-        self,
-        memory_ids: Sequence[str],
-        *,
-        valid_at: datetime | None = None,
-        known_at: datetime | None = None,
-        near: SpatialContext | None = None,
-        radius_m: float | None = None,
-        place_id: str | None = None,
-        identity_id: str | None = None,
-        active_only: bool = False,
-    ) -> int:
-        """Count what read_memories would return for the same arguments.
-
-        Applies every scope predicate through the same selection pass, and reads neither
-        content, media assets, nor typed context rows: a caller that only needs the number of
-        surviving memories must not pay for the records.
-        """
-        if not memory_ids:
-            return 0
-        for memory_id in memory_ids:
-            require_identifier(memory_id, "memory_id")
-        require_optional_identifier(place_id, "place_id")
-        require_optional_identifier(identity_id, "identity_id")
-        place_clause = "" if place_id is None else "AND place_id = ?"
-        place_parameters: tuple[object, ...] = () if place_id is None else (place_id,)
-        by_id: dict[str, sqlite3.Row] = {}
-        with self._connections.read_transaction() as connection:
-            identity_clause, identity_parameters = identity_scope(connection, identity_id)
-            if identity_clause is None:
-                return 0
-            for offset in range(0, len(memory_ids), SQLITE_PARAMETER_BATCH):
-                batch = memory_ids[offset : offset + SQLITE_PARAMETER_BATCH]
-                placeholders = ", ".join("?" for _memory_id in batch)
-                for row in connection.execute(
-                    f"""
-                    SELECT memory_id, created_at, forgotten_at
-                    FROM memory_records
-                    WHERE memory_id IN ({placeholders})
-                    {place_clause}
-                    {identity_clause}
-                    """,
-                    (*batch, *place_parameters, *identity_parameters),
-                ).fetchall():
-                    by_id[row_text(row, "memory_id")] = row
-            scoped, semantic_ids = select_memory_contexts(
-                connection,
-                tuple(by_id),
-                valid_at=valid_at,
-                known_at=known_at,
-                near=near,
-                radius_m=radius_m,
-                active_only=active_only,
-            )
-        surviving = {
-            memory_id
-            for memory_id, row in by_id.items()
-            if memory_in_scope(
-                row,
-                active_only=active_only,
-                known_at=known_at,
-                near=near,
-                semantic_ids=semantic_ids,
-                scoped_ids=scoped.keys(),
-            )
-        }
-        # Counted per requested ID, not per distinct row, because read_memories repeats a
-        # memory that its caller asked for twice.
-        return sum(1 for memory_id in memory_ids if memory_id in surviving)
 
     def list_memories(
         self,
@@ -724,7 +457,6 @@ class MemoryRecords:
         after: tuple[datetime, str] | None = None,
         oldest_first: bool = False,
     ) -> tuple[StoredMemory, ...]:
-        """List records with a stable (created_at, memory_id) keyset cursor."""
         if not 1 <= limit <= 1_000:
             raise ValueError("limit must be between 1 and 1000")
         parameters: tuple[object, ...]
@@ -737,16 +469,14 @@ class MemoryRecords:
             require_aware(created_at, "after created_at")
             require_identifier(memory_id, "after memory_id")
             created_text = datetime_text(created_at)
-            where = f"""
-                WHERE created_at {comparison} ? OR (created_at = ? AND memory_id {comparison} ?)
-            """
+            where = (
+                f"WHERE created_at {comparison} ? OR (created_at = ? AND memory_id {comparison} ?)"
+            )
             parameters = (created_text, created_text, memory_id, limit)
         with self._connections.read_transaction() as connection:
             rows = connection.execute(
                 f"""
-                SELECT memory_id, content, parts_json, modality, memory_type, metadata_json,
-                       occurred_at, occurred_end, last_accessed_at, access_count,
-                       created_at, updated_at, place_id, forgotten_at
+                SELECT {_MEMORY_COLUMNS}
                 FROM memory_records
                 {where}
                 ORDER BY created_at {direction}, memory_id {direction}
@@ -756,222 +486,89 @@ class MemoryRecords:
             ).fetchall()
             memory_ids = tuple(row_text(row, "memory_id") for row in rows)
             assets_by_memory = _read_memory_assets(connection, memory_ids)
-            contexts, _semantic_ids = read_memory_contexts(connection, memory_ids)
+            sources_by_memory = _read_source_event_ids(connection, memory_ids)
         return tuple(
             memory_from_row(
                 row,
                 assets=assets_by_memory.get(row_text(row, "memory_id"), ()),
-                context=contexts.get(row_text(row, "memory_id")),
+                source_event_ids=sources_by_memory.get(row_text(row, "memory_id"), ()),
             )
             for row in rows
         )
 
-    def formation_history(
-        self, *, known_before: datetime, exclude_ids: Sequence[str], limit: int
+    def list_timeline(
+        self,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        event_level: str | None = None,
+        stream_id: str | None = None,
+        retention_tier: str | None = None,
+        uncompacted_only: bool = False,
+        limit: int = 100,
     ) -> tuple[StoredMemory, ...]:
-        """Read bounded causal background, including retired claims as counterevidence.
-
-        Records and version contexts share one read snapshot, without loading media. Forgotten
-        content is excluded even from background. Old assertions retain their status; this read
-        never promotes them back to active sources or uses metadata for isolation.
-        """
-        require_aware(known_before, "known_before")
-        if not 1 <= limit <= 129:
-            raise ValueError("formation history limit must be between 1 and 129")
+        """List non-forgotten memories ordered chronologically by effective event time."""
+        if not 1 <= limit <= 1_000:
+            raise ValueError("limit must be between 1 and 1000")
+        if event_level is not None and event_level not in EVENT_LEVELS:
+            raise ValueError("event_level is invalid")
+        if retention_tier is not None and retention_tier not in RETENTION_TIERS:
+            raise ValueError("retention_tier is invalid")
+        require_optional_identifier(stream_id, "stream_id")
+        clauses = ["forgotten_at IS NULL"]
+        params: list[object] = []
+        if start is not None:
+            require_aware(start, "start")
+            clauses.append("COALESCE(occurred_end, occurred_at, created_at) >= ?")
+            params.append(datetime_text(start))
+        if end is not None:
+            require_aware(end, "end")
+            clauses.append("COALESCE(occurred_at, created_at) < ?")
+            params.append(datetime_text(end))
+        if event_level is not None:
+            clauses.append("event_level = ?")
+            params.append(event_level)
+        if stream_id is not None:
+            clauses.append("stream_id = ?")
+            params.append(stream_id)
+        if retention_tier is not None:
+            clauses.append("retention_tier = ?")
+            params.append(retention_tier)
+        if uncompacted_only:
+            clauses.append(
+                "NOT EXISTS (SELECT 1 FROM memory_sources AS ms WHERE ms.source_id = memory_records.memory_id)"
+            )
         with self._connections.read_transaction() as connection:
             rows = connection.execute(
-                """
-                SELECT memory_id, content, parts_json, 'text' AS modality, memory_type, metadata_json,
-                       occurred_at, occurred_end, last_accessed_at, access_count,
-                       created_at, updated_at, place_id, forgotten_at
+                f"""
+                SELECT {_MEMORY_COLUMNS}
                 FROM memory_records
-                WHERE created_at <= ? AND forgotten_at IS NULL AND content <> ''
-                  AND (
-                    NOT EXISTS (
-                      SELECT 1 FROM memory_semantics AS s
-                      WHERE s.memory_id = memory_records.memory_id
-                    )
-                    OR EXISTS (
-                      SELECT 1 FROM memory_versions AS v
-                      WHERE v.memory_id = memory_records.memory_id AND v.recorded_at <= ?
-                    )
-                  )
-                ORDER BY created_at DESC, memory_id DESC LIMIT ?
+                WHERE {" AND ".join(clauses)}
+                ORDER BY COALESCE(occurred_at, created_at) ASC, rowid ASC
+                LIMIT ?
                 """,
-                (
-                    datetime_text(known_before),
-                    datetime_text(known_before),
-                    limit + len(exclude_ids),
-                ),
+                (*params, limit),
             ).fetchall()
-            excluded = set(exclude_ids)
-            selected = tuple(row for row in rows if row_text(row, "memory_id") not in excluded)[
-                :limit
-            ]
-            identifiers = tuple(row_text(row, "memory_id") for row in selected)
-            contexts, semantic_ids = read_memory_contexts(
-                connection, identifiers, known_at=known_before
+            memory_ids = tuple(row_text(row, "memory_id") for row in rows)
+            assets_by_memory = _read_memory_assets(connection, memory_ids)
+            sources_by_memory = _read_source_event_ids(connection, memory_ids)
+        return tuple(
+            memory_from_row(
+                row,
+                assets=assets_by_memory.get(row_text(row, "memory_id"), ()),
+                source_event_ids=sources_by_memory.get(row_text(row, "memory_id"), ()),
             )
-            return tuple(
-                memory_from_row(row, assets=(), context=contexts.get(memory_id))
-                for row in selected
-                if (memory_id := row_text(row, "memory_id")) not in semantic_ids
-                or memory_id in contexts
-            )
-
-    def reinforce_memories(self, memory_ids: Sequence[str], *, accessed_at: datetime) -> int:
-        """Record one bounded retrieval reinforcement for each existing memory."""
-        unique_ids = tuple(dict.fromkeys(memory_ids))
-        if not unique_ids:
-            return 0
-        for memory_id in unique_ids:
-            require_identifier(memory_id, "memory_id")
-        require_aware(accessed_at, "accessed_at")
-        accessed_text = datetime_text(accessed_at)
-        changed = 0
-        with self._connections.transaction() as connection:
-            for offset in range(0, len(unique_ids), SQLITE_PARAMETER_BATCH):
-                batch = unique_ids[offset : offset + SQLITE_PARAMETER_BATCH]
-                placeholders = ", ".join("?" for _memory_id in batch)
-                cursor = connection.execute(
-                    f"""
-                    UPDATE memory_records
-                    SET access_count = MIN(access_count + 1, 20),
-                        last_accessed_at = CASE
-                            WHEN last_accessed_at IS NULL OR last_accessed_at < ? THEN ?
-                            ELSE last_accessed_at
-                        END
-                    WHERE memory_id IN ({placeholders})
-                    """,
-                    (accessed_text, accessed_text, *batch),
-                )
-                changed += cursor.rowcount
-        return changed
-
-    def set_forgotten(
-        self,
-        memory_ids: Sequence[str],
-        *,
-        forgotten_at: datetime | None,
-    ) -> tuple[str, ...]:
-        """Set or clear cognitive forgetting and return the ids whose state changed."""
-        ids = tuple(dict.fromkeys(memory_ids))
-        for memory_id in ids:
-            require_identifier(memory_id, "memory_id")
-        if forgotten_at is not None:
-            require_aware(forgotten_at, "forgotten_at")
-        if not ids:
-            return ()
-        with self._connections.transaction() as connection:
-            changed = set_forgotten(connection, ids, forgotten_at=forgotten_at)
-            reproject_named_identities(connection, changed)
-            return changed
+            for row in rows
+        )
 
     def delete_memory(self, memory_id: str) -> bool:
-        """Delete a memory; cascading embedding triggers enqueue index deletions."""
         deleted, _assets = self.delete_memory_with_assets(memory_id)
         return deleted
-
-    def deletion_cascade(self, memory_ids: Sequence[str]) -> tuple[str, ...]:
-        """Predict the exact bounded record cascade for deleting all supplied roots."""
-        selected = tuple(dict.fromkeys(memory_ids))
-        for memory_id in selected:
-            require_identifier(memory_id, "memory_id")
-        if not selected:
-            return ()
-        with self._connections.connection() as connection:
-            return deletion_cascade(connection, selected)
-
-    def assets_orphaned_by_deletion(self, memory_ids: Sequence[str]) -> tuple[str, ...]:
-        """Return assets whose every current memory reference is in the supplied set."""
-        selected = tuple(dict.fromkeys(memory_ids))
-        for memory_id in selected:
-            require_identifier(memory_id, "memory_id")
-        if not selected:
-            return ()
-        with self._connections.read_transaction() as connection:
-            # Both halves of the orphan predicate must see the complete deletion set. Binding it
-            # twice in one statement exceeds SQLite's conservative parameter budget as soon as a
-            # retention page crosses one batch, while checking each batch independently would
-            # misclassify an asset shared by memories in different batches. A connection-local
-            # table keeps that set exact without changing authoritative state.
-            connection.execute(
-                "CREATE TEMP TABLE retention_deletions (memory_id TEXT PRIMARY KEY) WITHOUT ROWID"
-            )
-            connection.executemany(
-                "INSERT INTO retention_deletions (memory_id) VALUES (?)",
-                ((memory_id,) for memory_id in selected),
-            )
-            rows = connection.execute(
-                """
-                SELECT DISTINCT ma.asset_id
-                FROM memory_assets AS ma
-                JOIN temp.retention_deletions AS selected
-                  ON selected.memory_id = ma.memory_id
-                JOIN media_assets AS a ON a.asset_id = ma.asset_id
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM memory_assets AS other
-                    LEFT JOIN temp.retention_deletions AS deleting
-                      ON deleting.memory_id = other.memory_id
-                    WHERE other.asset_id = ma.asset_id
-                      AND deleting.memory_id IS NULL
-                )
-                ORDER BY a.created_at, ma.asset_id
-                """
-            ).fetchall()
-        return tuple(row_text(row, "asset_id") for row in rows)
 
     def delete_memory_with_assets(
         self,
         memory_id: str,
-        *,
-        memories: Iterable[StoredMemory] = (),
-        embeddings: Iterable[StoredEmbedding] = (),
     ) -> tuple[bool, tuple[StoredAsset, ...]]:
-        """Delete one memory and return its assets that no remaining memory references.
-
-        Pass memories and embeddings to atomically replace indexed documents in the same
-        commit, which deleting a naming assertion needs: the projection it fed is recomputed
-        here, so the indexed text quoting the name has to be rebuilt with it.
-        """
         require_identifier(memory_id, "memory_id")
-        supplied_memories, supplied_embeddings, supplied_by_memory = prepare_write_batch(
-            memories,
-            embeddings,
-        )
         with self._connections.transaction() as connection:
-            deleted, unreferenced = delete_memory(connection, memory_id)
-            replace_memory_embeddings(
-                connection,
-                supplied_memories,
-                supplied_embeddings,
-                supplied_by_memory,
-            )
-            return deleted, unreferenced
-
-    def forgotten_memory_ids(
-        self,
-        *,
-        forgotten_before: datetime,
-        limit: int = 100,
-    ) -> tuple[str, ...]:
-        """Return memories cognitively forgotten before a moment, oldest forgetting first.
-
-        The read half of retention over forget(): cognitive forgetting is reversible by
-        design, so something has to decide when it becomes final, and only a declared policy or
-        a person may.
-        """
-        require_aware(forgotten_before, "forgotten_before")
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 10_000:
-            raise ValueError("limit must be between 1 and 10000")
-        with self._connections.connection() as connection:
-            rows = connection.execute(
-                """
-                SELECT memory_id FROM memory_records
-                WHERE forgotten_at IS NOT NULL AND forgotten_at < ?
-                ORDER BY forgotten_at, memory_id
-                LIMIT ?
-                """,
-                (datetime_text(forgotten_before), limit),
-            ).fetchall()
-        return tuple(row_text(row, "memory_id") for row in rows)
+            return delete_memory(connection, memory_id)

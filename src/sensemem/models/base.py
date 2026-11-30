@@ -10,16 +10,13 @@ from enum import Enum
 from typing import Protocol, cast, runtime_checkable
 
 import sensemem.perception as perception
-from sensemem._validation import require_aware, require_interval
+from sensemem._validation import require_interval
 from sensemem.capabilities import EmbeddingRoute
 from sensemem.content import AssetRef, ContentPart
-from sensemem.control_values import MemoryOperation, MemoryTrigger, QueryFailure
 from sensemem.events import EventSegment
 from sensemem.exceptions import ValidationError
 from sensemem.perception import VisualDescription
-from sensemem.records import AnswerResult, MemoryRecord, SearchHit, VisualRetrievalMatch
-from sensemem.semantics import FormationProposal
-from sensemem.spatial import ObservationContext
+from sensemem.records import AnswerResult, SearchHit, VisualRetrievalMatch
 from sensemem.types import AnswerPolicy, Modality
 
 
@@ -188,51 +185,6 @@ class EventSegmentationBackend(Protocol):
     ) -> tuple[EventSegment, ...]: ...
 
 
-@dataclass(frozen=True, slots=True)
-class FormationInput:
-    """One formation target and optional read-only, text-only historical evidence.
-
-    History is background, not additional targets. A proposal must still cite its target;
-    a historical record may be cited only while its current version remains active.
-    history_truncated reports an incomplete window, never absence of counterevidence.
-    Resolve relative dates against occurred_at, falling back to created_at; these
-    source timestamps are separate from the assertion validity in context.
-    """
-
-    memory_id: str
-    content: ModelInput
-    context: ObservationContext
-    history: tuple[MemoryRecord, ...] = ()
-    history_truncated: bool = False
-    occurred_at: datetime | None = None
-    occurred_end: datetime | None = None
-    created_at: datetime | None = None
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.memory_id, str) or not self.memory_id.strip():
-            raise ValidationError("formation input memory_id must not be blank")
-        if not isinstance(self.content, ModelInput):
-            raise ValidationError("formation input content must be a ModelInput")
-        if not isinstance(self.context, ObservationContext):
-            raise ValidationError("formation input context must be an ObservationContext")
-        require_interval(self.occurred_at, self.occurred_end)
-        require_aware(self.created_at, "formation input created_at")
-        try:
-            history = tuple(self.history)
-        except TypeError:
-            raise ValidationError("formation history must contain MemoryRecord values") from None
-        if any(not isinstance(record, MemoryRecord) for record in history):
-            raise ValidationError("formation history must contain MemoryRecord values")
-        identifiers = [record.id for record in history]
-        if self.memory_id in identifiers or len(set(identifiers)) != len(identifiers):
-            raise ValidationError("formation history IDs must be unique and exclude the target")
-        if any(record.assets or not record.content.strip() for record in history):
-            raise ValidationError("formation history must contain text without media assets")
-        if not isinstance(self.history_truncated, bool):
-            raise ValidationError("formation history_truncated must be a boolean")
-        object.__setattr__(self, "history", history)
-
-
 def _modalities(
     values: Iterable[Modality],
     name: str,
@@ -350,48 +302,6 @@ class RerankingBackend(Protocol):
     def reranking_model(self) -> str: ...
 
     def rerank(self, query: ModelInput, documents: Sequence[ModelInput]) -> tuple[float, ...]: ...
-
-    def close(self) -> None: ...
-
-
-@runtime_checkable
-class FormationBackend(Protocol):
-    """One thread-safe model that proposes MODEL_INFERENCE semantics without writing storage."""
-
-    @property
-    def formation_capabilities(self) -> frozenset[Modality]: ...
-
-    @property
-    def formation_model(self) -> str: ...
-
-    @property
-    def formation_space(self) -> str: ...
-
-    def form(
-        self,
-        inputs: Sequence[FormationInput],
-    ) -> tuple[tuple[FormationProposal, ...], ...]: ...
-
-    def close(self) -> None: ...
-
-
-@runtime_checkable
-class ConsolidationBackend(Protocol):
-    """One thread-safe model that proposes memory operations over a bounded evidence set."""
-
-    @property
-    def consolidation_model(self) -> str: ...
-
-    @property
-    def consolidation_recipe(self) -> str: ...
-
-    def consolidate(
-        self,
-        evidence: Sequence[MemoryRecord],
-        *,
-        trigger: MemoryTrigger,
-        query_failure: QueryFailure | None = None,
-    ) -> tuple[MemoryOperation, ...]: ...
 
     def close(self) -> None: ...
 

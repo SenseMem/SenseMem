@@ -27,10 +27,14 @@ from sensemem._telemetry import (
 )
 from sensemem._validation import nonempty_text
 from sensemem.content import AssetRef
-from sensemem.control_values import MemoryOperation, MemoryTrigger, QueryFailure
 from sensemem.events import EventSegment
 from sensemem.evidence import (
     retain_source_complete_hits,
+)
+from sensemem.evidence_ops import (
+    EvidenceCatalogue,
+    InvalidEvidenceOperation,
+    execute_evidence_operation,
 )
 from sensemem.exceptions import ModelError, ModelOutputTruncatedError, ValidationError
 from sensemem.models import _openai_media as media
@@ -38,11 +42,6 @@ from sensemem.models import _openai_output as output
 from sensemem.models import _openai_protocol as protocol
 from sensemem.models import _openai_requests as requests
 from sensemem.models import _openai_telemetry as telemetry
-from sensemem.models._evidence_operations import (
-    EvidenceCatalogue,
-    InvalidEvidenceOperation,
-    execute_evidence_operation,
-)
 from sensemem.models._openai_protocol import (
     DEFAULT_GENERATION_MODEL,
     OpenAIClient,
@@ -53,7 +52,6 @@ from sensemem.models._openai_protocol import (
 )
 from sensemem.models.base import (
     EventObservation,
-    FormationInput,
     ModelInput,
     _modalities,
 )
@@ -61,8 +59,7 @@ from sensemem.perception import VisualDescription
 from sensemem.prompts import generation as prompts
 from sensemem.prompts import recall as recall_prompts
 from sensemem.prompts.recall import SEMANTIC_QUERY_CAPABILITY
-from sensemem.records import AnswerResult, MemoryRecord, SearchHit
-from sensemem.semantics import FormationProposal
+from sensemem.records import AnswerResult, SearchHit
 from sensemem.types import AbstentionReason, AnswerPolicy, Modality
 
 _JsonResult = TypeVar("_JsonResult")
@@ -405,15 +402,6 @@ class OpenAICompletion(OpenAIClient):
         self._generation_extra_body = (
             None if generation_extra_body is None else dict(generation_extra_body)
         )
-        self._formation_space = protocol.default_formation_space(
-            generation_model,
-            capabilities=self._generation_capabilities,
-            seed=generation_seed,
-            temperature=generation_temperature,
-            max_tokens=generation_max_tokens,
-            extra_body=self._generation_extra_body,
-            image_max_pixels=image_max_pixels,
-        )
         self._vision_space = protocol.default_vision_space(
             generation_model,
             capabilities=self._generation_capabilities,
@@ -434,19 +422,6 @@ class OpenAICompletion(OpenAIClient):
             video_frames=vision_video_frames,
             image_max_pixels=image_max_pixels,
         )
-        self._consolidation_recipe = protocol.default_reasoning_recipe(
-            generation_model,
-            prompt=prompts.CONSOLIDATION_SYSTEM_PROMPT,
-            label="consolidation",
-            capabilities=self._generation_capabilities,
-            seed=generation_seed,
-            temperature=generation_temperature,
-            max_tokens=generation_max_tokens,
-            extra_body=self._generation_extra_body,
-            # Counterevidence and complete wire examples change the reasoning recipe, which
-            # participates in operation keys and derived record identities.
-            version="v5",
-        )
         self._event_recipe = protocol.default_reasoning_recipe(
             generation_model,
             prompt=prompts.EVENT_SEGMENTATION_SYSTEM_PROMPT,
@@ -466,11 +441,7 @@ class OpenAICompletion(OpenAIClient):
         if image_max_pixels is not None:
             self._event_recipe += media.image_transport_recipe(image_max_pixels)
         if generation_response_format == "json_schema":
-            self._formation_space += protocol.schema_recipe("formation")
             self._vision_space += protocol.schema_recipe("vision")
-            self._consolidation_recipe += protocol.schema_recipe("consolidation")
-        self._formation_space += ":source-parts-v2"
-        self._consolidation_recipe += ":source-parts-v2"
         self._requests = requests.OpenAIRequestBuilder(
             model=self._generation_model,
             response_format=self._generation_response_format,
@@ -508,35 +479,12 @@ class OpenAICompletion(OpenAIClient):
         return self._event_recipe
 
     @property
-    def formation_capabilities(self) -> frozenset[Modality]:
-        return self._generation_capabilities
-
-    @property
-    def formation_model(self) -> str:
-        return self._generation_model
-
-    @property
-    def formation_space(self) -> str:
-        return self._formation_space
-
-    @property
     def vision_capabilities(self) -> frozenset[Modality]:
-        # Description is a chat completion, so the visual modalities the endpoint accepts are the
-        # generation ones, exactly as formation reads them. Memory narrows this further: a
-        # describer declaring anything but image or video is rejected at construction.
         return self._generation_capabilities
 
     @property
     def vision_model(self) -> str:
         return self._generation_model
-
-    @property
-    def consolidation_model(self) -> str:
-        return self._generation_model
-
-    @property
-    def consolidation_recipe(self) -> str:
-        return self._consolidation_recipe
 
     @property
     def vision_space(self) -> str:
@@ -578,52 +526,6 @@ class OpenAICompletion(OpenAIClient):
             stage="segment_events",
             input_modalities=modalities,
             parse=lambda content: output.event_segments(content, len(batch)),
-        )
-
-    def form(
-        self,
-        inputs: Sequence[FormationInput],
-    ) -> tuple[tuple[FormationProposal, ...], ...]:
-        """Propose source-grounded typed memories with the configured generation model."""
-        mark_model_requests(0, token_usage_expected=0)
-        if isinstance(inputs, (str, bytes)):
-            raise ValidationError("inputs must contain FormationInput values")
-        batch = tuple(inputs)
-        if any(not isinstance(value, FormationInput) for value in batch):
-            raise ValidationError("inputs must contain FormationInput values")
-        if not batch:
-            return ()
-        modalities = frozenset(modality for value in batch for modality in value.content.modalities)
-        protocol.require_capabilities("formation", modalities, self.formation_capabilities)
-        assets = tuple(asset for value in batch for asset in value.content.assets)
-        media.require_consistent_assets(assets)
-        verified_assets = media._require_asset_integrity(assets)
-        image_parts = media._image_transport_parts(assets, self._image_max_pixels)
-        media.require_verified_inline_size(
-            tuple(verified for verified in verified_assets if verified[0].id not in image_parts)
-        )
-        content = requests._formation_content(
-            batch,
-            image_parts=image_parts,
-            audio_data_url=self._generation_audio_data_url,
-        )
-        if not isinstance(content, str):
-            media.require_inline_media_parts(content)
-        request = self._requests.json_request(
-            prompts.FORMATION_SYSTEM_PROMPT,
-            content,
-            schema="formation",
-            formation_count=len(batch),
-        )
-        return self._json_completion(
-            request,
-            subject="formation",
-            stage="form",
-            input_modalities=modalities,
-            parse=lambda content: output._formation_results(
-                content, batch, source_aliases=requests._formation_aliases(batch)
-            ),
-            retry_instruction=lambda _content: prompts.FORMATION_RETRY_INSTRUCTION,
         )
 
     def describe(self, inputs: Sequence[ModelInput]) -> tuple[str, ...]:
@@ -799,56 +701,6 @@ class OpenAICompletion(OpenAIClient):
             return attempt()
         finally:
             telemetry._record_usage_batch(usages, request_count=attempted)
-
-    def consolidate(
-        self,
-        evidence: Sequence[MemoryRecord],
-        *,
-        trigger: MemoryTrigger,
-        query_failure: QueryFailure | None = None,
-    ) -> tuple[MemoryOperation, ...]:
-        """Propose memory operations over one bounded evidence set.
-
-        The model cites evidence and targets by their integer position in the numbered evidence
-        list, so a hallucinated memory identifier is structurally impossible. An index outside
-        the list fails the whole response as response_invalid rather than being dropped: a
-        proposal that miscounts its own evidence is not one the kernel should partially apply.
-        The kernel still checks every resolved ID against the set it showed.
-
-        Evidence media travels natively, the same way form and answer send it: an asset whose
-        modality the generation model declares is attached as its own content part after the JSON
-        for the record that owns it. Without that, a native image or audio memory with no derived
-        description reached the slow plane as an empty content string and could only ever be
-        forgotten, never reasoned about. An asset in a modality the model does not declare stays
-        out of the request rather than failing the pass.
-        """
-        mark_model_requests(0, token_usage_expected=0)
-        if isinstance(evidence, (str, bytes)):
-            raise ValidationError("evidence must contain MemoryRecord values")
-        batch = tuple(evidence)
-        if any(not isinstance(value, MemoryRecord) for value in batch):
-            raise ValidationError("evidence must contain MemoryRecord values")
-        if not isinstance(trigger, MemoryTrigger):
-            raise ValidationError("trigger must be a MemoryTrigger")
-        if not batch:
-            return ()
-        content = requests.consolidation_content(
-            batch,
-            trigger=trigger,
-            query_failure=query_failure,
-            capabilities=self._generation_capabilities,
-            audio_data_url=self._generation_audio_data_url,
-        )
-        request = self._requests.json_request(
-            prompts.CONSOLIDATION_SYSTEM_PROMPT, content, schema="consolidation"
-        )
-        return self._json_completion(
-            request,
-            subject="consolidation",
-            stage="consolidate",
-            input_modalities=media.generation_modalities(content),
-            parse=lambda text: output._consolidation_results(text, batch),
-        )
 
     def plan_recall(
         self,

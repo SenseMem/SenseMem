@@ -8,11 +8,14 @@ from pydantic import TypeAdapter
 from pydantic import ValidationError as SchemaError
 
 from sensemem._validation import (
+    SHA256_PATTERN,
     non_negative_int,
     nonempty_text,
     normalized_bounding_box,
     optional_text,
+    printable_label,
     require_ms_range,
+    unit_interval,
 )
 from sensemem.exceptions import ModelError, ValidationError
 
@@ -163,3 +166,55 @@ class FaceAnalysis:
         if len(labels) != len(faces):
             raise ValidationError("face analysis labels must be unique")
         object.__setattr__(self, "faces", faces)
+
+
+@dataclass(frozen=True, slots=True)
+class SpeakerSegment:
+    """One timed transcript turn linked to a local speaker entity cluster."""
+
+    asset_id: str
+    start_ms: int
+    end_ms: int
+    text: str
+    speaker_id: str | None = None
+    speaker_name: str | None = None
+    identity_score: float | None = None
+
+    def __post_init__(self) -> None:
+        if SHA256_PATTERN.fullmatch(self.asset_id) is None:
+            raise ValidationError("speaker segment asset_id must be a SHA-256 identifier")
+        require_ms_range(self.start_ms, self.end_ms, "speaker segment")
+        object.__setattr__(self, "text", nonempty_text(self.text, "speaker segment text"))
+        object.__setattr__(self, "speaker_id", optional_text(self.speaker_id, "speaker_id"))
+        if self.speaker_name is not None:
+            object.__setattr__(
+                self, "speaker_name", printable_label(self.speaker_name, "speaker_name")
+            )
+        if self.identity_score is not None:
+            unit_interval(self.identity_score, "identity_score")
+
+
+@dataclass(frozen=True, slots=True)
+class FaceObservation:
+    """One detected face linked to a local visual entity cluster."""
+
+    asset_id: str
+    bounding_box: tuple[float, float, float, float]
+    identity_id: str
+    identity_name: str | None = None
+    identity_score: float | None = None
+    observed_at_ms: int | None = None
+
+    def __post_init__(self) -> None:
+        if SHA256_PATTERN.fullmatch(self.asset_id) is None:
+            raise ValidationError("face observation asset_id must be a SHA-256 identifier")
+        object.__setattr__(self, "bounding_box", normalized_bounding_box(self.bounding_box))
+        object.__setattr__(self, "identity_id", nonempty_text(self.identity_id, "identity_id"))
+        if self.identity_name is not None:
+            object.__setattr__(
+                self, "identity_name", printable_label(self.identity_name, "identity_name")
+            )
+        if self.identity_score is not None:
+            unit_interval(self.identity_score, "identity_score")
+        if self.observed_at_ms is not None:
+            non_negative_int(self.observed_at_ms, "observed_at_ms")

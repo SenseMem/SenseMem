@@ -1,83 +1,69 @@
-"""The current SQLite schema and its structural validation."""
+"""The current SQLite schema (v26) and its structural validation for SenseMem 2.0."""
 
 from __future__ import annotations
 
 import sqlite3
 
-from sensemem._predicates import PREDICATE_REGISTRY_VERSION
 from sensemem.infrastructure.local.store._codec import row_text
 from sensemem.infrastructure.local.store.errors import UnsupportedSchemaError
 
-SCHEMA_VERSION = 25
+SCHEMA_VERSION = 26
 
 
 REQUIRED_TABLES = frozenset(
     {
+        "memory_records",
+        "memory_sources",
+        "media_assets",
+        "memory_assets",
         "embeddings",
         "embedding_text_selectors",
         "embedding_text_span_pieces",
-        "media_assets",
-        "memory_assets",
-        "memory_records",
         "search_index_queue",
-        "face_analyses",
-        "face_observations",
-        "identities",
-        "identity_aliases",
-        "identity_exemplars",
-        "identity_rejections",
+        "capture_queue",
+        "entities",
+        "entity_exemplars",
         "speech_analyses",
         "speech_segments",
+        "face_analyses",
+        "face_observations",
         "visual_descriptions",
         "store_metadata",
-        "formation_runs",
-        "memory_evidence",
-        "memory_evidence_clauses",
-        "memory_evidence_clause_members",
-        "memory_evidence_clause_versions",
-        "memory_semantics",
-        "memory_versions",
-        "capture_queue",
-        "memory_operations",
-        "memory_deliberations",
-        "memory_deliberation_memories",
-        "query_failures",
     }
 )
 
 
 _TEXT_SELECTOR_SCHEMA = """
-    CREATE TABLE embedding_text_selectors (
-        embedding_id TEXT NOT NULL REFERENCES embeddings (embedding_id) ON DELETE CASCADE,
-        selector_position INTEGER NOT NULL CHECK (selector_position >= 0),
-        parent_content_sha256 TEXT NOT NULL CHECK (
-            length(parent_content_sha256) = 64
-            AND parent_content_sha256 NOT GLOB '*[^0-9a-f]*'
-        ),
-        embedding_input_sha256 TEXT NOT NULL CHECK (
-            length(embedding_input_sha256) = 64
-            AND embedding_input_sha256 NOT GLOB '*[^0-9a-f]*'
-        ),
-        recipe_version TEXT NOT NULL CHECK (length(trim(recipe_version)) > 0),
-        PRIMARY KEY (embedding_id, selector_position)
-    );
+CREATE TABLE embedding_text_selectors (
+    embedding_id TEXT NOT NULL REFERENCES embeddings (embedding_id) ON DELETE CASCADE,
+    selector_position INTEGER NOT NULL CHECK (selector_position >= 0),
+    parent_content_sha256 TEXT NOT NULL CHECK (
+        length(parent_content_sha256) = 64
+        AND parent_content_sha256 NOT GLOB '*[^0-9a-f]*'
+    ),
+    embedding_input_sha256 TEXT NOT NULL CHECK (
+        length(embedding_input_sha256) = 64
+        AND embedding_input_sha256 NOT GLOB '*[^0-9a-f]*'
+    ),
+    recipe_version TEXT NOT NULL CHECK (length(trim(recipe_version)) > 0),
+    PRIMARY KEY (embedding_id, selector_position)
+);
 
-    CREATE TABLE embedding_text_span_pieces (
-        embedding_id TEXT NOT NULL,
-        selector_position INTEGER NOT NULL,
-        piece_position INTEGER NOT NULL CHECK (piece_position >= 0),
-        role TEXT NOT NULL CHECK (role IN ('context', 'body')),
-        start_codepoint INTEGER NOT NULL CHECK (start_codepoint >= 0),
-        end_codepoint INTEGER NOT NULL CHECK (end_codepoint > start_codepoint),
-        piece_sha256 TEXT NOT NULL CHECK (
-            length(piece_sha256) = 64
-            AND piece_sha256 NOT GLOB '*[^0-9a-f]*'
-        ),
-        PRIMARY KEY (embedding_id, selector_position, piece_position),
-        FOREIGN KEY (embedding_id, selector_position)
-          REFERENCES embedding_text_selectors (embedding_id, selector_position) ON DELETE CASCADE
-    );
-
+CREATE TABLE embedding_text_span_pieces (
+    embedding_id TEXT NOT NULL,
+    selector_position INTEGER NOT NULL,
+    piece_position INTEGER NOT NULL CHECK (piece_position >= 0),
+    role TEXT NOT NULL CHECK (role IN ('context', 'body')),
+    start_codepoint INTEGER NOT NULL CHECK (start_codepoint >= 0),
+    end_codepoint INTEGER NOT NULL CHECK (end_codepoint > start_codepoint),
+    piece_sha256 TEXT NOT NULL CHECK (
+        length(piece_sha256) = 64
+        AND piece_sha256 NOT GLOB '*[^0-9a-f]*'
+    ),
+    PRIMARY KEY (embedding_id, selector_position, piece_position),
+    FOREIGN KEY (embedding_id, selector_position)
+      REFERENCES embedding_text_selectors (embedding_id, selector_position) ON DELETE CASCADE
+);
 """
 
 
@@ -95,14 +81,24 @@ CREATE TABLE media_assets (
     relative_path TEXT NOT NULL UNIQUE CHECK (length(trim(relative_path)) > 0),
     name TEXT,
     transcript TEXT,
+    retention_tier TEXT NOT NULL DEFAULT 'hot' CHECK (retention_tier IN ('hot', 'warm', 'cold')),
+    duration_ms INTEGER CHECK (duration_ms IS NULL OR duration_ms >= 0),
+    keyframe_index_json TEXT,
+    parent_asset_id TEXT REFERENCES media_assets (asset_id) ON DELETE SET NULL,
     created_at TEXT NOT NULL,
     CHECK (name IS NULL OR length(trim(name)) > 0)
 );
+
+CREATE INDEX media_assets_tier_idx ON media_assets (retention_tier, created_at, asset_id);
 
 CREATE TABLE memory_assets (
     memory_id TEXT NOT NULL REFERENCES memory_records (memory_id) ON DELETE CASCADE,
     position INTEGER NOT NULL CHECK (position >= 0),
     asset_id TEXT NOT NULL REFERENCES media_assets (asset_id) ON DELETE RESTRICT,
+    start_ms INTEGER CHECK (start_ms IS NULL OR start_ms >= 0),
+    end_ms INTEGER CHECK (
+        end_ms IS NULL OR (start_ms IS NOT NULL AND end_ms > start_ms)
+    ),
     PRIMARY KEY (memory_id, position)
 );
 
@@ -134,42 +130,17 @@ END;
 """
 
 
-_IDENTITY_REJECTIONS_SCHEMA = """
-CREATE TABLE identity_rejections (
-    first_id TEXT NOT NULL REFERENCES identities (identity_id) ON DELETE CASCADE,
-    second_id TEXT NOT NULL REFERENCES identities (identity_id) ON DELETE CASCADE,
-    created_at TEXT NOT NULL,
-    PRIMARY KEY (first_id, second_id),
-    CHECK (first_id < second_id)
-);
-"""
-
-
-_IDENTITY_SCHEMA = f"""
-CREATE TABLE identities (
-    identity_id TEXT PRIMARY KEY CHECK (length(trim(identity_id)) > 0),
-    name TEXT CHECK (name IS NULL OR length(trim(name)) > 0),
-    relationship TEXT CHECK (relationship IS NULL OR length(trim(relationship)) > 0),
+_ENTITY_SCHEMA = """
+CREATE TABLE entities (
+    entity_id TEXT PRIMARY KEY CHECK (length(trim(entity_id)) > 0),
+    label TEXT CHECK (label IS NULL OR length(trim(label)) > 0),
+    state_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(state_json)),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL CHECK (updated_at >= created_at)
 );
 
-CREATE TABLE identity_aliases (
-    alias_id TEXT PRIMARY KEY CHECK (length(trim(alias_id)) > 0),
-    identity_id TEXT NOT NULL REFERENCES identities (identity_id) ON DELETE CASCADE,
-    created_at TEXT NOT NULL,
-    contributed_modality TEXT CHECK (
-        contributed_modality IS NULL OR contributed_modality IN ('face', 'voice')
-    ),
-    CHECK (alias_id <> identity_id)
-);
-
-CREATE INDEX identity_aliases_identity_idx ON identity_aliases (identity_id);
-
-{_IDENTITY_REJECTIONS_SCHEMA}
-
-CREATE TABLE identity_exemplars (
-    identity_id TEXT NOT NULL REFERENCES identities (identity_id) ON DELETE CASCADE,
+CREATE TABLE entity_exemplars (
+    entity_id TEXT NOT NULL REFERENCES entities (entity_id) ON DELETE CASCADE,
     modality TEXT NOT NULL CHECK (modality IN ('face', 'voice')),
     position INTEGER NOT NULL CHECK (position >= 0),
     model_id TEXT NOT NULL CHECK (length(trim(model_id)) > 0),
@@ -177,11 +148,11 @@ CREATE TABLE identity_exemplars (
     dimension INTEGER NOT NULL CHECK (dimension > 0),
     vector BLOB NOT NULL CHECK (length(vector) = dimension * 4),
     created_at TEXT NOT NULL,
-    PRIMARY KEY (identity_id, modality, position)
+    PRIMARY KEY (entity_id, modality, position)
 );
 
-CREATE INDEX identity_exemplars_space_idx
-    ON identity_exemplars (modality, space_id, dimension, identity_id, position);
+CREATE INDEX entity_exemplars_space_idx
+    ON entity_exemplars (modality, space_id, dimension, entity_id, position);
 
 CREATE TABLE speech_analyses (
     asset_id TEXT PRIMARY KEY REFERENCES media_assets (asset_id) ON DELETE CASCADE,
@@ -197,14 +168,14 @@ CREATE TABLE speech_segments (
     start_ms INTEGER NOT NULL CHECK (start_ms >= 0),
     end_ms INTEGER NOT NULL CHECK (end_ms > start_ms),
     transcript TEXT NOT NULL CHECK (length(trim(transcript)) > 0),
-    speaker_id TEXT REFERENCES identities (identity_id) ON DELETE SET NULL,
+    entity_id TEXT REFERENCES entities (entity_id) ON DELETE SET NULL,
     identity_score REAL CHECK (
         identity_score IS NULL OR (identity_score >= 0.0 AND identity_score <= 1.0)
     ),
     PRIMARY KEY (asset_id, position)
 );
 
-CREATE INDEX speech_segments_speaker_idx ON speech_segments (speaker_id);
+CREATE INDEX speech_segments_entity_idx ON speech_segments (entity_id);
 
 CREATE TABLE face_analyses (
     asset_id TEXT PRIMARY KEY REFERENCES media_assets (asset_id) ON DELETE CASCADE,
@@ -221,320 +192,14 @@ CREATE TABLE face_observations (
     box_y REAL NOT NULL CHECK (box_y >= 0.0 AND box_y <= 1.0),
     box_width REAL NOT NULL CHECK (box_width > 0.0 AND box_x + box_width <= 1.0),
     box_height REAL NOT NULL CHECK (box_height > 0.0 AND box_y + box_height <= 1.0),
-    identity_id TEXT NOT NULL REFERENCES identities (identity_id) ON DELETE RESTRICT,
+    entity_id TEXT REFERENCES entities (entity_id) ON DELETE SET NULL,
     identity_score REAL CHECK (
         identity_score IS NULL OR (identity_score >= 0.0 AND identity_score <= 1.0)
     ),
     PRIMARY KEY (asset_id, position)
 );
 
-CREATE INDEX face_observations_identity_idx ON face_observations (identity_id);
-"""
-
-
-_SEMANTIC_SCHEMA = """
-CREATE TABLE memory_semantics (
-    memory_id TEXT PRIMARY KEY REFERENCES memory_records (memory_id) ON DELETE CASCADE,
-    lineage_id TEXT NOT NULL CHECK (length(trim(lineage_id)) > 0),
-    kind TEXT NOT NULL CHECK (
-        kind IN (
-            'observation', 'entity', 'event', 'state', 'relation',
-            'affect', 'trait', 'response_policy'
-        )
-    ),
-    basis TEXT NOT NULL CHECK (
-        basis IN ('observation', 'user_statement', 'model_inference', 'response_feedback')
-    ),
-    source_id TEXT,
-    subject TEXT,
-    predicate TEXT,
-    predicate_key TEXT,
-    predicate_registry TEXT,
-    predicate_match TEXT,
-    value TEXT,
-    model_id TEXT,
-    recipe TEXT,
-    identity_id TEXT REFERENCES identities (identity_id) ON DELETE SET NULL,
-    cue_modality TEXT CHECK (
-        cue_modality IS NULL OR cue_modality IN ('text', 'image', 'video', 'audio')
-    ),
-    valence REAL CHECK (valence IS NULL OR (valence >= -1.0 AND valence <= 1.0)),
-    arousal REAL CHECK (arousal IS NULL OR (arousal >= 0.0 AND arousal <= 1.0)),
-    affect_id TEXT,
-    affect_role TEXT,
-    affect_object_memory_id TEXT,
-    affect_object_identity_id TEXT,
-    affect_polarity TEXT,
-    affect_witnesses_json TEXT NOT NULL DEFAULT '[]' CHECK (
-        json_valid(affect_witnesses_json) AND json_type(affect_witnesses_json) = 'array'
-    ),
-    spatial_frame_id TEXT,
-    spatial_anchor TEXT CHECK (
-        spatial_anchor IS NULL OR spatial_anchor IN ('observer', 'subject')
-    ),
-    spatial_x REAL,
-    spatial_y REAL,
-    spatial_z REAL,
-    spatial_qx REAL,
-    spatial_qy REAL,
-    spatial_qz REAL,
-    spatial_qw REAL,
-    spatial_uncertainty_m REAL CHECK (
-        spatial_uncertainty_m IS NULL OR spatial_uncertainty_m >= 0.0
-    ),
-    CHECK (
-        (affect_id IS NULL AND affect_role IS NULL
-         AND affect_object_memory_id IS NULL AND affect_object_identity_id IS NULL
-         AND affect_polarity IS NULL AND (kind = 'affect' OR affect_witnesses_json = '[]'))
-        OR
-        (kind = 'relation' AND affect_id IS NOT NULL AND length(trim(affect_id)) > 0
-         AND affect_role IS NOT NULL AND affect_role IN ('target', 'elicitor')
-         AND affect_polarity IS NOT NULL AND affect_polarity IN ('affirmed', 'denied')
-         AND ((affect_object_memory_id IS NOT NULL AND affect_object_identity_id IS NULL
-               AND length(trim(affect_object_memory_id)) > 0)
-              OR (affect_object_memory_id IS NULL AND affect_object_identity_id IS NOT NULL
-                  AND length(trim(affect_object_identity_id)) > 0)))
-    ),
-    CHECK (
-        (spatial_frame_id IS NULL AND spatial_anchor IS NULL
-         AND spatial_x IS NULL AND spatial_y IS NULL AND spatial_z IS NULL)
-        OR
-        (spatial_frame_id IS NOT NULL AND spatial_anchor IS NOT NULL
-         AND spatial_x IS NOT NULL AND spatial_y IS NOT NULL AND spatial_z IS NOT NULL)
-    )
-);
-
-CREATE INDEX memory_semantics_lineage_idx
-    ON memory_semantics (lineage_id, memory_id);
-CREATE INDEX memory_semantics_spatial_idx
-    ON memory_semantics (spatial_frame_id, spatial_anchor, memory_id);
-CREATE INDEX memory_semantics_identity_idx
-    ON memory_semantics (identity_id, memory_id);
-CREATE INDEX memory_semantics_affect_link_idx
-    ON memory_semantics (
-        affect_id, affect_role, affect_object_memory_id, affect_object_identity_id, memory_id
-    ) WHERE affect_id IS NOT NULL;
-CREATE INDEX memory_semantics_affect_identity_idx
-    ON memory_semantics (affect_object_identity_id, memory_id)
-    WHERE affect_object_identity_id IS NOT NULL;
-
-CREATE TABLE memory_versions (
-    memory_id TEXT NOT NULL REFERENCES memory_semantics (memory_id) ON DELETE CASCADE,
-    version INTEGER NOT NULL CHECK (version > 0),
-    confidence REAL NOT NULL CHECK (confidence >= 0.0 AND confidence <= 1.0),
-    valid_from TEXT,
-    valid_until TEXT CHECK (
-        valid_until IS NULL OR (valid_from IS NOT NULL AND valid_until > valid_from)
-    ),
-    recorded_at TEXT NOT NULL,
-    retired_at TEXT CHECK (retired_at IS NULL OR retired_at > recorded_at),
-    visible INTEGER NOT NULL DEFAULT 1 CHECK (visible IN (0, 1)),
-    supersedes_id TEXT REFERENCES memory_records (memory_id) ON DELETE SET NULL,
-    PRIMARY KEY (memory_id, version)
-);
-
-CREATE INDEX memory_versions_current_idx
-    ON memory_versions (memory_id, retired_at, recorded_at, version);
-
-CREATE TABLE memory_evidence (
-    memory_id TEXT NOT NULL REFERENCES memory_semantics (memory_id) ON DELETE CASCADE,
-    source_memory_id TEXT NOT NULL,
-    source_group_id TEXT NOT NULL CHECK (length(trim(source_group_id)) > 0),
-    position INTEGER NOT NULL CHECK (position >= 0),
-    confidence REAL NOT NULL CHECK (confidence >= 0.0 AND confidence <= 1.0),
-    recorded_at TEXT NOT NULL,
-    retired_at TEXT CHECK (retired_at IS NULL OR retired_at > recorded_at),
-    PRIMARY KEY (memory_id, position),
-    CHECK (memory_id <> source_memory_id)
-);
-
-CREATE INDEX memory_evidence_source_idx
-    ON memory_evidence (source_memory_id, retired_at, memory_id);
-CREATE UNIQUE INDEX memory_evidence_current_idx
-    ON memory_evidence (memory_id, source_memory_id)
-    WHERE retired_at IS NULL;
-
--- Clauses are authoritative provenance: one clause is an AND of its members, and several
--- clauses for a record are alternatives. `memory_evidence` projects their active source union.
-CREATE TABLE memory_evidence_clauses (
-    memory_id TEXT NOT NULL REFERENCES memory_semantics (memory_id) ON DELETE CASCADE,
-    clause_id TEXT NOT NULL CHECK (length(clause_id) = 64 AND clause_id NOT GLOB '*[^0-9a-f]*'),
-    member_count INTEGER NOT NULL CHECK (member_count > 0),
-    confidence REAL NOT NULL CHECK (confidence >= 0.0 AND confidence <= 1.0),
-    recorded_at TEXT NOT NULL,
-    retired_at TEXT CHECK (retired_at IS NULL OR retired_at > recorded_at),
-    PRIMARY KEY (memory_id, clause_id)
-);
-
-CREATE INDEX memory_evidence_clauses_current_idx
-    ON memory_evidence_clauses (memory_id, retired_at, recorded_at);
-
-CREATE TABLE memory_evidence_clause_members (
-    memory_id TEXT NOT NULL,
-    clause_id TEXT NOT NULL,
-    source_memory_id TEXT NOT NULL,
-    position INTEGER NOT NULL CHECK (position >= 0),
-    PRIMARY KEY (memory_id, clause_id, source_memory_id),
-    UNIQUE (memory_id, clause_id, position),
-    FOREIGN KEY (memory_id, clause_id)
-      REFERENCES memory_evidence_clauses (memory_id, clause_id) ON DELETE CASCADE
-);
-
-CREATE INDEX memory_evidence_clause_members_source_idx
-    ON memory_evidence_clause_members (source_memory_id, memory_id, clause_id);
-
-CREATE TABLE memory_evidence_clause_versions (
-    memory_id TEXT NOT NULL,
-    clause_id TEXT NOT NULL,
-    version INTEGER NOT NULL CHECK (version > 0),
-    confidence REAL NOT NULL CHECK (confidence >= 0.0 AND confidence <= 1.0),
-    recorded_at TEXT NOT NULL,
-    retired_at TEXT CHECK (retired_at IS NULL OR retired_at > recorded_at),
-    restores_version INTEGER CHECK (restores_version IS NULL OR restores_version > 0),
-    PRIMARY KEY (memory_id, clause_id, version),
-    FOREIGN KEY (memory_id, clause_id)
-      REFERENCES memory_evidence_clauses (memory_id, clause_id) ON DELETE CASCADE
-);
-
-CREATE UNIQUE INDEX memory_evidence_clause_versions_current_idx
-    ON memory_evidence_clause_versions (memory_id, clause_id)
-    WHERE retired_at IS NULL;
-
-CREATE TABLE formation_runs (
-    source_memory_id TEXT NOT NULL REFERENCES memory_records (memory_id) ON DELETE CASCADE,
-    recipe TEXT NOT NULL CHECK (length(trim(recipe)) > 0),
-    completed_at TEXT NOT NULL,
-    PRIMARY KEY (source_memory_id, recipe)
-);
-"""
-
-
-_CONTROL_SCHEMA = """
-    CREATE TABLE capture_queue (
-        memory_id TEXT PRIMARY KEY REFERENCES memory_records (memory_id) ON DELETE CASCADE,
-        enqueued_at TEXT NOT NULL,
-        attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
-        last_error TEXT CHECK (last_error IS NULL OR length(trim(last_error)) > 0)
-    );
-
-    CREATE TABLE memory_operations (
-        operation_id INTEGER PRIMARY KEY AUTOINCREMENT,
-        operation_key TEXT NOT NULL CHECK (length(trim(operation_key)) > 0),
-        intent TEXT NOT NULL CHECK (
-            intent IN (
-                'reinforce', 'consolidate', 'correct', 'forget', 'identify', 'merge', 'consent'
-            )
-        ),
-        trigger TEXT NOT NULL CHECK (length(trim(trigger)) > 0),
-        model_id TEXT,
-        recipe TEXT,
-        operation_json TEXT NOT NULL,
-        effects_json TEXT NOT NULL,
-        applied_at TEXT NOT NULL,
-        rolled_back_at TEXT CHECK (rolled_back_at IS NULL OR rolled_back_at >= applied_at),
-        -- Post-hoc judgement, written only by `record_outcome`. Nullable because "nobody has
-        -- judged this yet" is the normal state and is not the same as unrefuted.
-        outcome TEXT CHECK (outcome IS NULL OR outcome IN ('confirmed', 'refuted')),
-        outcome_note TEXT CHECK (outcome_note IS NULL OR length(trim(outcome_note)) > 0),
-        CHECK (outcome IS NOT NULL OR outcome_note IS NULL)
-    );
-
-    CREATE UNIQUE INDEX memory_operations_active_key_idx
-        ON memory_operations (operation_key)
-        WHERE rolled_back_at IS NULL;
-
-    CREATE INDEX memory_operations_retained_sources_idx
-        ON memory_operations (applied_at)
-        WHERE intent = 'consolidate' AND rolled_back_at IS NULL;
-
-    CREATE INDEX memory_operations_active_intent_idx
-        ON memory_operations (intent, operation_id)
-        WHERE rolled_back_at IS NULL;
-"""
-
-
-# memory_deliberations is the already-weighed marker. Without it a candidate whose deliberation
-# yielded nothing -- the backend proposed nothing, or the kernel refused everything -- left no
-# trace and came back every round, paying the model each time. A row is written per pass, zero
-# yield included, and candidate derivation excludes a candidate weighed since its own newest
-# signal.
-#
-# query_failures is the QUERY_FAILURE signal: a recall that returned nothing. It holds the
-# owner's own queries, which is their own memory domain, and is bounded on write rather than
-# growing without limit.
-_SCHEDULER_SCHEMA = """
-CREATE TABLE memory_deliberations (
-    deliberation_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    trigger TEXT NOT NULL CHECK (length(trim(trigger)) > 0),
-    query_failure_key TEXT,
-    weighed_at TEXT NOT NULL,
-    proposed INTEGER NOT NULL CHECK (proposed >= 0),
-    applied INTEGER NOT NULL CHECK (applied >= 0),
-    rejected INTEGER NOT NULL CHECK (rejected >= 0)
-);
-
-CREATE TABLE memory_deliberation_memories (
-    deliberation_id INTEGER NOT NULL
-        REFERENCES memory_deliberations (deliberation_id) ON DELETE CASCADE,
-    memory_id TEXT NOT NULL REFERENCES memory_records (memory_id) ON DELETE CASCADE,
-    PRIMARY KEY (deliberation_id, memory_id)
-);
-
-CREATE INDEX memory_deliberation_memories_memory_idx
-    ON memory_deliberation_memories (memory_id, deliberation_id);
-
-CREATE TABLE query_failures (
-    failure_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    query TEXT NOT NULL CHECK (length(trim(query)) > 0),
-    context_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(context_json)),
-    normalized TEXT NOT NULL CHECK (length(normalized) > 0),
-    failed_at TEXT NOT NULL
-);
-
-CREATE INDEX query_failures_normalized_idx
-    ON query_failures (normalized, failed_at);
-"""
-
-
-# A symbolic room-level label, complementary to the metric pose on memory_semantics: the pose
-# answers "within 2 m of here", this answers "in the kitchen", which is what a household query
-# asks and the only spatial label a robot can supply when it cannot localise. It lives on
-# memory_records rather than on the semantic row because the semantic row is conditional -- a
-# memory added without a former and without an ObservationContext has none -- and a place scope
-# that silently skipped those memories would be worse than no place scope. Partial, so a store
-# that labels nothing carries no index pages.
-_PLACE_INDEX_DDL = """
-CREATE INDEX memory_records_place_idx
-    ON memory_records (place_id, memory_id)
-    WHERE place_id IS NOT NULL
-"""
-
-
-# feedback_candidates polls the most recently recalled records on every
-# consolidation_candidates(); without this it is a full scan plus a temp sort of the whole
-# store. Partial and in the query's own order, so a store that never reinforces carries no pages.
-_ACCESSED_INDEX_DDL = """
-CREATE INDEX memory_records_accessed_idx
-    ON memory_records (last_accessed_at DESC, memory_id)
-    WHERE last_accessed_at IS NOT NULL
-"""
-
-
-# A derived caption is a paid model call whose output is indexed text, so it is cached per asset
-# *content* -- media_assets enforces asset_id = sha256, so this key is the asset's own digest
-# and a second memory over the same bytes reuses the row. space_id is the describer's
-# vision_space, which covers the prompt as well as the model, and it is part of the primary key
-# rather than a plain column (as on speech_analyses) so two describers can hold their own caption
-# for one asset instead of the newer recipe evicting the older one.
-_VISUAL_DESCRIPTION_DDL = """
-CREATE TABLE visual_descriptions (
-    asset_id TEXT NOT NULL REFERENCES media_assets (asset_id) ON DELETE CASCADE,
-    space_id TEXT NOT NULL CHECK (length(trim(space_id)) > 0),
-    model_id TEXT NOT NULL CHECK (length(trim(model_id)) > 0),
-    description TEXT NOT NULL CHECK (length(trim(description)) > 0),
-    created_at TEXT NOT NULL,
-    PRIMARY KEY (asset_id, space_id)
-)
+CREATE INDEX face_observations_entity_idx ON face_observations (entity_id);
 """
 
 
@@ -548,13 +213,18 @@ CREATE TABLE memory_records (
     modality TEXT NOT NULL CHECK (modality IN ('text', 'image', 'video', 'audio', 'omni')),
     memory_type TEXT NOT NULL DEFAULT 'semantic'
         CHECK (memory_type IN ('semantic', 'episodic', 'procedural')),
+    event_level TEXT NOT NULL DEFAULT 'raw'
+        CHECK (event_level IN ('raw', 'atomic', 'episode', 'day', 'state')),
+    stream_id TEXT CHECK (
+        stream_id IS NULL OR (length(stream_id) > 0 AND stream_id = trim(stream_id))
+    ),
+    retention_tier TEXT NOT NULL DEFAULT 'hot'
+        CHECK (retention_tier IN ('hot', 'warm', 'cold')),
     metadata_json TEXT NOT NULL,
     occurred_at TEXT,
     occurred_end TEXT CHECK (
         occurred_end IS NULL OR (occurred_at IS NOT NULL AND occurred_end > occurred_at)
     ),
-    last_accessed_at TEXT,
-    access_count INTEGER NOT NULL DEFAULT 0 CHECK (access_count BETWEEN 0 AND 20),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL CHECK (updated_at >= created_at),
     place_id TEXT CHECK (
@@ -565,8 +235,24 @@ CREATE TABLE memory_records (
 
 CREATE INDEX memory_records_created_idx
     ON memory_records (created_at DESC, memory_id DESC);
-{_PLACE_INDEX_DDL};
-{_ACCESSED_INDEX_DDL};
+CREATE INDEX memory_records_timeline_idx
+    ON memory_records (event_level, COALESCE(occurred_at, created_at), memory_id);
+CREATE INDEX memory_records_stream_idx
+    ON memory_records (stream_id, COALESCE(occurred_at, created_at), memory_id)
+    WHERE stream_id IS NOT NULL;
+CREATE INDEX memory_records_place_idx
+    ON memory_records (place_id, memory_id)
+    WHERE place_id IS NOT NULL;
+
+CREATE TABLE memory_sources (
+    memory_id TEXT NOT NULL REFERENCES memory_records (memory_id) ON DELETE CASCADE,
+    source_id TEXT NOT NULL REFERENCES memory_records (memory_id) ON DELETE CASCADE,
+    position INTEGER NOT NULL CHECK (position >= 0),
+    PRIMARY KEY (memory_id, source_id),
+    CHECK (memory_id <> source_id)
+);
+
+CREATE INDEX memory_sources_source_idx ON memory_sources (source_id, memory_id);
 
 CREATE TABLE embeddings (
     embedding_id TEXT PRIMARY KEY,
@@ -587,9 +273,14 @@ CREATE INDEX embeddings_memory_idx ON embeddings (memory_id);
 {_TEXT_SELECTOR_SCHEMA}
 
 {_ASSET_SCHEMA}
-{_IDENTITY_SCHEMA}
-{_SEMANTIC_SCHEMA}
-{_CONTROL_SCHEMA}
+{_ENTITY_SCHEMA}
+
+CREATE TABLE capture_queue (
+    memory_id TEXT PRIMARY KEY REFERENCES memory_records (memory_id) ON DELETE CASCADE,
+    enqueued_at TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    last_error TEXT CHECK (last_error IS NULL OR length(trim(last_error)) > 0)
+);
 
 CREATE TABLE store_metadata (
     key TEXT PRIMARY KEY CHECK (length(trim(key)) > 0),
@@ -604,11 +295,16 @@ CREATE TABLE search_index_queue (
     enqueued_at TEXT NOT NULL
 );
 
-{_SCHEDULER_SCHEMA}
-
 {_INDEX_TRIGGERS}
 
-{_VISUAL_DESCRIPTION_DDL};
+CREATE TABLE visual_descriptions (
+    asset_id TEXT NOT NULL REFERENCES media_assets (asset_id) ON DELETE CASCADE,
+    space_id TEXT NOT NULL CHECK (length(trim(space_id)) > 0),
+    model_id TEXT NOT NULL CHECK (length(trim(model_id)) > 0),
+    description TEXT NOT NULL CHECK (length(trim(description)) > 0),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (asset_id, space_id)
+);
 
 PRAGMA user_version = {SCHEMA_VERSION};
 COMMIT;
@@ -642,13 +338,3 @@ def create_schema(
         if connection.in_transaction:
             connection.rollback()
         raise
-
-
-def validate_predicate_provenance(connection: sqlite3.Connection) -> None:
-    if connection.execute(
-        "SELECT 1 FROM memory_semantics WHERE predicate_registry IS NULL OR predicate_registry <> ? "
-        "OR predicate_match IS NULL OR predicate_match NOT IN "
-        "('canonical', 'alias', 'literal', 'ineligible', 'custom') LIMIT 1",
-        (PREDICATE_REGISTRY_VERSION,),
-    ).fetchone():
-        raise UnsupportedSchemaError("local schema has unsupported predicate provenance")

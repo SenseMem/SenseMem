@@ -3,61 +3,38 @@
 from __future__ import annotations
 
 import json
-import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
 from typing import Literal, NoReturn, Self
 
 from sensemem.content import ContentPart
-from sensemem.identity import SpeakerSegment
-from sensemem.perception import SpeechAnalysis
-from sensemem.semantics import RecordSemantics
+from sensemem.perception import SpeakerSegment, SpeechAnalysis
 
 MEMORY_MODALITIES = frozenset({"text", "image", "video", "audio", "omni"})
-
-
 MEMORY_TYPES = frozenset({"semantic", "episodic", "procedural"})
-
-
+EVENT_LEVELS = frozenset({"raw", "atomic", "episode", "day", "state"})
+RETENTION_TIERS = frozenset({"hot", "warm", "cold"})
 _ASSET_MODALITIES = frozenset({"image", "video", "audio"})
-
-
 _SHA256_HEX_LENGTH = 64
-
-
 _MEDIA_TYPE = re.compile(r"[!#$&^_.+0-9A-Za-z-]+/[!#$&^_.+0-9A-Za-z-]+\Z")
 
 
 @dataclass(frozen=True, slots=True)
 class RecallDigest:
-    """What the active corpus looks like, for a caller that plans a read over it.
-
-    Small enough to send to a planner in one line, and cheap enough to answer per question: a
-    plan that asks for records outside the span, or for a modality nothing carries, is a plan
-    that reads nothing.
-    """
+    """Compact summary of the active corpus for query planning."""
 
     records: int
     earliest: datetime | None
     latest: datetime | None
     modalities: tuple[str, ...]
-    named_identities: int
+    named_entities: int
 
 
 class RecallRead(tuple["StoredMemory", ...]):
-    """The rows one recall primitive returned, carrying how many IDs its predicate selected.
-
-    A tuple of memories, so every caller reads it as the row sequence it always was. selected
-    is the count max_rows was applied to in SQL. Match/window reads apply temporal eligibility
-    before that bound; metric scope is still applied during hydration and can reduce the rows.
-
-    That difference is the only thing that can say whether rows beyond the bound exist. Deciding
-    it from the row count instead reports a read the bound truncated as a read that returned
-    everything, which is how a caller states a total over a set it does not hold.
-    """
+    """Rows returned by a recall primitive alongside SQL selection count."""
 
     selected: int
 
@@ -72,37 +49,28 @@ class RecallRead(tuple["StoredMemory", ...]):
         return read
 
 
-class RelatedRead(RecallRead):
-    """A related read's rows, plus which structural edge produced them and which was dropped.
+@dataclass(frozen=True, slots=True)
+class StoredEntity:
+    """One lightweight speaker or visual entity cluster."""
 
-    Attribution is not diagnostics here: an expansion that recovered evidence through the capture
-    edge and one that recovered it through the identity edge are different claims about why the
-    store could answer, and a run that cannot tell them apart cannot say which edge a corpus
-    needs. dropped names the edges that linked to more of the corpus than the caller's ceiling
-    allows, which is the difference between an edge that found nothing and an edge that found
-    everything.
-    """
+    entity_id: str
+    label: str | None
+    state_json: str
+    created_at: datetime
+    updated_at: datetime
 
-    edges: Mapping[str, int]
-    dropped: tuple[str, ...]
-
-    def __new__(
-        cls,
-        memories: Sequence[StoredMemory] = (),
-        *,
-        selected: int | None = None,
-        edges: Mapping[str, int] | None = None,
-        dropped: Sequence[str] = (),
-    ) -> Self:
-        read = super().__new__(cls, memories, selected=selected)
-        read.edges = dict(edges or {})
-        read.dropped = tuple(dropped)
-        return read
+    def __post_init__(self) -> None:
+        require_identifier(self.entity_id, "entity_id")
+        if self.label is not None:
+            require_identifier(self.label, "entity label")
+        object.__setattr__(self, "state_json", canonical_object_json(self.state_json))
+        require_aware(self.created_at, "created_at")
+        require_aware(self.updated_at, "updated_at")
 
 
 @dataclass(frozen=True, slots=True)
 class StoredAsset:
-    """Immutable metadata for one content-addressed local media asset."""
+    """Metadata for one content-addressed local media asset."""
 
     asset_id: str
     modality: str
@@ -113,6 +81,12 @@ class StoredAsset:
     created_at: datetime
     name: str | None = None
     transcript: str | None = None
+    retention_tier: str = "hot"
+    duration_ms: int | None = None
+    keyframe_index_json: str | None = None
+    parent_asset_id: str | None = None
+    start_ms: int | None = None
+    end_ms: int | None = None
 
     def __post_init__(self) -> None:
         digest = validated_sha256(self.sha256)
@@ -136,12 +110,22 @@ class StoredAsset:
             object.__setattr__(self, "name", validate_asset_name(self.name))
         if self.transcript is not None and not isinstance(self.transcript, str):
             raise ValueError("transcript must be text or None")
+        if self.retention_tier not in RETENTION_TIERS:
+            raise ValueError("retention_tier must be hot, warm, or cold")
+        if self.duration_ms is not None and (
+            isinstance(self.duration_ms, bool)
+            or not isinstance(self.duration_ms, int)
+            or self.duration_ms < 0
+        ):
+            raise ValueError("duration_ms must be a non-negative integer")
+        if self.parent_asset_id is not None:
+            validated_sha256(self.parent_asset_id)
         require_aware(self.created_at, "created_at")
 
 
 @dataclass(frozen=True, slots=True)
 class StoredMemory:
-    """The authoritative local representation of one memory."""
+    """The authoritative local representation of one memory or hierarchical event."""
 
     memory_id: str
     content: str
@@ -152,30 +136,32 @@ class StoredMemory:
     occurred_end: datetime | None = None
     modality: str = "text"
     memory_type: str = "semantic"
+    event_level: str = "raw"
+    stream_id: str | None = None
+    source_event_ids: tuple[str, ...] = ()
+    retention_tier: str = "hot"
     assets: tuple[StoredAsset, ...] = ()
-    last_accessed_at: datetime | None = None
-    access_count: int = 0
     forgotten_at: datetime | None = None
-    context: RecordSemantics | None = None
     place_id: str | None = None
     parts: tuple[ContentPart, ...] = ()
 
     def __post_init__(self) -> None:
         require_identifier(self.memory_id, "memory_id")
         require_optional_identifier(self.place_id, "place_id")
+        require_optional_identifier(self.stream_id, "stream_id")
         object.__setattr__(self, "modality", validated_modality(self.modality, asset=False))
         if self.memory_type not in MEMORY_TYPES:
             raise ValueError("memory_type must be semantic, episodic, or procedural")
-        asset_modalities = {asset.modality for asset in self.assets}
-        if self.modality == "text" and self.assets:
-            raise ValueError("text memories cannot contain media assets")
-        if self.modality in _ASSET_MODALITIES and asset_modalities != {self.modality}:
-            raise ValueError(f"{self.modality} memories require only {self.modality} assets")
-        if self.modality == "omni" and len(asset_modalities) < 2:
-            raise ValueError("omni memories require at least two media modalities")
-        if not self.content.strip() and not self.assets:
-            raise ValueError("a memory must contain text or at least one asset")
+        if self.event_level not in EVENT_LEVELS:
+            raise ValueError("event_level must be raw, atomic, episode, day, or state")
+        if self.retention_tier not in RETENTION_TIERS:
+            raise ValueError("retention_tier must be hot, warm, or cold")
+        _validate_memory_content_and_assets(self.modality, self.content, self.assets)
         object.__setattr__(self, "metadata_json", canonical_object_json(self.metadata_json))
+        source_ids = tuple(self.source_event_ids)
+        for source_id in source_ids:
+            require_identifier(source_id, "source_event_id")
+        object.__setattr__(self, "source_event_ids", source_ids)
         if not self.parts:
             object.__setattr__(
                 self,
@@ -188,11 +174,22 @@ class StoredMemory:
         require_aware(self.created_at, "created_at")
         require_aware(self.updated_at, "updated_at")
         _require_interval(self.occurred_at, self.occurred_end)
-        if self.last_accessed_at is not None:
-            require_aware(self.last_accessed_at, "last_accessed_at")
-        _access_count(self.access_count)
         if self.updated_at < self.created_at:
             raise ValueError("updated_at must not precede created_at")
+
+
+def _validate_memory_content_and_assets(
+    modality: str, content: str, assets: tuple[StoredAsset, ...]
+) -> None:
+    asset_modalities = {asset.modality for asset in assets}
+    if modality == "text" and assets:
+        raise ValueError("text memories cannot contain media assets")
+    if modality in _ASSET_MODALITIES and asset_modalities != {modality}:
+        raise ValueError(f"{modality} memories require only {modality} assets")
+    if modality == "omni" and len(asset_modalities) < 2:
+        raise ValueError("omni memories require at least two media modalities")
+    if not content.strip() and not assets:
+        raise ValueError("a memory must contain text or at least one asset")
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,11 +231,7 @@ class StoredTextSelector:
 
 @dataclass(frozen=True, slots=True)
 class StoredEmbedding:
-    """An FP32 vector retained in SQLite so the search index is rebuildable.
-
-    The SQLite writer and Zvec consumer validate vector contents; row hydration checks the
-    identifiers and descriptor without scanning every vector component again.
-    """
+    """An FP32 vector retained in SQLite so the search index is rebuildable."""
 
     embedding_id: str
     memory_id: str
@@ -262,131 +255,6 @@ class StoredEmbedding:
             raise ValueError("object_part must not be negative")
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class StoredEvidenceClauseChange:
-    """One reversible clause mutation captured in an operation's durable effects."""
-
-    memory_id: str
-    clause_id: str
-    previous_active: bool
-    previous_confidence: float | None
-    applied_confidence: float
-    applied_recorded_at: datetime
-    applied_version: int
-
-    def __post_init__(self) -> None:
-        require_identifier(self.memory_id, "memory_id")
-        validated_sha256(self.clause_id)
-        for confidence in (self.previous_confidence, self.applied_confidence):
-            if confidence is not None and (
-                not math.isfinite(confidence) or not 0 <= confidence <= 1
-            ):
-                raise ValueError("clause confidence must be between zero and one")
-        require_aware(self.applied_recorded_at, "applied_recorded_at")
-        if self.applied_version <= 0:
-            raise ValueError("applied clause version must be positive")
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class StoredOperation:
-    """One append-only control-plane operation-log row.
-
-    The same value describes a pending write and a logged read: a caller supplies everything but
-    operation_id, and the store returns a copy carrying the assigned id and the effects it
-    actually applied.
-    """
-
-    operation_key: str
-    intent: str
-    trigger: str
-    operation_json: str
-    applied_at: datetime
-    model_id: str | None = None
-    recipe: str | None = None
-    operation_id: int = 0
-    created_ids: tuple[str, ...] = ()
-    changed_ids: tuple[str, ...] = ()
-    # Existing deterministic records whose retired version this operation restated. Rollback
-    # retires this operation's new version without pretending the physical record was created.
-    activated_ids: tuple[str, ...] = ()
-    # Records this operation moved out of ordinary recall, whether as a FORGET intent or as the
-    # consolidation forgetting a CONSOLIDATE carried. Rollback clears exactly these.
-    forgotten_ids: tuple[str, ...] = ()
-    # Evidence rows this operation actually inserted. Rollback retires exactly these, so a link
-    # that predated the operation survives it.
-    linked: tuple[tuple[str, str], ...] = ()
-    clause_changes: tuple[StoredEvidenceClauseChange, ...] = ()
-    # (memory_id, version) pairs this operation's own lineage rule superseded: the current
-    # versions of the other records in the derived record's lineage whose validity it overlapped.
-    # Rollback restores exactly these, so a supersession the backend never named is reversible.
-    superseded: tuple[tuple[str, int], ...] = ()
-    rolled_back_at: datetime | None = None
-    # Post-hoc judgement of this operation, written only by record_operation_outcome.
-    outcome: str | None = None
-    outcome_note: str | None = None
-
-    def __post_init__(self) -> None:
-        require_identifier(self.operation_key, "operation_key")
-        require_identifier(self.intent, "intent")
-        require_identifier(self.trigger, "trigger")
-        if not self.operation_json.strip():
-            raise ValueError("operation_json must not be blank")
-        require_aware(self.applied_at, "applied_at")
-        if self.rolled_back_at is not None:
-            require_aware(self.rolled_back_at, "rolled_back_at")
-        if self.operation_id < 0:
-            raise ValueError("operation_id must not be negative")
-        for name in ("created_ids", "changed_ids", "activated_ids", "forgotten_ids"):
-            for memory_id in getattr(self, name):
-                require_identifier(memory_id, name)
-        for memory_id, source_memory_id in self.linked:
-            require_identifier(memory_id, "memory_id")
-            require_identifier(source_memory_id, "source_memory_id")
-        for memory_id, version in self.superseded:
-            require_identifier(memory_id, "memory_id")
-            if version <= 0:
-                raise ValueError("superseded version must be positive")
-        require_optional_identifier(self.outcome, "outcome")
-        if self.outcome is None and self.outcome_note is not None:
-            raise ValueError("an outcome note requires an outcome")
-
-
-@dataclass(frozen=True, slots=True)
-class StoredQueryFailure:
-    """One group of near-equal recalls that came back empty, newest failure last."""
-
-    query: str
-    normalized: str
-    failures: int
-    failed_at: datetime
-    context_json: str
-
-    def __post_init__(self) -> None:
-        if not self.query.strip() or not self.normalized:
-            raise ValueError("a query failure must carry its query text")
-        if self.failures <= 0:
-            raise ValueError("failures must be positive")
-        require_aware(self.failed_at, "failed_at")
-
-
-@dataclass(frozen=True, slots=True)
-class StoredCandidate:
-    """One unit of deliberation work derived from state the store already keeps."""
-
-    trigger: str
-    memory_ids: tuple[str, ...]
-    evidence_count: int
-
-    def __post_init__(self) -> None:
-        require_identifier(self.trigger, "trigger")
-        if not self.memory_ids:
-            raise ValueError("a candidate must name at least one memory")
-        for memory_id in self.memory_ids:
-            require_identifier(memory_id, "memory_id")
-        if self.evidence_count <= 0:
-            raise ValueError("evidence_count must be positive")
-
-
 @dataclass(frozen=True, slots=True)
 class IndexOperation:
     """One durable mutation awaiting a successful search-index flush."""
@@ -407,28 +275,20 @@ class IndexDocument:
     occurred_at: datetime | None = None
     occurred_end: datetime | None = None
     place_id: str | None = None
-    # Every identity this memory is about: its semantic subject, plus everyone observed in its
-    # media. Projected so the search index can filter on it; SQLite stays authoritative.
-    identity_ids: tuple[str, ...] = ()
+    entity_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.memory_type not in MEMORY_TYPES:
             raise ValueError("memory_type must be semantic, episodic, or procedural")
         _require_interval(self.occurred_at, self.occurred_end)
         require_optional_identifier(self.place_id, "place_id")
-        for identity_id in self.identity_ids:
-            require_identifier(identity_id, "identity_id")
+        for entity_id in self.entity_ids:
+            require_identifier(entity_id, "entity_id")
 
 
 @dataclass(frozen=True, slots=True)
 class IndexCandidate:
-    """Ranking-path projection of an indexed embedding.
-
-    Retrieval ranks on index scores and event times; it never reads the stored vector or the
-    memory content. Hydrating a full IndexDocument for that would unpack and revalidate one
-    FP32 vector per candidate, which measured at twenty-one times the cost of the query that
-    produced the row. This projection reads the four columns ranking uses.
-    """
+    """Ranking-path projection of an indexed embedding."""
 
     embedding_id: str
     memory_id: str
@@ -442,39 +302,17 @@ class IndexCandidate:
 
 
 @dataclass(frozen=True, slots=True)
-class IdentityLink:
-    """A validated face-and-voice merge that can be committed atomically."""
-
-    target_id: str
-    source_id: str
-    name: str | None
-    created_at: str
-
-
-@dataclass(frozen=True, slots=True)
 class SpeechPlan:
-    """A reversible preview, committed only together with its indexed observation."""
+    """A reversible preview, committed together with its indexed observation."""
 
     asset: StoredAsset
     analysis: SpeechAnalysis
     segments: tuple[SpeakerSegment, ...]
-    identities: tuple[tuple[str, str], ...]
+    entities: tuple[tuple[str, str], ...]
     model_id: str
     space_id: str
     minimum_similarity: float
     minimum_margin: float
-
-
-def _access_count(value: object) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 20:
-        raise ValueError("access_count must be between zero and twenty")
-    return value
-
-
-def validated_identity_modality(value: object) -> Literal["face", "voice"]:
-    if value == "face" or value == "voice":
-        return value
-    raise RuntimeError(f"invalid stored identity modality: {value!r}")
 
 
 def require_aware(value: datetime, name: str) -> None:
@@ -499,15 +337,6 @@ def require_identifier(value: str, name: str) -> None:
 def require_optional_identifier(value: str | None, name: str) -> None:
     if value is not None:
         require_identifier(value, name)
-
-
-def validated_identity_name(value: str, field: str = "name") -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"identity {field} must be non-empty text")
-    normalized = value.strip()
-    if len(normalized) > 255 or not normalized.isprintable():
-        raise ValueError(f"identity {field} must be at most 255 printable characters")
-    return normalized
 
 
 def validated_sha256(value: str) -> str:
@@ -557,9 +386,6 @@ def validate_asset_name(value: str) -> str:
     return value
 
 
-# Hydration re-canonicalizes metadata the store itself wrote, so the round trip is a no-op that a
-# search pays ~140 times; the result is a pure function of the text, and invalid JSON is not cached.
-# Process-wide, so only small payloads are cached: 1024 entries x 4 KiB bounds it near 8 MiB.
 _CANONICAL_JSON_CACHE_CHARS = 4_096
 
 

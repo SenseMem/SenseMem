@@ -7,13 +7,10 @@ from dataclasses import dataclass
 from sensemem._resources import Closable, present_resources
 from sensemem._validation import nonempty_text
 from sensemem.candidate_sources import CandidateSource
-from sensemem.context_selection import ContextSelector
 from sensemem.exceptions import ValidationError
 from sensemem.models.base import (
-    ConsolidationBackend,
     EmbeddingBackend,
     FaceBackend,
-    FormationBackend,
     GenerationBackend,
     RerankingBackend,
     SpeechBackend,
@@ -35,13 +32,10 @@ class MemoryPlugins:
     transcriber: SpeechBackend | TranscriptionBackend | None = None
     vision_describer: VisionDescriptionBackend | None = None
     face_analyzer: FaceBackend | None = None
-    former: FormationBackend | None = None
-    consolidator: ConsolidationBackend | None = None
     reranker: RerankingBackend | None = None
     query_policy: QueryPolicy | None = None
     candidate_source: CandidateSource | None = None
     ranking_policy: RankingPolicy | None = None
-    context_selector: ContextSelector | None = None
     ingestion_stages: tuple[IngestionStage, ...] = ()
     tools: ToolRegistry | None = None
 
@@ -52,13 +46,10 @@ class MemoryPlugins:
             self.query_policy,
             self.candidate_source,
             self.ranking_policy,
-            self.context_selector,
             *self.ingestion_stages,
             self.face_analyzer,
             self.vision_describer,
             self.transcriber,
-            self.consolidator,
-            self.former,
             self.answerer,
             self.reranker,
             self.embedder,
@@ -67,7 +58,6 @@ class MemoryPlugins:
 
 def validate_computation_plugins(
     ranking_policy: RankingPolicy,
-    context_selector: ContextSelector,
     ingestion_stages: tuple[IngestionStage, ...],
     query_policy: QueryPolicy,
     candidate_source: CandidateSource,
@@ -75,8 +65,6 @@ def validate_computation_plugins(
     """Validate computation roles and ordered stage identities before opening local storage."""
     if not isinstance(ranking_policy, RankingPolicy):
         raise ValidationError("plugins.ranking_policy must implement RankingPolicy")
-    if not isinstance(context_selector, ContextSelector):
-        raise ValidationError("plugins.context_selector must implement ContextSelector")
     if not isinstance(query_policy, QueryPolicy):
         raise ValidationError("plugins.query_policy must implement QueryPolicy")
     if not isinstance(candidate_source, CandidateSource):

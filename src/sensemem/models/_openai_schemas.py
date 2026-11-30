@@ -6,9 +6,7 @@ from typing import Literal, cast
 from sensemem.models._answer_output import _Envelope
 
 SchemaName = Literal[
-    "formation",
     "vision",
-    "consolidation",
     "recall_plan",
     "media_selection",
     "answer",
@@ -33,111 +31,8 @@ def _nullable_schema(schema: dict[str, object]) -> dict[str, object]:
     return {"anyOf": [schema, {"type": "null"}]}
 
 
-def _formation_proposal_schema(*, witnessed: bool) -> dict[str, object]:
-    fields: dict[str, object] = {
-        "kind": {
-            "type": "string",
-            "enum": ["event", "entity", "affect", "state", "relation", "trait"],
-        },
-        "content": {"type": "string"},
-        "confidence": {"type": "number"},
-        "subject": {"type": ["string", "null"]},
-        "predicate": {"type": ["string", "null"]},
-        "value": {"type": ["string", "null"]},
-        "valid_from": {"type": ["string", "null"]},
-        "valid_until": {"type": ["string", "null"]},
-        "spatial": _nullable_schema(
-            _object_schema(
-                {
-                    "frame_id": {"type": "string"},
-                    "anchor": {"type": "string", "enum": ["observer", "subject"]},
-                    "x": {"type": "number"},
-                    "y": {"type": "number"},
-                    "z": {"type": "number"},
-                    "orientation_xyzw": _nullable_schema(_array_schema({"type": "number"})),
-                    "position_uncertainty_m": {"type": ["number", "null"]},
-                }
-            )
-        ),
-        "cue_modality": {
-            "type": ["string", "null"],
-            "enum": ["text", "image", "video", "audio", None],
-        },
-        "valence": {"type": ["number", "null"]},
-        "arousal": {"type": ["number", "null"]},
-    }
-    if witnessed:
-        fields["evidence_observation_ids"] = _array_schema({"type": "string"})
-        fields["local_id"] = {"type": ["string", "null"]}
-    variants = []
-    for kind in (
-        ["event", "entity", "affect", "state", "relation", "trait"]
-        if witnessed
-        else ["event", "entity", "state", "relation", "trait"]
-    ):
-        properties = dict(fields)
-        properties["kind"] = {"type": "string", "enum": [kind]}
-        if witnessed and kind in {"affect", "relation"}:
-            properties["affect_witnesses"] = _array_schema(
-                _object_schema(
-                    {
-                        "source_id": {"type": "string"},
-                        "reporter": {"type": "string"},
-                        "quote": {"type": "string"},
-                    }
-                )
-            )
-        if witnessed and kind == "relation":
-            properties["affect_link"] = _nullable_schema(
-                _object_schema(
-                    {
-                        "affect_id": {"type": "string"},
-                        "role": {"type": "string", "enum": ["target", "elicitor"]},
-                        "object_ref": _object_schema(
-                            {
-                                "memory_id": {"type": ["string", "null"]},
-                                "identity_id": {"type": ["string", "null"]},
-                            }
-                        ),
-                        "polarity": {"type": "string", "enum": ["affirmed", "denied"]},
-                    }
-                )
-            )
-        if kind != "affect":
-            for key in ("cue_modality", "valence", "arousal"):
-                properties.pop(key)
-        else:
-            properties["cue_modality"] = {
-                "type": "string",
-                "enum": ["text", "image", "video", "audio"],
-            }
-            properties["valence"] = {"type": "number"}
-            properties["arousal"] = {"type": "number"}
-        for key in (
-            (() if kind == "event" else ("subject",))
-            + (("predicate", "value") if kind in {"state", "relation", "trait"} else ())
-            + (("value",) if kind == "affect" else ())
-        ):
-            properties[key] = {"type": "string"}
-        variants.append(_object_schema(properties))
-    return {"anyOf": variants}
-
-
 def response_schema(name: SchemaName) -> dict[str, object]:
     """Return a fresh schema so callers cannot mutate another request's contract."""
-    if name == "formation":
-        return _object_schema(
-            {
-                "items": _array_schema(
-                    _object_schema(
-                        {
-                            "observation_id": {"type": "string"},
-                            "proposals": _array_schema(_formation_proposal_schema(witnessed=True)),
-                        }
-                    )
-                )
-            }
-        )
     if name == "vision":
         return _object_schema({"descriptions": _array_schema({"type": "string"})})
     if name == "event_segmentation":
@@ -167,42 +62,6 @@ def response_schema(name: SchemaName) -> dict[str, object]:
                                 "type": "string",
                                 "enum": ["detail_missing", "conflicting_evidence"],
                             },
-                        }
-                    )
-                )
-            }
-        )
-    if name == "consolidation":
-        return _object_schema(
-            {
-                "operations": _array_schema(
-                    _object_schema(
-                        {
-                            "intent": {
-                                "type": "string",
-                                "enum": [
-                                    "reinforce",
-                                    "consolidate",
-                                    "correct",
-                                    "forget",
-                                    "identify",
-                                ],
-                            },
-                            "rationale": {"type": "string"},
-                            "targets": _array_schema({"type": "integer"}),
-                            "evidence": _array_schema({"type": "integer"}),
-                            "proposal": _nullable_schema(
-                                _formation_proposal_schema(witnessed=False)
-                            ),
-                            "claim": _nullable_schema(
-                                _object_schema(
-                                    {
-                                        "identity_id": {"type": "string"},
-                                        "name": {"type": ["string", "null"]},
-                                        "relationship": {"type": ["string", "null"]},
-                                    }
-                                )
-                            ),
                         }
                     )
                 )

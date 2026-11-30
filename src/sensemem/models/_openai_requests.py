@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from itertools import chain
@@ -12,23 +11,19 @@ from typing import Literal, cast
 from opentelemetry import trace
 
 from sensemem.content import AssetRef
-from sensemem.control import dump_query_failure
-from sensemem.control_values import MemoryTrigger, QueryFailure
 from sensemem.evidence import (
-    answer_constraint_payloads,
     answer_evidence_payloads,
     evidence_aliases,
-    evidence_identity_ids,
     retain_source_complete_hits,
 )
-from sensemem.exceptions import ModelError, ValidationError
-from sensemem.models import _openai_media as media
-from sensemem.models._evidence_operations import (
+from sensemem.evidence_ops import (
     EVIDENCE_OPERATION_PARAMETERS,
     EVIDENCE_OPERATION_TOOL_NAME,
     EvidenceCatalogue,
     make_evidence_catalogue,
 )
+from sensemem.exceptions import ModelError, ValidationError
+from sensemem.models import _openai_media as media
 from sensemem.models._openai_protocol import (
     _json_text,
     output_limit_parameter,
@@ -36,28 +31,13 @@ from sensemem.models._openai_protocol import (
 )
 from sensemem.models._openai_schemas import SchemaName, response_schema
 from sensemem.models._openai_telemetry import record_grounding_fit, record_grounding_request
-from sensemem.models.base import EventObservation, FormationInput, ModelInput
+from sensemem.models.base import EventObservation, ModelInput
 from sensemem.prompts import evidence_operations as evidence_prompts
 from sensemem.prompts import generation as prompts
-from sensemem.records import MemoryRecord, SearchHit
+from sensemem.records import SearchHit
 from sensemem.types import AbstentionReason, AnswerPolicy, Modality
 
 _MAX_GROUNDED_TEXT_BYTES = 4 * 1024 * 1024
-
-
-def _formation_response_schema(count: int) -> dict[str, object]:
-    """Constrain batch coverage without requiring the model to propose any new fact."""
-    schema = response_schema("formation")
-    properties = cast(dict[str, object], schema["properties"])
-    items = cast(dict[str, object], properties["items"])
-    items["minItems"] = items["maxItems"] = count
-    item = cast(dict[str, object], items["items"])
-    fields = cast(dict[str, object], item["properties"])
-    fields["observation_id"] = {
-        "type": "string",
-        "enum": [f"observation_{index}" for index in range(count)],
-    }
-    return schema
 
 
 def transcription_request(
@@ -141,198 +121,8 @@ def event_content(
     media.require_inline_media_parts(parts)
     return parts
 
-
-def _formation_content(
-    inputs: Sequence[FormationInput],
-    *,
-    image_parts: Mapping[str, tuple[dict[str, object], ...]] | None = None,
-    audio_data_url: bool = False,
-) -> str | list[dict[str, object]]:
-    payloads = []
-    shared = _formation_history_groups(inputs)
-    aliases = _formation_aliases(inputs, shared=shared)
-    groups = {
-        f"history_group_{position}": [
-            _formation_history_payload(record, aliases[position][record.id], aliases[position])
-            for record in inputs[position].history
-        ]
-        for position, group in enumerate(shared)
-        if group == position
-    }
-    media_position = 0
-    for position, value in enumerate(inputs):
-        media_aliases = tuple(
-            f"media_{index}"
-            for index in range(media_position, media_position + len(value.content.assets))
-        )
-        media_position += len(media_aliases)
-        payload = _formation_input_payload(
-            value,
-            observation_id=f"observation_{position}",
-            media_aliases=media_aliases,
-        )
-        if value.history or value.history_truncated:
-            group = shared[position]
-            if group is None:
-                payload["read_only_history"] = [
-                    _formation_history_payload(
-                        record, aliases[position][record.id], aliases[position]
-                    )
-                    for record in value.history
-                ]
-            else:
-                payload["read_only_history_group"] = f"history_group_{group}"
-            payload["history_truncated"] = value.history_truncated
-        payloads.append(payload)
-    if not any(value.content.assets for value in inputs):
-        request: dict[str, object] = {"observations": payloads}
-        if groups:
-            request["read_only_history_groups"] = groups
-        return _json_text(request)
-    parts: list[dict[str, object]] = []
-    if groups:
-        parts.append({"type": "text", "text": _json_text({"read_only_history_groups": groups})})
-    cache: dict[str, str] = {}
-    for value, payload in zip(inputs, payloads, strict=True):
-        parts.append({"type": "text", "text": _json_text({"observation": payload})})
-        for asset in value.content.assets:
-            if image_parts is not None and asset.id in image_parts:
-                parts.extend(image_parts[asset.id])
-            else:
-                parts.append(
-                    media._generation_asset_part(asset, cache, audio_data_url=audio_data_url)
-                )
-    return parts
-
-
-def _formation_history_groups(inputs: Sequence[FormationInput]) -> tuple[int | None, ...]:
-    observations = {value.memory_id: f"observation_{index}" for index, value in enumerate(inputs)}
-    representatives: list[int] = []
-    projections: dict[int, str] = {}
-    matches: list[int | None] = []
-    for position, value in enumerate(inputs):
-        if not value.history:
-            matches.append(None)
-            continue
-        local = {
-            memory_id: observations.get(memory_id, f"history_{index}")
-            for index, memory_id in enumerate(sorted(record.id for record in value.history))
-        }
-        projection = _json_text(
-            [
-                _formation_history_payload(record, local[record.id], local)
-                for record in value.history
-            ]
-        )
-        # Equality covers hidden provenance; the wire comparison also preserves ISO spellings
-        # that Python's datetime equality treats as the same instant.
-        representative = next(
-            (
-                other
-                for other in representatives
-                if value.history == inputs[other].history
-                and value.history_truncated == inputs[other].history_truncated
-                and projection == projections[other]
-            ),
-            position,
-        )
-        if representative == position:
-            representatives.append(position)
-            projections[position] = projection
-        matches.append(representative)
-    counts = Counter(matches)
-    return tuple(match if match is not None and counts[match] > 1 else None for match in matches)
-
-
-def _formation_aliases(
-    inputs: Sequence[FormationInput], *, shared: Sequence[int | None] | None = None
-) -> tuple[dict[str, str], ...]:
-    if shared is None:
-        shared = _formation_history_groups(inputs)
-    observations = {value.memory_id: f"observation_{index}" for index, value in enumerate(inputs)}
-    result: list[dict[str, str]] = []
-    history_position = 0
-    for position, value in enumerate(inputs):
-        aliases: dict[str, str] = {}
-        histories = {record.id: record for record in value.history}
-        for memory_id in sorted(histories):
-            if memory_id in observations:
-                aliases[memory_id] = observations[memory_id]
-            else:
-                aliases[memory_id] = f"history_{history_position}"
-                history_position += 1
-        representative = shared[position]
-        if representative is not None and representative != position:
-            # Reserve the old private range so later unshared histories keep their aliases.
-            aliases = result[representative]
-        result.append(aliases)
-    return tuple(result)
-
-
-def _formation_history_payload(
-    record: MemoryRecord, alias: str, aliases: Mapping[str, str]
-) -> dict[str, object]:
-    context = record.context
-    return {
-        "observation_id": alias,
-        "content": record.content,
-        **_ordered_content_payload(record, {}),
-        "recorded_at": record.created_at.isoformat(),
-        "occurred_at": None if record.occurred_at is None else record.occurred_at.isoformat(),
-        "active": record.forgotten_at is None
-        and (context is None or (context.visible and context.retired_at is None)),
-        "context": None
-        if context is None
-        else {
-            "kind": context.kind.value,
-            "basis": context.basis.value,
-            "identity_id": context.identity_id,
-            "subject": context.subject,
-            "predicate": context.predicate,
-            "value": context.value,
-            "confidence": context.confidence,
-            "recorded_at": context.recorded_at.isoformat(),
-            "visible": context.visible,
-            "retired": context.retired_at is not None,
-            "valid_from": None if context.valid_from is None else context.valid_from.isoformat(),
-            "valid_until": None if context.valid_until is None else context.valid_until.isoformat(),
-            "has_correction": context.supersedes_id is not None,
-            "supersedes_observation_id": aliases.get(context.supersedes_id or ""),
-            "support_observation_ids": [
-                aliases[item] for item in context.evidence_ids if item in aliases
-            ],
-            "support_not_in_history_count": sum(
-                item not in aliases for item in context.evidence_ids
-            ),
-            "affect_link": None
-            if context.affect_link is None
-            else {
-                "affect_id": aliases.get(context.affect_link.affect_id),
-                "role": context.affect_link.role,
-                "object_ref": {
-                    "memory_id": aliases.get(context.affect_link.object_ref.memory_id or ""),
-                    "identity_id": context.affect_link.object_ref.identity_id,
-                },
-                "polarity": context.affect_link.polarity,
-            },
-            "affect_witnesses": [
-                {
-                    "source_id": aliases[witness.source_id],
-                    "reporter": witness.reporter,
-                    "quote": witness.quote,
-                }
-                for witness in context.affect_witnesses
-                if witness.source_id in aliases
-            ],
-            "affect_witnesses_not_in_history_count": sum(
-                witness.source_id not in aliases for witness in context.affect_witnesses
-            ),
-        },
-    }
-
-
 def _ordered_content_payload(
-    value: ModelInput | MemoryRecord | SearchHit, labels: Mapping[str, str]
+    value: ModelInput | SearchHit, labels: Mapping[str, str]
 ) -> dict[str, object]:
     first_asset = next(
         (position for position, part in enumerate(value.parts) if part.kind == "asset"),
@@ -353,166 +143,6 @@ def _ordered_content_payload(
         for part in value.parts
     ]
     return {"content_parts": parts}
-
-
-def _formation_input_payload(
-    value: FormationInput,
-    *,
-    observation_id: str,
-    media_aliases: Sequence[str],
-) -> dict[str, object]:
-    context = value.context
-    spatial = context.spatial
-    return {
-        "observation_id": observation_id,
-        "content": value.content.text,
-        **_ordered_content_payload(
-            value.content,
-            dict(zip((asset.id for asset in value.content.assets), media_aliases, strict=True)),
-        ),
-        "media_order": list(media_aliases),
-        "occurred_at": None if value.occurred_at is None else value.occurred_at.isoformat(),
-        "occurred_end": None if value.occurred_end is None else value.occurred_end.isoformat(),
-        "created_at": None if value.created_at is None else value.created_at.isoformat(),
-        "context": {
-            "basis": context.basis.value,
-            "confidence": context.confidence,
-            "valid_from": (None if context.valid_from is None else context.valid_from.isoformat()),
-            "valid_until": (
-                None if context.valid_until is None else context.valid_until.isoformat()
-            ),
-            # Formation may reuse the source coordinate vocabulary, but the provider does not need
-            # the observation's metric pose to know which frame an inferred spatial value belongs
-            # to. Keep those coordinates local.
-            "spatial": (
-                None
-                if spatial is None
-                else {"frame_id": spatial.frame_id, "anchor": spatial.anchor.value}
-            ),
-        },
-    }
-
-
-def consolidation_content(
-    evidence: Sequence[MemoryRecord],
-    *,
-    trigger: MemoryTrigger,
-    capabilities: frozenset[Modality],
-    audio_data_url: bool = False,
-    query_failure: QueryFailure | None = None,
-) -> str | list[dict[str, object]]:
-    """Number the evidence, and attach the media the generation model declares it can read."""
-    attached = tuple(
-        tuple(asset for asset in record.assets if asset.modality in capabilities)
-        for record in evidence
-    )
-    payloads = []
-    evidence_indices = {record.id: index for index, record in enumerate(evidence)}
-    media_position = 0
-    for index, (record, assets) in enumerate(zip(evidence, attached, strict=True)):
-        aliases = tuple(
-            f"media_{position}" for position in range(media_position, media_position + len(assets))
-        )
-        media_position += len(aliases)
-        payloads.append(
-            _consolidation_evidence_payload(
-                record,
-                index,
-                evidence_indices=evidence_indices,
-                media_aliases=aliases,
-                media_labels=dict(zip((asset.id for asset in assets), aliases, strict=True)),
-            )
-        )
-    if not any(attached):
-        return _json_text(
-            {
-                "trigger": trigger.value,
-                "evidence": payloads,
-                "query_failure": None
-                if query_failure is None
-                else json.loads(dump_query_failure(query_failure)),
-            }
-        )
-    # One part is emitted per attachment below, so the same asset cited by two evidence items
-    # is carried twice. Size the request the way form() does, by emitted part, not by asset ID.
-    carried = tuple(chain.from_iterable(attached))
-    media.require_consistent_assets(carried)
-    media._require_inline_size(carried)
-    parts: list[dict[str, object]] = [
-        {
-            "type": "text",
-            "text": _json_text(
-                {
-                    "trigger": trigger.value,
-                    "query_failure": None
-                    if query_failure is None
-                    else json.loads(dump_query_failure(query_failure)),
-                }
-            ),
-        }
-    ]
-    cache: dict[str, str] = {}
-    for payload, assets in zip(payloads, attached, strict=True):
-        parts.append({"type": "text", "text": _json_text({"evidence": payload})})
-        parts.extend(
-            media._generation_asset_part(asset, cache, audio_data_url=audio_data_url)
-            for asset in assets
-        )
-    return parts
-
-
-def _consolidation_evidence_payload(
-    record: MemoryRecord,
-    index: int,
-    *,
-    evidence_indices: Mapping[str, int],
-    media_aliases: Sequence[str] = (),
-    media_labels: Mapping[str, str] | None = None,
-) -> dict[str, object]:
-    context = record.context
-    speakers, faces = evidence_identity_ids(record.content)
-    payload: dict[str, object] = {
-        "index": index,
-        "memory_id": record.id,
-        "content": record.content,
-        **_ordered_content_payload(record, {} if media_labels is None else media_labels),
-        "memory_type": record.memory_type.value,
-        "modality": record.modality.value,
-        "media_order": list(media_aliases),
-        "occurred_at": (None if record.occurred_at is None else record.occurred_at.isoformat()),
-        "created_at": record.created_at.isoformat(),
-        "target_only": context is not None
-        and (not context.visible or context.retired_at is not None),
-        # Who this evidence contains. An identify claim may only name one of these, so the
-        # model needs to see them rather than infer an identifier it cannot know.
-        "speaker_ids": list(speakers),
-        "face_identity_ids": list(faces),
-    }
-    if context is not None:
-        payload["context"] = {
-            "kind": context.kind.value,
-            "basis": context.basis.value,
-            "confidence": context.confidence,
-            "visible": context.visible,
-            "retired_at": None if context.retired_at is None else context.retired_at.isoformat(),
-            "subject": context.subject,
-            "predicate": context.predicate,
-            "value": context.value,
-            "valid_from": (None if context.valid_from is None else context.valid_from.isoformat()),
-            "valid_until": (
-                None if context.valid_until is None else context.valid_until.isoformat()
-            ),
-            "source_count": len(context.evidence_ids),
-            "evidence_indices": [
-                evidence_indices[source]
-                for source in context.evidence_ids
-                if source in evidence_indices
-            ],
-            "sources_not_shown_count": sum(
-                source not in evidence_indices for source in context.evidence_ids
-            ),
-        }
-    return payload
 
 
 def vision_content(
@@ -771,7 +401,6 @@ def _answer_text_parts(
         ]
         return {"untrusted_source_metadata": values} if values else {}
 
-    constraints = answer_constraint_payloads(hits, evidence_payloads)
     image_matches: dict[str, list[dict[str, object]]] = {}
     by_id = {hit.id: hit for hit in hits}
     for match in question.image_retrieval_matches:
@@ -798,7 +427,6 @@ def _answer_text_parts(
                     for asset in question.assets
                 },
                 **source_metadata(question.assets),
-                **({"constraint_candidates": constraints} if constraints else {}),
             }
         ),
         *(
@@ -866,7 +494,6 @@ class OpenAIRequestBuilder:
         content: str | list[dict[str, object]],
         *,
         schema: SchemaName,
-        formation_count: int | None = None,
     ) -> dict[str, object]:
         """Build one JSON-object chat completion under the configured generation controls."""
         request: dict[str, object] = {
@@ -889,11 +516,7 @@ class OpenAIRequestBuilder:
                 "json_schema": {
                     "name": schema,
                     "strict": True,
-                    "schema": (
-                        _formation_response_schema(formation_count)
-                        if schema == "formation" and formation_count is not None
-                        else response_schema(schema)
-                    ),
+                    "schema": response_schema(schema),
                 },
             }
         return self._apply_request_controls(request)
@@ -1379,7 +1002,6 @@ class OpenAIRequestBuilder:
             ):
                 payload["auxiliary_source_text"] = hit.content
                 payload["content"] = ""
-        constraints = answer_constraint_payloads(grounded, evidence_payloads)
         metadata_only = metadata_source_hits is not None and bool(capture_metadata)
         text_parts = (
             _answer_text_parts(
@@ -1395,7 +1017,6 @@ class OpenAIRequestBuilder:
                     {
                         "question": question_input.text,
                         "hits": evidence_payloads,
-                        **({"constraint_candidates": constraints} if constraints else {}),
                     }
                 ),
             )
@@ -1431,14 +1052,10 @@ class OpenAIRequestBuilder:
             exhaustive=exhaustive,
             answer_style=self.answer_style,
             answer_format=self.answer_format,
-            has_qualified_evidence=any(hit.context is not None for hit in grounded),
-            has_compact_provenance=any(
-                isinstance(context := payload.get("context"), Mapping)
-                and "sources_not_in_context_count" in context
-                for payload in evidence_payloads
-            ),
+            has_qualified_evidence=False,
+            has_compact_provenance=False,
             has_omitted_media=any(bool(omitted_media.get(hit.id)) for hit in grounded),
-            has_constraints=bool(answer_constraint_payloads(grounded, evidence_payloads)),
+            has_constraints=False,
             has_withheld_sources=any(hit.id not in delivered_ids for hit in source_hits),
             image_source_context=any(
                 "auxiliary_source_text" in payload for payload in evidence_payloads

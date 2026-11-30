@@ -1,11 +1,4 @@
-"""SQLite source of truth for the local SenseMem runtime.
-
-LocalStore owns one data directory and exposes its storage surface by table family. The
-families share one connection pool and one directory lock. Each family is the writer of its own
-tables; a transaction that spans families -- a formation commit that writes records, evidence,
-embeddings, and outbox rows together -- lives in the family that owns the primary write and
-calls the other families' connection-level functions inside it.
-"""
+"""SQLite source of truth for the local SenseMem runtime."""
 
 from __future__ import annotations
 
@@ -16,14 +9,12 @@ from pathlib import Path
 from sensemem.infrastructure.local.store._codec import datetime_text, row_text
 from sensemem.infrastructure.local.store._connections import Connections
 from sensemem.infrastructure.local.store.captures import CaptureQueue
-from sensemem.infrastructure.local.store.control import OperationLog
-from sensemem.infrastructure.local.store.identities import IdentityRegistry
+from sensemem.infrastructure.local.store.entities import EntityStore
 from sensemem.infrastructure.local.store.index import IndexOutbox
 from sensemem.infrastructure.local.store.media import MediaAnalyses
 from sensemem.infrastructure.local.store.recall import RecallReads
 from sensemem.infrastructure.local.store.records import MemoryRecords
 from sensemem.infrastructure.local.store.rows import require_identifier
-from sensemem.infrastructure.local.store.semantics import Semantics
 
 
 class LocalStore:
@@ -33,30 +24,12 @@ class LocalStore:
         self.data_dir = Path(data_dir).expanduser().resolve()
         self._connections = Connections(self.data_dir)
         self.database_path = self._connections.database_path
-        self.records = MemoryRecords(
-            connections=self._connections,
-        )
-        self.index = IndexOutbox(
-            connections=self._connections,
-        )
-        self.media = MediaAnalyses(
-            connections=self._connections,
-        )
-        self.captures = CaptureQueue(
-            connections=self._connections,
-        )
-        self.semantics = Semantics(
-            connections=self._connections,
-        )
-        self.identities = IdentityRegistry(
-            connections=self._connections,
-        )
-        self.recall = RecallReads(
-            connections=self._connections,
-        )
-        self.control = OperationLog(
-            connections=self._connections,
-        )
+        self.records = MemoryRecords(connections=self._connections)
+        self.index = IndexOutbox(connections=self._connections)
+        self.media = MediaAnalyses(connections=self._connections)
+        self.captures = CaptureQueue(connections=self._connections)
+        self.entities = EntityStore(connections=self._connections)
+        self.recall = RecallReads(connections=self._connections)
 
     def __enter__(self) -> LocalStore:
         self._connections.require_open()
@@ -81,12 +54,12 @@ class LocalStore:
                     continue
                 connection.execute(
                     """
-                INSERT INTO store_metadata (key, value, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT (key) DO UPDATE SET
-                    value = excluded.value,
-                    updated_at = excluded.updated_at
-                """,
+                    INSERT INTO store_metadata (key, value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT (key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at = excluded.updated_at
+                    """,
                     (key, value, now),
                 )
 

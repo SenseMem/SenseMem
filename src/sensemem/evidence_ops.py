@@ -16,20 +16,20 @@ from typing import Annotated, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from pydantic import ValidationError as PydanticValidationError
 
-from sensemem.evidence import evidence_aliases
-from sensemem.models._grounded_literals import (
+from sensemem._grounded_literals import (
     Label as _Label,
 )
-from sensemem.models._grounded_literals import (
+from sensemem._grounded_literals import (
     NumberLiteral as _Number,
 )
-from sensemem.models._grounded_literals import (
+from sensemem._grounded_literals import (
     decimal_text,
     number_spans,
     source_metadata_value,
     unique_quote_offset,
     unit_attached,
 )
+from sensemem.evidence import evidence_aliases
 from sensemem.records import SearchHit
 from sensemem.types import AbstentionReason
 
@@ -147,7 +147,7 @@ class MemberContribution(_Value):
 
 
 class EvidenceOperation(_Value):
-    operation: Literal["select_sources", "count", "scalar", "sum", "difference"]
+    operation: Literal["select_sources", "count", "scalar", "sum", "difference", "duration_delta"]
     member_unit: Literal["source", "entity"]
     quantifier: Literal["exact", "confirmed_subset", "one"]
     measure: _Text | None
@@ -390,6 +390,9 @@ def _execute(  # noqa: C901 - evaluate the requested operation's dependency foot
         answer = _membership_answer(proposal, chosen, grouped, bound, catalogue)
         if proposal.operation == "count" and _identity_unknown(chosen, distinct):
             missing.append("identity_unknown")
+    elif proposal.operation == "duration_delta" and not proposal.values:
+        answer, delta_missing = _duration_delta_answer(proposal, chosen, grouped, bound)
+        missing.extend(delta_missing)
     else:
         answer, numeric_missing, totals = _numeric_answer(proposal, chosen, roots, bound)
         missing.extend(numeric_missing)
@@ -529,7 +532,9 @@ def _bind(  # noqa: C901 - validate one model-owned envelope once before typed e
         raise _invalid("operation format does not match its requested projection")
     if numeric != (proposal.measure is not None):
         raise _invalid("operation measure does not match its requested operation")
-    if not numeric and (proposal.values or proposal.contributions):
+    if not numeric and proposal.operation != "duration_delta" and (
+        proposal.values or proposal.contributions
+    ):
         raise _invalid("operation membership projection cannot execute numeric contributions")
     return _BoundOperation(visible, members, facts, numbers, locations, states)
 
@@ -734,3 +739,61 @@ def _numeric_answer(  # noqa: C901 - operation-dependent numeric dependency eval
         else:
             text += " " + unit
     return text, list(dict.fromkeys(missing)), totals
+
+
+def _duration_delta_answer(
+    proposal: EvidenceOperation,
+    chosen: Sequence[str],
+    grouped: Mapping[str, list[str]],
+    bound: _BoundOperation,
+) -> tuple[str | None, list[str]]:
+    """Compute elapsed seconds from event timestamps of one interval or two chosen events."""
+    hits: list[SearchHit] = []
+    for group in chosen:
+        for member in grouped[group]:
+            if bound.states[member] != "true":
+                continue
+            label = bound.members[member].anchor.evidence_label
+            hits.append(bound.visible[label])
+            break
+    if len(hits) == 1:
+        hit = hits[0]
+        start = hit.occurred_at or hit.created_at
+        end = hit.occurred_end
+        if end is None:
+            return None, ["value_missing"]
+        seconds = Decimal(str((end - start).total_seconds()))
+    elif len(hits) == 2:
+        t0 = hits[0].occurred_at or hits[0].created_at
+        t1 = hits[1].occurred_at or hits[1].created_at
+        seconds = Decimal(str(abs((t1 - t0).total_seconds())))
+    else:
+        return None, ["target_ambiguous"]
+    text = decimal_text(seconds)
+    if proposal.format == "with_unit":
+        text += " s"
+    return text, []
+
+
+def operate_over_hits(
+    operation: str | Mapping[str, object],
+    hits: Sequence[SearchHit],
+    *,
+    question: str = "",
+    source_metadata_key: str = "source_id",
+) -> EvidenceOperationOutcome:
+    """Execute a structured evidence operation directly over hydrated SearchHits."""
+    import json
+
+    payload = operation if isinstance(operation, str) else json.dumps(dict(operation))
+    visible_media = {
+        alias: frozenset(asset.name or asset.id for asset in hit.assets)
+        for alias, hit in zip(evidence_aliases(hits).values(), hits, strict=True)
+        if hit.assets
+    }
+    catalogue = make_evidence_catalogue(
+        hits,
+        visible_media=visible_media,
+        source_metadata_key=source_metadata_key,
+    )
+    return execute_evidence_operation(payload, catalogue, question=question)

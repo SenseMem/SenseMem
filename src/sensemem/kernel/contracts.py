@@ -17,10 +17,8 @@ from sensemem.exceptions import ModelError, ValidationError
 from sensemem.kernel.content import PreparedContent, is_derived_only_text, prepared_modalities
 from sensemem.kernel.derived import SPEECH_IDENTITIES_PREFIX
 from sensemem.models.base import (
-    ConsolidationBackend,
     EmbeddingBackend,
     FaceBackend,
-    FormationBackend,
     GenerationBackend,
     GenerationRoutingBackend,
     RerankingBackend,
@@ -117,32 +115,6 @@ def _vision_contract(
     )
 
 
-def _formation_contract(
-    former: FormationBackend | None,
-) -> tuple[frozenset[Modality], str, str]:
-    if former is None:
-        return frozenset(), "none", "none"
-    capabilities = _modalities(former.formation_capabilities, "formation")
-    if not capabilities:
-        raise ValidationError("formation capabilities must not be empty")
-    return (
-        capabilities,
-        nonempty_text(former.formation_model, "formation model"),
-        nonempty_text(former.formation_space, "formation space"),
-    )
-
-
-def _consolidation_contract(
-    consolidator: ConsolidationBackend | None,
-) -> tuple[str, str]:
-    if consolidator is None:
-        return "none", "none"
-    return (
-        nonempty_text(consolidator.consolidation_model, "consolidation model"),
-        nonempty_text(consolidator.consolidation_recipe, "consolidation recipe"),
-    )
-
-
 def _face_contract(
     analyzer: FaceBackend | None,
 ) -> tuple[frozenset[Modality], str, str, str]:
@@ -184,8 +156,6 @@ def declared_capabilities(
     transcriber: SpeechBackend | TranscriptionBackend | None = None,
     vision_describer: VisionDescriptionBackend | None = None,
     face_analyzer: FaceBackend | None = None,
-    former: FormationBackend | None = None,
-    consolidator: ConsolidationBackend | None = None,
     reranker: RerankingBackend | None = None,
 ) -> MemoryCapabilities:
     """Use the ordinary assembly boundary to inspect plugins without opening storage."""
@@ -195,8 +165,6 @@ def declared_capabilities(
         transcriber=transcriber,
         vision_describer=vision_describer,
         face_analyzer=face_analyzer,
-        former=former,
-        consolidator=consolidator,
         reranker=reranker,
     ).capabilities
 
@@ -210,8 +178,6 @@ class Backends:
     transcriber: SpeechBackend | TranscriptionBackend | None
     vision_describer: VisionDescriptionBackend | None
     face_analyzer: FaceBackend | None
-    former: FormationBackend | None
-    consolidator: ConsolidationBackend | None
     embedding_capabilities: frozenset[Modality]
     embedding_model: str
     space_id: str
@@ -226,11 +192,6 @@ class Backends:
     face_model: str
     face_space: str
     face_analysis_space: str
-    formation_capabilities: frozenset[Modality]
-    formation_model: str
-    formation_space: str
-    consolidation_model: str
-    consolidation_recipe: str
     reranker: RerankingBackend | None = None
     reranking_capabilities: frozenset[Modality] = frozenset()
 
@@ -263,15 +224,12 @@ class Backends:
                 transcription=self.transcription_capabilities,
                 vision=self.vision_capabilities,
                 face=self.face_capabilities,
-                formation=self.formation_capabilities,
                 reranking=self.reranking_capabilities,
                 reranking_model=None if self.reranker is None else self.reranker.reranking_model,
                 generation_model=generation_model_name(self.answerer),
                 transcription_space=None if self.transcriber is None else self.transcription_space,
                 vision_model=None if self.vision_describer is None else self.vision_model,
                 face_model=None if self.face_analyzer is None else self.face_model,
-                formation_model=None if self.former is None else self.formation_model,
-                consolidation_model=None if self.consolidator is None else self.consolidation_model,
                 speaker_recognition=isinstance(self.transcriber, SpeechBackend),
             ),
         )
@@ -284,8 +242,6 @@ class Backends:
                 self.transcriber,
                 self.vision_describer,
                 self.face_analyzer,
-                self.former,
-                self.consolidator,
                 self.answerer,
                 self.reranker,
             )
@@ -299,8 +255,6 @@ def resolve_backends(
     transcriber: SpeechBackend | TranscriptionBackend | None,
     vision_describer: VisionDescriptionBackend | None,
     face_analyzer: FaceBackend | None,
-    former: FormationBackend | None,
-    consolidator: ConsolidationBackend | None,
     reranker: RerankingBackend | None = None,
 ) -> Backends:
     """Validate each backend's declared contract and fold the results into one value."""
@@ -310,8 +264,6 @@ def resolve_backends(
         ("transcriber", transcriber, (SpeechBackend, TranscriptionBackend)),
         ("vision_describer", vision_describer, (VisionDescriptionBackend,)),
         ("face_analyzer", face_analyzer, (FaceBackend,)),
-        ("former", former, (FormationBackend,)),
-        ("consolidator", consolidator, (ConsolidationBackend,)),
         ("reranker", reranker, (RerankingBackend,)),
     ):
         if backend is None and name != "embedder":
@@ -333,16 +285,12 @@ def resolve_backends(
     transcription_capabilities, transcription_space = _transcription_contract(transcriber)
     vision_capabilities, vision_model, vision_space = _vision_contract(vision_describer)
     face_capabilities, face_model, face_space, face_analysis_space = _face_contract(face_analyzer)
-    formation_capabilities, formation_model, formation_space = _formation_contract(former)
-    consolidation_model, consolidation_recipe = _consolidation_contract(consolidator)
     return Backends(
         embedder=embedder,
         answerer=answerer,
         transcriber=transcriber,
         vision_describer=vision_describer,
         face_analyzer=face_analyzer,
-        former=former,
-        consolidator=consolidator,
         reranker=reranker,
         reranking_capabilities=reranking_capabilities,
         embedding_capabilities=embedding_capabilities,
@@ -359,9 +307,4 @@ def resolve_backends(
         face_model=face_model,
         face_space=face_space,
         face_analysis_space=face_analysis_space,
-        formation_capabilities=formation_capabilities,
-        formation_model=formation_model,
-        formation_space=formation_space,
-        consolidation_model=consolidation_model,
-        consolidation_recipe=consolidation_recipe,
     )

@@ -46,7 +46,7 @@ _OCCURRED_END_FIELD = "occurred_end"
 _SPACE_FIELD = "space_id"
 _TASK_FIELD = "task"
 _PLACE_FIELD = "place_id"
-_IDENTITY_FIELD = "identity_ids"
+_IDENTITY_FIELD = "entity_ids"
 _VECTOR_FIELD = "embedding"
 # Zvec has no null scalars, so "this memory has no place" is the empty string. It is not a legal
 # place_id (the store rejects blank and untrimmed values), so it can never collide with one.
@@ -71,7 +71,7 @@ _HNSW_EF_CONSTRUCTION = 500
 _RABITQ_TOTAL_BITS = 7
 _RABITQ_NUM_CLUSTERS = 16
 _INDEX_RECIPE_PREFIX = (
-    "zvec-0.8:hnsw-cosine-m50-efc500:fts-bigram-fused:grouped-range:context-keys-v12"
+    "zvec-0.8:hnsw-cosine-m50-efc500:fts-bigram-fused:grouped-range:context-keys-v13"
 )
 
 
@@ -365,7 +365,7 @@ class ZvecIndex:
                         _SPACE_FIELD: embedding.space_id,
                         _TASK_FIELD: embedding.task,
                         _PLACE_FIELD: document.place_id or _MISSING_PLACE,
-                        _IDENTITY_FIELD: list(document.identity_ids),
+                        _IDENTITY_FIELD: list(document.entity_ids),
                     },
                     vectors={_VECTOR_FIELD: list(embedding.values)},
                 )

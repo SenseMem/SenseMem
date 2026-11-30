@@ -24,10 +24,7 @@ from sensemem.infrastructure.local.store._codec import (
     unpack_vector,
 )
 from sensemem.infrastructure.local.store._connections import Connections
-from sensemem.infrastructure.local.store._membership import (
-    IDENTITY_MEMORIES_SQL,
-    identity_projections,
-)
+from sensemem.infrastructure.local.store.entities import entity_projections
 from sensemem.infrastructure.local.store.errors import StoredDataError
 from sensemem.infrastructure.local.store.rows import (
     IndexCandidate,
@@ -171,13 +168,8 @@ def _write_embedding(
     return parent_content
 
 
-def queue_asset_identity_projection(connection: sqlite3.Connection, asset_id: str) -> None:
-    """Re-enqueue the memories that already reference an asset whose people just became known.
-
-    Speech and face analysis usually run while the memory is being written, but a caller can also
-    ask for either after the fact, and then the indexed identity projection of an already-indexed
-    memory is out of date the moment the observations land.
-    """
+def queue_asset_entity_projection(connection: sqlite3.Connection, asset_id: str) -> None:
+    """Re-enqueue memories that reference an asset whose entities just became known."""
     connection.execute(
         """
         INSERT INTO search_index_queue (embedding_id, action, enqueued_at)
@@ -190,25 +182,6 @@ def queue_asset_identity_projection(connection: sqlite3.Connection, asset_id: st
         ORDER BY e.embedding_id
         """,
         (datetime_text(datetime.now(timezone.utc)), asset_id),
-    )
-
-
-def queue_identity_projection(connection: sqlite3.Connection, identity_id: str) -> None:
-    """Re-enqueue every memory whose indexed identity projection this identity appears in.
-
-    Merging, splitting and erasing an identity all re-point the rows the projection reads, and
-    none of them touches the embeddings, so nothing else would tell the index its filter field
-    is now wrong. Called before the re-pointing, while the rows still name this identity.
-    """
-    connection.execute(
-        f"""
-        INSERT INTO search_index_queue (embedding_id, action, enqueued_at)
-        SELECT e.embedding_id, 'upsert', ?
-        FROM embeddings AS e
-        WHERE e.memory_id IN ({IDENTITY_MEMORIES_SQL})
-        ORDER BY e.embedding_id
-        """,
-        (datetime_text(datetime.now(timezone.utc)), identity_id, identity_id, identity_id),
     )
 
 
@@ -380,13 +353,13 @@ class IndexOutbox:
                         tuple(batch),
                     ).fetchall()
                 )
-            identity_ids = identity_projections(
+            entity_ids = entity_projections(
                 connection,
                 tuple({row_text(row, "memory_id") for row in rows}),
             )
         by_id: dict[str, IndexDocument] = {}
         for row in rows:
-            document = index_document_from_row(row, identity_ids)
+            document = index_document_from_row(row, entity_ids)
             by_id[document.embedding.embedding_id] = document
         return tuple(by_id[embedding_id] for embedding_id in embedding_ids if embedding_id in by_id)
 
@@ -468,10 +441,10 @@ class IndexOutbox:
                         tuple(batch),
                     ).fetchall()
                 )
-            identity_ids = identity_projections(connection, memory_ids)
+            entity_ids = entity_projections(connection, memory_ids)
         by_memory: dict[str, list[IndexDocument]] = {}
         for row in rows:
-            document = index_document_from_row(row, identity_ids)
+            document = index_document_from_row(row, entity_ids)
             by_memory.setdefault(document.embedding.memory_id, []).append(document)
         return tuple(
             document for memory_id in memory_ids for document in by_memory.get(memory_id, ())

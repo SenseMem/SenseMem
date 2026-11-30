@@ -33,21 +33,21 @@ from typing import Annotated, Literal, Self, TypeAlias
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from pydantic import ValidationError as PydanticValidationError
 
-from sensemem.evidence import evidence_aliases
-from sensemem.exceptions import ModelError
-from sensemem.models._grounded_literals import (
+from sensemem._grounded_literals import (
     Label as _Label,
 )
-from sensemem.models._grounded_literals import (
+from sensemem._grounded_literals import (
     NumberLiteral as _Number,
 )
-from sensemem.models._grounded_literals import (
+from sensemem._grounded_literals import (
     decimal_text,
     number_spans,
     source_metadata_value,
     unique_quote_offset,
     unit_attached,
 )
+from sensemem.evidence import evidence_aliases
+from sensemem.exceptions import ModelError
 from sensemem.records import AnswerResult, SearchHit
 from sensemem.types import AbstentionReason
 

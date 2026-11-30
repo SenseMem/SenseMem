@@ -5,10 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import timedelta
 
-from sensemem.control_values import RetentionPolicy
 from sensemem.exceptions import ValidationError
 from sensemem.infrastructure.local.zvec_index import index_recipe_for
 from sensemem.recall import RECALL_MAX_ROWS
+from sensemem.records import RetentionPolicy
 from sensemem.settings import MemorySettings
 from sensemem.types import IndexQuantization, RetrievalMode
 
@@ -25,9 +25,6 @@ class ResolvedSettings:
     face_similarity: float
     face_margin: float
     index_speech: bool
-    independent_evidence: bool
-    formation_history_max_rows: int
-    formation_history_budget: int
     minimum_relevance: float
     ambiguity_margin: float
     evidence_budget: int | None
@@ -41,10 +38,12 @@ class ResolvedSettings:
     evidence_expansion: bool
     evidence_expansion_max_rows: int
     decay_half_life: timedelta | None
-    reinforce_on_answer: bool
-    memory_budget_records: int | None
-    query_failure_window: timedelta
-    query_failure_history: int
+    live_max_chunks_per_stream: int
+    live_max_bytes_per_stream: int
+    live_max_streams: int
+    boundary_min_event_seconds: float
+    boundary_max_event_seconds: float
+    boundary_max_event_bytes: int
     retention: RetentionPolicy
 
 
@@ -65,9 +64,6 @@ def resolve_settings(config: MemorySettings | None) -> ResolvedSettings:
         face_similarity=config.face_similarity,
         face_margin=config.face_margin,
         index_speech=config.index_speech,
-        independent_evidence=config.independent_evidence,
-        formation_history_max_rows=config.formation_history_max_rows,
-        formation_history_budget=config.formation_history_budget_chars,
         minimum_relevance=config.minimum_relevance,
         ambiguity_margin=config.ambiguity_margin,
         evidence_budget=config.evidence_budget_chars,
@@ -85,9 +81,11 @@ def resolve_settings(config: MemorySettings | None) -> ResolvedSettings:
             if config.decay_half_life_days is None
             else timedelta(days=config.decay_half_life_days)
         ),
-        reinforce_on_answer=config.reinforce_on_answer,
-        memory_budget_records=config.memory_budget_records,
-        query_failure_window=timedelta(seconds=config.query_failure_window_seconds),
-        query_failure_history=config.query_failure_history,
+        live_max_chunks_per_stream=config.live_max_chunks_per_stream,
+        live_max_bytes_per_stream=config.live_max_bytes_per_stream,
+        live_max_streams=config.live_max_streams,
+        boundary_min_event_seconds=config.boundary_min_event_seconds,
+        boundary_max_event_seconds=config.boundary_max_event_seconds,
+        boundary_max_event_bytes=config.boundary_max_event_bytes,
         retention=config.retention,
     )

@@ -28,7 +28,6 @@ import sensemem.recipes as recipes
 from sensemem._resources import Closable, close_quietly
 from sensemem._validation import absolute_http_url, server_base_url
 from sensemem.candidate_sources import CandidateSource, DefaultCandidateSource
-from sensemem.context_selection import ContextSelector, DefaultContextSelector
 from sensemem.exceptions import ValidationError
 from sensemem.infrastructure.local.gazetteer import (
     DEFAULT_GAZETTEER_BUDGET_CHARS,
@@ -45,10 +44,8 @@ from sensemem.models._openai_protocol import (
     DEFAULT_TRANSCRIPTION_MODEL,
 )
 from sensemem.models.base import (
-    ConsolidationBackend,
     EmbeddingBackend,
     FaceBackend,
-    FormationBackend,
     GenerationBackend,
     RerankingBackend,
     SpeechBackend,
@@ -267,27 +264,6 @@ class OpenAIGenerationConfig(_OpenAICompletionConfig):
         return self
 
 
-class OpenAIFormationConfig(_OpenAICompletionConfig):
-    """Chat-completion knobs for the adapter that proposes derived typed memories.
-
-    Formation is a separate LLM round-trip on the write path and usually wants its own model,
-    token budget, and endpoint, so it is its own slot rather than a reuse of generation;
-    leaving the slot out keeps that round-trip off, which is the default. It reads the same
-    completion knobs as generation, inherited here. video_limit is answer-only;
-    image_max_pixels bounds native image transport without changing the observation.
-    formation_model and formation_space are derived from these values.
-
-    Two inherited fields matter more here than they do for answering. modalities becomes
-    formation_capabilities, which gates which observations reach the former at all: an
-    observation whose modalities are not covered is skipped, silently and by design, so declare
-    the media the endpoint really accepts or image and video sources will never form anything.
-    And formation returns JSON, so a max_tokens truncation is a hard error rather than a
-    partial parse.
-    """
-
-    image_max_pixels: _ImageMaxPixels | None = None
-
-
 class OpenAIVisionConfig(_OpenAICompletionConfig):
     """Chat-completion knobs for the adapter that captions visual memories for the text index.
 
@@ -318,21 +294,6 @@ class OpenAIVisionConfig(_OpenAICompletionConfig):
         if value - {Modality.IMAGE, Modality.VIDEO}:
             raise ValueError("must contain only image or video")
         return value
-
-
-class OpenAIConsolidationConfig(_OpenAICompletionConfig):
-    """Chat-completion knobs for the backend that proposes control-plane operations.
-
-    Declared like formation and off unless it is configured: consolidation is a paid reasoning
-    call over a bounded evidence set, and a deployment that only wants recall should not start
-    making it. When these values match a generation or formation slot exactly, the composition
-    reuses that adapter instead of opening a second client against the same endpoint.
-
-    modalities matters here for the same reason it does for formation: it becomes
-    generation_capabilities, which decides which evidence media the adapter attaches to the
-    request. A native image or audio memory with no derived description is otherwise opaque to
-    the loop, which can then only propose forgetting it.
-    """
 
 
 class OpenAITranscriptionConfig(_OpenAIConfig):
@@ -399,23 +360,12 @@ class MemorySpec(_ConfigModel):
     embedding: ProviderOrFactory[EmbeddingProviderConfig]
     generation: ProviderOrFactory[OpenAIGenerationConfig] | None = None
     reranking: ProviderOrFactory[RerankingProviderConfig] | None = None
-    # Both reachable, but never implicit, and omitted by default. Configuring generation must
-    # not enable either one: a former is an LLM call per observation and a describer an LLM call
-    # per visual, both on the write path, and the only bundled adapters are cloud calls, which a
-    # local-first deployment should opt into rather than discover. What each derives is also a
-    # union with the raw sources rather than a replacement for them.
-    formation: ProviderOrFactory[OpenAIFormationConfig] | None = None
     vision: ProviderOrFactory[OpenAIVisionConfig] | None = None
-    # The agentic memory control plane. Same rule as formation: reachable, never implicit. A
-    # deployment that never sets it keeps consolidate() unavailable and everything else
-    # unchanged, which is what a host that only recalls should get.
-    consolidation: ProviderOrFactory[OpenAIConsolidationConfig] | None = None
     speech: ProviderOrFactory[SpeechProviderConfig] | None = None
     face: ProviderOrFactory[OpenCVFaceConfig] | None = None
     query_policy: PluginConfig | None = None
     candidate_source: PluginConfig | None = None
     ranking_policy: PluginConfig | None = None
-    context_selector: PluginConfig | None = None
     ingestion_stages: tuple[PluginConfig, ...] = ()
     tools: tuple[PluginConfig, ...] = ()
     settings: MemorySettings = Field(default_factory=MemorySettings)
@@ -471,18 +421,6 @@ def build_memory_composition(
         )
         if isinstance(config.generation, OpenAIGenerationConfig) and answerer is not None:
             completions.append((config.generation, answerer))
-        former = _resolve_slot(
-            _build_formation, config.formation, catalog, (FormationBackend,), resources
-        )
-        if isinstance(config.formation, OpenAIFormationConfig) and former is not None:
-            completions.append((config.formation, former))
-        consolidator = _resolve_slot(
-            lambda declared: _build_consolidation(declared, completions=completions),
-            config.consolidation,
-            catalog,
-            (ConsolidationBackend,),
-            resources,
-        )
         transcriber = (
             None
             if config.speech is None
@@ -520,8 +458,6 @@ def build_memory_composition(
             transcriber=transcriber,
             vision_describer=vision,
             face_analyzer=face,
-            former=former,
-            consolidator=consolidator,
             reranker=reranker,
             query_policy=cast(
                 QueryPolicy | None,
@@ -534,10 +470,6 @@ def build_memory_composition(
             ranking_policy=cast(
                 RankingPolicy | None,
                 _resolve_factory(config.ranking_policy, catalog, (RankingPolicy,), resources),
-            ),
-            context_selector=cast(
-                ContextSelector | None,
-                _resolve_factory(config.context_selector, catalog, (ContextSelector,), resources),
             ),
             ingestion_stages=stages,
             tools=tools,
@@ -644,15 +576,7 @@ def _builtin_factories(
         "sensemem.generation.openai": configured(
             OpenAIGenerationConfig, _build_generation, "openai", share_completion=True
         ),
-        "sensemem.formation.openai": configured(
-            OpenAIFormationConfig, _build_formation, "openai", share_completion=True
-        ),
         "sensemem.vision.openai": configured(OpenAIVisionConfig, _build_vision, "openai"),
-        "sensemem.consolidation.openai": configured(
-            OpenAIConsolidationConfig,
-            lambda declared: _build_consolidation(declared, completions=completions),
-            "openai",
-        ),
         "sensemem.speech.openai": configured(OpenAITranscriptionConfig, _build_speech, "openai"),
         "sensemem.speech.funasr": configured(FunASRSpeechConfig, _build_speech, "funasr"),
         "sensemem.face.opencv": configured(OpenCVFaceConfig, _build_face, "opencv"),
@@ -666,7 +590,6 @@ def _builtin_factories(
         "sensemem.ranking.default": configured(_ConfigModel, lambda _: DefaultRankingPolicy()),
         "sensemem.query.default": configured(_ConfigModel, lambda _: DefaultQueryPolicy()),
         "sensemem.candidates.default": configured(_ConfigModel, lambda _: DefaultCandidateSource()),
-        "sensemem.context.default": configured(_ConfigModel, lambda _: DefaultContextSelector()),
     }
 
 
@@ -849,13 +772,6 @@ def _build_native_generation(config: OpenAIGenerationConfig) -> GenerationBacken
         return answerer
 
 
-def _build_formation(config: OpenAIFormationConfig) -> FormationBackend:
-    # The bundled adapter reads the generation controls for form; video_limit is answer-only.
-    values = _completion_values(config)
-    values.update(_non_default_controls(config, (("image_max_pixels", "image_max_pixels"),)))
-    return recipes._owned_openai(OpenAICompletion, **values)
-
-
 def _build_vision(config: OpenAIVisionConfig) -> VisionDescriptionBackend:
     # describe reads the same generation controls; its capability set is the visual one.
     values = _completion_values(config)
@@ -868,24 +784,6 @@ def _build_vision(config: OpenAIVisionConfig) -> VisionDescriptionBackend:
             ),
         )
     )
-    return recipes._owned_openai(OpenAICompletion, **values)
-
-
-def _build_consolidation(
-    config: OpenAIConsolidationConfig,
-    *,
-    completions: Sequence[tuple[_OpenAICompletionConfig, Closable]],
-) -> ConsolidationBackend:
-    """Build the consolidation adapter, reusing an identical generation or formation client.
-
-    OpenAICompletion implements every reasoning protocol on one generation client, so a slot that
-    declares exactly the same completion values wants that same object, not a second HTTP client
-    and connection pool against the same endpoint.
-    """
-    values = _completion_values(config)
-    for declared, built in completions:
-        if isinstance(built, ConsolidationBackend) and _completion_values(declared) == values:
-            return built
     return recipes._owned_openai(OpenAICompletion, **values)
 
 
@@ -921,9 +819,7 @@ __all__ = [
     "FunASRSpeechConfig",
     "MemoryComposition",
     "MemorySpec",
-    "OpenAIConsolidationConfig",
     "OpenAIEmbeddingConfig",
-    "OpenAIFormationConfig",
     "OpenAIGenerationConfig",
     "OpenAITranscriptionConfig",
     "OpenAIVisionConfig",

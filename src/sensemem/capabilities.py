@@ -70,15 +70,12 @@ class MemoryCapabilities:
     transcription: frozenset[Modality] = frozenset()
     vision: frozenset[Modality] = frozenset()
     face: frozenset[Modality] = frozenset()
-    formation: frozenset[Modality] = frozenset()
     reranking: frozenset[Modality] = frozenset()
     reranking_model: str | None = None
     generation_model: str | None = None
     transcription_space: str | None = None
     vision_model: str | None = None
     face_model: str | None = None
-    formation_model: str | None = None
-    consolidation_model: str | None = None
     # A TranscriptionBackend yields text; only a SpeechBackend resolves speakers, and the two
     # occupy the same slot, so whether speech perception will work is not visible from the modalities.
     speaker_recognition: bool = False
@@ -93,7 +90,6 @@ class MemoryCapabilities:
             "transcription",
             "vision",
             "face",
-            "formation",
             "reranking",
         ):
             values = getattr(self, name)
@@ -177,9 +173,13 @@ class MemoryCapabilities:
             "perceive": (self.speaker_recognition and bool(self.transcription)) or bool(self.face),
             "transcribe": bool(self.transcription),
             "describe_vision": bool(self.vision),
-            "formation": bool(self.formation),
-            "consolidate": self.consolidation_model is not None,
-            "consolidate_pending": self.consolidation_model is not None,
+            "browse_timeline": True,
+            "search_events": True,
+            "live_window": True,
+            "zoom_in": True,
+            "operate": True,
+            "compact_events": True,
+            "apply_retention": True,
         }
         return frozenset(name for name, ready in available.items() if ready)
 

@@ -7,8 +7,7 @@ from typing import Protocol, runtime_checkable
 
 from sensemem._validation import nonempty_text, unit_interval
 from sensemem.content import AssetRef, ContentPart
-from sensemem.semantics import RecordSemantics
-from sensemem.types import MemoryCategory, Modality, RetrievalMode
+from sensemem.types import EventLevel, MemoryCategory, Modality, RetentionTier, RetrievalMode
 
 LEXICAL_FULL_COVERAGE = 0.999
 LEXICAL_FULL_COVERAGE_RELEVANCE = 0.75
@@ -33,12 +32,11 @@ class RankingMemory:
     assets: tuple[AssetRef, ...] = ()
     modality: Modality = Modality.TEXT
     memory_type: MemoryCategory = MemoryCategory.SEMANTIC
-    context: RecordSemantics | None = None
+    event_level: EventLevel = EventLevel.RAW
+    retention_tier: RetentionTier = RetentionTier.HOT
     place_id: str | None = None
     parts: tuple[ContentPart, ...] = ()
     updated_at: datetime | None = None
-    last_accessed_at: datetime | None = None
-    access_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
