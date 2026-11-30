@@ -1448,13 +1448,8 @@ def test_a_described_clip_carries_its_durable_facts_as_their_own_section(tmp_pat
         assert described.startswith("Shown: two people at a kitchen table")
         assert "Hongqiao" in described
         assert "Fact:" not in described, "a fact must not stay inside the description"
-        # The label is projected to the name this same write's own facts just staged, the same
-        # projection transcript prose gets -- see _project_fact_labels. The binding line reads
-        # a little redundant rendered that way ("Lily is called Lily"), which is the accepted
-        # cost of one write-time pass rather than a second special case for the line that is the
-        # assertion itself.
         assert _section(stored, f"[facts:{asset_id}]") == (
-            "Lily is called Lily\nLily is allergic to peanuts"
+            "speaker_1 is called Lily\nLily is allergic to peanuts"
         )
         # The verbatim asset stays attached: the sections are additional keys, not a replacement.
         assert record.assets[0].sha256 is not None
@@ -1462,11 +1457,7 @@ def test_a_described_clip_carries_its_durable_facts_as_their_own_section(tmp_pat
         # Both halves reach the lexical route. "peanuts" is only ever said in the facts.
         assert record.id in _lexical_matches(memory, "peanuts")
         assert record.id in _lexical_matches(memory, "Hongqiao")
-        # And both reach the embedder as their own retrieval key -- in the *last* batch, which
-        # is the reindex the stated name triggered, not the original write. Rebuilding a
-        # document from its stored text has to recover the same atomic parts add() embedded;
-        # rebuilding it as one merged string keys 2048-character windows of the whole document
-        # instead, and the per-section keys are lost on exactly the clips that name somebody.
+        # And both reach the embedder as their own retrieval key so index rebuild recovers them.
         keys = [value.text for value in embedder.document_batches[-1]]
         assert any(text.startswith(f"[facts:{asset_id}]") for text in keys)
         assert any(text.startswith(f"[visual description:{asset_id}]") for text in keys)

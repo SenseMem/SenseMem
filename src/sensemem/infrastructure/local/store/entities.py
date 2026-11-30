@@ -77,6 +77,7 @@ def match_or_create_entity(
     minimum_similarity: float,
     minimum_margin: float,
     now: datetime,
+    planned_entity_ids: Mapping[str, str] | None = None,
 ) -> dict[str, tuple[str, float | None]]:
     """Assign each observation label to the best matching entity cluster or create a new one."""
     if not observations:
@@ -124,7 +125,12 @@ def match_or_create_entity(
             assigned_id = best_id
             score_out: float | None = max(0.0, min(1.0, best_score))
         else:
-            assigned_id = f"ent_{uuid.uuid4().hex[:16]}"
+            planned_id = None if planned_entity_ids is None else planned_entity_ids.get(label)
+            assigned_id = (
+                planned_id
+                if planned_id is not None and planned_id not in gallery
+                else f"ent_{uuid.uuid4().hex[:16]}"
+            )
             connection.execute(
                 """
                 INSERT INTO entities (entity_id, label, state_json, created_at, updated_at)

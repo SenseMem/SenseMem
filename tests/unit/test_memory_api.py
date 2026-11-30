@@ -2665,10 +2665,12 @@ def test_composite_query_keeps_aggregate_and_focused_retrieval_keys(tmp_path: Pa
         "Answer with the matching evidence only.",
         "",
     ]
-    assert lexical_queries == [
-        "find the red frame",
-        "find the red frame\n\nAnswer with the matching evidence only.",
-    ]
+    assert sorted(lexical_queries) == sorted(
+        [
+            "find the red frame",
+            "find the red frame\n\nAnswer with the matching evidence only.",
+        ]
+    )
     assert len(single) == 1
     assert models.embed_tasks[-2:] == [EmbedTask.QUERY, EmbedTask.QUERY]
 

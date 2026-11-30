@@ -350,8 +350,8 @@ def speaker_prose(asset_id: str, segments: Sequence[SpeakerSegment]) -> str | No
 
 
 def _speaker_alias(speaker_id: object, aliases: dict[str, str]) -> str | None:
-    """Assign each per-run identity_* ID a deterministic speaker_N alias in encounter order."""
-    if isinstance(speaker_id, str) and speaker_id.startswith("identity_"):
+    """Assign each per-run ent_*/identity_* ID a deterministic speaker_N alias in encounter order."""
+    if isinstance(speaker_id, str) and speaker_id.startswith(("ent_", "identity_")):
         return aliases.setdefault(speaker_id, f"speaker_{len(aliases) + 1}")
     return speaker_id if isinstance(speaker_id, str) else None
 

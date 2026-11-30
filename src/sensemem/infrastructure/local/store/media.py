@@ -180,6 +180,7 @@ def _write_speech(
     minimum_similarity: float,
     minimum_margin: float,
     now: datetime | None = None,
+    planned_entity_ids: Mapping[str, str] | None = None,
 ) -> tuple[SpeakerSegment, ...]:
     validated_sha256(asset_id)
     require_identifier(model_id, "speech model_id")
@@ -224,6 +225,7 @@ def _write_speech(
         minimum_similarity=float(minimum_similarity),
         minimum_margin=float(minimum_margin),
         now=now,
+        planned_entity_ids=planned_entity_ids,
     )
     connection.execute("DELETE FROM speech_analyses WHERE asset_id = ?", (asset_id,))
     connection.execute(
@@ -271,6 +273,7 @@ def commit_speech_plans(connection: sqlite3.Connection, plans: Sequence[SpeechPl
             space_id=plan.space_id,
             minimum_similarity=plan.minimum_similarity,
             minimum_margin=plan.minimum_margin,
+            planned_entity_ids=dict(plan.entities),
         )
         if actual != plan.segments:
             raise StaleOperationError("speech entity matches changed before commit")
