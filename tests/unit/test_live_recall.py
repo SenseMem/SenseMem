@@ -4,28 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections.abc import AsyncIterator, Sequence
-from datetime import datetime
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
 from _feature_support import TinyEmbedder
 from fastapi import WebSocketDisconnect
+from fixtures.live import ControlledMemory
 
-from examples.live.recall import LiveRecall, RecallInput
+from examples.live.recall import LiveRecall, RecallInput, _EventPrefetch
 from sensemem import (
-    AsyncMemory,
-    AsyncOmniPrefetch,
     Blob,
-    ContentInput,
-    ContextBudget,
-    ContextBundle,
-    ContextSupplement,
     Memory,
     MemorySettings,
-    ModelError,
-    PrefetchResult,
-    RetrievalScope,
+    SearchResult,
     ValidationError,
 )
 
@@ -33,44 +25,6 @@ PNG = (
     "data:image/png;base64,"
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jZ1kAAAAASUVORK5CYII="
 )
-
-
-class ControlledMemory(AsyncMemory):
-    def __init__(self, memory: Memory) -> None:
-        super().__init__(memory)
-        self.calls: list[ContentInput] = []
-        self.started: asyncio.Queue[ContentInput] = asyncio.Queue()
-        self.completed: asyncio.Queue[ContextBundle] = asyncio.Queue()
-        self.release = asyncio.Event()
-        self.block = False
-        self.fail: str | None = None
-
-    async def compile(
-        self,
-        goal: ContentInput,
-        *,
-        budget: ContextBudget | None = None,
-        reference_at: datetime | None = None,
-        scope: RetrievalScope | None = None,
-        allow_partial_sources: bool = False,
-        supplements: Sequence[ContextSupplement] = (),
-    ) -> ContextBundle:
-        self.calls.append(goal)
-        self.started.put_nowait(goal)
-        if self.block and len(self.calls) == 1:
-            await self.release.wait()
-        if goal == self.fail:
-            raise ModelError("private provider failure", reason="timeout")
-        result = await super().compile(
-            goal,
-            budget=budget,
-            reference_at=reference_at,
-            scope=scope,
-            allow_partial_sources=allow_partial_sources,
-            supplements=supplements,
-        )
-        self.completed.put_nowait(result)
-        return result
 
 
 @pytest.fixture
@@ -92,7 +46,7 @@ async def test_native_compiled_prefetch_coalesces_snapshots_without_storing_inpu
 ) -> None:
     memory.block = True
     before = (await memory.list()).items
-    helper = AsyncOmniPrefetch(memory, budget=ContextBudget(max_items=4))
+    helper = _EventPrefetch(memory, limit=4)
     updates = helper.updates()
     arriving = asyncio.ensure_future(anext(updates))
     image = Blob(base64.b64decode(PNG.partition(",")[2]), "image/png")
@@ -103,35 +57,37 @@ async def test_native_compiled_prefetch_coalesces_snapshots_without_storing_inpu
     assert helper.submit("discarded before dispatch") == 2
     revision = helper.submit("Where is the spare key?")
     memory.release.set()
-    update = await asyncio.wait_for(arriving, 3)
-    assert update.revision == revision == 3
-    assert update.result.bundle is not None
-    assert update.result.bundle.goal == "Where is the spare key?"
-    assert update.result.hits == update.result.bundle.hits
+    revision_out, result_out = await asyncio.wait_for(arriving, 3)
+    assert revision_out == revision == 3
+    assert [hit.content for hit in result_out.hits] == ["The spare key is in the blue toolbox."]
     assert memory.calls == [("old", image), "Where is the spare key?"]
-    assert await helper.finalize("Where is the spare key?") is update.result
+    assert await helper.finalize("Where is the spare key?") is result_out
     with pytest.raises(StopAsyncIteration):
         await anext(updates)
     assert (await memory.list()).items == before
 
 
 async def test_failed_exact_final_never_delivers_an_older_success(memory: ControlledMemory) -> None:
-    helper = AsyncOmniPrefetch(memory, budget=ContextBudget())
+    from sensemem import ModelError
+
+    helper = _EventPrefetch(memory, limit=4)
     updates = helper.updates()
     helper.submit("Where is the spare key?")
-    old = await anext(updates)
-    assert old.revision == 1
+    revision_out, old = await anext(updates)
+    assert revision_out == 1
     memory.fail = "final authoritative input"
     with pytest.raises(ModelError, match="private provider failure"):
         await helper.finalize(memory.fail)
     with pytest.raises(StopAsyncIteration):
         await anext(updates)
-    assert helper.latest is old.result
+    assert helper._coalescer.latest == (revision_out, old)
 
 
-async def _present(result: PrefetchResult) -> dict[str, object]:
-    assert result.bundle is not None
-    return {"context": result.bundle.render(), "hits": [hit.id for hit in result.hits]}
+async def _present(result: SearchResult) -> dict[str, object]:
+    return {
+        "context": "\n".join(hit.content for hit in result.hits),
+        "hits": [hit.id for hit in result.hits],
+    }
 
 
 async def test_live_results_arrive_during_partial_speech_and_reuse_exact_final(
@@ -159,8 +115,7 @@ async def test_live_results_arrive_during_partial_speech_and_reuse_exact_final(
     result = await recall.finalize("audio_1", "rewritten query must not replace the transcript")
     assert final_input["final"] is True and final_input["revision"] == 2
     assert messages.empty()
-    assert result is not None and result.bundle is not None
-    assert result.bundle.goal == "Where is the spare key?"
+    assert result is not None and result.hits
     assert memory.calls == ["Where is", "Where is the spare key?"]
     assert (await memory.list()).items == before
     await recall.close()
@@ -223,8 +178,7 @@ async def test_authoritative_http_transcript_supersedes_a_late_socket_hypothesis
     await asyncio.sleep(0)
     memory.release.set()
     result = await finalizing
-    assert result is not None and result.bundle is not None
-    assert result.bundle.goal == "Where is the spare key?"
+    assert result is not None and result.hits
     assert memory.calls == ["blue box", "Where is the spare key?"]
     await recall.close()
 
@@ -250,8 +204,8 @@ async def test_superseded_turn_cannot_replace_the_current_turns_visible_evidence
     results = [item for item in delivered if item["type"] == "result"]
     assert results and all(item["turn_id"] == "new" for item in results)
     assert results[-1]["final"] is True
-    assert result is not None and result.bundle is not None
-    assert result.bundle.goal == "new final input"
+    assert result is not None and result.hits
+    assert memory.calls[-1] == "new final input"
 
 
 async def test_visual_snapshot_keeps_original_media_through_authoritative_final(
@@ -320,7 +274,7 @@ async def test_memory_change_invalidates_cached_final_and_refreshes_the_same_vis
     await recall.update(supplied)
     cached = await recall.finalize("same_view", "Where is the key?")
     assert cached is not None and cached.hits
-    await memory.forget((cached.hits[0].id,))
+    await memory.delete(cached.hits[0].id)
     sender = recall.sender
     recall.invalidate()
     assert await recall.finalize("same_view", "Where is the key?") is None
@@ -353,7 +307,8 @@ async def test_memory_settlement_refreshes_exact_final_context_without_an_http_t
     while not first.get("final"):
         first = await asyncio.wait_for(messages.get(), 3)
     assert first["hits"]
-    await memory.forget(tuple(item.id for item in (await memory.list()).items))
+    for item in (await memory.list()).items:
+        await memory.delete(item.id)
     recall.invalidate(refresh=True)
     assert recall.latest_text == "Where are the keys?"
     refreshed = await asyncio.wait_for(messages.get(), 3)

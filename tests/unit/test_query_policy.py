@@ -83,7 +83,6 @@ def test_query_rewrite_controls_search_ask_and_compile_without_rewriting_memory(
         target, other = memory.add_many(("greenhouse key", "meeting archive"))
         assert memory.search("meeting").hits[0].id == target.id
         assert memory.ask("meeting").hits[0].id == target.id
-        assert memory.compile("meeting").hits[0].id == target.id
         assert all(request.content.text == "meeting" for request in policy.requests)
         assert all(batch == (ModelInput(text="greenhouse"),) for batch in embedder.query_batches)
         assert memory.get(other.id) == other

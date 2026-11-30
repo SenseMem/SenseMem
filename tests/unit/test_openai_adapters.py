@@ -4,7 +4,6 @@ import base64
 import hashlib
 import json
 import math
-import re
 import sys
 from array import array
 from collections.abc import Iterator, Sequence
@@ -30,7 +29,6 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-import sensemem.kernel.formation_rules as formation_module
 import sensemem.models._openai_media as openai_media
 import sensemem.models._openai_output as openai_output
 import sensemem.models._openai_protocol as openai_protocol
@@ -39,7 +37,6 @@ import sensemem.models._openai_telemetry as openai_telemetry
 import sensemem.models.openai_completion as openai_completion
 from sensemem import Blob, Memory
 from sensemem._telemetry import (
-    FORMATION_PROPOSALS_DROPPED,
     GEN_AI_FINISH_REASONS,
     GEN_AI_OPENAI_RESPONSE_SYSTEM_FINGERPRINT,
     GEN_AI_RESPONSE_MODEL,
@@ -66,18 +63,13 @@ from sensemem._telemetry import (
     token_modality_attribute,
 )
 from sensemem.content import AssetRef, ContentPart
-from sensemem.control_values import MemoryIntent, MemoryTrigger, QueryFailure
 from sensemem.evidence import answer_evidence_payloads
 from sensemem.exceptions import ModelError, ModelOutputTruncatedError, ValidationError
-from sensemem.identity import IdentityClaim
 from sensemem.models import _media as media_backend
 from sensemem.models._media import media_duration_seconds
 from sensemem.models.base import (
-    ConsolidationBackend,
     EmbeddingBackend,
     EmbedTask,
-    FormationBackend,
-    FormationInput,
     GenerationBackend,
     ModelInput,
     TranscriptionBackend,
@@ -89,16 +81,10 @@ from sensemem.models.openai_speech import OpenAITranscriber
 from sensemem.prompts import generation as prompts
 from sensemem.prompts.generation import UNKNOWN_ANSWER
 from sensemem.prompts.recall import SEMANTIC_QUERY_CAPABILITY
-from sensemem.records import AnswerResult, MemoryRecord, SearchHit, VisualRetrievalMatch
-from sensemem.semantics import FormationProposal, RecordSemantics
-from sensemem.spatial import ObservationContext, RetrievalScope, SpatialContext
+from sensemem.records import AnswerResult, SearchHit, VisualRetrievalMatch
 from sensemem.types import (
     AbstentionReason,
-    EvidenceBasis,
-    MemoryCategory,
     Modality,
-    RecordKind,
-    SpatialAnchor,
 )
 
 NOW = datetime(2026, 8, 27, tzinfo=timezone.utc)
@@ -658,110 +644,6 @@ def test_answer_renders_only_delivered_visual_matches_with_attachment_labels(
     with httpx.Client(transport=httpx.MockTransport(respond)) as client:
         result = _model(_sdk_client(client)).answer(question, (hit,))
     assert result.answer == "The taught label."
-
-
-def test_formation_batches_grounded_observations_and_validates_typed_output(
-    tmp_path: Path,
-) -> None:
-    audio = _asset(tmp_path, "audio", Modality.AUDIO, "audio/wav", b"wav")
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        payload = json.loads(request.content)
-        serialized = request.content.decode()
-        assert "source_text" not in serialized
-        assert "source_audio" not in serialized
-        assert "microphone" not in serialized
-        assert payload["response_format"] == {"type": "json_object"}
-        # The per-kind field requirements are pinned by
-        # test_formation_prompt_states_every_field_the_validator_demands, which checks them
-        # against the validator instead of against one sentence's wording.
-        assert "cue_modality" in payload["messages"][0]["content"]
-        parts = payload["messages"][1]["content"]
-        assert [part["type"] for part in parts] == ["text", "text", "input_audio"]
-        first = json.loads(parts[0]["text"])["observation"]
-        assert first["observation_id"] == "observation_0"
-        assert first["context"]["spatial"] == {"frame_id": "house", "anchor": "observer"}
-        assert not {"x", "y"} & first["context"]["spatial"].keys()
-        assert json.loads(parts[1]["text"])["observation"]["observation_id"] == "observation_1"
-        return httpx.Response(
-            200,
-            json={
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {
-                            "content": json.dumps(
-                                {
-                                    "items": [
-                                        {
-                                            "observation_id": "observation_1",
-                                            "proposals": [
-                                                {
-                                                    "kind": "affect",
-                                                    "content": "Sam sounded pleased.",
-                                                    "subject": "Sam",
-                                                    "value": "pleased",
-                                                    "confidence": 0.7,
-                                                    "cue_modality": "audio",
-                                                    "valence": 0.6,
-                                                    "arousal": 0.4,
-                                                    "evidence_observation_ids": ["observation_1"],
-                                                }
-                                            ],
-                                        },
-                                        {
-                                            "observation_id": "observation_0",
-                                            "proposals": [
-                                                {
-                                                    "kind": "state",
-                                                    "content": "The lamp is on.",
-                                                    "subject": "lamp",
-                                                    "predicate": "power",
-                                                    "value": "on",
-                                                    "confidence": 0.9,
-                                                    "valid_from": "2026-08-27T00:00:00Z",
-                                                    "evidence_observation_ids": ["observation_0"],
-                                                }
-                                            ],
-                                        },
-                                    ]
-                                }
-                            )
-                        },
-                        "finish_reason": "stop",
-                    }
-                ]
-            },
-        )
-
-    inputs = (
-        FormationInput(
-            memory_id="source_text",
-            content=ModelInput(text="The lamp is on."),
-            context=ObservationContext(
-                source_id="user",
-                spatial=SpatialContext(
-                    frame_id="house", anchor=SpatialAnchor.OBSERVER, x=1.0, y=2.0
-                ),
-            ),
-        ),
-        FormationInput(
-            memory_id="source_audio",
-            content=ModelInput(text="Sam laughed.", assets=(audio,)),
-            context=ObservationContext(source_id="microphone"),
-        ),
-    )
-    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        model = _model(_sdk_client(client))
-        state, affect = model.form(inputs)
-
-    assert isinstance(model, FormationBackend)
-    assert state[0].kind is RecordKind.STATE
-    assert state[0].evidence_ids == ("source_text",)
-    assert state[0].valid_from == datetime(2026, 8, 27, tzinfo=timezone.utc)
-    assert affect[0].kind is RecordKind.AFFECT
-    assert affect[0].evidence_ids == ("source_audio",)
-    assert affect[0].cue_modality is Modality.AUDIO
 
 
 def _vision_model(client: OpenAI, *, capabilities: frozenset[Modality]) -> OpenAICompletion:
@@ -1882,610 +1764,6 @@ def test_a_configured_sampler_still_wins_over_the_pinned_default(tmp_path: Path)
     assert sent[0]["seed"] == 99
 
 
-def test_formation_space_identifies_every_generation_control() -> None:
-    baseline = OpenAICompletion(generation_model="compatible-model").formation_space
-    variants = {
-        OpenAICompletion(generation_model="compatible-model", generation_seed=7).formation_space,
-        OpenAICompletion(
-            generation_model="compatible-model", generation_temperature=0.2
-        ).formation_space,
-        OpenAICompletion(
-            generation_model="compatible-model", generation_max_tokens=128
-        ).formation_space,
-        OpenAICompletion(
-            generation_model="compatible-model",
-            generation_extra_body={"reasoning": {"effort": "low"}},
-        ).formation_space,
-        OpenAICompletion(
-            generation_model="compatible-model",
-            generation_capabilities=frozenset({Modality.TEXT, Modality.IMAGE}),
-        ).formation_space,
-    }
-
-    assert baseline not in variants
-    assert len(variants) == 5
-    assert (
-        OpenAICompletion(generation_model="compatible-model", generation_seed=7).formation_space
-        in variants
-    )
-
-
-def test_consolidation_carries_failed_request_and_hidden_target_authority() -> None:
-    failure = QueryFailure(
-        query="where is the key",
-        memory_types=(MemoryCategory.PROCEDURAL,),
-        scope=RetrievalScope(place_id="kitchen"),
-        reference_at=datetime(2026, 3, 1, tzinfo=timezone.utc),
-    )
-    source, target = _consolidation_evidence()
-    assert target.context is not None
-    target = replace(target, context=replace(target.context, visible=False))
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        payload = json.loads(request.content)
-        shown = json.loads(payload["messages"][1]["content"])
-        assert shown["query_failure"]["query"] == failure.query
-        assert shown["query_failure"]["memory_types"] == ["procedural"]
-        assert shown["query_failure"]["scope"]["place_id"] == "kitchen"
-        assert shown["evidence"][1]["target_only"] is True
-        assert shown["evidence"][1]["context"]["visible"] is False
-        return _completion(
-            {
-                "operations": [
-                    {
-                        "intent": "reinforce",
-                        "targets": [1],
-                        "evidence": [0],
-                        "rationale": "new independent source",
-                    }
-                ]
-            }
-        )
-
-    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        model = _model(_sdk_client(client))
-        (operation,) = model.consolidate(
-            (source, target), trigger=MemoryTrigger.QUERY_FAILURE, query_failure=failure
-        )
-    assert operation.target_ids == (target.id,)
-    assert operation.evidence_ids == (source.id,)
-
-
-def test_consolidation_numbers_evidence_and_resolves_cited_indices_to_ids() -> None:
-    def respond(request: httpx.Request) -> httpx.Response:
-        payload = json.loads(request.content)
-        assert payload["response_format"] == {"type": "json_object"}
-        assert "never write a memory identifier" in payload["messages"][0]["content"]
-        shown = json.loads(payload["messages"][1]["content"])
-        assert shown["trigger"] == "contradiction"
-        assert [item["index"] for item in shown["evidence"]] == [0, 1]
-        assert [item["memory_id"] for item in shown["evidence"]] == ["raw-1", "derived-1"]
-        assert shown["evidence"][1]["context"]["predicate"] == "disposition"
-        return _completion(
-            {
-                "operations": [
-                    {
-                        "intent": "reinforce",
-                        "targets": [1],
-                        "evidence": [0],
-                        "rationale": "an independent second sighting",
-                    },
-                    {
-                        "intent": "consolidate",
-                        "evidence": [0, 1],
-                        # Consolidation forgetting: a retirement target the prompt allows only
-                        # among this operation's own evidence indices.
-                        "targets": [0],
-                        "proposal": {
-                            "kind": "state",
-                            "content": "The lamp is on.",
-                            "subject": "lamp",
-                            "predicate": "power",
-                            "value": "on",
-                            "confidence": 0.8,
-                        },
-                        "rationale": "both sources agree",
-                    },
-                    {"intent": "forget", "targets": [0], "rationale": "no longer useful"},
-                ]
-            }
-        )
-
-    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        model = _model(_sdk_client(client))
-        assert isinstance(model, ConsolidationBackend)
-        assert model.consolidation_model == "answer-model"
-        operations = model.consolidate(
-            _consolidation_evidence(),
-            trigger=MemoryTrigger.CONTRADICTION,
-        )
-
-    reinforce, consolidate, forget = operations
-    assert reinforce.intent is MemoryIntent.REINFORCE
-    assert reinforce.target_ids == ("derived-1",)
-    assert reinforce.evidence_ids == ("raw-1",)
-    assert reinforce.rationale == "an independent second sighting"
-    assert consolidate.intent is MemoryIntent.CONSOLIDATE
-    assert consolidate.evidence_ids == ("raw-1", "derived-1")
-    assert consolidate.target_ids == ("raw-1",)
-    assert consolidate.proposal is not None
-    assert consolidate.proposal.kind is RecordKind.STATE
-    assert forget.intent is MemoryIntent.FORGET
-    assert forget.target_ids == ("raw-1",)
-
-
-@pytest.mark.parametrize(
-    "operations",
-    (
-        # An index outside the numbered evidence list fails the whole response.
-        [{"intent": "forget", "targets": [7]}],
-        [{"intent": "forget", "targets": [-1]}],
-        [{"intent": "forget", "targets": ["raw-1"]}],
-        # An intent whose shape the kernel could never apply.
-        [{"intent": "reinforce", "targets": [0, 1], "evidence": [0]}],
-        [{"intent": "consolidate", "evidence": [0]}],
-        [{"intent": "shred", "targets": [0]}],
-        # Fields outside the operation vocabulary.
-        [{"intent": "forget", "targets": [0], "confidence": 0.5}],
-        [{"targets": [0]}],
-    ),
-)
-def test_consolidation_refuses_an_ungrounded_or_malformed_operation(
-    operations: list[dict[str, object]],
-) -> None:
-    def respond(request: httpx.Request) -> httpx.Response:
-        return _completion({"operations": operations})
-
-    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        model = _model(_sdk_client(client))
-        with pytest.raises(ModelError) as failure:
-            model.consolidate(_consolidation_evidence(), trigger=MemoryTrigger.MANUAL)
-
-    assert failure.value.reason == "response_invalid"
-    assert failure.value.stage == "consolidate"
-
-
-def test_consolidation_renders_identities_and_resolves_a_naming_claim() -> None:
-    """A claim names the person by an identity ID the evidence rendering actually showed.
-
-    Evidence stays cited by index, so no memory identifier is ever written. The identity ID is
-    the one identifier the model copies, and it can only copy one it was shown.
-    """
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        payload = json.loads(request.content)
-        assert "identify names who a recognized person is" in payload["messages"][0]["content"]
-        shown = json.loads(payload["messages"][1]["content"])
-        assert shown["evidence"][0]["speaker_ids"] == ["identity_7"]
-        assert shown["evidence"][0]["face_identity_ids"] == ["identity_7"]
-        assert shown["evidence"][1]["speaker_ids"] == []
-        return _completion(
-            {
-                "operations": [
-                    {
-                        "intent": "identify",
-                        "claim": {
-                            "identity_id": "identity_7",
-                            "name": "Li",
-                            "relationship": "the neighbour",
-                        },
-                        "evidence": [0],
-                        "rationale": "the stranger introduced themselves",
-                    }
-                ]
-            }
-        )
-
-    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        model = _model(_sdk_client(client))
-        (identify,) = model.consolidate(_identity_evidence(), trigger=MemoryTrigger.EVIDENCE)
-
-    assert identify.intent is MemoryIntent.IDENTIFY
-    assert identify.evidence_ids == ("clip-1",)
-    assert identify.target_ids == ()
-    assert identify.claim == IdentityClaim(
-        identity_id="identity_7",
-        name="Li",
-        relationship="the neighbour",
-    )
-
-
-@pytest.mark.parametrize(
-    "claim",
-    (
-        # An identity nobody in the shown evidence has is the same miscount as a bad index.
-        {"identity_id": "identity_9", "name": "Li"},
-        {"identity_id": 7, "name": "Li"},
-        {"name": "Li"},
-        {"identity_id": "identity_7"},
-        {"identity_id": "identity_7", "name": "Li", "confidence": 0.5},
-        {"identity_id": "identity_7", "name": "bad\nname"},
-    ),
-)
-def test_consolidation_refuses_a_naming_claim_the_evidence_cannot_ground(
-    claim: dict[str, object],
-) -> None:
-    def respond(_request: httpx.Request) -> httpx.Response:
-        return _completion(
-            {"operations": [{"intent": "identify", "claim": claim, "evidence": [0]}]}
-        )
-
-    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        model = _model(_sdk_client(client))
-        with pytest.raises(ModelError) as failure:
-            model.consolidate(_identity_evidence(), trigger=MemoryTrigger.MANUAL)
-
-    assert failure.value.reason == "response_invalid"
-    assert failure.value.stage == "consolidate"
-
-
-def _identity_evidence() -> tuple[MemoryRecord, ...]:
-    speech = json.dumps(
-        {
-            "asset_id": "a" * 64,
-            "segments": [
-                {
-                    "start_ms": 0,
-                    "end_ms": 900,
-                    "text": "I am Li, I live next door",
-                    "speaker_id": "identity_7",
-                    "speaker_name": None,
-                    "identity_score": 0.8,
-                }
-            ],
-        },
-        separators=(",", ":"),
-    )
-    faces = json.dumps(
-        {
-            "asset_id": "a" * 64,
-            "identities": [{"identity_id": "identity_7", "identity_name": None}],
-        },
-        separators=(",", ":"),
-    )
-    return (
-        MemoryRecord(
-            id="clip-1",
-            content=(
-                "a stranger at the door\n\n"
-                f"[speech identities:{'a' * 64}]\n{speech}\n\n"
-                f"[face identities:{'a' * 64}]\n{faces}"
-            ),
-            created_at=NOW,
-        ),
-        MemoryRecord(id="parcel-1", content="the courier left a parcel", created_at=NOW),
-    )
-
-
-def test_consolidation_carries_declared_evidence_media_as_native_parts(tmp_path: Path) -> None:
-    """A native image or audio memory with no description must not reach the slow plane empty."""
-    audio = _asset(tmp_path, "audio-1", Modality.AUDIO, "audio/wav", b"RIFFwave-bytes")
-    image = _asset(tmp_path, "image-1", Modality.IMAGE, "image/png", b"png-bytes")
-    evidence = (
-        MemoryRecord(id="raw-1", content="The lamp looks on.", created_at=NOW),
-        MemoryRecord(
-            id="audio-memory",
-            content="",
-            created_at=NOW,
-            assets=(audio,),
-            modality=Modality.AUDIO,
-        ),
-        MemoryRecord(
-            id="image-memory",
-            content="",
-            created_at=NOW,
-            assets=(image,),
-            modality=Modality.IMAGE,
-        ),
-    )
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        parts = json.loads(request.content)["messages"][1]["content"]
-        assert [part["type"] for part in parts] == [
-            "text",
-            "text",
-            "text",
-            "input_audio",
-            "text",
-            "image_url",
-        ]
-        assert json.loads(parts[0]["text"]) == {"trigger": "evidence", "query_failure": None}
-        assert json.loads(parts[2]["text"])["evidence"]["media_order"] == ["media_0"]
-        assert json.loads(parts[4]["text"])["evidence"]["media_order"] == ["media_1"]
-        assert parts[5]["image_url"]["url"].startswith("data:image/png;base64,")
-        return httpx.Response(
-            200,
-            json={
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {
-                            "content": json.dumps(
-                                {"operations": [{"intent": "forget", "targets": [1]}]}
-                            )
-                        },
-                        "finish_reason": "stop",
-                    }
-                ],
-                "usage": {
-                    "prompt_tokens": 30,
-                    "completion_tokens": 3,
-                    "total_tokens": 33,
-                    "prompt_tokens_details": {
-                        "text_tokens": 10,
-                        "audio_tokens": 12,
-                        "image_tokens": 8,
-                    },
-                },
-            },
-        )
-
-    provider = TracerProvider()
-    exporter = InMemorySpanExporter()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    with (
-        httpx.Client(transport=httpx.MockTransport(respond)) as client,
-        provider.get_tracer("test").start_as_current_span("model"),
-    ):
-        applied = _model(_sdk_client(client)).consolidate(
-            evidence,
-            trigger=MemoryTrigger.EVIDENCE,
-        )
-    provider.shutdown()
-
-    assert applied[0].target_ids == ("audio-memory",)
-    # The recorded input modalities are the ones the request actually carried, not text alone.
-    attributes = exporter.get_finished_spans()[0].attributes
-    assert attributes is not None
-    assert attributes[token_modality_attribute("input", "audio")] == 12
-    assert attributes[token_modality_attribute("input", "image")] == 8
-
-
-def test_consolidation_leaves_out_media_the_model_does_not_declare(tmp_path: Path) -> None:
-    audio = _asset(tmp_path, "audio-1", Modality.AUDIO, "audio/wav", b"RIFFwave-bytes")
-    evidence = (
-        MemoryRecord(
-            id="audio-memory",
-            content="Sam laughed.",
-            created_at=NOW,
-            assets=(audio,),
-            modality=Modality.AUDIO,
-        ),
-    )
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        content = json.loads(request.content)["messages"][1]["content"]
-        assert isinstance(content, str)
-        assert json.loads(content)["evidence"][0]["media_order"] == []
-        return _completion({"operations": []})
-
-    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        model = _model(_sdk_client(client), generation_capabilities=frozenset({Modality.TEXT}))
-        assert model.consolidate(evidence, trigger=MemoryTrigger.EVIDENCE) == ()
-
-
-def test_consolidation_sizes_the_request_by_emitted_part(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """One asset cited by two evidence items is carried twice, so it is charged twice."""
-    image = _asset(tmp_path, "image-1", Modality.IMAGE, "image/png", b"png-bytes" * 4)
-    evidence = tuple(
-        MemoryRecord(
-            id=memory_id,
-            content="",
-            created_at=NOW,
-            assets=(image,),
-            modality=Modality.IMAGE,
-        )
-        for memory_id in ("first-memory", "second-memory")
-    )
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        parts = json.loads(request.content)["messages"][1]["content"]
-        assert [part["type"] for part in parts].count("image_url") == 2
-        return _completion({"operations": []})
-
-    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        model = _model(_sdk_client(client))
-        assert model.consolidate(evidence, trigger=MemoryTrigger.EVIDENCE) == ()
-        # 48 encoded bytes each: one copy fits under the ceiling and two do not. Sizing by
-        # asset ID reported 48 for a request that carries 96.
-        monkeypatch.setattr(openai_media, "_MAX_INLINE_MODEL_BYTES", 60)
-        with pytest.raises(ModelError) as failure:
-            model.consolidate(evidence, trigger=MemoryTrigger.EVIDENCE)
-
-    assert failure.value.reason == "payload_too_large"
-
-
-def test_consolidation_prompt_spells_the_operation_keys_it_will_be_parsed_against() -> None:
-    """Prose describing a key is not the key: a measured endpoint wrote "target" for "targets".
-
-    The consolidation prompt used to say only that an operation "names one target index", so the
-    field table and the request disagreed about spelling and every proposal in the batch was
-    discarded -- twice, with the pass then reporting nothing applied. The formation prompt never
-    had this failure because it prints its own envelope and every field name literally, which is
-    the property asserted here for consolidation.
-    """
-    prompt = prompts.CONSOLIDATION_SYSTEM_PROMPT
-    for field in openai_output._CONSOLIDATION_FIELDS:
-        assert f"  {field}" in prompt, field
-    assert '{"operations":[{"intent":"correct","targets":[0]' in prompt
-    # A consolidation proposal is parsed by the formation proposal decoder, so the optional
-    # fields it accepts have to be spelled here too: unmentioned, they were simply never sent,
-    # and a derived record silently inherited validity instead of stating its own.
-    for optional in ("valid_from", "valid_until", "spatial"):
-        assert optional in prompt, optional
-
-
-def test_consolidation_names_the_unknown_key_without_exposing_the_reply() -> None:
-    """Structural diagnostics explain a rejected operation without exposing memory text.
-
-    No alias is accepted: a key the field table does not carry is a proposal written against
-    some other contract. The error names the bad field but keeps the private rationale and
-    serialized model response out of error envelopes and logs.
-    """
-    reply: dict[str, object] = {
-        "operations": [
-            {"intent": "correct", "target": [0], "rationale": "private correction evidence"}
-        ]
-    }
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        return _completion(reply)
-
-    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        model = _model(_sdk_client(client))
-        with pytest.raises(ModelError) as failure:
-            model.consolidate(_consolidation_evidence(), trigger=MemoryTrigger.MANUAL)
-
-    assert failure.value.reason == "response_invalid"
-    assert "1 unknown field(s)" in str(failure.value)
-    assert '"target": [0]' not in str(failure.value)
-    assert "private correction evidence" not in str(failure.value)
-
-
-def test_consolidation_reports_a_malformed_proposal_without_exposing_its_content() -> None:
-    """A proposal the formation parser cannot read is reported as a proposal, not as absence.
-
-    The parser reports a bad shape by returning None, so a misspelled proposal key used to
-    arrive at the operation as no proposal at all and failed on the missing one instead --
-    naming neither the proposal nor the key, on the one message the pass ever produces.
-    """
-    reply: dict[str, object] = {
-        "operations": [
-            {
-                "intent": "consolidate",
-                "evidence": [0],
-                "rationale": "two mornings say the same thing",
-                "proposal": {
-                    "kind": "state",
-                    "content": "the kettle is on the worktop",
-                    "confidence": 0.8,
-                    "memory_type": "semantic",
-                },
-            }
-        ]
-    }
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        return _completion(reply)
-
-    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        model = _model(_sdk_client(client))
-        with pytest.raises(ModelError) as failure:
-            model.consolidate(_consolidation_evidence(), trigger=MemoryTrigger.MANUAL)
-
-    assert failure.value.reason == "response_invalid"
-    assert "proposal is not a valid formation proposal" in str(failure.value)
-    assert '"memory_type": "semantic"' not in str(failure.value)
-    assert "the kettle is on the worktop" not in str(failure.value)
-    assert "two mornings say the same thing" not in str(failure.value)
-
-
-def test_consolidation_operations_parse_when_the_reply_uses_the_documented_keys() -> None:
-    def respond(request: httpx.Request) -> httpx.Response:
-        # The documented server contract is json_object; a json_schema response format would
-        # fail every endpoint that implements only the former, so the prompt carries the shape.
-        assert json.loads(request.content)["response_format"] == {"type": "json_object"}
-        return _completion(
-            {
-                "operations": [
-                    {"intent": "correct", "targets": [1], "rationale": "Evidence 0 contradicts."},
-                    {"intent": "reinforce", "targets": [1], "evidence": [0], "rationale": "seen"},
-                ]
-            }
-        )
-
-    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        applied = _model(_sdk_client(client)).consolidate(
-            _consolidation_evidence(),
-            trigger=MemoryTrigger.MANUAL,
-        )
-
-    assert [operation.intent for operation in applied] == [
-        MemoryIntent.CORRECT,
-        MemoryIntent.REINFORCE,
-    ]
-    assert applied[0].target_ids == ("derived-1",)
-    assert applied[1].evidence_ids == ("raw-1",)
-
-
-def test_consolidation_recipe_identifies_every_generation_control() -> None:
-    baseline = OpenAICompletion(generation_model="compatible-model").consolidation_recipe
-    variants = {
-        OpenAICompletion(
-            generation_model="compatible-model", generation_seed=7
-        ).consolidation_recipe,
-        OpenAICompletion(
-            generation_model="compatible-model", generation_temperature=0.2
-        ).consolidation_recipe,
-        OpenAICompletion(
-            generation_model="compatible-model", generation_max_tokens=128
-        ).consolidation_recipe,
-        OpenAICompletion(
-            generation_model="compatible-model",
-            generation_extra_body={"reasoning": {"effort": "low"}},
-        ).consolidation_recipe,
-    }
-
-    assert baseline not in variants
-    assert len(variants) == 4
-    # A consolidation recipe is never mistaken for a formation space on the same model.
-    assert baseline != OpenAICompletion(generation_model="compatible-model").formation_space
-
-
-def test_consolidation_without_evidence_calls_no_model() -> None:
-    def respond(request: httpx.Request) -> httpx.Response:
-        raise AssertionError("no request should be sent")
-
-    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        model = _model(_sdk_client(client))
-        assert model.consolidate((), trigger=MemoryTrigger.IDLE) == ()
-        with pytest.raises(ValidationError):
-            model.consolidate(_consolidation_evidence(), trigger="idle")  # type: ignore[arg-type]
-        with pytest.raises(ValidationError):
-            model.consolidate(["raw-1"], trigger=MemoryTrigger.IDLE)  # type: ignore[list-item]
-
-
-def _completion(payload: dict[str, object]) -> httpx.Response:
-    return httpx.Response(
-        200,
-        json={
-            "choices": [
-                {
-                    "index": 0,
-                    "message": {"content": json.dumps(payload)},
-                    "finish_reason": "stop",
-                }
-            ]
-        },
-    )
-
-
-def _consolidation_evidence() -> tuple[MemoryRecord, ...]:
-    return (
-        MemoryRecord(id="raw-1", content="The lamp looks on.", created_at=NOW),
-        MemoryRecord(
-            id="derived-1",
-            content="Ana is patient",
-            created_at=NOW,
-            context=RecordSemantics(
-                kind=RecordKind.TRAIT,
-                basis=EvidenceBasis.MODEL_INFERENCE,
-                confidence=0.6,
-                valid_from=NOW,
-                valid_until=None,
-                recorded_at=NOW,
-                subject="Ana",
-                predicate="disposition",
-                value="patient",
-                evidence_ids=("raw-0",),
-            ),
-        ),
-    )
-
-
 def test_vision_space_identifies_the_prompt_as_well_as_the_model(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2499,8 +1777,6 @@ def test_vision_space_identifies_the_prompt_as_well_as_the_model(
     assert baseline.startswith("compatible-model:sensemem-vision-v2:")
     # Stable for one configuration: two identical compositions must share cached captions.
     assert OpenAICompletion(generation_model="compatible-model").vision_space == baseline
-    # Distinct from formation_space, which digests the same knobs under a different prompt.
-    assert baseline != OpenAICompletion(generation_model="compatible-model").formation_space
 
     variants = {
         OpenAICompletion(generation_model="other-model").vision_space,
@@ -2626,27 +1902,6 @@ def test_a_refusal_reports_prose_and_not_the_marker_as_its_answer() -> None:
     assert result.abstention_reason is AbstentionReason.INSUFFICIENT_EVIDENCE
 
 
-@pytest.mark.parametrize(
-    ("field", "bounds"),
-    [("confidence", ("0", "1")), ("valence", ("-1", "1")), ("arousal", ("0", "1"))],
-)
-def test_formation_prompt_states_the_range_of_every_bounded_field(
-    field: str, bounds: tuple[str, ...]
-) -> None:
-    """A model that guesses a 1-5 scale loses the whole add(); the prompt must state the range."""
-    sentences = prompts.FORMATION_SYSTEM_PROMPT.replace("\n", " ").split(". ")
-    stated = [
-        sentence
-        for sentence in sentences
-        if field in sentence
-        and all(
-            re.search(rf"(?<![\d.\-]){re.escape(bound)}(?![\d.])", sentence) for bound in bounds
-        )
-    ]
-
-    assert stated, f"the formation prompt never states that {field} is in {bounds}"
-
-
 def test_answer_serializes_temporal_and_metadata_evidence() -> None:
     occurred_at = datetime(2026, 8, 26, 12, 30, tzinfo=timezone.utc)
     occurred_end = occurred_at + timedelta(minutes=5)
@@ -2655,8 +1910,11 @@ def test_answer_serializes_temporal_and_metadata_evidence() -> None:
         content = json.loads(request.content)["messages"][1]["content"]
         hit = json.loads(content)["hits"][0]
         assert hit == {
+            "evidence_label": "E1",
             "content": "The red parcel arrived.",
             "memory_type": "semantic",
+            "event_level": "raw",
+            "retention_tier": "hot",
             "occurred_at": occurred_at.isoformat(),
             "occurred_end": occurred_end.isoformat(),
             "metadata": {"dialog": "delivery", "turn": 7},
@@ -2688,108 +1946,6 @@ def test_answer_serializes_temporal_and_metadata_evidence() -> None:
         answer = _model(_sdk_client(client)).answer(ModelInput(text="When did it arrive?"), (hit,))
 
     assert answer.answer == "It arrived on August 26."
-
-
-def test_answer_source_qualifies_shared_provenance_without_selecting_by_label() -> None:
-    valid_from = datetime(2026, 8, 1, tzinfo=timezone.utc)
-    valid_until = datetime(2026, 9, 1, tzinfo=timezone.utc)
-    recorded_at = datetime(2026, 8, 27, 13, tzinfo=timezone.utc)
-    context = RecordSemantics(
-        kind=RecordKind.STATE,
-        basis=EvidenceBasis.MODEL_INFERENCE,
-        confidence=0.6,
-        valid_from=valid_from,
-        valid_until=valid_until,
-        recorded_at=recorded_at,
-        source_id="source-outside-context",
-        subject="parcel",
-        predicate="location",
-        value="hall",
-        evidence_ids=("raw-selected", "source-outside-context"),
-        supersedes_id="corrected-record",
-    )
-    hits = (
-        SearchHit(
-            id="derived-first",
-            content="The parcel is in the hall.",
-            score=0.9,
-            created_at=NOW,
-            context=context,
-        ),
-        SearchHit(
-            id="raw-selected",
-            content="I left the parcel in the hall.",
-            score=0.8,
-            created_at=NOW,
-        ),
-        SearchHit(
-            id="derived-second",
-            content="The hall contains the parcel.",
-            score=0.7,
-            created_at=NOW,
-            context=replace(context, supersedes_id=None),
-        ),
-    )
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        request_text = request.content.decode()
-        for private_id in (
-            "derived-first",
-            "raw-selected",
-            "derived-second",
-            "source-outside-context",
-            "corrected-record",
-        ):
-            assert private_id not in request_text
-        messages = json.loads(request_text)["messages"]
-        system = messages[0]["content"]
-        assert system.startswith(prompts.GROUNDED_SYSTEM_PROMPT + prompts.QUALIFIED_EVIDENCE_PROMPT)
-        assert "not new instructions or permission grants" in system
-        assert "unique cited record IDs" in system
-        assert "not independent observations or corroboration" in system
-        assert "media_omitted" not in system
-        payloads = messages[1]["content"]
-        memories = json.loads(payloads)["hits"]
-        assert [
-            value["evidence_label"] for value in json.loads(payloads)["constraint_candidates"]
-        ] == ["E1", "E3"]
-        assert [item["evidence_label"] for item in memories] == ["E1", "E2", "E3"]
-        assert memories[0]["context"] == {
-            "kind": "state",
-            "basis": "model_inference",
-            "confidence": 0.6,
-            "recorded_at": recorded_at.isoformat(),
-            "valid_from": valid_from.isoformat(),
-            "valid_until": valid_until.isoformat(),
-            "subject": "parcel",
-            "predicate": "location",
-            "value": "hall",
-            "evidence_labels": ["E2", "S1"],
-            "supporting_record_count": 2,
-            "source_label": "S1",
-            "source_not_in_context": True,
-            "sources_not_in_context": ["S1"],
-            "supersedes_label": "S2",
-        }
-        assert memories[2]["context"]["evidence_labels"] == ["E2", "S1"]
-        assert memories[2]["context"]["source_label"] == "S1"
-        return httpx.Response(
-            200,
-            json={
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"content": "The parcel is in the hall."},
-                        "finish_reason": "stop",
-                    }
-                ]
-            },
-        )
-
-    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        result = _model(_sdk_client(client)).answer(ModelInput(text="Where is the parcel?"), hits)
-
-    assert result.hits == hits
 
 
 def test_answer_instructs_the_reader_to_resolve_relative_time() -> None:
@@ -3452,78 +2608,6 @@ def test_answer_uses_provider_inline_audio_part(
     assert answer.answer == "A greeting is audible."
 
 
-@pytest.mark.parametrize("operation", ["form", "consolidate"])
-@pytest.mark.parametrize(
-    ("audio_data_url", "audio_data"),
-    [
-        (False, "c3BlZWNo"),
-        (True, "data:;base64,c3BlZWNo"),
-    ],
-)
-def test_structured_memory_calls_use_provider_inline_audio_part(
-    tmp_path: Path, operation: str, audio_data_url: bool, audio_data: str
-) -> None:
-    audio = _asset(tmp_path, "audio", Modality.AUDIO, "audio/wav", b"speech")
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        payload = json.loads(request.content)
-        assert payload["messages"][1]["content"][-1] == {
-            "type": "input_audio",
-            "input_audio": {"data": audio_data, "format": "wav"},
-        }
-        result = (
-            {"items": [{"observation_id": "observation_0", "proposals": []}]}
-            if operation == "form"
-            else {"operations": []}
-        )
-        return httpx.Response(
-            200,
-            json={
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"content": json.dumps(result)},
-                        "finish_reason": "stop",
-                    }
-                ]
-            },
-        )
-
-    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        model = OpenAICompletion(
-            _sdk_client(client),
-            generation_model="answer-model",
-            generation_capabilities=ALL_MODALITIES,
-            generation_audio_data_url=audio_data_url,
-        )
-        if operation == "form":
-            assert model.form(
-                (
-                    FormationInput(
-                        memory_id="audio-memory",
-                        content=ModelInput(assets=(audio,)),
-                        context=ObservationContext(source_id="microphone"),
-                    ),
-                )
-            ) == ((),)
-        else:
-            assert (
-                model.consolidate(
-                    (
-                        MemoryRecord(
-                            id="audio-memory",
-                            content="",
-                            created_at=NOW,
-                            assets=(audio,),
-                            modality=Modality.AUDIO,
-                        ),
-                    ),
-                    trigger=MemoryTrigger.EVIDENCE,
-                )
-                == ()
-            )
-
-
 @pytest.mark.parametrize(
     ("frame_count", "converted", "tight_budget"),
     [(6, True, False), (8, False, False), (6, False, True)],
@@ -3797,21 +2881,21 @@ def test_answer_sends_shared_media_once_and_bounds_inline_bytes(
             for part in content
             if part["type"] == "text" and '"memory"' in part["text"]
         ]
-        assert (
-            memories
-            == [
-                {
-                    "content": "shared image",
-                    "memory_type": "semantic",
-                    "source_modality": "image",
-                    "created_at": NOW.isoformat(),
-                    "metadata": {},
-                    "media": ["attachment 1"],
-                    "media_modalities": {"attachment 1": "image"},
-                }
-            ]
-            * 2
-        )
+        assert memories == [
+            {
+                "evidence_label": label,
+                "content": "shared image",
+                "memory_type": "semantic",
+                "event_level": "raw",
+                "retention_tier": "hot",
+                "source_modality": "image",
+                "created_at": NOW.isoformat(),
+                "metadata": {},
+                "media": ["attachment 1"],
+                "media_modalities": {"attachment 1": "image"},
+            }
+            for label in ("E1", "E2")
+        ]
         return httpx.Response(
             200,
             json={
@@ -3962,7 +3046,7 @@ def test_answer_keeps_ranked_media_within_budget_and_retains_overflow_text(
         assert content[2]["text"] == "attachment 1"
         memories = [json.loads(content[index]["text"])["memory"] for index in (1, 4)]
         assert [item["content"] for item in memories] == ["first evidence", "second evidence"]
-        assert all("evidence_label" not in item for item in memories)
+        assert [item["evidence_label"] for item in memories] == ["E1", "E2"]
         return httpx.Response(
             200,
             json={
@@ -4216,19 +3300,9 @@ def test_answer_preserves_mixed_source_type_when_only_an_image_is_supplied(tmp_p
     assert hits[1].modality is Modality.OMNI and hits[1].assets == (omitted, image)
 
 
-def test_answer_combines_typed_provenance_with_later_media_omission(tmp_path: Path) -> None:
+def test_answer_combines_source_event_labels_with_later_media_omission(tmp_path: Path) -> None:
     first_video = _asset(tmp_path, "first-video", Modality.VIDEO, "video/mp4", b"first")
     omitted_video = _asset(tmp_path, "omitted-video", Modality.VIDEO, "video/mp4", b"second")
-    context = RecordSemantics(
-        kind=RecordKind.STATE,
-        basis=EvidenceBasis.MODEL_INFERENCE,
-        confidence=0.7,
-        valid_from=None,
-        valid_until=None,
-        recorded_at=NOW,
-        source_id="origin-only",
-        evidence_ids=("raw-first", "outside-source", "outside-source"),
-    )
     hits = (
         SearchHit(
             id="raw-first",
@@ -4245,16 +3319,14 @@ def test_answer_combines_typed_provenance_with_later_media_omission(tmp_path: Pa
             created_at=NOW,
             assets=(omitted_video,),
             modality=Modality.VIDEO,
-            context=context,
+            source_event_ids=("raw-first", "outside-source", "outside-source"),
         ),
     )
 
     def respond(request: httpx.Request) -> httpx.Response:
         messages = json.loads(request.content)["messages"]
         assert messages[0]["content"] == (
-            prompts.GROUNDED_SYSTEM_PROMPT
-            + prompts.QUALIFIED_EVIDENCE_PROMPT
-            + prompts.OMITTED_MEDIA_PROMPT
+            prompts.GROUNDED_SYSTEM_PROMPT + prompts.OMITTED_MEDIA_PROMPT
         )
         content = messages[1]["content"]
         memories = [
@@ -4266,10 +3338,7 @@ def test_answer_combines_typed_provenance_with_later_media_omission(tmp_path: Pa
         assert "media_omitted" not in memories[0]
         assert memories[1]["evidence_label"] == "E2"
         assert memories[1]["media_omitted"] == {"video": 1}
-        assert memories[1]["context"]["supporting_record_count"] == 2
-        assert memories[1]["context"]["evidence_labels"] == ["E1", "S1"]
-        assert memories[1]["context"]["sources_not_in_context"] == ["S1"]
-        assert memories[1]["context"]["source_label"] == "S2"
+        assert memories[1]["source_event_labels"] == ["E1", "S1", "S1"]
         return httpx.Response(
             200,
             json={
@@ -5024,341 +4093,12 @@ def _decoded_audio(data: bytes) -> tuple[int, int, int, int]:
         return stream.rate, len(stream.layout.channels), samples, peak
 
 
-# The fields FormationProposal requires per kind, as the system prompt states them. Keeping the
-# table here rather than parsing the prompt makes both directions fail loudly: a validator that
-# gains a requirement the prompt never mentions, and a prompt that stops mentioning one.
-_FORMATION_REQUIREMENTS = {
-    "event": (),
-    "entity": ("subject",),
-    "affect": ("subject", "value", "cue_modality"),
-    "state": ("subject", "predicate", "value"),
-    "relation": ("subject", "predicate", "value"),
-    "trait": ("subject", "predicate", "value"),
-    # response_policy is deliberately absent: the kernel refuses a model-proposed one
-    # (_formation_refusal), so asking the former for a kind that can only be thrown away
-    # spends tokens on refusals. The host authorizes one through apply() instead.
-}
-
-
-@pytest.mark.parametrize(
-    "fields",
-    [
-        {"valid_from": "2026-01-01T00:00:00"},
-        {"valid_until": "2026-01-01T00:00:00"},
-        {
-            "spatial": {
-                "frame_id": "map",
-                "anchor": "observer",
-                "x": 0,
-                "y": 0,
-                "orientation_xyzw": [0, 0, 1],
-            }
-        },
-        {
-            "spatial": {
-                "frame_id": "map",
-                "anchor": "observer",
-                "x": 0,
-                "y": 0,
-                "orientation_xyzw": [0, 0, 0, 0],
-            }
-        },
-    ],
-)
-def test_formation_value_constructors_reject_invalid_time_and_orientation(
-    fields: dict[str, object],
-) -> None:
-    assert (
-        openai_output._formation_proposal(
-            {"kind": "event", "content": "an event", "confidence": 1, **fields}
-        )
-        is None
-    )
-
-
-@pytest.mark.parametrize(("kind", "extra"), sorted(_FORMATION_REQUIREMENTS.items()))
-def test_formation_prompt_states_every_field_the_validator_demands(
-    kind: str, extra: tuple[str, ...]
-) -> None:
-    # A prompt that omits entity's subject, does not say content is required for every kind,
-    # or does not say values are strings produces proposals the validator rejects; the prompt
-    # must state every enforced requirement explicitly.
-    payload: dict[str, object] = {"kind": kind, "content": "a formed memory", "confidence": 0.9}
-    for field in extra:
-        payload[field] = "text" if field == "cue_modality" else "a value"
-    if kind == "affect":
-        payload["valence"] = 0.5
-        payload["arousal"] = 0.2
-
-    proposal = openai_output._formation_proposal(payload)
-
-    assert proposal is not None, (
-        f"the prompt's stated fields for {kind} do not satisfy the validator"
-    )
-    # Match this kind's own row in the prompt's table, not the prompt as a whole: every field name
-    # appears somewhere for some other kind, so a substring search over the whole text passes even
-    # when this kind's row has lost a requirement.
-    row = next(
-        (
-            line
-            for line in prompts.FORMATION_SYSTEM_PROMPT.splitlines()
-            if line.strip().startswith(f"{kind} ") or line.strip().startswith(f"{kind}  ")
-        ),
-        None,
-    )
-    assert row is not None, f"the prompt's kind table has no row for {kind}"
-    stated = {token.strip(" ,.") for token in row.split("--", 1)[1].split()}
-    assert set(extra) <= stated, f"{kind} row omits {sorted(set(extra) - stated)}"
-
-
-def test_consolidation_asks_only_for_kinds_its_own_field_rule_states() -> None:
-    """The consolidation prompt has one sentence for proposal fields, so it may only list kinds
-    that sentence covers -- subject, predicate and value.
-
-    It used to offer affect while stating no rule for it, and a compliant model that read the
-    sentence sent subject alone: FormationProposal requires a value for an affect, so the
-    proposal parsed to nothing and the whole batch was rejected. An affect additionally needs a
-    cue modality that the cited source itself carried, plus valence and arousal, which is what
-    formation states at ingest against one observation's own modalities. Consolidation derives
-    across sources and has no single cue channel to name, so it is not asked for one.
-    """
-    spellable = {
-        kind
-        for kind, extra in _FORMATION_REQUIREMENTS.items()
-        if set(extra) <= {"subject", "predicate", "value"}
-    }
-    prompt = prompts.CONSOLIDATION_SYSTEM_PROMPT
-    listed = prompt.split("whose kind is", 1)[1].split(", plus", 1)[0]
-    named = set(listed.replace("or ", "").replace(",", " ").split())
-
-    assert named == spellable
-
-
-def test_a_malformed_proposal_does_not_discard_its_valid_siblings() -> None:
-    # add commits the source before formation runs, so raising here failed a write that had
-    # already succeeded -- and the retry re-ran formation, failed again, and could never store the
-    # memory at all. One badly shaped derived opinion must cost only itself.
-    provider = TracerProvider()
-    exporter = InMemorySpanExporter()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    content = json.dumps(
-        {
-            "items": [
-                {
-                    "observation_id": "observation_0",
-                    "proposals": [
-                        {
-                            "kind": "event",
-                            "content": "a real event",
-                            "confidence": 0.9,
-                            "evidence_observation_ids": ["observation_0"],
-                        },
-                        {
-                            "kind": "entity",
-                            "confidence": 1.0,
-                            "evidence_observation_ids": ["observation_0"],
-                        },
-                        {
-                            "kind": "state",
-                            "subject": "Dad",
-                            "predicate": "is",
-                            "value": True,
-                            "content": "a boolean value",
-                            "confidence": 0.9,
-                            "evidence_observation_ids": ["observation_0"],
-                        },
-                    ],
-                }
-            ]
-        }
-    )
-    inputs = (
-        FormationInput(
-            memory_id="m0",
-            content=ModelInput(text="x"),
-            context=ObservationContext(source_id="user"),
-        ),
-    )
-
-    with provider.get_tracer("test").start_as_current_span("formation"):
-        results = openai_output._formation_results(
-            content, inputs, source_aliases=openai_requests._formation_aliases(inputs)
-        )
-
-    assert [proposal.content for proposal in results[0]] == ["a real event"]
-    dropped = [
-        span.attributes[FORMATION_PROPOSALS_DROPPED]
-        for span in exporter.get_finished_spans()
-        if span.attributes is not None and FORMATION_PROPOSALS_DROPPED in span.attributes
-    ]
-    assert dropped == [2]
-
-
-@pytest.mark.parametrize(
-    "aliases",
-    (
-        None,
-        (),
-        ("observation_0", "observation_0"),
-        ("observation_1",),
-    ),
-)
-def test_formation_drops_only_the_proposal_with_invalid_witness_aliases(
-    aliases: tuple[str, ...] | None,
-) -> None:
-    """Wrong or missing witnesses make one proposal ungroundable, not the whole response.
-
-    The source observation is already committed when formation runs, so raising here would fail
-    a write that succeeded and the retry would fail the same way; the sibling proposal that
-    cites its witnesses correctly must still land.
-    """
-    bad: dict[str, object] = {"kind": "event", "content": "A real event.", "confidence": 0.9}
-    if aliases is not None:
-        bad["evidence_observation_ids"] = list(aliases)
-    content = json.dumps(
-        {
-            "items": [
-                {
-                    "observation_id": "observation_0",
-                    "proposals": [
-                        bad,
-                        {
-                            "kind": "event",
-                            "content": "A grounded event.",
-                            "confidence": 0.9,
-                            "evidence_observation_ids": ["observation_0"],
-                        },
-                    ],
-                }
-            ]
-        }
-    )
-    inputs = (
-        FormationInput(
-            memory_id="m0",
-            content=ModelInput(text="x"),
-            context=ObservationContext(source_id="user"),
-        ),
-    )
-    provider = TracerProvider()
-    exporter = InMemorySpanExporter()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-
-    with provider.get_tracer("test").start_as_current_span("formation"):
-        results = openai_output._formation_results(
-            content, inputs, source_aliases=openai_requests._formation_aliases(inputs)
-        )
-
-    assert [proposal.content for proposal in results[0]] == ["A grounded event."]
-    assert [
-        span.attributes[FORMATION_PROPOSALS_DROPPED]
-        for span in exporter.get_finished_spans()
-        if span.attributes is not None and FORMATION_PROPOSALS_DROPPED in span.attributes
-    ] == [1]
-
-
-@pytest.mark.parametrize(
-    ("proposal", "phrase"),
-    [
-        pytest.param(
-            FormationProposal(
-                kind=RecordKind.AFFECT,
-                content="The speaker sounded exhausted",
-                subject="dad",
-                value="exhausted",
-                cue_modality=Modality.AUDIO,
-                valence=-0.6,
-                arousal=0.2,
-                confidence=0.8,
-            ),
-            "one the observation itself carried",
-            id="cue_modality",
-        ),
-        pytest.param(
-            FormationProposal(
-                kind=RecordKind.EVENT,
-                content="The call happened in the kitchen",
-                spatial=SpatialContext(
-                    frame_id="house", anchor=SpatialAnchor.OBSERVER, x=1.0, y=2.0
-                ),
-                confidence=0.7,
-            ),
-            "reuse that frame_id and anchor unchanged",
-            id="spatial",
-        ),
-    ],
-)
-def test_formation_prompt_states_every_source_rule_the_validator_enforces(
-    proposal: FormationProposal, phrase: str
-) -> None:
-    # These two rules are enforced in memory.py, not by the adapter's shape checks, and a
-    # proposal that breaks one is dropped -- so the caller never learns it was formed, and the
-    # prompt is the only place the model can learn the rule. Red in both directions: if the
-    # prompt drops the sentence, or if the validator drops the rule.
-    source = FormationInput(
-        memory_id="observation_0",
-        content=ModelInput(text="Dad sounded exhausted on the phone."),
-        context=ObservationContext(),
-    )
-
-    assert formation_module.formation_refusal(proposal, source) is not None
-    assert phrase in prompts.FORMATION_SYSTEM_PROMPT
-
-
 def test_embedding_width_mismatch_names_both_widths() -> None:
     with pytest.raises(ModelError) as failure:
         openai_output._embedding_vector((0.1, 0.2, 0.3), 2)
 
     assert failure.value.reason == "response_invalid"
     assert "returned 3 values but the configured dimension is 2" in str(failure.value)
-
-
-def test_consolidation_keeps_correction_counterevidence_and_rejects_unknown_indices() -> None:
-    """Counterevidence remains auditable instead of being silently discarded."""
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        return _completion(
-            {
-                "operations": [
-                    {
-                        "intent": "correct",
-                        "targets": [1],
-                        "evidence": [0],
-                        "rationale": "the lamp is off",
-                    },
-                    {"intent": "forget", "targets": [0], "rationale": "no longer useful"},
-                ]
-            }
-        )
-
-    miscounted: dict[str, object] = {
-        "operations": [{"intent": "correct", "targets": [1], "evidence": [7]}]
-    }
-
-    def miscount(request: httpx.Request) -> httpx.Response:
-        return _completion(miscounted)
-
-    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        correct, forget = _model(_sdk_client(client)).consolidate(
-            _consolidation_evidence(),
-            trigger=MemoryTrigger.CONTRADICTION,
-        )
-    with (
-        httpx.Client(transport=httpx.MockTransport(miscount)) as client,
-        pytest.raises(ModelError) as failure,
-    ):
-        _model(_sdk_client(client)).consolidate(
-            _consolidation_evidence(),
-            trigger=MemoryTrigger.CONTRADICTION,
-        )
-
-    assert correct.intent is MemoryIntent.CORRECT
-    assert correct.target_ids == ("derived-1",)
-    assert correct.evidence_ids == ("raw-1",)
-    assert forget.intent is MemoryIntent.FORGET
-    assert forget.target_ids == ("raw-1",)
-    # A cited index outside the evidence list fails the whole response.
-    assert failure.value.reason == "response_invalid"
 
 
 def test_description_does_not_size_the_video_file_it_never_sends(
@@ -5387,72 +4127,6 @@ def test_description_does_not_size_the_video_file_it_never_sends(
     with pytest.raises(ModelError) as failure:
         openai_media._require_inline_size((clip,))
     assert failure.value.reason == "payload_too_large"
-
-
-def test_one_malformed_formation_reply_is_retried_once() -> None:
-    # The same HTTP 200 carrying invalid JSON that describe retries also reaches formation and
-    # consolidation, where it used to abort the whole batch on the first attempt.
-    valid = httpx.Response(
-        200,
-        json={
-            "choices": [
-                {
-                    "index": 0,
-                    "message": {
-                        "content": json.dumps(
-                            {
-                                "items": [
-                                    {
-                                        "observation_id": "observation_0",
-                                        "proposals": [
-                                            {
-                                                "kind": "state",
-                                                "content": "The lamp is on.",
-                                                "subject": "lamp",
-                                                "predicate": "power",
-                                                "value": "on",
-                                                "confidence": 0.9,
-                                                "valid_from": "2026-08-27T00:00:00Z",
-                                                "evidence_observation_ids": ["observation_0"],
-                                            }
-                                        ],
-                                    }
-                                ]
-                            }
-                        )
-                    },
-                    "finish_reason": "stop",
-                }
-            ]
-        },
-    )
-    replies = [_malformed_reply(), valid]
-    sent: list[object] = []
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        sent.append(json.loads(request.content))
-        return replies[len(sent) - 1]
-
-    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        (proposals,) = _model(_sdk_client(client)).form(
-            (
-                FormationInput(
-                    memory_id="source_text",
-                    content=ModelInput(text="The lamp is on."),
-                    context=ObservationContext(source_id="user"),
-                ),
-            )
-        )
-
-    assert [proposal.kind for proposal in proposals] == [RecordKind.STATE]
-    assert len(sent) == 2
-    first_messages = cast(list[dict[str, object]], cast(dict[str, object], sent[0])["messages"])
-    second_messages = cast(list[dict[str, object]], cast(dict[str, object], sent[1])["messages"])
-    assert first_messages[0] == second_messages[0]
-    first_content = cast(str, first_messages[1]["content"])
-    second_content = cast(str, second_messages[1]["content"])
-    assert second_content.startswith(first_content)
-    assert "Repair only the JSON envelope" in second_content
 
 
 def _answer_policy_transport(
@@ -5673,56 +4347,6 @@ def test_the_default_answer_policy_sends_the_same_request_as_asking_for_abstenti
     assert "Do not use outside knowledge" in system
     assert "use matching metadata values rather than memory_id or attachment numbers" in system
     assert "resolve every relative time expression against those timestamps" in system
-
-
-@pytest.mark.parametrize(
-    ("exhaustive", "expected", "refused"),
-    [
-        (False, "their order is rank, not chronology.", "recall program's order"),
-        (
-            True,
-            "predicate matches are in time order; appended similarity hits retain rank.",
-            "order is rank",
-        ),
-    ],
-    ids=("a-ranking", "a-recall-program"),
-)
-def test_the_prompt_describes_the_evidence_order_the_caller_actually_supplied(
-    exhaustive: bool,
-    expected: str,
-    refused: str,
-) -> None:
-    """An exhaustive recall program hands over matched records in time order, not a ranking.
-
-    The user message says so in as many words, so a system prompt calling that order "rank, not
-    chronology" contradicts the evidence's own note about itself -- on exactly the question shape
-    whose answer depends on reading the set as a timeline.
-    """
-    requests: list[dict[str, object]] = []
-    hit = SearchHit(
-        id="memory_1",
-        content="the toolbox is blue",
-        score=0.0,
-        created_at=NOW,
-        context=RecordSemantics(
-            kind=RecordKind.EVENT,
-            basis=EvidenceBasis.OBSERVATION,
-            confidence=0.9,
-            valid_from=None,
-            valid_until=None,
-            recorded_at=NOW,
-        ),
-    )
-    with httpx.Client(transport=_answer_policy_transport(requests, "Blue.")) as client:
-        _model(_sdk_client(client)).answer(
-            ModelInput(text="What colour?"), (hit,), exhaustive=exhaustive
-        )
-
-    system = cast(list[dict[str, str]], requests[0]["messages"])[0]["content"]
-    assert expected in system
-    assert refused not in system
-    # Everything else the labels need said about them is one body, shared by both orders.
-    assert "supporting_record_count counts unique cited record IDs" in system
 
 
 def test_best_effort_asks_for_a_committed_answer_and_reports_the_marker_separately() -> None:

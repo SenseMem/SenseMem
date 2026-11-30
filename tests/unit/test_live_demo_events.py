@@ -20,9 +20,6 @@ from sensemem import (
     DefaultQueryPolicy,
     EmbedTask,
     EventChunk,
-    EventObservation,
-    EventSegment,
-    EventSegmentationBackend,
     GenerationBackend,
     GenerationRouter,
     MemoryComposition,
@@ -65,16 +62,6 @@ class RecordingOmni(OpenAICompletion):
             generation_capabilities=NATIVE_MODALITIES,
             generation_extra_body={"reasoning_effort": "none"},
         )
-        self.calls: list[tuple[tuple[EventObservation, ...], bool]] = []
-
-    def segment_events(
-        self,
-        observations: Sequence[EventObservation],
-        *,
-        end_of_stream: bool = False,
-    ) -> tuple[EventSegment, ...]:
-        self.calls.append((tuple(observations), end_of_stream))
-        return (EventSegment(2, "The activity is complete."),) if len(observations) == 2 else ()
 
 
 def _config(directory: Path) -> MemorySpec:
@@ -101,7 +88,7 @@ async def test_runtime_shares_native_omni_and_preserves_original_av(
         return composition
 
     monkeypatch.setattr(events, "build_memory_composition", resolve)
-    memory, segmenter = events.open_event_memory(config)
+    memory, generation = events.open_event_memory(config)
     blobs = (
         Blob(b"original microphone", "audio/wav"),
         Blob(b"original camera image", "image/png"),
@@ -114,32 +101,16 @@ async def test_runtime_shares_native_omni_and_preserves_original_av(
 
     try:
         assert isinstance(memory, AsyncMemory)
-        assert isinstance(segmenter, EventSegmentationBackend)
-        assert segmenter is model
+        assert isinstance(generation, GenerationBackend)
+        assert generation is model
         assert resolved == [config]
         assert composition.plugins.transcriber is None
         assert composition.plugins.vision_describer is None
-        commits = [
-            commit
-            async for commit in AsyncEventStream(memory, segmenter=segmenter, capture=True).consume(
-                source()
-            )
-        ]
+        commits = [commit async for commit in AsyncEventStream(memory).consume(source())]
         assert len(commits) == 1
-        assert [len(observations) for observations, _eof in model.calls] == [1, 2]
-        observations, eof = model.calls[-1]
-        assert eof is False
-        assert [(value.occurred_at, value.occurred_end) for value in observations] == [
-            (NOW, NOW + timedelta(seconds=3)),
-            (NOW + timedelta(seconds=3), NOW + timedelta(seconds=6)),
-        ]
-        assert all(not value.content.text for value in observations)
         record = commits[0].record
-        assert [
-            (await memory.read_asset(record.id, asset.id)).data
-            for value in observations
-            for asset in value.content.assets
-        ] == [blob.data for blob in blobs]
+        retained = [(await memory.read_asset(record.id, asset.id)).data for asset in record.assets]
+        assert retained == [blob.data for blob in blobs]
         assert {asset.modality for asset in record.assets} == {
             Modality.AUDIO,
             Modality.IMAGE,

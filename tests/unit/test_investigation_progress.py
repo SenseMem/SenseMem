@@ -112,7 +112,6 @@ def test_predicate_reveals_a_bridge_already_in_the_unshown_candidate_pool(tmp_pa
             minimum_relevance=0.5,
             ambiguity_margin=0,
             evidence_budget_chars=4_000,
-            reinforce_on_answer=False,
         ),
     ) as memory:
         for index in range(30):
@@ -205,7 +204,6 @@ def test_repeating_a_predicate_uses_remaining_abstention_rounds_without_new_sear
             minimum_relevance=0.5,
             ambiguity_margin=0,
             evidence_budget_chars=4_000,
-            reinforce_on_answer=False,
         ),
     ) as memory:
         for index in range(30):
@@ -235,7 +233,6 @@ def test_confident_answer_does_not_trigger_another_plan(tmp_path: Path) -> None:
             recall_query_expansion=True,
             recall_rounds=3,
             ambiguity_margin=0,
-            reinforce_on_answer=False,
         ),
     ) as memory:
         memory.add("bridge-ledger: event dispatch is ORBIT-53.")
@@ -279,7 +276,6 @@ def test_shared_query_budget_matches_the_planner_capability_and_runtime(
             recall_query_expansion=True,
             recall_rounds=limit // 6 + 1,
             ambiguity_margin=0,
-            reinforce_on_answer=False,
             **controls,
         ),
     ) as memory:

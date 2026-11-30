@@ -6,7 +6,7 @@ import asyncio
 import base64
 import json
 import struct
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from threading import Event, Thread
@@ -16,6 +16,7 @@ import pytest
 from _feature_support import TinyEmbedder
 from fastapi import WebSocket
 from fastapi.testclient import TestClient
+from fixtures.live import GenerationStub
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosed
@@ -24,21 +25,11 @@ from websockets.sync.server import ServerConnection, serve
 from examples.live.app import create_app
 from examples.live.realtime import MAX_MESSAGE_BYTES, RealtimeRelay
 from examples.live.user_audio import UserAudioCapture
-from sensemem import AsyncMemory, EventObservation, EventSegment, Memory, MemorySpec
+from sensemem import AsyncMemory, Memory, MemorySpec
 
 
-class Segmenter:
-    event_model = "relay-fixture"
-    event_recipe = "relay-fixture:v1"
-
-    def segment_events(
-        self, observations: Sequence[EventObservation], *, end_of_stream: bool = False
-    ) -> tuple[EventSegment, ...]:
-        return ()
-
-
-def _memory(config: MemorySpec) -> tuple[AsyncMemory, Segmenter]:
-    return AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())), Segmenter()
+def _memory(config: MemorySpec) -> tuple[AsyncMemory, GenerationStub]:
+    return AsyncMemory(Memory(config.data_dir, embedder=TinyEmbedder())), GenerationStub()
 
 
 @contextmanager

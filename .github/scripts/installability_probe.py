@@ -16,6 +16,10 @@ import sys
 import tempfile
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from opentelemetry.trace import Tracer
 
 
 class _StubEmbedder:
@@ -45,7 +49,7 @@ class _StubEmbedder:
         return None
 
 
-def _probe_memory_round_trip(tracer: object = None) -> None:
+def _probe_memory_round_trip(tracer: Tracer | None = None) -> None:
     """Write and read one record end to end: SQLite, the outbox, and the Zvec loader."""
     from sensemem import Memory
 
@@ -166,11 +170,11 @@ def _probe_local_dependencies() -> None:
     ``torchaudio.functional.forced_align``, which Fun-ASR-Nano -- the default recipe -- calls for
     its native timestamps, so assert that symbol instead.
     """
-    import torchaudio.functional
+    torchaudio_functional = importlib.import_module("torchaudio.functional")
 
     for name in ("funasr", "librosa", "sentence_transformers", "soundfile", "torch"):
         importlib.import_module(name)
-    assert hasattr(torchaudio.functional, "forced_align")
+    assert hasattr(torchaudio_functional, "forced_align")
 
 
 def _probe_server_surface() -> None:
@@ -187,18 +191,27 @@ def _probe_server_surface() -> None:
     # not the assertion: a floating FastAPI can nest the /v1 router where `.path` does not reach.
     assert set(app.openapi()["paths"]) == {
         "/healthz",
-        "/v1/answers",
-        "/v1/capture",
-        "/v1/answers/stream",
-        "/v1/context",
+        "/v1/ask",
+        "/v1/ask/stream",
+        "/v1/entities",
+        "/v1/entities/{entity_id}",
+        "/v1/events/compact",
+        "/v1/events/search",
+        "/v1/events/{event_id}/zoom",
+        "/v1/health",
+        "/v1/live-window",
         "/v1/memories",
-        "/v1/memories/batch",
-        "/v1/memories/reinforce",
-        "/v1/memories/search",
+        "/v1/memories/capture",
+        "/v1/memories/settle",
         "/v1/memories/{memory_id}",
         "/v1/memories/{memory_id}/assets/{asset_id}",
-        "/v1/pending_captures",
-        "/v1/settle",
+        "/v1/operate",
+        "/v1/retention/apply",
+        "/v1/search",
+        "/v1/stats",
+        "/v1/streams/chunk",
+        "/v1/streams/{stream_id}/flush",
+        "/v1/timeline",
     }
 
 
@@ -216,19 +229,19 @@ def _probe_mcp_tools() -> None:
         server = build_mcp_server(memory)
     tools = asyncio.run(server.list_tools())
     assert {tool.name for tool in tools} == {
-        "add_memory",
-        "ask_memory",
-        "compile_context",
+        "apply_retention",
+        "ask",
+        "browse_timeline",
+        "capture",
+        "compact_events",
         "delete_memory",
-        "forget_identity",
-        "get_identity",
         "get_memory",
         "list_memories",
-        "perceive_memory",
-        "register_identity",
-        "reinforce_memories",
-        "search_memories",
-        "unlink_identity",
+        "live_window",
+        "operate",
+        "remember",
+        "search_events",
+        "zoom_in",
     }
 
 

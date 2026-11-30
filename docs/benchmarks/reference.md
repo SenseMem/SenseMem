@@ -2,7 +2,7 @@
 
 Control an evaluation, compare memory strategies, diagnose answer quality, serve the evaluation Add/Search adapter, and measure performance. This reference covers the options and result fields behind [Benchmarking](../benchmarking.md).
 
-Use [tasks](tasks.md) for dataset protocols and [local measurements](local.md) for storage, concurrency, and consolidation utilities.
+Use [tasks](tasks.md) for dataset protocols and [local measurements](local.md) for storage and concurrency utilities.
 
 ## Configuration and execution
 
@@ -25,13 +25,12 @@ Select sampling with `--gen-kwargs temperature=0.7,max_tokens=512` and `--seed` 
 
 Search latency replay is enabled by default. Pass `--no-search-replay` or set `benchmark.run.search_replay: false` to skip post-answer standalone search replay while preserving answer-time retrieval and scoring (`--search-replay` overrides a disabled file setting).
 
-Invocation-only flags: `--blind`, `--blind-baseline`, `--resume`, `--deliberate`, `--fallback-reference-at`, `--list-tasks`, and `--check-integrity`.
+Invocation-only flags: `--blind`, `--blind-baseline`, `--resume`, `--fallback-reference-at`, `--list-tasks`, and `--check-integrity`.
 
 ### Ingestion, concurrency, and clocks
 
 - `--ingest add` (default) uses `add`/`add_many`; `--ingest capture` measures `capture` followed by `settle`.
-- `--ingest-concurrency` defaults to `1`; higher values require `add` mode, tasks without causal cutoffs, no deliberation, and no formation, speech, or face backends.
-- `--deliberate` runs `consolidate_pending()` after each causal cutoff's ingestion (requires a `consolidation` section).
+- `--ingest-concurrency` defaults to `1`; higher values require `add` mode, tasks without causal cutoffs, and no speech or face backends.
 - `--request-concurrency` bounds answer requests across units within the runtime's 16-store and 28-operation budgets (8 concurrent streams per store).
 - `--no-stream-answers` selects buffered `AsyncMemory.ask()` instead of `ask_stream()`; `--no-stream-results` defers judging until all answers finish; `--quiet` suppresses progress tables.
 - `--fallback-reference-at 2026-09-08T00:00:00Z` supplies a timezone-aware question clock only when none exists in the dataset.
@@ -57,11 +56,11 @@ Select comma-separated arms with `--arms` (default `sensemem`):
 
 | Arm | Input and output |
 | --- | --- |
-| `sensemem` | Product retrieval and grounded answers via `Memory.ask` (PersonaMem-v3 uses `Memory.compile`) |
+| `sensemem` | Product retrieval and grounded answers via `Memory.ask` (PersonaMem-v3 retrieves via `Memory.search` and answers via the harness assistant prompt) |
 | `blind` | Reader with no evidence; answer metrics only |
 | `full-context` | Oldest-first corpus text under `--full-context-chars`; answer metrics only |
 | `random` | Seeded shuffle of an independently retrieved top-100 pool for gold-labelled questions (`recall_limit` otherwise); retrieval metrics only |
-| `compile` | Rendered `Memory.compile` bundle under `--compile-max-items` / `--compile-max-chars` passed to the reader |
+| `progressive` | Progressive recall via `browse_timeline`, `search_events`, and `zoom_in` |
 
 Baseline arms use versioned harness prompts and are marked non-official. Reuse a separate blind run by passing its output directory to `--blind-baseline` with matching reader, judge, task selection, seed, and answer policy.
 
@@ -91,14 +90,6 @@ uv run --frozen sensemem-bench review-samples \
   --output .benchmarks/reviews/locomo.jsonl --per-stratum 10 --seed 0
 ```
 
-Score independently annotated claim-entailment fixtures with:
-
-```bash
-uv run --frozen python -m sensemem.benchmarks.semantic_support \
-  --input benchmarks/semantic_support.example.json \
-  --output .benchmarks/semantic-support.json
-```
-
 ## Results and failures
 
 `results.jsonl` holds one run record with task/arm aggregates; `samples.jsonl` holds per-question predictions; resolved `config.yaml` omits credentials. `--log-samples` adds prompts, references, and raw judge responses. An in-progress `samples.partial.jsonl` crash copy is removed once final artifacts commit.
@@ -118,7 +109,7 @@ for repeat in 0 1 2; do
 done
 ```
 
-Each task/arm `performance` block reports `ingest`, `answer`, `ask_retrieval_core`, `search_e2e` (when replay is enabled), `capture`/`time_to_searchable_ms`/`formation` (capture mode), `asr`, `compile`, `recall`, `nodes`, `token_usage`, and client `resources` (CPU, RSS high-water mark, storage growth, local GPU readings, plus optional `benchmark.server_metrics` vLLM deltas). Token totals are never estimated.
+Each task/arm `performance` block reports `ingest`, `answer`, `ask_retrieval_core`, `search_e2e` (when replay is enabled), `capture`/`time_to_searchable_ms` (capture mode), `asr`, `recall`, `nodes`, `token_usage`, and client `resources` (CPU, RSS high-water mark, storage growth, local GPU readings, plus optional `benchmark.server_metrics` vLLM deltas). Token totals are never estimated.
 
 Enforce relative performance budgets on a compatible `--compare` run (or under `benchmark.performance_budgets`):
 

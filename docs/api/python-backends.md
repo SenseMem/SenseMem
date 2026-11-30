@@ -1,8 +1,8 @@
 # Python backend protocols
 
-Connect a custom model through a narrow inference protocol while retaining SenseMem's storage, IDs, evidence, and visibility rules. Backends are runtime-checkable and must be thread-safe. Import public protocols from `sensemem`; [bundled adapters](python-adapters.md) provide reference implementations.
+Connect a custom model through a narrow inference protocol while retaining SenseMem's storage, IDs, and visibility rules. Backends are runtime-checkable and must be thread-safe. Import public protocols from `sensemem`; [bundled adapters](python-adapters.md) provide reference implementations.
 
-For query planning, candidate discovery, retrieval scoring, context selection, and ordered ingestion stages, see [computation plugin protocols](python-policies.md).
+For query planning, candidate discovery, retrieval scoring, and ordered ingestion stages, see [computation plugin protocols](python-policies.md).
 
 ## Declarations and ownership
 
@@ -13,8 +13,6 @@ For query planning, candidate discovery, retrieval scoring, context selection, a
 | Transcription/speech | `transcription_capabilities`, `transcription_model`, `transcription_space` |
 | Face | `face_capabilities`, `face_model`, `face_space`, `face_analysis_space` |
 | Vision description | `vision_capabilities`, `vision_model`, `vision_space` |
-| Formation | `formation_capabilities`, `formation_model`, `formation_space` |
-| Consolidation | `consolidation_model`, `consolidation_recipe` |
 | Event segmentation | `event_model`, `event_recipe` |
 | Generation | `generation_capabilities` |
 
@@ -108,7 +106,7 @@ VisionDescriptionBackend.describe(inputs: Sequence[ModelInput]) -> tuple[str, ..
 VisionAnalysisBackend.describe_analysis(inputs: Sequence[ModelInput]) -> tuple[VisualDescription, ...]
 ```
 
-`VisualDescription(text="", facts=(), speaker_names=())` carries observation text and typed `SpeakerName` proposals referring to source-local `speaker_N` labels. Plain strings have no naming authority; model-proposed names carry `MODEL_INFERENCE` and require two independent groups before projection.
+`VisualDescription(text="", facts=(), speaker_names=())` carries observation text and typed `SpeakerName` proposals referring to source-local `speaker_N` labels.
 
 ## EventSegmentationBackend
 
@@ -122,34 +120,9 @@ EventSegmentationBackend.segment_events(
 
 `EventObservation(content: ModelInput, occurred_at, occurred_end)` supplies a timed media window. `EventSegment(end_chunk, summary, complete=True)` closes a complete prefix ending at exclusive offset `end_chunk` (starting at 1), with a nonempty summary of at most 16,384 characters. Return one trailing `EventSegment(..., complete=False)` ending at the window length to summarize an unfinished suffix across rolling windows. `end_of_stream=True` requests a final assessment without forcing unfinished activities to close. See [automatic event segmentation](../omni-streaming-and-interaction-memory.md#automatic-event-segmentation).
 
-## FormationBackend
-
-```text
-FormationBackend.form(
-    inputs: Sequence[FormationInput],
-) -> tuple[tuple[FormationProposal, ...], ...]
-```
-
-Receives committed sources and returns one proposal tuple per input in order without writing storage. Resolve relative dates against `occurred_at`, then `created_at`. `evidence_ids` is `None` (primary singleton) or a nonempty unique ordered conjunction including the primary input and citing only the current batch or that target's active history. Canonical self-citation, citations omitting the primary input, or citations outside the offered batch and target history refuse the individual proposal while valid proposals survive.
-
-Automatic formation and consolidation proposals must carry `MODEL_INFERENCE` basis, even when the source is host-marked `USER_STATEMENT`. To confirm a typed claim explicitly, use `Memory.apply(MemoryOperation(intent=MemoryIntent.CONSOLIDATE, evidence_ids=(source.id,), proposal=FormationProposal(..., basis=EvidenceBasis.USER_STATEMENT)))`.
-
-## ConsolidationBackend
-
-```text
-ConsolidationBackend.consolidate(
-    evidence: Sequence[MemoryRecord],
-    *,
-    trigger: MemoryTrigger,
-    query_failure: QueryFailure | None = None,
-) -> tuple[MemoryOperation, ...]
-```
-
-Receives the kernel's bounded evidence set and may cite only shown standing records (`IDENTIFY` uses `IdentityClaim`, not `FormationProposal`). Explicit hidden/retired assertions are target-only. See [control operations](python-control.md).
-
 ## Optional recall planning
 
-Lives in `sensemem.models.base` and `sensemem.recall` (`OpenAICompletion` implements it):
+Lives in `sensemem.models.base` (`OpenAICompletion` implements `RecallPlanningBackend`):
 
 ```text
 plan_recall(
@@ -176,5 +149,3 @@ Returns JSON text for the kernel to validate and execute; unusable plans fall ba
 | `SpeechAnalysis` | `turns`, `speakers` |
 | `FaceEmbedding` | `face_label`, `values`, `bounding_box`, `observed_at_ms` |
 | `FaceAnalysis` | `faces` |
-| `FormationInput` | `memory_id`, `content`, `context`, `history=()`, `history_truncated=False`, `occurred_at=None`, `occurred_end=None`, `created_at=None` |
-| `FormationProposal` | `kind`, `content`, `basis`, `subject`, `predicate`, `value`, `confidence`, `valid_from`, `valid_until`, `spatial`, `cue_modality`, `valence`, `arousal`, optional `evidence_ids` |

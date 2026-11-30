@@ -98,7 +98,7 @@ with Memory.from_config(answer_config) as memory:
 
 `AnswerResult` keeps the answer and its evidence together. Your application can display the supporting records and handle insufficient evidence explicitly. With this configuration, storage and embedding stay local; the question and retrieved evidence go to the generation endpoint.
 
-To build your own agent prompt instead, use [context compilation](context-compilation.md). It produces a structured, budgeted bundle without a generation model.
+To let an agent browse timelines, search live and stored events, or zoom into media directly instead, expose [progressive recall](api/python-memory.md#progressive-recall) through [Python tools](api/python-tools.md) or the [MCP server](api/mcp.md).
 
 ## 4. Remember an event
 
@@ -121,7 +121,7 @@ with Memory.from_config(config) as memory:
     ).hits
 ```
 
-Use semantic memories for facts, episodic memories for events, and procedural memories for instructions. [Memory types, time, and decay](memory-types-time-and-decay.md) covers event intervals, historical validity, spatial scope, and ranking.
+Use semantic memories for facts, episodic memories for events, and procedural memories for instructions. [Memory types, time, and decay](memory-types-time-and-decay.md) covers event intervals, validity windows, spatial scope, and ranking.
 
 ## 5. Add an image to the same observation
 
@@ -149,9 +149,9 @@ Choose model backends in [configuration](configuration.md), and use the [deploym
 
 | Goal | Guide |
 | --- | --- |
-| Understand records, evidence, and model routing | [Core concepts](concepts.md) |
-| Configure models and optional formation | [Configuration](configuration.md) |
+| Understand records, live windows, events, and routing | [Core concepts](concepts.md) |
+| Configure models and retention settings | [Configuration](configuration.md) |
 | Use the complete API | [SDK reference](api/python-sdk.md) |
-| Capture live audio, vision, or interaction | [Streaming and interaction memory](omni-streaming-and-interaction-memory.md) |
+| Capture live audio, vision, or streaming chunks | [Streaming and interaction memory](omni-streaming-and-interaction-memory.md) |
 | Connect another process or an agent host | [REST](api/rest.md) · [MCP](api/mcp.md) · [CLI](api/cli.md) |
 | Evaluate your setup | [Benchmarking](benchmarking.md) |

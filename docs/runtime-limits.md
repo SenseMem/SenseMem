@@ -22,7 +22,7 @@ across directories. The fixed runtime bounds are:
 | SQLite connections, including borrowed and idle handles | 32 per directory; 128 per process |
 | REST `/v1` requests and MCP tool calls sharing one directory | 32 per directory; 128 per process |
 | Open local stores | 16 per process |
-| Cached candidate identity projections | 1,024 per directory |
+| Cached candidate record projections | 1,024 per directory |
 | Cached hydrated plain-text records | 1,024 per directory; at most 2,048 content and metadata characters each |
 | Materialized input text and media retained by active operations | 512 MiB per operation and per process |
 | Inputs in one SDK `add_many()` | 1,024 |
@@ -38,10 +38,8 @@ retrying. `/healthz` remains outside request admission.
 Model work leaves four of a directory's operation slots available to lightweight reads. The
 process model budget also leaves room in shared SDK and framework worker pools; it does not
 guarantee progress through backend locks or unrelated host work. Local model adapters retain
-their inference safety locks. Formation calls over distinct sources may overlap; concurrent
-writes of the same source share one formation call, and application remains serialized and
-transactionally checked. Naming and identity rollback commit registry names, speech text,
-vectors, and repair outbox together, including when embedding fails.
+their inference safety locks. Live-window ring buffers hold up to `live_max_streams` (16) streams
+and `live_max_chunks_per_stream` (128) chunks in memory without blocking ingestion on model calls.
 
 REST reads a request body within 30 seconds total and allows at most 30 seconds for each response
 send. Body timeout returns the usual retryable 503 `timeout` envelope. A send timeout ends the

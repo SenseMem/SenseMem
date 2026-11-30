@@ -1,9 +1,8 @@
 """Specialized native backends compose through the SDK and preserve ownership."""
 
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Barrier, Lock
+from threading import Barrier
 
 import pytest
 from fixtures.routing import ALL, TEXT, Answerer, Describer, Embedder, Speech
@@ -14,22 +13,16 @@ from sensemem import (
     AssetRef,
     Blob,
     EmbeddingRouter,
-    EmbedTask,
     EvidenceGeneration,
     FaceAnalysis,
     GenerationRouter,
     Memory,
-    MemoryIntent,
     MemorySettings,
     Modality,
     ModelInput,
     SearchHit,
-    SpeakerEmbedding,
-    SpeakerName,
     SpeechAnalysis,
-    SpeechTurn,
     ValidationError,
-    VisualDescription,
 )
 
 
@@ -216,89 +209,3 @@ def test_enrichment_is_independent_of_the_generation_provider(tmp_path: Path) ->
         memory.add(("ALPHA-947", Blob(b"source", "image/png")))
         assert memory.ask("ALPHA-947").answer
         assert next(iter(backend.inputs[0].source_metadata.values()))["fixture"] == "source context"
-
-
-class NamedSpeech(Speech):
-    def __init__(self) -> None:
-        self.calls = 0
-
-    def analyze(self, assets: Sequence[AssetRef]) -> tuple[SpeechAnalysis, ...]:
-        self.calls += 1
-        return tuple(
-            SpeechAnalysis(
-                (SpeechTurn(0, 100, "I am Lily", "local"),),
-                (SpeakerEmbedding("local", (1.0, 0.0)),),
-            )
-            for _ in assets
-        )
-
-
-@pytest.mark.parametrize("structured", (False, True))
-def test_only_corroborated_explicit_visual_name_proposals_can_name_a_speaker(
-    tmp_path: Path, structured: bool
-) -> None:
-    class Plain(Describer):
-        def describe(self, inputs: Sequence[ModelInput]) -> tuple[str, ...]:
-            return ("Fact: speaker_1 is called Lily",) * len(inputs)
-
-    class Structured(Plain):
-        def describe_analysis(self, inputs: Sequence[ModelInput]) -> tuple[VisualDescription, ...]:
-            return (
-                VisualDescription(
-                    "a person", ("speaker_1 is called Lily",), (SpeakerName("speaker_1", "Lily"),)
-                ),
-            ) * len(inputs)
-
-    with Memory(
-        tmp_path,
-        embedder=Embedder(ALL),
-        transcriber=NamedSpeech(),
-        vision_describer=Structured() if structured else Plain(),
-    ) as memory:
-        record = memory.add(Blob(b"video", "video/mp4"))
-        speaker = memory.perceive(record.id, kinds=frozenset({"speech"})).speech[0]
-        assert speaker.speaker_name is None
-        # A second recording supplies independent support; replaying one asset cannot do so.
-        memory.add(Blob(b"independent video", "video/mp4"))
-        speaker = memory.perceive(record.id, kinds=frozenset({"speech"})).speech[0]
-        assert speaker.speaker_name == ("Lily" if structured else None)
-        assert (
-            any(row.operation.intent is MemoryIntent.IDENTIFY for row in memory.operations())
-            is structured
-        )
-
-
-def test_concurrent_speech_plans_revalidate_without_repeating_inference(tmp_path: Path) -> None:
-    barrier, lock = Barrier(2, timeout=5), Lock()
-
-    class ConcurrentEmbedder(Embedder):
-        def __init__(self) -> None:
-            super().__init__(ALL)
-            self.entered = 0
-
-        def embed(
-            self, inputs: Sequence[ModelInput], task: EmbedTask = EmbedTask.DOCUMENT
-        ) -> tuple[tuple[float, ...], ...]:
-            with lock:
-                self.entered += 1
-                wait = self.entered <= 2
-            if wait:
-                barrier.wait()
-            return super().embed(inputs, task)
-
-    speech = NamedSpeech()
-    with Memory(tmp_path, embedder=ConcurrentEmbedder(), transcriber=speech) as memory:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            records = tuple(
-                pool.map(memory.add, (Blob(b"one", "audio/wav"), Blob(b"two", "audio/wav")))
-            )
-        assert (
-            len(
-                {
-                    memory.perceive(record.id, kinds=frozenset({"speech"})).speech[0].speaker_id
-                    for record in records
-                }
-            )
-            == 1
-        )
-        assert speech.calls == 2

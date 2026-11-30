@@ -38,7 +38,7 @@ async def test_terminal_streams_release_workers_before_slow_network_sends(tmp_pa
                 "type": "http",
                 "asgi": {"version": "3.0", "spec_version": "2.4"},
                 "method": "POST",
-                "path": "/v1/answers/stream",
+                "path": "/v1/ask/stream",
                 "query_string": b"",
                 "headers": [(b"content-type", b"application/json")],
             }
@@ -164,15 +164,13 @@ async def test_rest_and_async_sdk_share_stream_capacity(tmp_path: Path) -> None:
             try:
                 for stream in streams:
                     await anext(stream)
-                response = client.post(
-                    "/v1/answers/stream", json={"question": "reference evidence"}
-                )
+                response = client.post("/v1/ask/stream", json={"question": "reference evidence"})
                 assert response.status_code == 503
                 assert response.json()["reason"] == "capacity_exceeded"
                 assert response.headers["Retry-After"] == "1"
             finally:
                 for stream in streams:
                     await stream.aclose()
-            response = client.post("/v1/answers/stream", json={"question": "reference evidence"})
+            response = client.post("/v1/ask/stream", json={"question": "reference evidence"})
             assert response.status_code == 200
             assert "event: result" in response.text

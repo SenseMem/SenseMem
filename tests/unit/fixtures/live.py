@@ -9,44 +9,47 @@ from pathlib import Path
 
 import av
 import numpy as np
+from _feature_support import ATOMIC_MODALITIES
 
 from sensemem import (
+    AnswerPolicy,
+    AnswerResult,
     AsyncMemory,
     ContentInput,
-    ContextBudget,
-    ContextBundle,
-    ContextSupplement,
-    EventObservation,
-    EventSegment,
+    EventLevel,
     Memory,
     MemorySpec,
     ModelError,
-    RetrievalScope,
+    ModelInput,
+    SearchHit,
+    SearchResult,
 )
 
 
-class Segmenter:
-    event_model = "experience-fixture"
-    event_recipe = "experience-fixture:v1"
+class GenerationStub:
+    generation_capabilities = ATOMIC_MODALITIES
 
-    def segment_events(
-        self, observations: Sequence[EventObservation], *, end_of_stream: bool = False
-    ) -> tuple[EventSegment, ...]:
-        _ = end_of_stream
-        return tuple(
-            EventSegment(index + 1, "A complete observed activity")
-            for index in range(len(observations))
-        )
+    def answer(
+        self,
+        question: ModelInput,
+        hits: Sequence[SearchHit],
+        *,
+        answer_policy: AnswerPolicy = "strict",
+        exhaustive: bool = False,
+    ) -> AnswerResult:
+        _ = question, answer_policy, exhaustive
+        return AnswerResult("", hits=tuple(hits))
+
+    def close(self) -> None:
+        pass
 
 
-def live_config(path: Path, *, generation: bool = False, lifecycle: bool = False) -> MemorySpec:
+def live_config(path: Path, *, generation: bool = False) -> MemorySpec:
     return MemorySpec.model_validate(
         {
             "data_dir": path,
             "embedding": {"provider": "openai"},
             "generation": {"provider": "openai", "model": "fixture"} if generation else None,
-            "formation": {"provider": "openai", "model": "fixture"} if lifecycle else None,
-            "consolidation": {"provider": "openai", "model": "fixture"} if lifecycle else None,
         }
     )
 
@@ -95,34 +98,36 @@ class ControlledMemory(AsyncMemory):
         super().__init__(memory)
         self.calls: list[ContentInput] = []
         self.started: asyncio.Queue[ContentInput] = asyncio.Queue()
-        self.completed: asyncio.Queue[ContextBundle] = asyncio.Queue()
+        self.completed: asyncio.Queue[SearchResult] = asyncio.Queue()
         self.release = asyncio.Event()
         self.block = False
         self.fail: str | None = None
 
-    async def compile(
+    async def search_events(
         self,
-        goal: ContentInput,
+        query: ContentInput,
         *,
-        budget: ContextBudget | None = None,
-        reference_at: datetime | None = None,
-        scope: RetrievalScope | None = None,
-        allow_partial_sources: bool = False,
-        supplements: Sequence[ContextSupplement] = (),
-    ) -> ContextBundle:
-        self.calls.append(goal)
-        self.started.put_nowait(goal)
+        limit: int = 10,
+        level: EventLevel | None = None,
+        occurred_from: datetime | None = None,
+        occurred_until: datetime | None = None,
+        stream_id: str | None = None,
+        include_live: bool = True,
+    ) -> SearchResult:
+        self.calls.append(query)
+        self.started.put_nowait(query)
         if self.block and len(self.calls) == 1:
             await self.release.wait()
-        if goal == self.fail:
+        if query == self.fail:
             raise ModelError("private provider failure", reason="timeout")
-        result = await super().compile(
-            goal,
-            budget=budget,
-            reference_at=reference_at,
-            scope=scope,
-            allow_partial_sources=allow_partial_sources,
-            supplements=supplements,
+        result = await super().search_events(
+            query,
+            limit=limit,
+            level=level,
+            occurred_from=occurred_from,
+            occurred_until=occurred_until,
+            stream_id=stream_id,
+            include_live=include_live,
         )
         self.completed.put_nowait(result)
         return result

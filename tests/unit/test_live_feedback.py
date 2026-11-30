@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Sequence
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event
@@ -22,17 +23,12 @@ from sensemem import (
     AnswerResult,
     AsyncMemory,
     Blob,
-    FormationProposal,
     Memory,
-    MemoryIntent,
-    MemoryOperation,
     MemoryRecord,
     MemorySettings,
     Modality,
     ModelError,
     ModelInput,
-    ObservationContext,
-    RecordKind,
     SearchHit,
 )
 
@@ -272,7 +268,7 @@ async def test_forgetting_during_review_withdraws_fact_without_host_revision_hoo
     try:
         feedback.observe(await event(store, record))
         assert await asyncio.to_thread(reviewer.started.wait, 2)
-        await store.forget((record.id,))
+        await store.delete(record.id)
         reviewer.release.set()
         await drain(feedback)
         assert len(published) == 1
@@ -285,20 +281,30 @@ async def test_forgetting_during_review_withdraws_fact_without_host_revision_hoo
 
 async def test_pending_and_current_agent_outputs_cannot_feed_back_as_external_facts(
     memory: tuple[AsyncMemory, Reviewer],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
 
     store, reviewer = memory
     pending = await store.capture("still awaiting native settlement")
     own_reply = await store.add(
         "Agent said the keys are in a box, not a user assertion",
-        context=ObservationContext(source_id=SOURCE),
         metadata={"dialogue": {"origin": "realtime", "speaker": "assistant"}},
     )
     prior_reply = await store.add(
         "I suggested bringing a notebook.",
-        context=ObservationContext(source_id="prior-call"),
         metadata={"dialogue": {"origin": "realtime", "speaker": "assistant"}},
     )
+    real_get = store.get
+
+    async def get_with_stream(memory_id: str) -> MemoryRecord:
+        record = await real_get(memory_id)
+        if memory_id == own_reply.id:
+            return replace(record, stream_id=SOURCE)
+        if memory_id == prior_reply.id:
+            return replace(record, stream_id="prior-call")
+        return record
+
+    monkeypatch.setattr(store, "get", get_with_stream)
     published: list[dict[str, object]] = []
 
     async def publish(message: dict[str, object]) -> None:
@@ -320,47 +326,6 @@ async def test_pending_and_current_agent_outputs_cannot_feed_back_as_external_fa
                 "asset_ids": [],
             }
         ]
-        assert reviewer.calls == []
-    finally:
-        await feedback.close()
-
-
-async def test_native_hidden_and_retired_state_overrides_stale_visible_hit_cards(
-    memory: tuple[AsyncMemory, Reviewer],
-) -> None:
-
-    store, reviewer = memory
-    source = await store.add("A single patient conversation.")
-    operation = await store.apply(
-        MemoryOperation(
-            intent=MemoryIntent.CONSOLIDATE,
-            evidence_ids=(source.id,),
-            proposal=FormationProposal(
-                kind=RecordKind.TRAIT,
-                content="The user is patient.",
-                subject="user",
-                predicate="personality",
-                value="patient",
-                confidence=0.9,
-            ),
-        )
-    )
-    hidden = await store.get(operation.created_ids[0])
-    assert hidden.context is not None and not hidden.context.visible
-    message = await event(store, hidden)
-    await store.apply(MemoryOperation(intent=MemoryIntent.CORRECT, target_ids=(hidden.id,)))
-    retired = await store.get(hidden.id)
-    assert retired.context is not None and retired.context.retired_at is not None
-    published: list[dict[str, object]] = []
-
-    async def publish(value: dict[str, object]) -> None:
-        published.append(value)
-
-    feedback = MemoryFeedback(store, publish, SOURCE)
-    try:
-        feedback.observe(message)
-        await drain(feedback)
-        assert published[0]["facts"] == published[0]["hits"] == []
         assert reviewer.calls == []
     finally:
         await feedback.close()

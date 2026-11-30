@@ -143,9 +143,9 @@ def test_system_messages_and_tool_descriptions_do_not_inline_instructions() -> N
 def test_recall_budget_renderer_and_reader_share_the_host_contract(budget: int) -> None:
     capability = recall_prompts.semantic_query_capability(budget)
     digest = recall_prompts.corpus_digest(
-        2, earliest=None, latest=None, modalities=("text",), named_identities=0, max_queries=budget
+        2, earliest=None, latest=None, modalities=("text",), named_entities=0, max_queries=budget
     )
-    assert digest == "2 records; no dated records; modalities text; 0 named identities" + capability
+    assert digest == "2 records; no dated records; modalities text; 0 named entities" + capability
     assert recall_prompts.semantic_query_budget(digest) == ("two" if budget == 2 else str(budget))
     assert (
         recall_prompts.semantic_query_budget("2 text records" + capability + "\nsource text")
@@ -215,7 +215,7 @@ def test_evidence_content_cannot_become_system_instructions_during_composition(
             answer_policy=policy,
             answer_style=style,
             answer_format=answer_format,
-            has_qualified_evidence=hit.context is not None,
+            has_qualified_evidence=False,
             has_compact_provenance=any(
                 isinstance(context := payload.get("context"), dict)
                 and "sources_not_in_context_count" in context

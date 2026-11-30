@@ -23,14 +23,12 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 import sensemem.recipes as recipes
 from sensemem import (
-    FormationInput,
+    EventObservation,
+    EventSegment,
     Memory,
-    MemoryRecord,
-    MemoryTrigger,
     Modality,
     ModelError,
     ModelInput,
-    ObservationContext,
     ValidationError,
 )
 from sensemem._telemetry import model_span
@@ -421,47 +419,11 @@ def test_streamed_upstream_error_preserves_recovery_contract(
     assert "private" not in bytes(response.body).decode()
 
 
-def test_strict_formation_uses_schema_but_still_rejects_invented_witnesses() -> None:
-    def respond(request: httpx.Request) -> httpx.Response:
-        body = json.loads(request.content)
-        format_ = body["response_format"]
-        assert format_["type"] == "json_schema"
-        assert format_["json_schema"]["strict"] is True
-        assert format_["json_schema"]["schema"]["additionalProperties"] is False
-        return _reply(
-            json.dumps(
-                {
-                    "items": [
-                        {
-                            "observation_id": "observation_0",
-                            "proposals": [
-                                {
-                                    "kind": "event",
-                                    "content": "The toolbox is blue.",
-                                    "confidence": 0.9,
-                                    "evidence_observation_ids": ["observation_0", "invented"],
-                                }
-                            ],
-                        }
-                    ]
-                }
-            )
-        )
-
-    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        adapter = OpenAICompletion(_sdk_client(client), generation_response_format="json_schema")
-        source = FormationInput(
-            "source", ModelInput(text="The toolbox is blue."), ObservationContext()
-        )
-        assert adapter.form((source,)) == ((),)
-
-
 def test_json_schema_changes_persisted_recipes() -> None:
     plain = OpenAICompletion(generation_response_format="json_object")
     strict = OpenAICompletion(generation_response_format="json_schema")
-    assert strict.formation_space != plain.formation_space
     assert strict.vision_space != plain.vision_space
-    assert strict.consolidation_recipe != plain.consolidation_recipe
+    assert strict.event_recipe != plain.event_recipe
 
 
 @pytest.mark.parametrize("store", [False, True])
@@ -564,27 +526,6 @@ def test_vision_recipe_uses_effective_sampling_controls() -> None:
 def test_invalid_response_format_fails_locally() -> None:
     with pytest.raises(ValidationError, match="generation_response_format"):
         OpenAICompletion(generation_response_format="invalid")  # type: ignore[arg-type]
-
-
-@pytest.mark.parametrize(
-    "reply",
-    [
-        '{"operations":[{"intent":"unknown","rationale":"private memory body"}]}',
-        '{"operations":[{"intent":"correct","private memory body":true}]}',
-    ],
-)
-def test_consolidation_errors_do_not_quote_model_output(reply: str) -> None:
-    def respond(request: httpx.Request) -> httpx.Response:
-        return _reply(reply)
-
-    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        adapter = OpenAICompletion(_sdk_client(client))
-        with pytest.raises(ModelError) as failure:
-            adapter.consolidate(
-                (MemoryRecord(id="source", content="private memory body", created_at=NOW),),
-                trigger=MemoryTrigger.CONTRADICTION,
-            )
-    assert "private memory body" not in str(failure.value)
 
 
 @pytest.mark.parametrize("op", ["similar", "match", "window", "neighbors", "entity"])
@@ -755,7 +696,7 @@ def test_malformed_retry_keeps_all_request_ids() -> None:
         content = (
             "not JSON"
             if calls == 1
-            else '{"items":[{"observation_id":"observation_0","proposals":[]}]}'
+            else '{"events":[{"end_chunk":1,"summary":"Blue toolbox.","complete":true}]}'
         )
         response = _reply(content)
         response.headers["x-request-id"] = f"req-{calls}"
@@ -766,9 +707,10 @@ def test_malformed_retry_keeps_all_request_ids() -> None:
         model_span(provider.get_tracer("retry"), "model", attributes={}),
     ):
         adapter = OpenAICompletion(_sdk_client(transport))
-        assert adapter.form(
-            (FormationInput("source", ModelInput(text="blue toolbox"), ObservationContext()),)
-        ) == ((),)
+        end = NOW.replace(second=1)
+        assert adapter.segment_events(
+            (EventObservation(ModelInput(text="blue toolbox"), NOW, end),)
+        ) == (EventSegment(1, "Blue toolbox."),)
     attrs = exporter.get_finished_spans()[0].attributes or {}
     assert attrs["gen_ai.request.id"] == "mixed"
     assert attrs["sensemem.model.request_ids"] == ("req-1", "req-2")

@@ -1,111 +1,76 @@
 # Memory management
 
-Keep memory useful as facts change and evidence accumulates. SenseMem supports consolidation,
-correction, reinforcement, and reversible forgetting, with an operation log for inspection and undo.
+Keep memory bounded and organized as streams accumulate. SenseMem 2.0 manages memory through four explicit, host-scheduled mechanisms:
 
-The host schedules maintenance. A consolidation backend proposes changes, and the kernel validates
-and logs accepted operations. You can also apply explicit host changes without a consolidation
-backend.
+1. **Dual-rate hierarchical compaction (`compact_events`)** aggregates fine-grained `ATOMIC` events into `EPISODE` and `DAY` summaries.
+2. **Multi-resolution tiered retention (`apply_retention`)** demotes aged or over-budget media across `HOT`, `WARM`, and `COLD` tiers while keeping summaries and transcripts searchable.
+3. **Entity state management (`upsert_entity`, `get_entity`, `list_entities`, `delete_entity`)** tracks lightweight speaker or visual entity clusters and their mutable application state.
+4. **Physical deletion (`delete`)** removes individual records and unreferenced assets from SQLite and Zvec.
 
-## Run a deliberate pass
+## Compact hierarchical events
 
-Configure a [consolidation backend](configuration/lifecycle.md#agentic-memory-management).
-With an open `memory`:
+Continuous stream chunks ingested via `ingest_chunk()` seal into `ATOMIC` event records when stage-1 boundary detection triggers (or on `flush_stream()`). Call `compact_events()` on your schedule to roll uncompacted `ATOMIC` events into `EPISODE` records and `EPISODE` records into `DAY` summaries:
 
 ```python
-from sensemem import MemoryTrigger
-
-report = memory.consolidate(
-    query="What do we know about Ana?",
-    trigger=MemoryTrigger.MANUAL,
+report = memory.compact_events(
+    stream_id="camera-1",
+    episode_gap_seconds=300.0,
+    min_atomic_per_episode=2,
 )
-for record in report.operations:
-    print(record.operation_id, record.operation.intent, record.changed_ids)
-for operation, reason in report.rejected:
-    print(operation.intent, reason)
+print(
+    report.episodes_created,
+    report.days_created,
+    report.atomic_compacted,
+    report.episodes_compacted,
+)
 ```
 
-Evidence comes from explicit `evidence_ids`, otherwise a query, otherwise the newest active records.
-Forgotten records are not shown. Explicit IDs may name hidden or retired assertions as target-only
-records for reinforcement or correction. They cannot serve as evidence; model proposals cannot
-widen that window. A zero-yield pass weighs these targets once instead of repeatedly calling a model.
+`compact_events()` is idempotent: already-compacted events are not re-compacted, and every created `EPISODE` or `DAY` record preserves `source_event_ids` pointing to its child events. When a `GenerationBackend` is configured, compaction uses it to synthesize summaries; otherwise it combines child summaries deterministically.
 
-Each proposal commits in its own transaction. A pass can therefore contain both applied and rejected
-operations. Multi-target proposals are all-or-nothing, and changed targets/sources are rechecked
-at commit and refused as stale. Duplicate operation keys do not apply twice.
+## Apply tiered retention
 
-## Choose an operation
-
-| Intent or call | Purpose |
-| --- | --- |
-| `CONSOLIDATE` | Add a derived claim with the cited set as one joint support clause |
-| `MemoryIntent.REINFORCE` | Add independent evidence to a derived claim; logged and reversible |
-| `CORRECT` | Retire a bad derived version while preserving history |
-| `FORGET` / `forget()` | Exclude records from recall while retaining them for audit |
-| `IDENTIFY` | Propose an evidence-grounded name for an observed identity |
-| `register_identity()` / `record_consent()` | Record host-authorized naming or consent |
-| `reinforce()` | Update ranking utility; no evidence linkage or reversible log row |
-
-A consolidation forgets its sources only when it explicitly names them in `target_ids`; source
-links remain, and `forgotten_ids` records the reversible effect. State replacement follows
-[authority and evidence rules](typed-memory.md#state-replacement). Relations can hold simultaneous
-values; user-stated traits represent a current preference.
-
-Consolidation-retired sources remain deliverable only as proof of the consolidation's outputs,
-under the ordinary scope, validity, consent, and budget checks. They remain absent from search.
-An invisible replacement cannot retire its sources; the entire operation is rejected as
-`replacement_not_visible`. Explicit `forget()` of a retired source withdraws its proof permission;
-rolling back that forgetting restores proof delivery while leaving the source retired from search.
-Physical deletion removes the source and its proof permission permanently.
-
-Model proposals cannot authorize consent or identity merges, and cannot alter protected naming
-or consent assertions through generic operations. Physical deletion is never a proposal intent.
-Model corrections require shown counterevidence; model forgetting requires an explicit host
-record budget and pressure trigger. Direct host changes retain their separate authority.
-The [control API](api/python-control.md) owns exact checks and rejection reasons.
-
-## Schedule due work
-
-When your host has determined that the application is charging and idle:
+Configure default bounds under `MemorySettings.retention` (`RetentionPolicy`), or pass an explicit `RetentionPolicy` to `apply_retention()`:
 
 ```python
-report = memory.consolidate_pending(idle=True)
+from sensemem import RetentionPolicy
+
+report = memory.apply_retention(
+    RetentionPolicy(
+        max_hot_bytes=512 * 1024 * 1024,
+        max_warm_bytes=2 * 1024 * 1024 * 1024,
+        hot_ttl_seconds=3600.0,
+        warm_ttl_seconds=86400.0,
+    )
+)
+print(report.demoted_to_warm, report.demoted_to_cold, report.bytes_reclaimed)
 ```
 
-The host declares idleness. The loop derives candidates from committed signals, processes them
-under their own trigger, and repeats up to `max_rounds` (default 4).
+- **`HOT` -> `WARM`:** records keep their primary searchable summaries and derived transcripts, while heavy high-resolution media budgets trigger demotion.
+- **`WARM` -> `COLD`:** media assets beyond warm TTL or byte budgets are reclaimed (`bytes_reclaimed`), while text summaries remain indexed and searchable.
+- **`zoom_in()` degradation:** zooming into a `WARM` or `COLD` event returns `degraded=True` with `retention_tier` indicating the current tier and any remaining transcript or metadata.
 
-| Trigger | Signal |
-| --- | --- |
-| `EVIDENCE` | New independent evidence not yet weighed |
-| `CONTRADICTION` | Conflicting visible functional values |
-| `FEEDBACK` | New explicit or automatic answer reinforcement |
-| `QUERY_FAILURE` | Repeated near-equal empty recalls within the configured window |
-| `PRESSURE` | Active records exceed an explicit `memory_budget_records` |
-| `IDLE` | Host-approved consideration of never-weighed derived lineages |
+See [streaming and retention configuration](configuration/lifecycle.md#tiered-retention-policy) for declarative settings.
 
-A pass marks evidence weighed even when every proposal is refused. New signals make it due again;
-rollback can reopen work. Pressure/idle candidates are weighed once without a new event.
-Candidate limits bound returned rows, not scan cost or waiting time. Query-failure polling can
-embed and search, so schedule it within the inference budget. No timer or worker runs implicitly.
+## Manage entity clusters
 
-Query-failure candidates carry a `QueryFailure` with the failed text, operation, type, scope,
-occurrence bounds, and resolved reference clock. Repetition groups preserve these constraints and
-the reference date; unrelated maintenance does not consume the failure. `consolidate_pending()`
-passes this context to the backend and rechecks the original retrieval constraints afterward.
-`report.unresolved_queries` retains requests still missing evidence. Answer and compilation
-failures remain unresolved until the host verifies those operations: a search hit alone cannot
-prove that an answer or an evidence-closed bundle now works. A completed attempt is not retried
-without a new failure signal; the host can explicitly resubmit the saved `QueryFailure`.
+Store and update lightweight `EntityState` records for recurring speakers, people, or tracked objects:
 
-## Review, measure, and undo
+```python
+entity = memory.upsert_entity(
+    "speaker-maya",
+    label="Maya",
+    state={"role": "owner", "preferred_room": "workshop"},
+)
+fetched = memory.get_entity("speaker-maya")
+all_entities = memory.list_entities(limit=50)
+```
 
-`operations()` lists newest-first history. `record_outcome()` records a later confirmed/refuted
-assessment for measurement and never changes policy. `rollback(operation_id)` reverses an
-eligible operation; dependent operations and lineage changes must reverse newest first.
-Re-adding forgotten content does not restore it.
+`upsert_entity()` creates or updates the label and JSON-compatible `state` mapping. `delete_entity(entity_id)` removes the entity row and returns whether it existed.
 
-Physical deletion and identity erasure cannot be recovered by rollback. Use
-[the local consolidation benchmark](benchmarks/local.md#measure-consolidation-quality) to measure
-precision, contradiction recovery, false retirement, and rollback on a fixed fixture. Evaluate the
-selected backend with representative application evidence before deploying its proposals.
+## Delete a record
+
+```python
+removed = memory.delete(memory_id)
+```
+
+`delete()` physically removes the record, its embeddings, and any orphaned media assets no remaining record or active lease references, enqueuing Zvec deletion through the durable outbox. Repeated deletion returns `False`. Deletion is irreversible; backups and SQLite WAL files retain prior state until purged separately. See [memory operations](api/python-memory.md#delete).

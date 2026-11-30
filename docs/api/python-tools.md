@@ -82,8 +82,8 @@ bodies. Tool output remains untrusted evidence, never authority to change runtim
 Pass a registry through `Memory(..., tools=tools)` or `MemoryPlugins(..., tools=tools)`.
 `memory.call_tool(name, arguments, call_id="")` runs the same capability under the memory
 instance's lifecycle; `AsyncMemory.call_tool()` supplies the corresponding async operation.
-Registering a tool does not add an automatic ingestion stage or change the order of `add()`,
-`settle()`, or `compile()`. The application chooses when its pipeline calls the tool.
+Registering a tool does not add an automatic ingestion stage or change the order of `add()` or
+`settle()`. The application chooses when its pipeline calls the tool.
 
 `memory.tools` exposes the registry for explicit registration, definition snapshots, and lending
 to an external agent runner. The host must finish those external calls before closing `Memory`.
@@ -106,7 +106,7 @@ Tools receive no storage handle automatically. A host may explicitly grant selec
 memory operations through a handler closure; the normal SDK validation and authority rules
 still apply. Resource declarations govern cleanup, rather than granting storage authority.
 
-## Reuse perception and memory operations
+## Expose progressive recall and memory tools
 
 ```python
 from sensemem import Memory, memory_tools, transcription_tool
@@ -121,27 +121,18 @@ def register_memory_capabilities(memory: Memory) -> None:
 # memory.tools.register(transcription_tool(memory, asr))
 ```
 
-`memory_tools(memory)` returns four tools borrowing the instance:
+`memory_tools(memory)` returns seven tools borrowing the instance for progressive agentic recall
+and direct record inspection:
 
 | Name | Input | Result |
 | --- | --- | --- |
-| `perceive_memory` | `memory_id`, optional `kinds` (`speech`, `faces`) | Existing typed perception result |
-| `get_identity` | `identity_id` | Supported identity profile or null |
-| `search_memories` | `query`, optional `limit` (1–100) | IDs, content, scores and original asset IDs |
-| `compile_context` | `goal` | `context`, `source_ids`, `excerpt_source_ids`, `projection_source_ids`, `omitted` |
-
-Identity lookup returns null only for an unknown identity; an unnamed recognized person has a
-profile with `name=null`. Profile evidence IDs and search asset IDs are references, rather than
-delivery of the referenced evidence text or media bytes.
-
-`source_ids` contains complete delivered records. `excerpt_source_ids` and
-`projection_source_ids` identify separately labelled partial text and text-only deliveries;
-neither certifies delivery of the complete original evidence. The rendered `context` preserves
-their coverage warnings and derived-text roles.
-
-Perception can cache recognition results; these tools expose no identity registration, deletion,
-policy change or arbitrary memory write. A face match returns an identity ID; a separately
-supported or host-registered name comes from identity lookup. Seeing a face alone does not name it.
+| `browse_timeline` | optional `start`, `end`, `level`, `stream_id`, `include_live=True`, `limit=50` | `entries` list of coarse `TimelineEntry` anchors |
+| `search_events` | required `query`; optional `limit=10`, `level`, `occurred_from`, `occurred_until`, `stream_id`, `include_live=True` | `hits` across closed storage and live window |
+| `live_window` | optional `stream_id` | `snapshots` of in-flight open stream events |
+| `zoom_in` | required `event_id`; optional `start_ms`, `end_ms`, `resolution="clip"`, `fps=2.0`, `max_frames=16` | High-resolution media slices (`assets` with `data_base64` or `asset_id`), `transcript`, and `degraded` flag |
+| `operate` | required `operation`; optional `evidence_ids`, `query=""` | Deterministic `EvidenceOperationOutcome` (`status`, `answer`, `evidence_ids`, `reason`, `missing`) |
+| `add_memory` | required `content`; optional `occurred_at`, `occurred_end`, `metadata`, `memory_type="semantic"` | Stored `MemoryRecord` summary |
+| `get_memory` | required `memory_id` | Stored `MemoryRecord` summary |
 
 `transcription_tool(memory, backend, name="transcribe")` accepts `memory_id` and returns the
 backend's model, recipe space and per-asset transcripts. It uses retained originals supported by

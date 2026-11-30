@@ -15,8 +15,7 @@ import inspect
 import json
 import re
 import sys
-from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import replace
+from collections.abc import Iterator, Sequence
 from datetime import datetime, timedelta, timezone
 from email.message import Message
 from pathlib import Path
@@ -38,29 +37,19 @@ from sensemem.cli import (
     _ask,
     _data_dir_state,
     _memory_document,
-    _operation_document,
     _parser,
     _parts_input,
     main,
 )
 from sensemem.content import AssetRef, ContentPart
-from sensemem.control import dump_operation, load_operation
-from sensemem.control_values import (
-    MemoryIntent,
-    MemoryOperation,
-    MemoryOperationRecord,
-    MemoryTrigger,
-)
 from sensemem.exceptions import SenseMemError, ValidationError
-from sensemem.identity import IdentityChange, IdentityClaim
 from sensemem.kernel.contracts import declared_capabilities
 from sensemem.models._openai_protocol import DEFAULT_EMBEDDING_MODEL
 from sensemem.models.base import EmbedTask, ModelInput
 from sensemem.models.funasr import DEFAULT_FUNASR_MODEL_ID
 from sensemem.records import AnswerResult, MemoryRecord, Page, PendingCapture, SearchHit
-from sensemem.semantics import FormationProposal
 from sensemem.spatial import ObservationContext
-from sensemem.types import AbstentionReason, EvidenceBasis, MemoryCategory, Modality, RecordKind
+from sensemem.types import AbstentionReason, MemoryCategory, Modality
 
 # The REST content union itself, so the two decoders are compared over one schema.
 _REST_CONTENT: TypeAdapter[rest_content.Content] = TypeAdapter(rest_content.Content)
@@ -160,14 +149,22 @@ def _run(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, object, l
 # so a gap needs an entry here and a row in docs/api/cli.md rather than disappearing silently.
 # silence. Everything else must be a command.
 UNEXPOSED_OPERATIONS: dict[str, str] = {
+    "add_async_stream": "async iterator form of `add-stream`",
     "ask_stream": (
         "incremental delivery cannot survive one stable JSON document per invocation; `ask` "
         "returns the same answer"
     ),
     "read_asset": "returns retained media bytes rather than the descriptor JSON printed by commands",
-    "replay_sources": "requires a caller-owned destination Memory instance",
     "prepare_input": "returns a context manager whose resolved media lifetime belongs to its caller",
     "call_tool": "uses a caller-defined tool registry and result schema without a CLI command contract",
+}
+
+_GROUPED_OR_ALIASED_OPERATIONS: dict[str, tuple[str, ...]] = {
+    "compact": ("compact_events",),
+    "entities": ("delete_entity", "get_entity", "list_entities", "upsert_entity"),
+    "retention": ("apply_retention",),
+    "timeline": ("browse_timeline",),
+    "zoom": ("zoom_in",),
 }
 
 
@@ -177,7 +174,12 @@ def test_commands_are_the_sdk_operations_kebab_cased() -> None:
         for name, value in inspect.getmembers(Memory, inspect.isfunction)
         if not name.startswith("_") and name != "close"
     }
-    operations = {command.replace("-", "_") for command in cli_module._LOCAL}
+    operations: set[str] = set()
+    for command in cli_module._LOCAL:
+        if command in _GROUPED_OR_ALIASED_OPERATIONS:
+            operations.update(_GROUPED_OR_ALIASED_OPERATIONS[command])
+        else:
+            operations.add(command.replace("-", "_"))
     assert operations | set(UNEXPOSED_OPERATIONS) == published
     assert not operations & set(UNEXPOSED_OPERATIONS)
     parser = _parser()
@@ -421,6 +423,7 @@ def test_typed_context_and_scope_round_trip(app: str, capsys: pytest.CaptureFixt
         "confidence": 0.9,
         "valid_from": "2026-08-01T00:00:00Z",
         "spatial": spatial,
+        "place_id": "shed",
     }
     status, added, _ = _run(
         capsys,
@@ -433,11 +436,10 @@ def test_typed_context_and_scope_round_trip(app: str, capsys: pytest.CaptureFixt
         json.dumps(context),
     )
     assert status == 0
-    stored_context = cast(dict[str, object], cast(dict[str, object], added)["context"])
-    assert stored_context["source_id"] == "turn-7"
-    assert stored_context["spatial"] == {**spatial, "z": 0.0, "orientation_xyzw": None}
+    assert cast(dict[str, object], added)["place_id"] == "shed"
 
     scope = {
+        "place_id": "shed",
         "valid_at": "2026-08-02T00:00:00Z",
         "near": {**spatial, "position_uncertainty_m": 0.0},
         "radius_m": 0.5,
@@ -545,7 +547,6 @@ def test_add_many_reads_jsonl_with_per_item_time_and_metadata(
     memories = cast(dict[str, list[dict[str, object]]], document)["memories"]
     assert [item["metadata"] for item in memories] == [{"n": 1}, {}]
     assert memories[1]["occurred_at"] == "2026-01-01T00:00:00Z"
-    assert cast(dict[str, object], memories[1]["context"])["source_id"] == "camera-1"
 
 
 def test_add_stream_commits_before_reading_a_later_invalid_line(
@@ -605,7 +606,7 @@ def test_an_application_target_that_is_not_a_memory_exits_ten(
 
 @pytest.mark.parametrize(
     ("option", "value"),
-    (("--answerer", "openai"), ("--former", "openai"), ("--timeout", "1")),
+    (("--answerer", "openai"), ("--transcriber", "openai"), ("--timeout", "1")),
 )
 def test_composition_specific_options_are_refused_by_other_compositions(
     option: str,
@@ -644,8 +645,6 @@ def test_recipes_pin_identity_to_the_constants_in_the_source() -> None:
     assert recipes.describe("openai:gpt-5-mini")["models"] == {
         "embedder": "gpt-5-mini",
         "answerer": "gpt-5-mini",
-        "former": "gpt-5-mini",
-        "consolidator": "gpt-5-mini",
         "transcriber": "gpt-5-mini",
         "vision": "gpt-5-mini",
     }
@@ -654,15 +653,13 @@ def test_recipes_pin_identity_to_the_constants_in_the_source() -> None:
         "embedder": "sensemem.models.openai_embedding.OpenAIEmbedder",
         "transcriber": "sensemem.models.openai_speech.OpenAITranscriber",
         "answerer": "sensemem.models.openai_completion.OpenAICompletion",
-        "former": "sensemem.models.openai_completion.OpenAICompletion",
-        "consolidator": "sensemem.models.openai_completion.OpenAICompletion",
         "vision": "sensemem.models.openai_completion.OpenAICompletion",
     }
 
 
 @pytest.mark.parametrize(
     ("slot", "keyword"),
-    (("former", "former"), ("consolidator", "consolidator"), ("vision", "vision_describer")),
+    (("answerer", "answerer"), ("transcriber", "transcriber"), ("vision", "vision_describer")),
 )
 def test_backend_flags_reach_the_memory_they_compose(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slot: str, keyword: str
@@ -726,9 +723,7 @@ class _SdkClient:
         self.close_calls += 1
 
 
-@pytest.mark.parametrize(
-    "slot", ("embedder", "answerer", "former", "consolidator", "transcriber", "vision")
-)
+@pytest.mark.parametrize("slot", ("embedder", "answerer", "transcriber", "vision"))
 def test_a_recipe_closes_the_sdk_client_it_constructed(
     slot: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -855,7 +850,9 @@ def test_doctor_publishes_the_capability_document_without_opening_a_store(
     report = cast(dict[str, object], document)
 
     assert report["capabilities"] == declared_capabilities(embedder=_Embedder()).document()
-    assert cast(dict[str, object], report["capabilities"])["operations"] == []
+    assert "describe_vision" not in cast(
+        list[str], cast(dict[str, object], report["capabilities"])["operations"]
+    )
     # Declared by the backend, so the summary neither opens nor creates the data directory.
     assert report["data_dir_state"] == "absent"
     assert not store.exists()
@@ -879,7 +876,7 @@ def test_doctor_publishes_the_capability_document_without_opening_a_store(
         capabilities
         == declared_capabilities(embedder=_Embedder(), vision_describer=_Describer()).document()
     )
-    assert capabilities["operations"] == ["describe_vision"]
+    assert "describe_vision" in cast(list[str], capabilities["operations"])
 
 
 def test_doctor_declares_no_capabilities_for_an_application_it_must_not_call(
@@ -976,7 +973,7 @@ def test_remote_mode_posts_to_v1_and_echoes_the_body(
     assert calls == [
         (
             "POST",
-            "http://owner:8000/v1/memories/search",
+            "http://owner:8000/v1/search",
             {
                 "query": "red wrench",
                 "explain": False,
@@ -1073,73 +1070,6 @@ def test_context_accepts_and_forwards_place_id(
     assert cast(dict[str, object], body["context"])["place_id"] == "kitchen"
 
 
-def test_remote_mode_compiles_over_v1(
-    calls: list[tuple[str, str, object]], capsys: pytest.CaptureFixture[str]
-) -> None:
-    _run(
-        capsys,
-        "--url",
-        "http://owner:8000",
-        "-q",
-        "compile",
-        "what should I bring",
-        "--max-items",
-        "8",
-        "--selected-proofs",
-        "--memory-type",
-        "episodic",
-        "--freshness-seconds",
-        "3600",
-        "--max-latency-ms",
-        "250",
-        "--allow-partial-sources",
-    )
-
-    assert calls == [
-        (
-            "POST",
-            "http://owner:8000/v1/context",
-            {
-                "goal": "what should I bring",
-                "budget": {
-                    "max_chars": 16000,
-                    "max_items": 8,
-                    "selected_proofs": True,
-                    "max_media_items": None,
-                    "memory_types": ["episodic"],
-                    "min_confidence": 0.0,
-                    "freshness_seconds": 3600.0,
-                    "max_latency_ms": 250,
-                },
-                "allow_partial_sources": True,
-            },
-        ),
-    ]
-
-
-@pytest.mark.parametrize("freshness", ("inf", "1e100"))
-def test_compile_rejects_an_unrepresentable_freshness_before_a_remote_request(
-    freshness: str,
-    calls: list[tuple[str, str, object]],
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    status, stdout, stderr = _run(
-        capsys,
-        "--url",
-        "http://owner:8000",
-        "-q",
-        "compile",
-        "what should I bring",
-        "--freshness-seconds",
-        freshness,
-    )
-
-    assert status == EXIT_CODES[ValidationError.code]
-    assert stdout is None
-    assert cast(dict[str, object], stderr[0])["code"] == ValidationError.code
-    assert calls == []
-
-
 def test_remote_mode_passes_the_cursor_through_unparsed(
     calls: list[tuple[str, str, object]], capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1151,13 +1081,9 @@ def test_remote_mode_passes_the_cursor_through_unparsed(
     ("command", "operands"),
     (
         ("add-stream", ("[]",)),
-        ("consolidation-candidates", ()),
-        ("consolidate", ("why",)),
-        ("apply", ("--operation", '{"intent": "forget", "target_ids": ["memory-1"]}')),
-        ("record-outcome", ("1", "confirmed")),
-        ("forget", ("memory-1",)),
-        ("rollback", ("1",)),
-        ("operations", ()),
+        ("add-many", ("[]",)),
+        ("pending-captures", ()),
+        ("rebuild-index", ()),
         ("reindex", ()),
         ("optimize", ()),
     ),
@@ -1192,33 +1118,6 @@ def test_a_local_path_is_never_sent_to_a_remote_owner(
     )
     assert status == 10
     assert cast(dict[str, object], stderr[0])["subject"] == "input_file.path"
-
-
-def test_a_batched_local_path_is_never_sent_to_a_remote_owner(
-    calls: list[tuple[str, str, object]],
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: Path,
-) -> None:
-    source = tmp_path / "batch.jsonl"
-    source.write_text(
-        "\n".join(
-            (
-                json.dumps({"content": "a red wrench"}),
-                json.dumps({"content": [{"type": "input_file", "path": "/srv/media/panel.png"}]}),
-            )
-        ),
-        encoding="utf-8",
-    )
-    status, stdout, stderr = _run(
-        capsys, "--url", "http://owner:8000", "-q", "add-many", f"@{source}"
-    )
-    assert status == 10
-    assert stdout is None
-    envelope = cast(dict[str, object], stderr[0])
-    assert envelope["reason"] == "unsupported_in_remote_mode"
-    assert envelope["subject"] == "input_file.path"
-    # The refusal happens before the request, so no local path reached the owner.
-    assert calls == []
 
 
 @pytest.mark.parametrize("command", ("add", "search", "ask"))
@@ -1368,178 +1267,8 @@ def test_capture_settle_and_pending_captures_round_trip(
     ]
 
 
-def test_pending_captures_prints_the_same_fields_locally_and_remotely(
-    app: str,
-    capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    status, _, _ = _run(capsys, "--app", app, "-q", "capture", "a red wrench on the bench")
-    assert status == 0
-    status, local, _ = _run(capsys, "--app", app, "-q", "pending-captures")
-    assert status == 0
-    pending = cast(dict[str, list[dict[str, object]]], local)["pending"]
-    payload = {
-        "items": [{**item, "cursor": "opaque-page-cursor"} for item in pending],
-        "next_cursor": "opaque-next-page",
-    }
-
-    def fake(request: Request, *, timeout: float) -> _Response:
-        assert request.get_method() == "GET"
-        assert request.full_url == "http://owner:8000/v1/pending_captures?limit=100"
-        return _Response(json.dumps(payload).encode())
-
-    monkeypatch.setattr(api_client, "urlopen", fake)
-    status, remote, _ = _run(capsys, "--url", "http://owner:8000", "-q", "pending-captures")
-    assert status == 0
-    assert remote == local
-
-
-def test_the_operation_document_carries_the_identity_claim_it_applied() -> None:
-    """operations is the only audit surface for a rename, so it must show who was named."""
-
-    record = MemoryOperationRecord(
-        operation_id=1,
-        operation=MemoryOperation(
-            intent=MemoryIntent.IDENTIFY,
-            claim=IdentityClaim(identity_id="identity-1", name="Ana", relationship="colleague"),
-        ),
-        trigger=MemoryTrigger.MANUAL,
-        applied_at=datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
-        created_ids=("memory-1",),
-    )
-
-    document = _operation_document(record)
-
-    assert document["claim"] == {
-        "identity_id": "identity-1",
-        "name": "Ana",
-        "relationship": "colleague",
-    }
-    assert document["proposal"] is None
-    # An identify row names no evidence and no target, so the claim is the whole of what it did.
-    assert (document["evidence_ids"], document["target_ids"]) == ([], [])
-    assert json.loads(json.dumps(document))["claim"]["name"] == "Ana"
-
-
-def test_the_control_plane_loop_commands_only_translate(
-    app: str, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """deliberate, apply, and record-outcome add no policy of their own."""
-    status, added, _ = _run(capsys, "--app", app, "-q", "add", "a red wrench on the bench")
-    assert status == 0
-    memory_id = cast(str, cast(dict[str, object], added)["id"])
-
-    # No consolidator is composed here, so nothing is ever due and the loop is a no-op.
-    status, report, _ = _run(capsys, "--app", app, "-q", "consolidate-pending", "--max-rounds", "2")
-    assert status == 0
-    assert report == {
-        "rounds": 0,
-        "weighed": 0,
-        "skipped": 0,
-        "applied": 0,
-        "rejected": [],
-        "operations": [],
-        "model_calls": 0,
-    }
-
-    # apply reads the same operation JSON the log stores, so a log row replays verbatim.
-    operation = dump_operation(MemoryOperation(intent=MemoryIntent.FORGET, target_ids=(memory_id,)))
-    status, applied, _ = _run(capsys, "--app", app, "-q", "apply", "--operation", operation)
-    assert status == 0
-    record = cast(dict[str, object], cast(dict[str, object], applied)["operation"])
-    assert record["intent"] == "forget"
-    assert record["forgotten_ids"] == [memory_id]
-    assert record["outcome"] is None and record["outcome_note"] is None
-
-    operation_id = cast(int, record["operation_id"])
-    status, recorded, _ = _run(
-        capsys,
-        "--app",
-        app,
-        "-q",
-        "record-outcome",
-        str(operation_id),
-        "refuted",
-        "--note",
-        "the wrench was still there",
-    )
-    assert status == 0
-    assert recorded == {"recorded": True}
-
-    status, listed, _ = _run(capsys, "--app", app, "-q", "operations")
-    assert status == 0
-    logged = cast(list[dict[str, object]], cast(dict[str, object], listed)["operations"])
-    assert logged[0]["outcome"] == "refuted"
-    assert logged[0]["outcome_note"] == "the wrench was still there"
-
-    # A refused operation reports the kernel's own reason as a validation error, exit 3.
-    status, stdout, stderr = _run(
-        capsys,
-        "--app",
-        app,
-        "-q",
-        "apply",
-        "--operation",
-        dump_operation(MemoryOperation(intent=MemoryIntent.CORRECT, target_ids=(memory_id,))),
-    )
-    assert status == EXIT_CODES["validation_error"] == 3
-    assert stdout is None
-    assert cast(dict[str, object], stderr[0])["reason"] == "not_derived"
-
-
-def test_apply_rejects_an_abbreviated_operation_before_kernel_validation(
-    app: str, capsys: pytest.CaptureFixture[str]
-) -> None:
-    status, stdout, stderr = _run(
-        capsys,
-        "--app",
-        app,
-        "-q",
-        "apply",
-        "--operation",
-        '{"intent":"forget","target_ids":["missing-memory"]}',
-    )
-
-    assert status == EXIT_CODES["storage_error"]
-    assert stdout is None
-    assert cast(dict[str, object], stderr[0])["code"] == "storage_error"
-
-
-def test_an_operation_row_names_the_people_a_merge_moved() -> None:
-    """An identity operation names people, not records, so the row has to carry them.
-
-    merge, the correct a split logs, and the forget an erasure logs all leave every
-    memory-ID field empty. Without identity the operator surface would print an intent with no
-    subject at all.
-    """
-    record = MemoryOperationRecord(
-        operation_id=7,
-        operation=MemoryOperation(
-            intent=MemoryIntent.MERGE,
-            identity=IdentityChange(identity_id="identity-1", moved_ids=("identity-2",)),
-        ),
-        trigger=MemoryTrigger.EVIDENCE,
-        applied_at=datetime(2026, 3, 1, 12, tzinfo=timezone.utc),
-    )
-
-    document = cli_module._operation_document(record)
-
-    assert document["intent"] == "merge"
-    assert document["identity"] == {
-        "identity_id": "identity-1",
-        "moved_ids": ["identity-2"],
-    }
-    assert document["target_ids"] == []
-    assert cli_module._operation_document(replace(record, operation=_A_FORGET))["identity"] is None
-
-
 def test_every_cli_timestamp_spells_utc_the_same_way() -> None:
-    """One instant has one spelling: pending-captures and operations render Z like capture.
-
-    _memory_document already went through _encode_time, while these two rows called
-    datetime.isoformat() directly and printed the same instant as +00:00. Both are valid ISO
-    8601, but a consumer comparing created_at to enqueued_at as strings saw two encodings.
-    """
+    """One instant has one spelling: pending-captures renders Z like capture."""
     instant = datetime(2026, 3, 1, 12, tzinfo=timezone.utc)
 
     class _Pending:
@@ -1550,81 +1279,3 @@ def test_every_cli_timestamp_spells_utc_the_same_way() -> None:
     pending = cli_module._pending_captures(cast(Memory, _Pending()), arguments)
     row = cast(list[dict[str, object]], pending["pending"])[0]
     assert row["enqueued_at"] == "2026-03-01T12:00:00Z"
-
-    record = MemoryOperationRecord(
-        operation_id=7,
-        operation=_A_FORGET,
-        trigger=MemoryTrigger.EVIDENCE,
-        applied_at=instant,
-        rolled_back_at=instant + timedelta(hours=1),
-    )
-    document = cli_module._operation_document(record)
-    assert document["applied_at"] == "2026-03-01T12:00:00Z"
-    assert document["rolled_back_at"] == "2026-03-01T13:00:00Z"
-    assert (
-        cli_module._operation_document(replace(record, rolled_back_at=None))["rolled_back_at"]
-        is None
-    )
-
-
-def test_the_idle_window_declared_on_the_command_line_reaches_candidate_selection() -> None:
-    """--idle is the operator declaring a window, so the handler has to forward it.
-
-    The flag was parsed and then dropped, so consolidation-candidates --idle asked for exactly
-    what the default asks for and never admitted the never-weighed lineages it advertises. Driven
-    against the handler because the declaration is what regressed, not the row it prints.
-    """
-    asked: list[Mapping[str, object]] = []
-
-    class Spy:
-        def consolidation_candidates(self, **keywords: object) -> tuple[object, ...]:
-            asked.append(keywords)
-            return ()
-
-    parser = _parser()
-    declared = parser.parse_args(["consolidation-candidates", "--idle", "--limit", "5"])
-    default = parser.parse_args(["consolidation-candidates", "--limit", "5"])
-
-    for arguments in (declared, default):
-        cli_module._consolidation_candidates(cast(Memory, Spy()), arguments)
-
-    assert asked == [{"limit": 5, "idle": True}, {"limit": 5, "idle": False}]
-
-
-def test_a_consolidation_row_carries_the_proposal_it_would_replay_from() -> None:
-    """--operation takes a row as operations prints it, so the row has to be replayable.
-
-    A consolidation's subject is what it proposed, and the kernel refuses one carrying no
-    proposal. Without this field the advertised pipe -- an operations row into apply --
-    failed validation before replay, for exactly the intent the slow loop produces most.
-    """
-    operation = MemoryOperation(
-        intent=MemoryIntent.CONSOLIDATE,
-        evidence_ids=("memory-1", "memory-2"),
-        proposal=FormationProposal(
-            kind=RecordKind.STATE,
-            content="the bench is in the garage",
-            basis=EvidenceBasis.MODEL_INFERENCE,
-            confidence=0.8,
-            subject="bench",
-            predicate="location",
-            value="garage",
-        ),
-    )
-    record = MemoryOperationRecord(
-        operation_id=9,
-        operation=operation,
-        trigger=MemoryTrigger.EVIDENCE,
-        applied_at=datetime(2026, 3, 1, 12, tzinfo=timezone.utc),
-    )
-
-    document = cli_module._operation_document(record)
-
-    proposal = cast(dict[str, object], document["proposal"])
-    assert proposal["content"] == "the bench is in the garage"
-    assert proposal["kind"] == "state"
-    # The row round-trips: what operations prints is what apply accepts.
-    assert load_operation(json.dumps(document)) == operation
-
-
-_A_FORGET = MemoryOperation(intent=MemoryIntent.FORGET, target_ids=("memory-1",))

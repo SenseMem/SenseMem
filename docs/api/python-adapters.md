@@ -14,7 +14,7 @@ Choose a bundled adapter for local embedding, model endpoints, reranking, speech
 | [OpenCVFaceAnalyzer](#opencvfaceanalyzer) | Local face analysis |
 | [OpenAIEmbedder](#openaiembedder) | Compatible embedding endpoint |
 | [OpenAITranscriber](#openaitranscriber) | Compatible transcription endpoint |
-| [OpenAICompletion](#openaicompletion) | Completion, formation, vision, planning, event segmentation, and consolidation |
+| [OpenAICompletion](#openaicompletion) | Completion, vision, planning, and event segmentation |
 | [OpenAIAgent](#openaiagent) | Optional multimodal agent steps with native tool calls |
 | [Offline gazetteer](#offline-gazetteer) | Explicit map-source enrichment |
 | [Named recipes](#named-recipes) | Published compositions and probes |
@@ -139,7 +139,7 @@ OpenCVFaceAnalyzer(
 )
 ```
 
-Supply caller-managed detector and recognizer model files and calibrate thresholds against your target camera and population; see [identity thresholds](../configuration/settings.md#identity-thresholds).
+Supply caller-managed detector and recognizer model files and calibrate thresholds against your target camera and population; see [entity matching thresholds](../configuration/settings.md#entity-matching-thresholds).
 
 ## OpenAIEmbedder
 
@@ -283,7 +283,6 @@ Direct methods use `ModelInput`; public `Memory` methods accept `ContentInput` d
 
 ```text
 embed(inputs: Sequence[ModelInput], task: EmbedTask = EmbedTask.DOCUMENT) -> tuple[tuple[float, ...], ...]
-form(inputs: Sequence[FormationInput]) -> tuple[tuple[FormationProposal, ...], ...]
 answer(question: ModelInput, hits: Sequence[SearchHit], *, answer_policy: AnswerPolicy = "strict", exhaustive: bool = False) -> AnswerResult
 stream_answer(question: ModelInput, hits: Sequence[SearchHit], *, answer_policy: AnswerPolicy = "strict", exhaustive: bool = False) -> Generator[str, None, AnswerResult]
 transcribe(assets: Sequence[AssetRef]) -> tuple[str, ...]
@@ -305,8 +304,6 @@ recipes.probe(name: str) -> str
 recipes.describe(name: str) -> dict[str, object]
 recipes.embedder(name: str, *, load: bool = False) -> EmbeddingBackend
 recipes.answerer(name: str, *, load: bool = False) -> GenerationBackend
-recipes.former(name: str, *, load: bool = False) -> FormationBackend
-recipes.consolidator(name: str, *, load: bool = False) -> ConsolidationBackend
 recipes.vision(name: str, *, load: bool = False) -> VisionDescriptionBackend
 recipes.transcriber(name: str, *, load: bool = False) -> SpeechBackend | TranscriptionBackend
 ```

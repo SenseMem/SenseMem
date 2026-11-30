@@ -164,7 +164,6 @@ def test_old_index_recipes_are_rejected_without_rewriting_the_store(
         "embedding.space_id",
         "embedding.dimension",
         "index.recipe",
-        "evidence.projection_recipe",
     ),
 )
 def test_nonempty_store_requires_every_current_metadata_marker(tmp_path: Path, key: str) -> None:

@@ -11,15 +11,7 @@ from openai.types.chat.chat_completion_chunk import ChatCompletionChunk
 from openai.types.chat.chat_completion_chunk import Choice as ChunkChoice
 from openai.types.completion_usage import CompletionUsage
 
-from sensemem import (
-    AssetRef,
-    EvidenceBasis,
-    MemoryRecord,
-    Modality,
-    RecordKind,
-    RecordSemantics,
-    SearchHit,
-)
+from sensemem import AssetRef, Modality, SearchHit
 
 NOW = datetime(2026, 8, 27, tzinfo=timezone.utc)
 
@@ -34,29 +26,6 @@ def stream_chunk(
         object="chat.completion.chunk",
         choices=choices,
         usage=usage,
-    )
-
-
-def consolidation_evidence() -> tuple[MemoryRecord, ...]:
-    return (
-        MemoryRecord(id="raw-1", content="The lamp looks on.", created_at=NOW),
-        MemoryRecord(
-            id="derived-1",
-            content="Ana is patient",
-            created_at=NOW,
-            context=RecordSemantics(
-                kind=RecordKind.TRAIT,
-                basis=EvidenceBasis.MODEL_INFERENCE,
-                confidence=0.6,
-                valid_from=NOW,
-                valid_until=None,
-                recorded_at=NOW,
-                subject="Ana",
-                predicate="disposition",
-                value="patient",
-                evidence_ids=("raw-0",),
-            ),
-        ),
     )
 
 

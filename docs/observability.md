@@ -45,9 +45,9 @@ Every span sets `sensemem.span.kind` to `operation`, `stage`, `model`, or `trans
 
 | Level | Useful span names |
 | --- | --- |
-| Operation | `sensemem.add`, `.add_many`, `.search`, `.ask`, `.delete`, `.reindex`, `.optimize` |
-| Stage | `sensemem.content.prepare`, `.retrieve`, `.storage.*`, `.index.*`, `.retrieval.score_completion`, `.retrieval.rank`, `.identity.*` |
-| Model | `sensemem.model.embedding`, `.transcription`, `.face`, `.generation`, `.formation`, `.vision` |
+| Operation | `sensemem.add`, `.add_many`, `.search`, `.ask`, `.delete`, `.ingest_chunk`, `.flush_stream`, `.compact_events`, `.apply_retention`, `.browse_timeline`, `.search_events`, `.live_window`, `.zoom_in`, `.operate`, `.reindex`, `.optimize` |
+| Stage | `sensemem.content.prepare`, `.retrieve`, `.storage.*`, `.index.*`, `.retrieval.score_completion`, `.retrieval.rank` |
+| Model | `sensemem.model.embedding`, `.transcription`, `.face`, `.generation`, `.vision` |
 | Transport | `sensemem.http.request`, `sensemem.mcp.request` |
 
 Each `add_stream()` item creates an ordinary `sensemem.add` span. `search(..., explain=True)` and
@@ -195,11 +195,6 @@ Watch these degradation and recognition attributes:
   or media caps, and `omitted` counts all novel query hits left out. A zero `new_candidates`
   means no expansion beyond the original pool, not proof of corpus completeness. These counts
   precede provider-side media packing and cannot establish correct reader use.
-- `sensemem.formation.refused_proposals` counts the proposals the kernel refused to ground,
-  totalled over the whole operation span and present only when formation ran; the model adapter's
-  `sensemem.formation.dropped_proposals` counts the ones it could not read at all.
-- `sensemem.identity.faces` and `sensemem.identity.speakers` report observations, distinct
-  identities, existing matches, creations, and cache status for each analyzed asset.
 
 ## Trace content
 

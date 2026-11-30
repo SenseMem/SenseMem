@@ -17,8 +17,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from sensemem import AbstentionReason, EvidenceGeneration, ModelError, ModelInput, ValidationError
 from sensemem._telemetry import MODEL_REQUEST_COUNT, TOKEN_TOTAL, model_span, operation_span
 from sensemem.models.openai_completion import OpenAICompletion
-from sensemem.semantics import RecordSemantics
-from sensemem.types import EvidenceBasis, Modality, RecordKind
+from sensemem.types import Modality
 
 
 def _selected(
@@ -62,89 +61,6 @@ def test_unselected_media_only_evidence_remains_insufficient(tmp_path: Path, str
         else:
             result = model.answer(ModelInput(text="what is shown?"), (hit,))
     assert result.abstention_reason is AbstentionReason.INSUFFICIENT_EVIDENCE
-
-
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("selected", [False, True])
-def test_media_selection_preserves_an_assertion_only_with_its_source(
-    tmp_path: Path, stream: bool, selected: bool
-) -> None:
-    source = replace(
-        _search_hit(),
-        id="source",
-        content="",
-        modality=Modality.IMAGE,
-        assets=(_asset(tmp_path, "source", Modality.IMAGE, "image/png", b"png"),),
-    )
-    assertion = replace(
-        _search_hit(),
-        id="assertion",
-        content="The key in the photo is amber.",
-        context=RecordSemantics(
-            kind=RecordKind.RELATION,
-            basis=EvidenceBasis.MODEL_INFERENCE,
-            confidence=0.9,
-            valid_from=None,
-            valid_until=None,
-            recorded_at=source.created_at,
-            evidence_ids=(source.id,),
-        ),
-    )
-    calls = 0
-
-    def respond(request: httpx.Request) -> httpx.Response:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            diagnosis = (
-                '{"requests":[{"media_index":0,"reason":"detail_missing"}]}'
-                if selected
-                else '{"requests":[]}'
-            )
-            return httpx.Response(
-                200,
-                json={
-                    "choices": [
-                        {"index": 0, "message": {"content": diagnosis}, "finish_reason": "stop"}
-                    ]
-                },
-            )
-        assert selected
-        assert b"The key in the photo is amber" in request.content
-        assert b"data:image/png;base64," in request.content
-        if stream:
-            chunk = {
-                "choices": [{"index": 0, "delta": {"content": "Amber."}, "finish_reason": "stop"}]
-            }
-            return httpx.Response(
-                200,
-                text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n",
-                headers={"content-type": "text/event-stream"},
-            )
-        return httpx.Response(
-            200,
-            json={
-                "choices": [{"index": 0, "message": {"content": "Amber."}, "finish_reason": "stop"}]
-            },
-        )
-
-    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        model = _selected(
-            _sdk_client(client), generation_capabilities=frozenset({Modality.TEXT, Modality.IMAGE})
-        )
-        if stream:
-            generator = model.stream_answer(ModelInput(text="What color?"), (assertion, source))
-            while True:
-                try:
-                    next(generator)
-                except StopIteration as complete:
-                    result = complete.value
-                    break
-        else:
-            result = model.answer(ModelInput(text="What color?"), (assertion, source))
-    assert calls == (2 if selected else 1)
-    assert result.abstained is not selected
-    assert {hit.id for hit in result.hits} == ({source.id, assertion.id} if selected else set())
 
 
 @pytest.mark.parametrize(
@@ -289,14 +205,6 @@ def test_provider_rejection_does_not_diagnose_again_or_lose_original_omissions(
         original,
         assets=assets,
         modality=Modality.IMAGE,
-        context=RecordSemantics(
-            kind=RecordKind.OBSERVATION,
-            basis=EvidenceBasis.OBSERVATION,
-            confidence=1.0,
-            valid_from=None,
-            valid_until=None,
-            recorded_at=original.created_at,
-        ),
     )
     sent = []
 
@@ -318,7 +226,6 @@ def test_provider_rejection_does_not_diagnose_again_or_lose_original_omissions(
             assert evidence["source_modality"] == "image"
             assert evidence["media_omitted"] == {"image": 2}
             assert "media_modalities" not in evidence
-            assert "time order" in payload["messages"][0]["content"]
             content = "answer"
         return httpx.Response(
             200,

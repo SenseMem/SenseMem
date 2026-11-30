@@ -62,7 +62,7 @@ MOSAIC covers 923 questions (784 answerable, 139 unanswerable) across 70 multimo
 
 ### PersonaMem-v3
 
-Only events strictly before the question timestamp enter memory; `profile.json` is scorer-only. `--limit` and `--offset` select personas before engagement logs are parsed. Calendar updates retain stable entry IDs. The `sensemem` arm compiles context via `Memory.compile` and passes it to a harness assistant prompt.
+Only events strictly before the question timestamp enter memory; `profile.json` is scorer-only. `--limit` and `--offset` select personas before engagement logs are parsed. Calendar updates retain stable entry IDs. The `sensemem` arm retrieves evidence via `Memory.search` and passes it to a harness assistant prompt.
 
 Scored families cover personalization rubrics, ranking (`ndcg_at_5`), geographic-shift local recommendations (`geo_shift_correctness`), proactive action decisions (`proactive_action_score`: 70% deterministic decision + 30% `gpt-5.5` justification), novel suggestions, multi-turn repetition clusters, paired pre/post lifecycle ranking, and mistake-prevention warn/foil pairs. Unpaired lifecycle phases are retained in artifacts and excluded from `accuracy_pct_micro`, which is reported only when all eligible selected units have complete scoring coverage.
 

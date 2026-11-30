@@ -43,24 +43,14 @@ generation:
   # Sampling is harness-owned: use --gen-kwargs temperature=0.7 and benchmark.run.seed.
   # generation.temperature and generation.seed are not accepted in evaluation files.
 
-# Optional formation runs after source commit and adds evidence-linked typed records.
-# formation:
-#   provider: openai
-#   base_url: https://your-endpoint.example/v1
-#   api_key: replace-me
-#   model: your-llm
-#   modalities: [text, image]
-#   max_tokens: 4096
-
 settings:
   index_speech: true
   # Admission uses gate_relevance, not the final SearchHit.score.
   minimum_relevance: 0.10
   ambiguity_margin: 0.01
-  # Soft grounding budget, below the SDK's 24000 default. Mandatory raw hits can exceed it;
-  # derived assertions require their eligible source closure to fit. This is not a token cap.
+  # Soft grounding budget, below the SDK's 24000 default. Mandatory raw hits can exceed it.
+  # This is not a token cap.
   evidence_budget_chars: 12000
-  # The evaluator disables automatic answer reinforcement for reproducible question ordering.
 
 # Harness settings are removed before passing the composition to Memory.from_config().
 benchmark:
@@ -97,12 +87,9 @@ benchmark:
 
   run:
     tasks: locomo-refined
-    # sensemem, blind, full-context, random, compile; baseline scores are non-official.
+    # sensemem, blind, full-context, random, progressive; baseline scores are non-official.
     arms: sensemem
     full_context_chars: 128000
-    compile_max_items: 24
-    compile_max_chars: 16000
-    compile_allow_partial_sources: false
     # add returns searchable; capture measures capture followed by explicit settlement.
     ingest: add
     # all (or -1), a fraction between 0 and 1, or an absolute unit count.
@@ -110,7 +97,7 @@ benchmark:
     offset: 0
 
     unit_concurrency: 1
-    # Above 1 requires static corpora, add mode, and no deliberation/formation/speech/face.
+    # Above 1 requires static corpora, add mode, and no speech/face backends.
     ingest_concurrency: 1
     request_concurrency: 4
     # false uses buffered ask; true uses ask_stream and exposes caller TTFT.
@@ -157,6 +144,6 @@ benchmark:
     #   videozerobench: path/to/compressed
     # media_manifest: path/to/media-manifest.jsonl
 
-# Invocation-only flags include --resume, --blind, --blind-baseline, --deliberate,
+# Invocation-only flags include --resume, --blind, --blind-baseline,
 # --fallback-reference-at, --list-tasks, and --check-integrity.
 # --gen-kwargs also selects supported sampling controls and provider-specific generation fields.

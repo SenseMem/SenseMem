@@ -51,7 +51,7 @@ while page := memory.pending_captures(limit=100, cursor=cursor):
     cursor = page[-1].cursor
 ```
 
-Enrichment rows lack vectors; formation rows are searchable and owe only typed formation. Call `settle()` during your host's approved model-work window. Records at the default three-attempt ceiling remain queued until retried with a higher ceiling or explicit `settle(memory_ids=[...])`.
+Pending rows await enrichment before becoming searchable. Call `settle()` during your host's approved model-work window. Records at the default three-attempt ceiling remain queued until retried with a higher ceiling or explicit `settle(memory_ids=[...])`.
 
 ### Stopped-owner copy
 
@@ -112,14 +112,18 @@ zvec.init(query_threads=4, optimize_threads=2, memory_limit_mb=2048)
 
 ## Capacity
 
-Record pressure and physical retention are separate: `memory_budget_records` creates a deliberation signal, while declared retention runs only when the host calls it:
+Tiered retention runs only when the host calls `apply_retention()`:
 
 ```python
-report = memory.apply_retention(dry_run=True)
-print(report.deleted, report.asset_ids, report.capture_memory_ids)
+from sensemem import RetentionPolicy
+
+report = memory.apply_retention(
+    RetentionPolicy(max_hot_bytes=512 * 1024 * 1024, max_warm_bytes=2 * 1024 * 1024 * 1024)
+)
+print(report.demoted_to_warm, report.demoted_to_cold, report.bytes_reclaimed)
 ```
 
-Review direct and cascading IDs before applying; physical deletion is irreversible. See [retention configuration](configuration/lifecycle.md#retention-policy) and [data-subject operations](api/python-identity.md#data-subject-rights).
+Demotion from `WARM` to `COLD` reclaims original media bytes while retaining searchable summaries and transcripts. See [retention configuration](configuration/lifecycle.md#tiered-retention-policy).
 
 Monitor SQLite, media, and index disk usage, free inodes, headroom for a second index, file descriptors, operation and model latency, error codes, capture backlog, and tested recovery time.
 
@@ -128,19 +132,18 @@ Monitor SQLite, media, and index disk usage, free inodes, headroom for a second 
 1. Create and restore-test a backup.
 2. Stop the owner.
 3. Update code and configuration together.
-4. Reopen with compatible identities or replay sources via `replay_sources()` into a fresh directory.
+4. Reopen with compatible spaces or ingest observations into a fresh directory.
 5. Verify records, media, retrieval, and telemetry before routing traffic.
 
 Startup validates store metadata and markers rather than rewriting existing spaces in place:
 
 | Change | Required action |
 | --- | --- |
-| Embedding space or dimension | Replay sources into a fresh directory |
-| Persisted transcription or face space | Keep a compatible backend or replay into a fresh directory |
-| Ingestion-stage recipe | Replay sources into a fresh directory |
+| Embedding space or dimension | Ingest into a fresh directory |
+| Persisted transcription or face space | Keep a compatible backend or ingest into a fresh directory |
+| Ingestion-stage recipe | Ingest into a fresh directory |
 | Index quantization | Reopen to rebuild Zvec from stored FP32 vectors |
 | Missing Zvec | Reopen to rebuild from SQLite |
-| Evidence projection policy | Replay sources into a fresh directory with the intended policy |
-| Storage schema | Read sources with the matching runtime and replay into a fresh directory |
+| Storage schema | Read with the matching runtime and migrate into a fresh directory |
 
 Do not edit schema metadata or the outbox by hand. Run the [model quality gate](model-quality.md) for model or prompt changes and verify the deployed path with [observability](observability.md).

@@ -1,90 +1,63 @@
-# Formation, consolidation, and retention configuration
+# Streaming, compaction, and retention configuration
 
-Derive useful assertions after capture, maintain them as evidence changes, and apply a retention policy on your schedule. Formation, consolidation, and retention are optional and independent.
+Configure live-window ring buffers, fast boundary detection, offline event compaction, and multi-resolution `HOT` -> `WARM` -> `COLD` tiered retention.
 
-[Configuration](../configuration.md) covers construction, [typed memory](../typed-memory.md) explains evidence semantics, and [memory management](../memory-management.md) explains deliberate operations.
+[Configuration](../configuration.md) covers construction and [memory management](../memory-management.md) explains how compaction and retention operate at runtime.
 
-## Automatic memory formation
+## Live window and stage-1 boundary settings
 
-Add a `formation` slot to derive entity, event, state, relation, affect, and trait records after source commit:
-
-```yaml
-formation:
-  provider: openai
-  model: your-formation-model
-  base_url: https://your-endpoint.example/v1
-  modalities: [text]
-  temperature: 0.0
-  max_tokens: 2048
-  response_format: json_schema
-```
-
-Use `response_format: json_object` when your endpoint does not support strict JSON Schema. Source observations remain durable if formation fails and can be retried via `settle()` without duplicating already-formed sources. Formation issues one completion per `add()` or batched `add_many()`.
-
-### Input and output requirements
-
-- Configuring `generation` does not enable formation; their clients, models, and credentials are independent.
-- Native modalities and labelled caption/transcript fallback determine usable inputs; unsupported observations without fallback are skipped diagnostically.
-- Requests include spatial frame and anchor, not metric coordinates.
-- Strict schema requires one envelope item per observation alias (allowing zero proposals); JSON-object mode still validates locally.
-- Duplicate/missing observations and invalid evidence references fail validation; individually ungrounded proposals increment `sensemem.formation.refused_proposals`.
-- Length termination raises `ModelOutputTruncatedError`; provider refusal raises `model_refused`; malformed JSON gets at most one bounded correction attempt.
-- Response policies require host authorization with `response_feedback` basis and cannot be granted by formation.
-
-### Bounded formation history
-
-| Setting | Default | Meaning |
-| --- | --- | --- |
-| `formation_history_max_rows` | `8` | Read-only background rows per target (`0` disables; maximum `128`) |
-| `formation_history_budget_chars` | `6000` | Positive combined content budget, excluding protocol overhead |
-
-History ends at the target's recording time, excludes batch targets and forgotten records, and keeps whole records (stopping when a recent row exceeds the budget). Enabling history lets the formation model reuse existing property keys and interpret state changes against earlier claims; set `formation_history_max_rows: 0` to send only the current batch.
-
-Each target receives a snapshot-grounded history aliased as `history_N` and may cite only itself, its batch, and its own active history. Commit rechecks cited sources atomically so forgotten or newly hidden/retired support rejects derived commits while keeping the source observation durable.
-
-## Agentic memory management
+Configure live ring-buffer capacity and zero-LLM boundary triggers under `settings`:
 
 ```yaml
-consolidation:
-  provider: openai
-  model: your-consolidation-model
-  modalities: [text, image]
-  response_format: json_schema
-  max_tokens: 4096
+settings:
+  live_max_chunks_per_stream: 128
+  live_max_bytes_per_stream: 67108864
+  live_max_streams: 16
+  boundary_min_event_seconds: 5.0
+  boundary_max_event_seconds: 60.0
+  boundary_max_event_bytes: 16777216
 ```
 
-The `consolidation` slot builds a consolidation backend with the shared completion controls and runs only when the host calls `consolidate()` or `consolidate_pending()`. Evidence assets in declared modalities attach natively; undeclared modalities are omitted without failing the pass. Identical generation/formation configuration can reuse one adapter instance.
+- `live_max_chunks_per_stream` (default `128`) and `live_max_bytes_per_stream` (default `64 MiB`) bound buffered chunks per stream in `LiveWindow`.
+- `live_max_streams` (default `16`) bounds concurrent active streams in the ring buffer.
+- `boundary_min_event_seconds` (default `5.0`), `boundary_max_event_seconds` (default `60.0`), and `boundary_max_event_bytes` (default `16 MiB`) govern when `FastBoundaryDetector` seals an open window into a durable `ATOMIC` event.
 
-### Running the loop inside a server process
+Direct construction sets the same fields on `MemorySettings(...)`.
 
-Schedule periodic consolidation inside the process that owns the directory:
+## Event compaction
+
+Call `memory.compact_events()` on your schedule to roll uncompacted `ATOMIC` events into `EPISODE` summaries and `EPISODE` records into `DAY` summaries:
 
 ```python
-from sensemem.api import create_app
-
-app = create_app(memory=memory, deliberate_every=900.0)
+report = memory.compact_events(
+    stream_id="camera-1",
+    episode_gap_seconds=300.0,
+    min_atomic_per_episode=2,
+)
 ```
 
-For MCP, pass `deliberate_every` to `build_mcp_server(memory, ...)`. The interval is in positive seconds, defaults to `None` (disabled), and requires a configured consolidation backend. Each round runs in a worker thread, logs aggregate counts at `INFO` under `sensemem.api.deliberation`, and logs a warning without crashing on failure.
+When a `generation` backend is configured, `EventEngine` uses it to synthesize episode and day summaries; otherwise it joins child summaries deterministically. Compaction is idempotent and also exposed via `POST /v1/events/compact`, the `compact_events` MCP tool, and `sensemem compact`.
 
-## Retention policy
+## Tiered retention policy
 
-Retention is declared under `settings.retention`:
+Retention thresholds live under `settings.retention`:
 
 ```yaml
 settings:
   retention:
-    media_days: 30
-    forgotten_days: 90
-    capture_failure_days: 7
+    max_hot_bytes: 536870912
+    max_warm_bytes: 2147483648
+    hot_ttl_seconds: 3600.0
+    warm_ttl_seconds: 86400.0
 ```
 
-| Field | Default | Effect when the host runs retention |
+| Field | Default | Effect when the host calls `apply_retention()` |
 | --- | --- | --- |
-| `media_days` | `None` | Delete aged assets and every memory referencing them |
-| `forgotten_days` | `None` | Delete records cognitively forgotten longer ago than this |
-| `capture_failure_days` | `None` | Abandon aged failed capture-queue rows, keeping the memory |
+| `max_hot_bytes` | `None` | Demotes oldest `HOT` events to `WARM` until `HOT` media bytes fit within budget |
+| `max_warm_bytes` | `None` | Demotes oldest `WARM` events to `COLD` until `WARM` media bytes fit within budget |
+| `hot_ttl_seconds` | `None` | Demotes `HOT` events older than this age in seconds to `WARM` |
+| `warm_ttl_seconds` | `None` | Demotes `WARM` events older than this age in seconds to `COLD` |
 
-Ages are positive days from each material's recorded, enqueued, or forgotten timestamp (`None` disables that rule). Nothing runs automatically: preview with `memory.apply_retention(dry_run=True)` or `sensemem apply-retention --dry-run` before applying. Physical deletion is irreversible; see [data-subject operations](../api/python-identity.md#data-subject-rights).
+Nothing runs automatically: the host calls `memory.apply_retention(policy, now=...)`, `POST /v1/retention/apply`, the `apply_retention` MCP tool, or `sensemem retention` on its own schedule. When media is reclaimed during `WARM` -> `COLD` demotion, `bytes_reclaimed` counts reclaimed bytes while searchable summaries and transcripts stay intact. Calling `zoom_in()` on a demoted event sets `degraded=True` alongside `retention_tier`.
 
-Direct construction uses the same `MemorySettings(retention=RetentionPolicy(...))` field.
+Direct construction uses `MemorySettings(retention=RetentionPolicy(...))` or passes `RetentionPolicy(...)` directly to `memory.apply_retention(...)`.

@@ -23,12 +23,10 @@ from PIL.Image import Image
 import sensemem.configuration as configuration
 import sensemem.models._openai_media as media
 from sensemem import (
-    FormationInput,
     Memory,
     MemorySpec,
     Modality,
     ModelInput,
-    ObservationContext,
     SearchHit,
 )
 from sensemem.content import AssetRef
@@ -97,10 +95,6 @@ def _hit(asset: AssetRef) -> SearchHit:
     )
 
 
-def _formation(asset: AssetRef, memory_id: str = "source") -> FormationInput:
-    return FormationInput(memory_id, ModelInput(assets=(asset,)), ObservationContext())
-
-
 def _reply(content: str = "observed") -> httpx.Response:
     return httpx.Response(
         200,
@@ -115,7 +109,7 @@ def _pixels(url: str) -> int:
         return int(decoded.width * decoded.height)
 
 
-@pytest.mark.parametrize("operation", ("embed", "describe", "answer", "form"))
+@pytest.mark.parametrize("operation", ("embed", "describe", "answer"))
 @pytest.mark.parametrize("request_format", ("input", "messages"))
 def test_all_image_surfaces_send_bounded_jpeg_and_keep_original_source(
     tmp_path: Path,
@@ -145,10 +139,6 @@ def test_all_image_surfaces_send_bounded_jpeg_and_keep_original_source(
         assert _pixels(urls[0]) <= 4096
         if operation == "embed":
             return httpx.Response(200, json={"data": [{"index": 0, "embedding": [1, 0]}]})
-        if operation == "form":
-            return _reply(
-                json.dumps({"items": [{"observation_id": "observation_0", "proposals": []}]})
-            )
         return _reply(
             json.dumps({"descriptions": ["one image"]}) if operation == "describe" else "observed"
         )
@@ -162,8 +152,6 @@ def test_all_image_surfaces_send_bounded_jpeg_and_keep_original_source(
             assert model_embedding.embed((ModelInput(assets=(source,)),)) == ((1.0, 0.0),)
         elif operation == "describe":
             assert model.describe((ModelInput(assets=(source,)),)) == ("one image",)
-        elif operation == "form":
-            assert model.form((_formation(source),)) == ((),)
         else:
             result = model.answer(ModelInput(text="What?", assets=(source,)), (_hit(source),))
             assert result.hits[0].assets == (source,)
@@ -251,20 +239,7 @@ def test_image_transport_recipe_separates_default_explicit_and_custom_spaces() -
         )
         == 3
     )
-    assert (
-        len(
-            {
-                OpenAICompletion(image_max_pixels=pixels).formation_space
-                for pixels in (None, 4096, 8192)
-            }
-        )
-        == 3
-    )
     assert OpenAICompletion().vision_space == OpenAICompletion(image_max_pixels=None).vision_space
-    assert (
-        OpenAICompletion().formation_space
-        == OpenAICompletion(image_max_pixels=None).formation_space
-    )
 
 
 @pytest.mark.parametrize("pixels", (True, 0, -1, 64_000_001, 4096.0))
@@ -273,7 +248,7 @@ def test_image_bound_rejects_invalid_constructor_values(pixels: object) -> None:
         OpenAICompletion(image_max_pixels=pixels)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("slot", ("embedding", "generation", "vision", "formation"))
+@pytest.mark.parametrize("slot", ("embedding", "generation", "vision"))
 def test_config_image_bounds_reach_each_model_role(slot: str) -> None:
     payload: dict[str, object] = {"embedding": {"provider": "openai", "api_key": "EMPTY"}}
     payload[slot] = {"provider": "openai", "api_key": "EMPTY", "image_max_pixels": 4096}
@@ -285,10 +260,6 @@ def test_config_image_bounds_reach_each_model_role(slot: str) -> None:
             cast(configuration.OpenAIGenerationConfig, config.generation)
         )
         if slot == "generation"
-        else configuration._build_formation(
-            cast(configuration.OpenAIFormationConfig, config.formation)
-        )
-        if slot == "formation"
         else configuration._build_vision(cast(configuration.OpenAIVisionConfig, config.vision))
     )
     assert isinstance(model, OpenAIEmbedder if slot == "embedding" else OpenAICompletion)
@@ -312,7 +283,7 @@ def test_source_pixel_limit_is_checked_before_decode(
     assert failure.value.reason == "payload_too_large"
 
 
-@pytest.mark.parametrize("operation", ("embed", "describe", "answer", "form"))
+@pytest.mark.parametrize("operation", ("embed", "describe", "answer"))
 def test_image_integrity_changes_are_never_swallowed(tmp_path: Path, operation: str) -> None:
     source = _image(tmp_path)
     assert source.path is not None
@@ -328,31 +299,9 @@ def test_image_integrity_changes_are_never_swallowed(tmp_path: Path, operation: 
                 model_embedding.embed((ModelInput(assets=(source,)),))
             elif operation == "describe":
                 model.describe((ModelInput(assets=(source,)),))
-            elif operation == "form":
-                model.form((_formation(source),))
             else:
                 model.answer(ModelInput(text="What?"), (_hit(source),))
     assert failure.value.reason == "asset_changed"
-
-
-def test_formation_bounds_repeated_transmitted_images_not_only_unique_assets(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    source = _image(tmp_path)
-    monkeypatch.setattr(media, "_MAX_INLINE_MODEL_ITEM_BYTES", 20_000)
-    url = media._bounded_image_url(source, 4096)
-    assert url is not None
-    monkeypatch.setattr(media, "_MAX_INLINE_MODEL_BYTES", len(url) + 1)
-    with (
-        httpx.Client(
-            transport=httpx.MockTransport(
-                lambda _request: pytest.fail("oversized request was sent")
-            )
-        ) as transport,
-        pytest.raises(ModelError) as failure,
-    ):
-        _model(_client(transport)).form((_formation(source, "first"), _formation(source, "second")))
-    assert failure.value.reason == "payload_too_large"
 
 
 def test_an_undecodable_image_is_omitted_for_answers_and_refused_for_embedding(

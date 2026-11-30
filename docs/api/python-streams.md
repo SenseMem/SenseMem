@@ -1,14 +1,12 @@
 # Python async and streaming APIs
 
-Use memory in an async application, segment continuous media into complete events, prefetch context during a changing turn, and commit finalized observations. Async methods preserve the synchronous API's arguments, defaults, results, and errors.
+Use memory in an async application, ingest live chunks into `LiveWindow`, segment continuous media into complete events, and commit finalized observations. Async methods preserve the synchronous API's arguments, defaults, results, and errors.
 
 See [the streaming guide](../omni-streaming-and-interaction-memory.md) for complete capture examples and update/final/cancel semantics.
 
 | Need | API |
 | --- | --- |
-| Await ordinary memory operations | [AsyncMemory](#asyncmemory) |
-| Coalesce speculative queries | [AsyncOmniPrefetch](#asyncomniprefetch) |
-| Receive temporary context from an application-owned coroutine or agent | [AsyncContextSource](#asynccontextsource) |
+| Await ordinary memory, live-window, compaction, retention, and progressive recall operations | [AsyncMemory](#asyncmemory) |
 | Understand continuous media and commit complete events | [AsyncEventStream](#asynceventstream) |
 | Commit update/final/cancel events | [AsyncCaptureStream](#asynccapturestream) |
 | Reduce audio or vision packets | [AsyncAudioStream](#asyncaudiostream), [AsyncVisionStream](#asyncvisionstream) |
@@ -23,68 +21,21 @@ add_stream(
     *,
     capture: bool = False,
 ) -> AsyncIterator[MemoryRecord]
+
+ingest_chunk(chunk: StreamChunk) -> tuple[LiveWindowSnapshot, MemoryRecord | None]
+flush_stream(stream_id: str) -> MemoryRecord | None
+compact_events(...) -> CompactionReport
+browse_timeline(...) -> tuple[TimelineEntry, ...]
+search_events(...) -> SearchResult
+live_window(stream_id: str | None = None) -> tuple[LiveWindowSnapshot, ...]
+zoom_in(event_id: str, ...) -> ZoomResult
+operate(operation, ...) -> EvidenceOperationOutcome
+apply_retention(...) -> RetentionReport
 ```
 
 Cancelling an awaiter does not interrupt already-running synchronous work; capacity stays reserved until it finishes.
 
-`StreamInput.interpretation` stores a model's lossy interpretation as a separate `model_interpretation` content part excluded from source replay. Derived fields (`transcript`, `description`, `interpretation`) do not change the original record's content-addressed ID; supplying updated derived text refreshes that derived kind without reactivating retired or withdrawn records.
-
-## AsyncOmniPrefetch
-
-```text
-AsyncOmniPrefetch(
-    memory: AsyncMemory,
-    *,
-    limit: int = 10,
-    memory_type: MemoryCategory | None = None,
-    reference_at: datetime | None = None,
-    occurred_from: datetime | None = None,
-    occurred_until: datetime | None = None,
-    budget: ContextBudget | None = None,
-) -> None
-
-latest: PrefetchResult | None
-submit(query: ContentInput) -> int
-updates() -> AsyncIterator[PrefetchUpdate]
-async finalize(query: ContentInput | None = None) -> PrefetchResult
-async close() -> None
-```
-
-Runs one retrieval at a time and replaces any unstarted queued snapshot with the latest submission. `submit()` returns a request-local revision; `updates()` yields non-superseded `PrefetchUpdate(revision, result)` completions; `finalize()` returns the exact result for the final snapshot and closes the helper. Passing `budget=ContextBudget(...)` runs `compile()` instead of `search()` (returning `PrefetchResult.bundle`) and disallows search-only `memory_type`/`occurred_from`/`occurred_until`. Snapshots reject mutable `Path` atoms—pass text, `Blob`, or `AssetRef`.
-
-## AsyncContextSource
-
-`AsyncContextSource` runs an application-supplied async context producer independently of the main pipeline and returns `ContextSupplement` values for `AsyncMemory.compile()`:
-
-```python
-from sensemem import AsyncContextSource, ContextSupplement
-
-
-async def provide_context(query):
-    observation = await my_agent.observe(query)
-    return (ContextSupplement(observation, source="my-agent"),)
-
-
-source = AsyncContextSource(provide_context)
-revision = source.submit("What should I bring?")
-try:
-    result = await source.finalize()
-    bundle = await async_memory.compile("What should I bring?", supplements=result.supplements)
-finally:
-    await source.close()
-```
-
-```text
-AsyncContextSource(
-    provider: Callable[[ContentInput], Awaitable[Sequence[ContextSupplement]]],
-)
-submit(query: ContentInput) -> int
-latest: ContextSourceResult | None
-async finalize(query: ContentInput | None = None) -> ContextSourceResult
-async close() -> None
-```
-
-One supplier runs at a time, superseding older unstarted snapshots and discarding stale completions. `close()` and cancelling `finalize()` cancel the active async supplier and wait for cleanup. Submissions reject mutable `Path` atoms.
+`StreamInput.interpretation` stores a model's lossy interpretation as a separate `model_interpretation` content part. Derived fields (`transcript`, `description`, `interpretation`) do not change the original record's content-addressed ID.
 
 ## AsyncEventStream
 

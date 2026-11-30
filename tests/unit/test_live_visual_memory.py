@@ -119,7 +119,6 @@ async def test_original_images_times_and_interpretation_survive_capture_settle_a
         assert record.occurred_end == (
             None if frame_count == 1 else NOW + timedelta(milliseconds=200)
         )
-        assert record.context is not None and record.context.source_id == SOURCE
         assert len(record.assets) == frame_count
         frames = _frames(count=frame_count)
         for asset, frame in zip(record.assets, frames, strict=True):

@@ -12,11 +12,8 @@ from sensemem import (
     EventChunk,
     EventObservation,
     EventSegment,
-    FormationInput,
-    FormationProposal,
     Modality,
     ModelInput,
-    RecordKind,
 )
 
 REFERENCE_AT = datetime(2026, 11, 14, 8, tzinfo=timezone.utc)
@@ -106,32 +103,6 @@ class CaptureCountingEmbedder:
 
     def close(self) -> None:
         self._inner.close()
-
-
-class CountingFormer:
-    formation_capabilities = ATOMIC_MODALITIES
-    formation_model = "capture-test-former"
-    formation_space = "capture-test-former:v1"
-
-    def __init__(self) -> None:
-        self.calls = 0
-
-    def form(self, inputs: Sequence[FormationInput]) -> tuple[tuple[FormationProposal, ...], ...]:
-        self.calls += 1
-        return tuple(
-            (
-                FormationProposal(
-                    kind=RecordKind.ENTITY,
-                    content="The user is an entity",
-                    subject="user",
-                    confidence=0.9,
-                ),
-            )
-            for _value in inputs
-        )
-
-    def close(self) -> None:
-        pass
 
 
 class RecordingVisionDescriber:

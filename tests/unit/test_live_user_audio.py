@@ -51,7 +51,6 @@ async def test_stopped_final_asr_captures_exact_original_24k_audio_and_becomes_s
         assert capture.failure is None
         assert len(commits) == 1 and commits[0].pending_settlement
         record = commits[0].record
-        assert record.context is not None and record.context.source_id == SOURCE
         assert record.metadata["speaker"] == "user"
         assert "dialogue" not in record.metadata
         speech = record.metadata["speech"]

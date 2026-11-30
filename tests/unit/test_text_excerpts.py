@@ -1,75 +1,19 @@
-"""Evidence-excerpt source integrity, selection, and delivery contracts."""
+"""Text-key chunking and digest-bound selector persistence."""
 
 from __future__ import annotations
 
 import hashlib
-import math
-import shutil
 import sqlite3
 from collections.abc import Sequence
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-import pytest
-
-from sensemem import (
-    ContextBudget,
-    ContextExcerpt,
-    ContextSymbolCoverage,
-    ContextSymbolRole,
-    FormationInput,
-    FormationProposal,
-    IndexQuantization,
-    Memory,
-    MemoryCategory,
-    MemorySettings,
-    Modality,
-    ObservationContext,
-    RecordKind,
-    RetrievalMode,
-    RetrievalScope,
-    TextSpanPiece,
-    TextSpanSelector,
-)
-from sensemem.api.responses import ContextBundleResponse
-from sensemem.cli import _bundle_document
-from sensemem.exceptions import ModelError, ValidationError
-from sensemem.infrastructure.local.store import StoredTextSelector
-from sensemem.infrastructure.local.store.index import IndexOutbox
-from sensemem.infrastructure.local.zvec_index import IndexHit
+from sensemem import EmbedTask, Memory, MemorySettings, Modality
 from sensemem.kernel.content import contextual_text_key_descriptors, contextual_text_keys
-from sensemem.models.base import EmbedTask, ModelInput
+from sensemem.models.base import ModelInput
 
 REFERENCE = datetime(2026, 9, 9, tzinfo=timezone.utc)
-
-
-@pytest.mark.parametrize("score", [True, "0.5", None])
-def test_context_excerpt_rejects_non_numeric_scores_with_validation_error(score: object) -> None:
-    source = "source"
-    piece = TextSpanPiece(
-        role="body",
-        start_codepoint=0,
-        end_codepoint=len(source),
-        source_text=source,
-        sha256=hashlib.sha256(source.encode()).hexdigest(),
-    )
-    selector = TextSpanSelector(
-        parent_content_sha256=hashlib.sha256(source.encode()).hexdigest(),
-        embedding_input_sha256=hashlib.sha256(source.encode()).hexdigest(),
-        recipe_version="test-v1",
-        pieces=(piece,),
-    )
-
-    with pytest.raises(ValidationError, match="score must be between zero and one"):
-        ContextExcerpt(
-            source_memory_id="memory",
-            matched_index_id="embedding",
-            content=source,
-            selector=selector,
-            score=score,  # type: ignore[arg-type]
-            created_at=REFERENCE,
-        )
 
 
 class _PartEmbedder:
@@ -78,67 +22,21 @@ class _PartEmbedder:
     embedding_dimension = 2
     embedding_capabilities = frozenset({Modality.TEXT})
 
-    def __init__(self, *, reject_long_documents: bool = False) -> None:
-        self.reject_long_documents = reject_long_documents
-        self.calls: list[tuple[EmbedTask, tuple[str, ...]]] = []
-
     def embed(
         self,
         inputs: Sequence[ModelInput],
         task: EmbedTask = EmbedTask.DOCUMENT,
     ) -> tuple[tuple[float, ...], ...]:
         batch = tuple(inputs)
-        self.calls.append((task, tuple(value.text for value in batch)))
-        if (
-            task is EmbedTask.DOCUMENT
-            and self.reject_long_documents
-            and any(len(value.text) > 3_000 for value in batch)
-        ):
-            raise ModelError("fixture document is too large", reason="payload_too_large")
         vectors = []
         for value in batch:
             if task is EmbedTask.QUERY or (
-                "TARGET CLAIM says" in value.text
-                and len(value.text) < 3_000
-                and not value.text.startswith("DERIVED TARGET")
+                "TARGET CLAIM says" in value.text and len(value.text) < 3_000
             ):
                 vectors.append((1.0, 0.0))
-            elif value.text.startswith("DERIVED TARGET"):
-                vectors.append((0.99, math.sqrt(1.0 - 0.99**2)))
             else:
                 vectors.append((0.0, 1.0))
         return tuple(vectors)
-
-    def close(self) -> None:
-        return None
-
-
-class _DerivedFormer:
-    formation_capabilities = frozenset({Modality.TEXT})
-    formation_model = "excerpt-formation"
-    formation_space = "excerpt-formation:v1"
-
-    def form(self, inputs: Sequence[FormationInput]) -> tuple[tuple[FormationProposal, ...], ...]:
-        proposals: list[tuple[FormationProposal, ...]] = []
-        for position, value in enumerate(inputs):
-            if position == 0:
-                proposals.append(())
-                continue
-            proposals.append(
-                (
-                    FormationProposal(
-                        kind=RecordKind.STATE,
-                        content="DERIVED TARGET says the gate is open",
-                        subject="gate",
-                        predicate="status",
-                        value="open",
-                        confidence=0.9,
-                        valid_from=datetime(2026, 1, 1, tzinfo=timezone.utc),
-                        evidence_ids=(value.memory_id, inputs[0].memory_id),
-                    ),
-                )
-            )
-        return tuple(proposals)
 
     def close(self) -> None:
         return None
@@ -154,106 +52,12 @@ def _long_source() -> str:
     )
 
 
-def _memory(data_dir: Path, *, former: _DerivedFormer | None = None) -> Memory:
+def _memory(data_dir: Path) -> Memory:
     return Memory(
         data_dir,
         embedder=_PartEmbedder(),
-        former=former,
         settings=MemorySettings(minimum_relevance=0.0),
     )
-
-
-def test_quantized_excerpt_follows_the_exact_winning_part(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    class QuantizedEmbedder(_PartEmbedder):
-        embedding_dimension = 64
-        embedding_space = "excerpt-test:64"
-
-        def embed(
-            self, inputs: Sequence[ModelInput], task: EmbedTask = EmbedTask.DOCUMENT
-        ) -> tuple[tuple[float, ...], ...]:
-            return tuple(vector + (0.0,) * 62 for vector in super().embed(inputs, task))
-
-    with Memory(
-        tmp_path,
-        embedder=QuantizedEmbedder(),
-        settings=MemorySettings(
-            index_quantization=IndexQuantization.INT8,
-            retrieval_mode=RetrievalMode.DENSE,
-            minimum_relevance=0.85,
-        ),
-    ) as memory:
-        record = memory.add(_long_source(), occurred_at=REFERENCE)
-        documents = memory._store.index.read_memory_index_documents((record.id,))
-        by_id = {document.embedding.embedding_id: document for document in documents}
-        unrelated = next(
-            document
-            for document in documents
-            if document.embedding.object_part > 0 and document.embedding.values[0] == 0.0
-        )
-        monkeypatch.setattr(
-            memory._index,
-            "search",
-            lambda *_args, **_kwargs: (
-                IndexHit(id=unrelated.embedding.embedding_id, relevance=0.2, confidence=0.6),
-            ),
-        )
-        bundle = memory.compile(
-            "TARGET CLAIM",
-            budget=ContextBudget(max_chars=3_000, max_items=1),
-            reference_at=REFERENCE,
-            allow_partial_sources=True,
-        )
-
-    assert len(bundle.excerpts) == 1
-    excerpt = bundle.excerpts[0]
-    assert excerpt.source_memory_id == record.id
-    assert "TARGET CLAIM" in excerpt.content
-    assert excerpt.matched_index_id != unrelated.embedding.embedding_id
-    assert by_id[excerpt.matched_index_id].embedding.values[0] == 1.0
-
-
-@pytest.mark.parametrize("rebuild", ("missing_index", "quantization"))
-def test_index_rebuild_preserves_exact_excerpts_without_reembedding(
-    tmp_path: Path, rebuild: str
-) -> None:
-    with _memory(tmp_path) as memory:
-        record = memory.add(_long_source(), occurred_at=REFERENCE)
-        before = memory.compile(
-            "TARGET CLAIM",
-            budget=ContextBudget(max_chars=3_000, max_items=1),
-            reference_at=REFERENCE,
-            allow_partial_sources=True,
-        )
-    assert len(before.excerpts) == 1
-
-    embedder = _PartEmbedder()
-    if rebuild == "missing_index":
-        shutil.rmtree(tmp_path / "zvec")
-
-    with Memory(
-        tmp_path,
-        embedder=embedder,
-        settings=MemorySettings(
-            minimum_relevance=0.0,
-            index_quantization=(
-                IndexQuantization.INT8 if rebuild == "quantization" else IndexQuantization.NONE
-            ),
-        ),
-    ) as memory:
-        after = memory.compile(
-            "TARGET CLAIM",
-            budget=ContextBudget(max_chars=3_000, max_items=1),
-            reference_at=REFERENCE,
-            allow_partial_sources=True,
-        )
-
-    assert all(task is not EmbedTask.DOCUMENT for task, _inputs in embedder.calls)
-    assert len(after.excerpts) == 1
-    assert after.excerpts[0].source_memory_id == record.id
-    assert after.excerpts[0].selector == before.excerpts[0].selector
-    assert after.excerpts[0].content == before.excerpts[0].content
 
 
 def test_text_keys_preserve_chunk_width_overlap_and_heading() -> None:
@@ -329,310 +133,3 @@ def test_new_raw_parts_store_digest_bound_selectors_without_source_text(tmp_path
                 connection.execute("SELECT COUNT(*) FROM embedding_text_span_pieces").fetchone()[0]
                 == 0
             )
-
-
-def test_compile_returns_an_excerpt_only_when_the_full_raw_record_cannot_fit(
-    tmp_path: Path,
-) -> None:
-    source = _long_source()
-    with _memory(tmp_path) as memory:
-        record = memory.add(source, occurred_at=REFERENCE)
-        compact = memory.compile(
-            "TARGET CLAIM",
-            budget=ContextBudget(max_chars=3_000, max_items=1),
-            reference_at=REFERENCE,
-            allow_partial_sources=True,
-        )
-        roomy = memory.compile(
-            "TARGET CLAIM",
-            budget=ContextBudget(max_chars=8_000, max_items=1),
-            reference_at=REFERENCE,
-            allow_partial_sources=True,
-        )
-
-    assert compact.hits == ()
-    assert len(compact.excerpts) == 1
-    excerpt = compact.excerpts[0]
-    assert isinstance(excerpt, ContextExcerpt)
-    assert excerpt.source_memory_id == record.id
-    assert "TARGET CLAIM says the gate is open" in excerpt.content
-    assert "withdrawn and the gate is closed" not in excerpt.content
-    assert "omitted source text" in excerpt.content
-    assert "omitted text may qualify it" in compact.render()
-    assert "offsets " in compact.render() and "body:" in compact.render()
-    assert excerpt.matched_index_id not in compact.render()
-    assert compact.chars >= len(compact.render())
-    assert compact.chars <= compact.budget.max_chars
-    assert compact.omitted == 0
-    rendered = compact.render()
-    document = compact.document()
-    presentation = compact.compact()
-    partial = next(symbol for symbol in presentation.symbols if symbol.stable_id == record.id)
-    assert partial.coverage is ContextSymbolCoverage.PARTIAL
-    assert partial.selector == excerpt.selector
-    assert partial.roles == (ContextSymbolRole.EXCERPT,)
-    assert presentation.resolve_citation(partial.symbol).selector == excerpt.selector
-    assert f"partial source {partial.symbol}" in presentation.text
-    assert f"1/{compact.budget.max_items} items" in presentation.text
-    assert excerpt.matched_index_id not in presentation.text
-    assert compact.render() == rendered
-    assert compact.document() == document
-    assert len(roomy.hits) == 1
-    assert roomy.hits[0].id == record.id
-    assert roomy.excerpts == ()
-
-
-def test_partial_sources_are_explicit_opt_in_and_default_skips_selector_reads(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    reads: list[tuple[str, ...]] = []
-    original = IndexOutbox.read_text_selectors
-
-    def tracked(
-        store: IndexOutbox,
-        embedding_ids: Sequence[str],
-    ) -> dict[str, tuple[StoredTextSelector, ...]]:
-        reads.append(tuple(embedding_ids))
-        return original(store, embedding_ids)
-
-    monkeypatch.setattr(IndexOutbox, "read_text_selectors", tracked)
-    with _memory(tmp_path) as memory:
-        memory.add(_long_source(), occurred_at=REFERENCE)
-        default = memory.compile(
-            "TARGET CLAIM",
-            budget=ContextBudget(max_chars=3_000, max_items=1),
-            reference_at=REFERENCE,
-        )
-        assert reads == []
-        with closing(sqlite3.connect(tmp_path / "state.sqlite3")) as connection, connection:
-            failures_after_default = connection.execute(
-                "SELECT COUNT(*) FROM query_failures"
-            ).fetchone()[0]
-        enabled = memory.compile(
-            "TARGET CLAIM",
-            budget=ContextBudget(max_chars=3_000, max_items=1),
-            reference_at=REFERENCE,
-            allow_partial_sources=True,
-        )
-        with pytest.raises(ValidationError, match="allow_partial_sources must be a boolean"):
-            memory.compile(
-                "TARGET CLAIM",
-                allow_partial_sources=1,  # type: ignore[arg-type]
-            )
-
-    assert default.hits == ()
-    assert default.excerpts == ()
-    assert default.omitted == 1
-    assert failures_after_default == 1
-    assert enabled.hits == ()
-    assert len(enabled.excerpts) == 1
-    assert len(reads) == 1
-
-
-def test_excerpt_only_bundle_does_not_claim_its_memory_type_is_missing(tmp_path: Path) -> None:
-    with _memory(tmp_path) as memory:
-        memory.add(_long_source(), occurred_at=REFERENCE)
-        bundle = memory.compile(
-            "TARGET CLAIM",
-            budget=ContextBudget(
-                max_chars=3_000,
-                max_items=1,
-                memory_types=frozenset({MemoryCategory.SEMANTIC}),
-            ),
-            reference_at=REFERENCE,
-            allow_partial_sources=True,
-        )
-
-    assert bundle.hits == ()
-    assert len(bundle.excerpts) == 1
-    assert not any(
-        item.kind.value == "section_empty"
-        and item.detail == "the facts section is empty: no semantic memory was included"
-        for item in bundle.unknowns
-    )
-    assert all("no semantic memory was included" not in item.detail for item in bundle.unknowns)
-
-
-def test_an_excerpt_cannot_satisfy_a_derived_full_record_closure(tmp_path: Path) -> None:
-    with _memory(tmp_path, former=_DerivedFormer()) as memory:
-        source, _secondary = memory.add_many(
-            (_long_source(), "A second source grounds the derived assertion."),
-            occurred_at=(REFERENCE, REFERENCE),
-        )
-        derived = next(
-            hit
-            for hit in memory.search("TARGET CLAIM", limit=10, reference_at=REFERENCE).hits
-            if hit.context is not None and hit.context.kind is RecordKind.STATE
-        )
-        compact = memory.compile(
-            "TARGET CLAIM",
-            budget=ContextBudget(max_chars=3_000, max_items=2),
-            reference_at=REFERENCE,
-            allow_partial_sources=True,
-        )
-
-    assert source.id not in {hit.id for hit in compact.hits}
-    assert [value.source_memory_id for value in compact.excerpts] == [source.id]
-    assert derived.id not in {hit.id for hit in compact.hits}
-    assert compact.excerpts[0].source_memory_id != derived.id
-    assert compact.render().count(source.id) == 1
-
-
-def test_scope_filtering_happens_before_excerpt_selection(tmp_path: Path) -> None:
-    before_write = datetime.now(timezone.utc)
-    with _memory(tmp_path) as memory:
-        memory.add(
-            _long_source(),
-            context=ObservationContext(
-                place_id="studio",
-                valid_from=datetime(2026, 1, 1, tzinfo=timezone.utc),
-                valid_until=datetime(2027, 1, 1, tzinfo=timezone.utc),
-            ),
-            occurred_at=REFERENCE,
-        )
-        after_write = datetime.now(timezone.utc)
-        excluded = memory.compile(
-            "TARGET CLAIM",
-            budget=ContextBudget(max_chars=3_000, max_items=1),
-            reference_at=REFERENCE,
-            scope=RetrievalScope(place_id="elsewhere"),
-            allow_partial_sources=True,
-        )
-        included = memory.compile(
-            "TARGET CLAIM",
-            budget=ContextBudget(max_chars=3_000, max_items=1),
-            reference_at=REFERENCE,
-            scope=RetrievalScope(
-                place_id="studio",
-                valid_at=REFERENCE,
-                known_at=after_write,
-            ),
-            allow_partial_sources=True,
-        )
-        before_known = memory.compile(
-            "TARGET CLAIM",
-            budget=ContextBudget(max_chars=3_000, max_items=1),
-            reference_at=REFERENCE,
-            scope=RetrievalScope(known_at=before_write),
-            allow_partial_sources=True,
-        )
-        after_validity = memory.compile(
-            "TARGET CLAIM",
-            budget=ContextBudget(max_chars=3_000, max_items=1),
-            reference_at=REFERENCE,
-            scope=RetrievalScope(valid_at=datetime(2027, 2, 1, tzinfo=timezone.utc)),
-            allow_partial_sources=True,
-        )
-        wrong_identity = memory.compile(
-            "TARGET CLAIM",
-            budget=ContextBudget(max_chars=3_000, max_items=1),
-            reference_at=REFERENCE,
-            scope=RetrievalScope(identity_id="identity_missing"),
-            allow_partial_sources=True,
-        )
-
-    assert excluded.excerpts == ()
-    assert before_known.excerpts == ()
-    assert after_validity.excerpts == ()
-    assert wrong_identity.excerpts == ()
-    assert included.excerpts
-    assert included.places == ("studio",)
-
-
-def test_parent_content_tampering_disables_only_the_excerpt(tmp_path: Path) -> None:
-    with _memory(tmp_path) as memory:
-        record = memory.add(_long_source(), occurred_at=REFERENCE)
-        with closing(sqlite3.connect(tmp_path / "state.sqlite3")) as connection, connection:
-            connection.execute(
-                "UPDATE memory_records SET content = content || ' tampered' WHERE memory_id = ?",
-                (record.id,),
-            )
-            connection.commit()
-
-        bundle = memory.compile(
-            "TARGET CLAIM",
-            budget=ContextBudget(max_chars=3_000, max_items=1),
-            reference_at=REFERENCE,
-            allow_partial_sources=True,
-        )
-
-    assert bundle.hits == ()
-    assert bundle.excerpts == ()
-    assert bundle.omitted == 1
-
-
-@pytest.mark.parametrize(
-    ("statement", "parameters"),
-    (
-        (
-            "UPDATE embedding_text_selectors SET parent_content_sha256 = ?",
-            ("0" * 64,),
-        ),
-        (
-            "UPDATE embedding_text_selectors SET embedding_input_sha256 = ?",
-            ("0" * 64,),
-        ),
-        (
-            "UPDATE embedding_text_selectors SET recipe_version = ?",
-            ("unknown-recipe",),
-        ),
-        (
-            "UPDATE embedding_text_span_pieces SET piece_sha256 = ?",
-            ("0" * 64,),
-        ),
-    ),
-)
-def test_selector_tampering_disables_excerpt_but_preserves_full_memory(
-    tmp_path: Path,
-    statement: str,
-    parameters: tuple[str, ...],
-) -> None:
-    with _memory(tmp_path) as memory:
-        record = memory.add(_long_source(), occurred_at=REFERENCE)
-        with closing(sqlite3.connect(tmp_path / "state.sqlite3")) as connection, connection:
-            connection.execute(statement, parameters)
-            connection.commit()
-
-        compact = memory.compile(
-            "TARGET CLAIM",
-            budget=ContextBudget(max_chars=3_000, max_items=1),
-            reference_at=REFERENCE,
-            allow_partial_sources=True,
-        )
-        roomy = memory.compile(
-            "TARGET CLAIM",
-            budget=ContextBudget(max_chars=8_000, max_items=1),
-            reference_at=REFERENCE,
-            allow_partial_sources=True,
-        )
-
-    assert compact.excerpts == ()
-    assert compact.omitted == 1
-    assert [hit.id for hit in roomy.hits] == [record.id]
-    assert roomy.excerpts == ()
-
-
-def test_excerpt_serializes_through_shared_response_and_cli_contracts(tmp_path: Path) -> None:
-    with _memory(tmp_path) as memory:
-        memory.add(_long_source(), occurred_at=REFERENCE)
-        bundle = memory.compile(
-            "TARGET CLAIM",
-            budget=ContextBudget(max_chars=3_000, max_items=1),
-            reference_at=REFERENCE,
-            allow_partial_sources=True,
-        )
-
-    response = ContextBundleResponse.model_validate(bundle.document()).model_dump(mode="json")
-    cli = _bundle_document(bundle)
-    for document in (response, cli):
-        excerpts = document["excerpts"]
-        assert isinstance(excerpts, list) and len(excerpts) == 1
-        value = excerpts[0]
-        assert isinstance(value, dict)
-        assert value["source_memory_id"] == bundle.excerpts[0].source_memory_id
-        selector = value["selector"]
-        assert isinstance(selector, dict)
-        pieces = selector["pieces"]
-        assert isinstance(pieces, list) and isinstance(pieces[0], dict)
-        assert pieces[0]["source_text"]

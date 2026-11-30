@@ -376,7 +376,6 @@ def test_event_recipe_covers_model_prompt_protocol_and_effective_controls() -> N
     )
     assert "sensemem-event-segmentation-v3" in baseline
     assert all(adapter.event_recipe != baseline for adapter in alternatives)
-    assert baseline != OpenAICompletion(generation_model="compatible-model").formation_space
 
 
 @pytest.mark.parametrize(

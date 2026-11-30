@@ -3,17 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
-from threading import Event
 from typing import Literal
 
 import pytest
 from _feature_support import TinyEmbedder
-from fixtures.events import ScriptedSegmenter
 from fixtures.events import make_chunk as _chunk
 from fixtures.live import ControlledMemory
 from PIL import Image
@@ -23,14 +21,13 @@ from examples.live.recall import LiveRecall
 from examples.live.updates import LiveEvent, LiveUpdates, Trigger
 from sensemem import (
     AsyncCaptureStream,
-    AsyncEventStream,
     Blob,
-    EventObservation,
-    EventSegment,
+    LiveWindowSnapshot,
     Memory,
+    MemoryRecord,
     MemorySettings,
     ModelError,
-    ObservationContext,
+    StreamChunk,
     StreamCommit,
     StreamEvent,
     StreamInput,
@@ -70,7 +67,6 @@ async def _commit(
         ),
         occurred_at=NOW,
         occurred_end=NOW + timedelta(seconds=2),
-        context=ObservationContext(source_id=SOURCE_ID),
         metadata={
             "event_segmentation": {
                 "event_id": event_id,
@@ -84,7 +80,7 @@ async def _commit(
             }
         },
     )
-    return StreamCommit(record, None, pending_settlement=True)
+    return StreamCommit(record, None, stream_id=SOURCE_ID, pending_settlement=True)
 
 
 async def test_native_events_publish_context_without_an_optional_response_assessor(
@@ -128,17 +124,16 @@ async def test_committed_visual_window_triggers_event_while_audiovisual_activity
         }
 
     updates = LiveUpdates(memory, recall, assess)
-    activity = AsyncEventStream(
-        memory,
-        segmenter=ScriptedSegmenter(
-            [(EventSegment(1, "The surrounding activity is ongoing.", complete=False),)]
-        ),
-        capture=True,
-        context=ObservationContext(source_id=SOURCE_ID),
-        checkpoint_path=tmp_path / "ongoing-activity.json",
+    initial_chunk = _chunk(0)
+    _snapshot, sealed = await memory.ingest_chunk(
+        StreamChunk(
+            stream_id=SOURCE_ID,
+            occurred_at=initial_chunk.occurred_at,
+            occurred_end=initial_chunk.occurred_end,
+            media=initial_chunk.media,
+        )
     )
-    await activity.append(_chunk(0))
-    assert [commit async for commit in activity.process()] == []
+    assert sealed is None
     assert updates.latest is None and received.empty()
 
     originals: list[bytes] = []
@@ -162,7 +157,6 @@ async def test_committed_visual_window_triggers_event_while_audiovisual_activity
                 ),
                 occurred_at=started,
                 occurred_end=ended,
-                context=ObservationContext(source_id=SOURCE_ID),
                 interpretation=summary,
                 metadata={
                     "visual_observation": {
@@ -181,11 +175,10 @@ async def test_committed_visual_window_triggers_event_while_audiovisual_activity
     (commit,) = commits
     assert commit.pending_settlement and "event_segmentation" not in commit.record.metadata
     assert commit.record.occurred_at == started and commit.record.occurred_end == ended
-    assert commit.record.context is not None and commit.record.context.source_id == SOURCE_ID
     assert len(commit.record.assets) == frame_count
     for asset, original in zip(commit.record.assets, originals, strict=True):
         assert (await memory.read_asset(commit.record.id, asset.id)).data == original
-    updates.observe(commit)
+    updates.observe(replace(commit, stream_id=SOURCE_ID))
     event = await asyncio.wait_for(received.get(), 3)
     remaining = [await asyncio.wait_for(received.get(), 3) for _ in range(2)]
     context = next(message for message in remaining if message["type"] == "context")
@@ -200,7 +193,7 @@ async def test_committed_visual_window_triggers_event_while_audiovisual_activity
     assert context["evidence_ids"] == candidate["evidence_ids"] == [commit.record.id]
     assert candidate["trigger"] == "visual"
     assert assessed[0].modalities == ("image",)
-    assert activity.positions == {"default": _chunk(0).occurred_end}
+    assert (await memory.live_window(stream_id=SOURCE_ID))[0].chunk_count == 1
     await updates.close()
     await recall.close()
 
@@ -474,9 +467,8 @@ async def test_changed_revision_rejects_context_that_was_already_in_flight(
     assert len(contexts) == 1 and contexts[0]["memory_revision"] == 1
 
 
-async def test_provisional_native_segments_never_become_events_and_capture_keeps_appending(
+async def test_provisional_chunks_wait_for_flush_and_capture_close_waits_for_assessment(
     memory: ControlledMemory,
-    tmp_path: Path,
 ) -> None:
 
     entered = asyncio.Event()
@@ -490,127 +482,99 @@ async def test_provisional_native_segments_never_become_events_and_capture_keeps
         await release.wait()
 
     updates = LiveUpdates(memory, recall, assess)
-    segmenter = ScriptedSegmenter(
-        [
-            (EventSegment(1, "Activity is unfinished", complete=False),),
-            (EventSegment(2, "Activity is complete"),),
-            (),
-            (),
-        ]
-    )
-    stream = AsyncEventStream(
-        memory,
-        segmenter=segmenter,
-        capture=True,
-        context=ObservationContext(source_id=SOURCE_ID),
-        checkpoint_path=tmp_path / "capture.json",
-    )
-    await stream.append(_chunk(0))
-    assert [commit async for commit in stream.process()] == []
-    assert updates.latest is None and not assessed
     capture = EventCapture(
-        stream,
+        memory,
+        SOURCE_ID,
         asyncio.Event(),
         updates.observe,
     )
+    await capture.push(_chunk(0))
     await capture.push(_chunk(1))
+    await asyncio.sleep(0.05)
+    assert updates.latest is None and not assessed
+    await capture.finish()
+    await capture.wait()
     await asyncio.wait_for(entered.wait(), 3)
-    await asyncio.wait_for(capture.push(_chunk(2)), 3)
-    assert capture.stream.positions["default"] == _chunk(2).occurred_end
     assert len(assessed) == 1
     closing = asyncio.create_task(updates.close())
     await asyncio.sleep(0)
     assert not closing.done()
     release.set()
     await closing
-    await capture.finish()
-    await capture.wait()
     await recall.close()
 
 
-async def test_capture_pushes_failure_and_unfinished_eof_state_without_committing_a_memory(
+async def test_capture_pushes_failure_and_recovers_without_dropping_subsequent_chunks(
     memory: ControlledMemory,
-    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
 
     states: list[tuple[bool, bool]] = []
     commits: list[StreamCommit] = []
-    segmenter = ScriptedSegmenter(
-        [
-            ModelError("private model response", reason="timeout"),
-            (EventSegment(1, "Activity remains unfinished", complete=False),),
-            (EventSegment(2, "Activity remains unfinished", complete=False),),
-        ]
-    )
+    attempts = 0
+    real_ingest = memory.ingest_chunk
+
+    async def fail_first(
+        chunk: StreamChunk,
+    ) -> tuple[LiveWindowSnapshot, MemoryRecord | None]:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise ModelError("private model response", reason="timeout")
+        return await real_ingest(chunk)
+
+    monkeypatch.setattr(memory, "ingest_chunk", fail_first)
     capture = EventCapture(
-        AsyncEventStream(
-            memory,
-            segmenter=segmenter,
-            capture=True,
-            checkpoint_path=tmp_path / "failed-capture.json",
-        ),
+        memory,
+        SOURCE_ID,
         asyncio.Event(),
         observe=commits.append,
         changed=lambda: states.append((capture.processing, capture.failure is not None)),
     )
-    before = (await memory.list()).items
     await capture.push(_chunk(0))
     with pytest.raises(ModelError, match="private model response"):
         await asyncio.wait_for(capture.wait(), 3)
     assert states == [(True, False), (False, True)]
-    assert capture.stream.positions["default"] == _chunk(0).occurred_end
     await capture.push(_chunk(1))
     await capture.finish()
     await asyncio.wait_for(capture.wait(), 3)
     assert states[-2:] == [(True, True), (False, False)]
     assert capture.closed and capture.failure is None
-    assert not commits and (await memory.list()).items == before
+    assert len(commits) == 1 and commits[0].stream_id == SOURCE_ID
 
 
-async def test_capture_state_pushes_do_not_wait_for_semantic_analysis_to_accept_input(
+async def test_capture_state_pushes_do_not_wait_for_ingestion_to_accept_input(
     memory: ControlledMemory,
-    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
 
-    class BlockingSegmenter:
-        event_model = "blocked-live-state-fixture"
-        event_recipe = "blocked-live-state-fixture:v1"
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    real_ingest = memory.ingest_chunk
 
-        def __init__(self) -> None:
-            self.entered = Event()
-            self.release = Event()
+    async def blocked_ingest(
+        chunk: StreamChunk,
+    ) -> tuple[LiveWindowSnapshot, MemoryRecord | None]:
+        entered.set()
+        await asyncio.wait_for(release.wait(), 5)
+        return await real_ingest(chunk)
 
-        def segment_events(
-            self,
-            observations: Sequence[EventObservation],
-            *,
-            end_of_stream: bool = False,
-        ) -> tuple[EventSegment, ...]:
-            self.entered.set()
-            assert self.release.wait(5), "test did not release semantic analysis"
-            return ()
-
+    monkeypatch.setattr(memory, "ingest_chunk", blocked_ingest)
     states: list[bool] = []
-    segmenter = BlockingSegmenter()
     capture = EventCapture(
-        AsyncEventStream(
-            memory,
-            segmenter=segmenter,
-            capture=True,
-            checkpoint_path=tmp_path / "blocked-capture.json",
-        ),
+        memory,
+        SOURCE_ID,
         asyncio.Event(),
         changed=lambda: states.append(capture.processing),
     )
     try:
         await capture.push(_chunk(0))
-        assert await asyncio.to_thread(segmenter.entered.wait, 3)
+        await asyncio.wait_for(entered.wait(), 3)
         assert states == [True]
         await asyncio.wait_for(capture.push(_chunk(1)), 3)
-        assert capture.stream.positions["default"] == _chunk(1).occurred_end
-        assert not segmenter.release.is_set()
+        assert not release.is_set()
     finally:
-        segmenter.release.set()
+        release.set()
         await capture.finish()
         await asyncio.wait_for(capture.wait(), 3)
     assert states[-1] is False and capture.failure is None

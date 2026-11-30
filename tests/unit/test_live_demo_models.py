@@ -32,9 +32,7 @@ def test_live_embedding_recipe_preserves_multimodal_messages_wire_format(
         (Path(__file__).parents[2] / "examples/live/config.example.json").read_text()
     )
     # Only the embedding slot is exercised, so no hosted-model credential is needed.
-    config = config.model_copy(
-        update={"data_dir": tmp_path, "generation": None, "formation": None, "consolidation": None}
-    )
+    config = config.model_copy(update={"data_dir": tmp_path, "generation": None})
     assets: list[AssetRef] = []
     parts: list[dict[str, object]] = [{"type": "text", "text": "Remember this."}]
     for modality, media_type in (

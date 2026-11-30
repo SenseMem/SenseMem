@@ -21,8 +21,6 @@ import sensemem.recipes as recipes
 from sensemem import AssetRef, Modality, ModelInput
 from sensemem.models.openai_completion import OpenAICompletion
 from sensemem.prompts import generation as prompts
-from sensemem.semantics import RecordSemantics
-from sensemem.types import EvidenceBasis, RecordKind
 
 _Policy = Literal["include", "context_when_supplied"]
 
@@ -80,15 +78,6 @@ def test_configured_final_view_preserves_other_sources_metadata_and_original_hit
     image, mixed_image = _image(tmp_path, "image"), _image(tmp_path, "mixed-image")
     video = _asset(tmp_path, "video", Modality.VIDEO, "video/mp4", b"first clip")
     omitted_video = _asset(tmp_path, "mixed-video", Modality.VIDEO, "video/mp4", b"second clip")
-    context = RecordSemantics(
-        kind=RecordKind.OBSERVATION,
-        basis=EvidenceBasis.OBSERVATION,
-        confidence=1.0,
-        valid_from=None,
-        valid_until=None,
-        recorded_at=NOW,
-        subject="typed subject",
-    )
     hits = (
         replace(
             _search_hit(),
@@ -99,7 +88,6 @@ def test_configured_final_view_preserves_other_sources_metadata_and_original_hit
             assets=(image,),
             modality=Modality.IMAGE,
             metadata={"source_id": "public-image", "application_field": "kept"},
-            context=context,
         ),
         replace(_search_hit(), id="text", content="Original text source."),
         replace(
@@ -186,7 +174,6 @@ def test_configured_final_view_preserves_other_sources_metadata_and_original_hit
         )
     assert all("auxiliary_source_text" not in memory for memory in memories[1:])
     assert memories[0]["metadata"] == dict(hits[0].metadata)
-    assert cast(dict[str, object], memories[0]["context"])["subject"] == "typed subject"
     assert memories[0]["created_at"] == NOW.isoformat()
     assert all("inspection_memory_id" not in memory for memory in memories)
     assert all("inspection_assets" not in memory for memory in memories)

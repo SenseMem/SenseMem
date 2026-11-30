@@ -24,13 +24,11 @@ from sensemem import (
     AsyncAudioStream,
     AsyncCaptureStream,
     AsyncMemory,
-    AsyncOmniPrefetch,
     AsyncVisionStream,
     AudioBoundary,
     AudioStreamPacket,
     Blob,
     EmbedTask,
-    EvidenceBasis,
     Memory,
     MemoryCategory,
     MemoryRecord,
@@ -56,6 +54,7 @@ from sensemem import (
     VisionStreamPacket,
 )
 from sensemem.infrastructure.local.zvec_index import ZvecIndex
+from sensemem.streams import _LiveSearchPrefetch
 
 
 async def _events(*values: StreamEvent) -> AsyncIterator[StreamEvent]:
@@ -479,7 +478,7 @@ async def test_retrieval_failure_is_visible_without_losing_the_final_observation
     async def fail_search(*_args: object, **_kwargs: object) -> object:
         raise StorageError("index unavailable")
 
-    monkeypatch.setattr(memory, "search", fail_search)
+    monkeypatch.setattr(memory, "search_events", fail_search)
     try:
         commits = [
             value
@@ -512,7 +511,7 @@ async def test_cancellation_during_final_retrieval_never_writes(
         await release.wait()
         return SearchResult(hits=())
 
-    monkeypatch.setattr(memory, "search", block_search)
+    monkeypatch.setattr(memory, "search_events", block_search)
 
     async def collect() -> list[object]:
         return [
@@ -620,6 +619,7 @@ async def test_cancellation_wins_after_a_started_final_write_fails(
 
 @pytest.mark.asyncio
 async def test_a_rejected_final_query_still_drains_its_speculative_search(
+    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     memory = AsyncMemory(
@@ -627,14 +627,14 @@ async def test_a_rejected_final_query_still_drains_its_speculative_search(
     )
     frame = tmp_path / "frame.png"
     frame.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
-    prefetches: list[AsyncOmniPrefetch] = []
+    prefetches: list[_LiveSearchPrefetch] = []
     build = AsyncCaptureStream._prefetch_for
 
     def record(
         self: AsyncCaptureStream,
-        active: dict[str, AsyncOmniPrefetch],
+        active: dict[str, _LiveSearchPrefetch],
         stream_id: str,
-    ) -> AsyncOmniPrefetch:
+    ) -> _LiveSearchPrefetch:
         prefetch = build(self, active, stream_id)
         if prefetch not in prefetches:
             prefetches.append(prefetch)
@@ -642,7 +642,7 @@ async def test_a_rejected_final_query_still_drains_its_speculative_search(
 
     # A Path is legal in StreamInput but rejected as a speculative snapshot, so finalize()
     # raises before it closes and drains the worker it started for the earlier UPDATE.
-    AsyncCaptureStream._prefetch_for = record  # type: ignore[method-assign,assignment]
+    monkeypatch.setattr(AsyncCaptureStream, "_prefetch_for", record)
     try:
         await memory.add("the key is in the blue toolbox")
         commits = [
@@ -660,10 +660,12 @@ async def test_a_rejected_final_query_still_drains_its_speculative_search(
         ]
         assert len(commits) == 1
         assert commits[0].retrieval_error == ValidationError.code
-        assert [prefetch._closed for prefetch in prefetches] == [True]
-        assert all(prefetch._worker is None or prefetch._worker.done() for prefetch in prefetches)
+        assert [prefetch._coalescer._closed for prefetch in prefetches] == [True]
+        assert all(
+            prefetch._coalescer._worker is None or prefetch._coalescer._worker.done()
+            for prefetch in prefetches
+        )
     finally:
-        AsyncCaptureStream._prefetch_for = build  # type: ignore[method-assign]
         await memory.close()
 
 
@@ -684,11 +686,11 @@ async def test_streamed_observations_carry_the_pose_sampled_at_each_boundary(
     poses = iter(
         (
             ObservationContext(
-                basis=EvidenceBasis.OBSERVATION,
+                place_id="workshop",
                 spatial=SpatialContext(frame_id="map", anchor=SpatialAnchor.OBSERVER, x=1.0, y=2.0),
             ),
             ObservationContext(
-                basis=EvidenceBasis.OBSERVATION,
+                place_id="kitchen",
                 spatial=SpatialContext(frame_id="map", anchor=SpatialAnchor.OBSERVER, x=9.0, y=8.0),
             ),
         )
@@ -713,11 +715,7 @@ async def test_streamed_observations_carry_the_pose_sampled_at_each_boundary(
         assert len(commits) == 2
         records = [await memory.get(commit.record.id) for commit in commits]
         assert [record.memory_type for record in records] == [MemoryCategory.EPISODIC] * 2
-        spatial = [record.context.spatial for record in records if record.context is not None]
-        assert [(value.x, value.y) for value in spatial if value is not None] == [
-            (1.0, 2.0),
-            (9.0, 8.0),
-        ]
+        assert [record.place_id for record in records] == ["workshop", "kitchen"]
 
         heard = [
             value
@@ -725,9 +723,10 @@ async def test_streamed_observations_carry_the_pose_sampled_at_each_boundary(
                 memory,
                 memory_type=MemoryCategory.EPISODIC,
                 context=ObservationContext(
+                    place_id="garage",
                     spatial=SpatialContext(
                         frame_id="map", anchor=SpatialAnchor.OBSERVER, x=4.0, y=5.0
-                    )
+                    ),
                 ),
             ).consume(
                 _audio_packets(
@@ -740,8 +739,7 @@ async def test_streamed_observations_carry_the_pose_sampled_at_each_boundary(
         assert len(heard) == 1
         spoken = await memory.get(heard[0].record.id)
         assert spoken.memory_type is MemoryCategory.EPISODIC
-        assert spoken.context is not None and spoken.context.spatial is not None
-        assert (spoken.context.spatial.x, spoken.context.spatial.y) == (4.0, 5.0)
+        assert spoken.place_id == "garage"
     finally:
         await memory.close()
 

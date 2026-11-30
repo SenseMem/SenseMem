@@ -130,5 +130,5 @@ Use `--arms` to compare memory strategies; use `--compare` to check a change aga
 | --- | --- |
 | Choose a dataset, judge, or input protocol | [Tasks and protocol notes](benchmarks/tasks.md) |
 | Tune a run, interpret diagnostics, resume, serve, or export | [Evaluation reference](benchmarks/reference.md) |
-| Measure storage, SDK concurrency, or consolidation | [Local measurements](benchmarks/local.md) |
+| Measure storage and SDK concurrency | [Local measurements](benchmarks/local.md) |
 | Check reader behavior with a small real-model suite | [Model quality gate](model-quality.md) |

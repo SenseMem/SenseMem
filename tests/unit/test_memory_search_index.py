@@ -11,11 +11,9 @@ import os
 import shutil
 import subprocess
 import sys
-import threading
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import TracebackType
 from typing import cast
 
 import pytest
@@ -35,33 +33,22 @@ from sensemem import (
     RankingRequest,
     RankingScore,
     RetrievalMode,
-    RetrievalScope,
     SpeakerEmbedding,
     SpeechAnalysis,
     SpeechTurn,
     StorageError,
 )
-from sensemem._telemetry import (
-    IDENTITY_NAMES_BOUND,
-    IDENTITY_NAMES_REFUSED,
-    VISION_BATCHES_FAILED,
-)
+from sensemem._telemetry import VISION_BATCHES_FAILED
 from sensemem.content import AssetRef
-from sensemem.context import evidence_cost
-from sensemem.control_values import MemoryIntent, MemoryTrigger
 from sensemem.exceptions import IndexUnavailableError, ModelError
-from sensemem.identity import SpeakerSegment
 from sensemem.infrastructure.local.store import StoredMemory
 from sensemem.infrastructure.local.store.index import IndexOutbox
 from sensemem.infrastructure.local.zvec_index import ZvecIndex
 from sensemem.kernel.derived import (
     MAX_DESCRIBE_CONTEXT_CHARACTERS,
-    OperationAssets,
-    speaker_labels,
-    speech_evidence,
     speech_retrieval_text,
 )
-from sensemem.kernel.grounding import grounding_hits
+from sensemem.kernel.grounding import evidence_cost, grounding_hits
 from sensemem.kernel.ranking import (
     LEXICAL_FULL_COVERAGE,
     RANK_CEILING,
@@ -75,7 +62,7 @@ from sensemem.models._openai_output import _visual_description
 from sensemem.perception import VisualDescription
 from sensemem.ranking_policy import LEXICAL_FULL_COVERAGE_RELEVANCE
 from sensemem.records import AnswerResult, SearchHit
-from sensemem.types import AnswerPolicy, EvidenceBasis
+from sensemem.types import AnswerPolicy
 
 _ALL_INPUT_MODALITIES = frozenset({Modality.TEXT, Modality.IMAGE, Modality.VIDEO, Modality.AUDIO})
 
@@ -427,8 +414,11 @@ def test_partial_lexical_candidate_outside_the_ann_window_gets_its_persisted_sco
         tmp_path, embedder=embedder, settings=MemorySettings(minimum_relevance=0.1)
     ) as memory:
         memory.add_many([f"distractor ordinary weather note {index}" for index in range(100)])
-        known_before_target = datetime.now(timezone.utc)
-        target = memory.add("rescue-target zibaldone drift")
+        occurred_before_target = datetime.now(timezone.utc)
+        target = memory.add(
+            "rescue-target zibaldone drift",
+            occurred_at=occurred_before_target + timedelta(seconds=1),
+        )
         target_index_id = memory._store.index.read_memory_index_documents((target.id,))[
             0
         ].embedding.embedding_id
@@ -444,10 +434,10 @@ def test_partial_lexical_candidate_outside_the_ann_window_gets_its_persisted_sco
         before_search_tasks = tuple(embedder.tasks)
         scoped = memory.search(
             "zibaldone quokka nephoscope",
-            scope=RetrievalScope(known_at=known_before_target),
+            occurred_until=occurred_before_target,
         ).hits
         assert target.id not in {hit.id for hit in scoped}
-        assert requested == [], "historically invisible parents must not be score-completed"
+        assert requested == [], "out-of-window parents must not be score-completed"
 
         traced = memory.search("zibaldone quokka nephoscope", explain=True)
         assert traced.trace is not None
@@ -464,7 +454,7 @@ def test_partial_lexical_candidate_outside_the_ann_window_gets_its_persisted_sco
             EmbedTask.QUERY,
         ]
 
-        memory.forget((target.id,))
+        memory.delete(target.id)
         requested.clear()
         assert target.id not in {
             hit.id for hit in memory.search("zibaldone quokka nephoscope").hits
@@ -1568,280 +1558,6 @@ def test_a_media_memory_derives_no_section_at_all_without_a_describer(tmp_path: 
     assert "[visual description:" not in stored
     assert stored.startswith(f"[speech identities:{asset_id}]")
     assert all("[facts:" not in value.text for value in embedder.document_inputs)
-
-
-def test_a_speaker_label_shown_to_the_describer_is_the_label_the_index_prints() -> None:
-    """speaker_labels resolves a fact's label, so it must not drift from the projection.
-
-    The projection is what writes speaker_2 into a searchable document; the label map is what
-    turns a distilled speaker_2 is called Lily back into a person. Two rules would silently
-    name the wrong one.
-    """
-    asset_id = "a" * 64
-    segments = (
-        SpeakerSegment(asset_id, 0, 900, "hello", speaker_id="identity_second"),
-        SpeakerSegment(asset_id, 900, 1800, "hi", speaker_id="identity_first"),
-        SpeakerSegment(asset_id, 1800, 2700, "again", speaker_id="identity_second"),
-    )
-    labels = speaker_labels(segments)
-    projected = speech_retrieval_text(json.dumps(speech_evidence(asset_id, segments)), asset_id)
-
-    assert labels == {"identity_second": "speaker_1", "identity_first": "speaker_2"}
-    assert projected == "speaker_1: hello\nspeaker_2: hi\nspeaker_1: again"
-
-
-def _speaker_identity(memory: Memory, memory_id: str, label: str) -> str:
-    """Resolve the identity behind one speaker_N label of a stored memory's own clip."""
-    segments = memory.perceive(memory_id, kinds=frozenset({"speech"})).speech
-    labels = speaker_labels(segments)
-    return next(identity for identity, alias in labels.items() if alias == label)
-
-
-def test_an_inferred_speaker_name_requires_support_and_retracts_with_its_sources(
-    tmp_path: Path,
-) -> None:
-    """A model-inferred name carries provenance and never impersonates host confirmation."""
-    describer = _StructuredDescriber(
-        "Shown: two people at a kitchen table",
-        "Fact: speaker_1 is called Lily",
-    )
-    with Memory(
-        tmp_path,
-        embedder=_Embedder(),
-        transcriber=_Diarised(),
-        vision_describer=describer,
-    ) as memory:
-        named = memory.add(Blob(b"kitchen-clip", "video/mp4", "kitchen.mp4"))
-        identity_id = _speaker_identity(memory, named.id, "speaker_1")
-        assert memory.identity(identity_id) is not None
-        assert memory.identity(identity_id).name is None  # type: ignore[union-attr]
-        inferred = memory.operations()[0]
-        assertion = memory.get(inferred.created_ids[0])
-        assert assertion.context is not None
-        assert assertion.context.basis is EvidenceBasis.MODEL_INFERENCE
-        assert assertion.context.confidence < 1
-        assert assertion.context.model_id == describer.vision_model
-        assert (
-            assertion.context.recipe
-            == f"sensemem-speaker-naming-v2:{describer.vision_space}:typed-v1"
-        )
-        assert assertion.context.evidence_ids == (named.id,)
-        assert inferred.trigger is MemoryTrigger.EVIDENCE
-        assert inferred.operation.evidence_ids == (named.id,)
-        assert inferred.model_id == describer.vision_model
-        corroborating = memory.add(Blob(b"another named clip", "video/mp4", "named-again.mp4"))
-        profile = memory.identity(identity_id)
-        assert profile is not None and profile.name == "Lily" and not profile.confirmed
-        assert set(profile.evidence_ids) == {named.id, corroborating.id}
-
-        # A later clip of the same voice, whose own facts say nothing about a name.
-        describer.lines = ("Shown: the same table, later",)
-        anonymous = memory.add(Blob(b"kitchen-clip-two", "video/mp4", "later.mp4"))
-        asset_id = anonymous.assets[0].id
-        projected = speech_retrieval_text(
-            _section(memory.get(anonymous.id).content, f"[speech identities:{asset_id}]"),
-            asset_id,
-        )
-
-        assert projected is not None
-        assert projected.startswith("Lily: my name is Lily")
-        assert "speaker_1" not in projected
-        # And the naming is an ordinary auditable operation, not a hidden write.
-        assert [record.operation.intent for record in memory.operations()] == [
-            MemoryIntent.IDENTIFY,
-            MemoryIntent.IDENTIFY,
-        ]
-        memory.delete(named.id)
-        profile = memory.identity(identity_id)
-        assert profile is not None and profile.name is None and not profile.confirmed
-        assert '"speaker_name":"Lily"' not in memory.get(anonymous.id).content
-        memory.register_identity(identity_id, "Mei")
-        memory.delete(corroborating.id)
-        profile = memory.identity(identity_id)
-        assert profile is not None and profile.name == "Mei" and profile.confirmed
-
-
-def test_a_stated_name_never_replaces_the_one_a_host_registered(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    """A name is what the index keys a person under, so a mishearing must not propagate.
-
-    The fact came from a model reading a transcript. Letting it overwrite a standing name would
-    rewrite every document that person appears in, from one wrong word.
-    """
-    describer = _StructuredDescriber("Shown: a kitchen table")
-    with Memory(
-        tmp_path,
-        embedder=_Embedder(),
-        transcriber=_Diarised(),
-        vision_describer=describer,
-    ) as memory:
-        first = memory.add(Blob(b"kitchen-clip", "video/mp4", "kitchen.mp4"))
-        identity_id = _speaker_identity(memory, first.id, "speaker_1")
-        memory.register_identity(identity_id, "Mei")
-
-        describer.lines = ("Shown: a kitchen table", "Fact: speaker_1 is called Lily")
-        memory.add(Blob(b"kitchen-clip-two", "video/mp4", "later.mp4"))
-
-        assert memory.identity(identity_id).name == "Mei"  # type: ignore[union-attr]
-        # Re-stating the name a person already carries is a no-op, not a second assertion.
-        describer.lines = ("Shown: a kitchen table", "Fact: speaker_1 is called Mei")
-        memory.add(Blob(b"kitchen-clip-three", "video/mp4", "later-still.mp4"))
-        assert memory.identity(identity_id).name == "Mei"  # type: ignore[union-attr]
-        assert [record.operation.intent for record in memory.operations()] == [
-            MemoryIntent.IDENTIFY
-        ]
-        assert "keeping the registered name" in caplog.text
-        assert "Lily" not in caplog.text
-        assert "Mei" not in caplog.text
-
-
-def test_a_staged_name_rechecks_the_profile_after_a_concurrent_host_registration(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    with Memory(tmp_path, embedder=_Embedder(), transcriber=_Diarised()) as memory:
-        first = memory.add(Blob(b"kitchen-clip", "video/mp4", "kitchen.mp4"))
-        identity_id = _speaker_identity(memory, first.id, "speaker_1")
-        lock = memory._storage.formation_lock
-        entering = threading.Event()
-
-        class NotifyingLock:
-            def __enter__(self) -> None:
-                entering.set()
-                lock.acquire()
-
-            def __exit__(
-                self,
-                exc_type: type[BaseException] | None,
-                exc_value: BaseException | None,
-                traceback: TracebackType | None,
-            ) -> None:
-                lock.release()
-
-        monkeypatch.setattr(memory._identities, "_formation_lock", NotifyingLock())
-        errors: list[BaseException] = []
-
-        def bind() -> None:
-            try:
-                with memory._lifecycle.operation() as lease:
-                    operation = OperationAssets(lease)
-                    operation.speaker_names[identity_id] = ("ModelName", {first.assets[0].id})
-                    memory._identities.bind_speaker_names(operation)
-            except BaseException as error:
-                errors.append(error)
-
-        worker = threading.Thread(target=bind)
-        try:
-            with lock:
-                worker.start()
-                assert entering.wait(5)
-                memory.register_identity(identity_id, "HostName")
-        finally:
-            worker.join(5)
-        assert not worker.is_alive()
-        assert errors == []
-        profile = memory.identity(identity_id)
-        assert profile is not None and profile.name == "HostName"
-
-
-def test_a_stated_name_with_a_few_words_is_bound_in_full(tmp_path: Path) -> None:
-    """A short multi-word name is not truncated to its first word.
-
-    The binding is bounded by length, not by word count: up to four words is still one name.
-    """
-    describer = _StructuredDescriber(
-        "Shown: two people at a kitchen table",
-        "Fact: speaker_1 is called Mary Jane",
-    )
-    with Memory(
-        tmp_path,
-        embedder=_Embedder(),
-        transcriber=_Diarised(),
-        vision_describer=describer,
-    ) as memory:
-        named = memory.add(Blob(b"kitchen-clip", "video/mp4", "kitchen.mp4"))
-        identity_id = _speaker_identity(memory, named.id, "speaker_1")
-
-        memory.add(Blob(b"another named clip", "video/mp4", "named-again.mp4"))
-        assert memory.identity(identity_id).name == "Mary Jane"  # type: ignore[union-attr]
-
-
-def test_a_stated_name_does_not_swallow_the_clause_that_follows_it(tmp_path: Path) -> None:
-    """A name is a handful of words, not everything up to the next period.
-
-    The old pattern captured every character up to a period or semicolon, so a fact that kept
-    talking past the name in the same sentence ("...and works in marketing") bound the whole
-    clause as the name. Bounded to a few words, that sentence fails to match at all, and nothing
-    is bound rather than something wrong.
-    """
-    describer = _StructuredDescriber(
-        "Shown: two people at a kitchen table",
-        "Fact: speaker_1 is called Lily and works in marketing",
-    )
-    with Memory(
-        tmp_path,
-        embedder=_Embedder(),
-        transcriber=_Diarised(),
-        vision_describer=describer,
-    ) as memory:
-        named = memory.add(Blob(b"kitchen-clip", "video/mp4", "kitchen.mp4"))
-        identity_id = _speaker_identity(memory, named.id, "speaker_1")
-
-        assert memory.identity(identity_id).name is None  # type: ignore[union-attr]
-        assert memory.operations() == ()
-
-
-def test_a_fact_naming_a_label_nobody_produced_is_counted_not_silently_dropped(
-    tmp_path: Path,
-) -> None:
-    """A fact naming speaker_5 when the clip only produced two speakers names nobody.
-
-    That drop used to vanish with no trace once the label failed to resolve to an identity.
-    It is the same kind of event as the "already named" refusal _bind_speaker_names already
-    counted, so both land on IDENTITY_NAMES_REFUSED.
-    """
-    describer = _StructuredDescriber(
-        "Shown: two people at a kitchen table",
-        "Fact: speaker_5 is called Nobody",
-    )
-    provider = TracerProvider()
-    exporter = InMemorySpanExporter()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    with Memory(
-        tmp_path,
-        embedder=_Embedder(),
-        transcriber=_Diarised(),
-        vision_describer=describer,
-        tracer=provider.get_tracer("test"),
-    ) as memory:
-        memory.add(Blob(b"kitchen-clip", "video/mp4", "kitchen.mp4"))
-    provider.shutdown()
-
-    spans = [
-        span for span in exporter.get_finished_spans() if span.name == "sensemem.identity.names"
-    ]
-    assert len(spans) == 1
-    attributes = spans[0].attributes or {}
-    assert attributes.get(IDENTITY_NAMES_BOUND) == 0
-    assert attributes.get(IDENTITY_NAMES_REFUSED) == 1
-
-
-def test_a_stated_name_binds_nothing_without_a_speech_backend(tmp_path: Path) -> None:
-    """No recognizer, no labels, nobody to name: the fact stays indexed text and nothing else.
-
-    Route by capability. A label is only resolvable through the diarisation that produced it, so
-    a composition with no speech backend must not invent a person to hang the name on.
-    """
-    describer = _StructuredDescriber(
-        "Shown: two people at a kitchen table",
-        "Fact: speaker_1 is called Lily",
-    )
-    with Memory(tmp_path, embedder=_Embedder(), vision_describer=describer) as memory:
-        record = memory.add(Blob(b"kitchen-clip", "video/mp4", "kitchen.mp4"))
-        stored = memory.get(record.id).content
-
-        assert _section(stored, f"[facts:{record.assets[0].id}]") == "speaker_1 is called Lily"
-        assert memory.operations() == ()
 
 
 class _FailedDescriber:

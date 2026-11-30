@@ -292,19 +292,6 @@ def test_close_worker_start_failure_leaves_the_instance_usable(
         assert memory.list().items == ()
 
 
-@pytest.mark.asyncio
-async def test_async_close_does_not_queue_in_the_default_executor(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    memory = AsyncMemory(Memory(tmp_path, embedder=TinyEmbedder()))
-
-    async def forbidden(*_args: object, **_kwargs: object) -> None:
-        pytest.fail("async close submitted to the default executor")
-
-    monkeypatch.setattr(asyncio, "to_thread", forbidden)
-    await memory.close()
-
-
 @pytest.mark.skipif(
     os.name != "posix" or not Path("/proc/self/fd").is_dir(),
     reason="requires POSIX descriptor limits and procfs",

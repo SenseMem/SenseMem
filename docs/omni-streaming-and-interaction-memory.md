@@ -1,34 +1,53 @@
 # Omni streaming and interaction memory
 
-Connect continuous audio and video to durable event memory. `AsyncEventStream` understands successive media chunks and commits model-confirmed complete events while preserving their original media and time intervals. Applications with their own finality signals can instead use `StreamEvent`:
+Connect continuous audio, video, and text streams to SenseMem's live ring buffer and dual-rate hierarchical event engine. SenseMem offers both synchronous/async chunk ingestion into `LiveWindow` and higher-level async reducers (`AsyncEventStream`, `AsyncCaptureStream`, `AsyncAudioStream`, `AsyncVisionStream`).
 
-1. An `UPDATE` is a complete current snapshot used only for speculative search.
-2. A `FINAL` is a completed observation eligible for exactly one durable write.
-3. A `CANCEL` or end-of-stream before finality writes nothing.
-
-`AsyncAudioStream` and `AsyncVisionStream` map canonical capture values onto that contract. Sensor capture, reconnection, packet decoding, pixel conversion, synchronization, and encoding remain application or adapter work.
-
-![Streaming finality separates speculative recall from durable capture; personalization separates affect, traits, and authorized response guidance.](assets/tech-report/streaming-personalization.png)
+![Streaming finality separates speculative recall from durable capture.](assets/tech-report/streaming-personalization.png)
 
 ## Choose the smallest stream API
 
 | Need | API |
 | --- | --- |
+| Append live chunks to the zero-blocking ring buffer and auto-seal `ATOMIC` events | `Memory.ingest_chunk()`, `Memory.flush_stream()`, `Memory.live_window()` |
+| Compact sealed `ATOMIC` events into `EPISODE` and `DAY` summaries | `Memory.compact_events()` |
 | Lazily add completed independent observations | `Memory.add_stream()` or `AsyncMemory.add_stream()` |
 | Deliver an answer while the model is still writing it | `Memory.ask_stream()` or `AsyncMemory.ask_stream()` |
-| Acknowledge already completed observations without waiting for models | `Memory.capture()` with `Memory.settle()`, or explicit-finality stream APIs with `capture=True` |
-| Search while one query snapshot is changing | `AsyncOmniPrefetch` |
-| Understand successive audio/video chunks and find complete events | `AsyncEventStream` |
-| Acknowledge continuous media before semantic models finish | `AsyncEventStream.append()` with a checkpoint and host-scheduled `process()` |
-| Associate speculative snapshots with final commits | `AsyncCaptureStream` |
+| Acknowledge already completed observations without waiting for models | `Memory.capture()` with `Memory.settle()`, or stream APIs with `capture=True` |
+| Understand successive audio/video chunks and segment model-confirmed events | `AsyncEventStream` |
+| Associate speculative snapshots with final commits (`UPDATE`/`FINAL`/`CANCEL`) | `AsyncCaptureStream` |
 | Normalize PCM, VAD, and ASR state | `AsyncAudioStream` |
 | Normalize encoded frames and visual descriptions | `AsyncVisionStream` |
 
-Every reducer takes an `AsyncMemory` (`async_memory` below). Partial query snapshots must be immutable: prefetch rejects `Path` atoms whose bytes could change during search—pass `Blob` or `AssetRef`. For streamed answer output, see [`ask_stream`](api/python-memory.md#ask_stream).
+For streamed answer output, see [`ask_stream`](api/python-memory.md#ask_stream).
+
+## Non-blocking LiveWindow and dual-rate events
+
+`ingest_chunk()` appends a `StreamChunk` into the in-memory `LiveWindow` ring buffer without blocking on an LLM. Once stage-1 boundary detection (`FastBoundaryDetector`) scores a duration, byte, or gap threshold, it seals the buffered window into a durable `ATOMIC` event (`MemoryRecord`) and returns `(snapshot, sealed)`:
+
+```python
+from datetime import datetime, timedelta, timezone
+
+from sensemem import StreamChunk
+
+now = datetime.now(timezone.utc)
+chunk = StreamChunk(
+    stream_id="cam-1",
+    occurred_at=now,
+    occurred_end=now + timedelta(seconds=2),
+    text="Entering the workshop.",
+    metadata={"camera": "front"},
+)
+snapshot, sealed = memory.ingest_chunk(chunk)
+live_snapshots = memory.live_window(stream_id="cam-1")
+```
+
+To force-seal an active stream before its stage-1 boundary triggers, call `memory.flush_stream("cam-1")`. Both `browse_timeline()` and `search_events()` include active `LiveWindow` snapshots by default (`include_live=True`) alongside closed SQLite/Zvec events, so queries immediately reflect in-flight streams. Call `compact_events()` offline to roll sealed `ATOMIC` events into `EPISODE` and `DAY` summaries.
+
+Configure live-window and boundary bounds in `MemorySettings` (`live_max_chunks_per_stream`, `live_max_bytes_per_stream`, `live_max_streams`, `boundary_min_event_seconds`, `boundary_max_event_seconds`, `boundary_max_event_bytes`). See [runtime settings](configuration/settings.md#streaming-and-boundary-settings).
 
 ## Automatic event segmentation
 
-Supply independently decodable `EventChunk` values in time order (for example, codec groups beginning at video keyframes). The segmenter receives a bounded media window and returns complete events from its beginning; ongoing actions stay pending across pauses.
+`AsyncEventStream` accepts independently decodable `EventChunk` values in time order (for example, codec groups beginning at video keyframes). The segmenter receives a bounded media window and returns complete events from its beginning; ongoing actions stay pending across pauses.
 
 ```python
 from pathlib import Path
@@ -72,7 +91,7 @@ async def analyze_available(*, source_ended=False):
 
 `append()` requires `checkpoint_path` and returns once original media and its pending reference are flushed. The host schedules one `process()` loop independently; `process()` coalesces arrived chunks within the active window and byte budgets, and `process(end_of_stream=True)` requests a final assessment without forcing unfinished activities to close. See the [live demo](live-demo.md#implementation) for a complete continuous adapter.
 
-Each confirmed event writes one or more `EPISODIC` records (splitting at `max_chunks`, 127 media parts, `max_buffer_bytes`, or a change in chunk context). Original content holds only captured media; the synopsis is stored separately as a `model_interpretation` part with `summary_coverage="unverified"` and `supplied_modalities`. Metadata under `event_segmentation` records `model`, `recipe`, shared `event_id`, `part_index`, `part_count`, the complete event interval, `summary`, and per-part chunk intervals, `asset_ids`, and `context`. Original media can be read via [`read_asset`](api/python-memory.md#read_asset) and replayed without copying model interpretations.
+Each confirmed event writes one or more `EPISODIC` records (splitting at `max_chunks`, 127 media parts, `max_buffer_bytes`, or a change in chunk context). Original content holds only captured media; the synopsis is stored separately as a `model_interpretation` part. Metadata under `event_segmentation` records `model`, `recipe`, shared `event_id`, `part_index`, `part_count`, the complete event interval, `summary`, and per-part chunk intervals, `asset_ids`, and `context`. Original media can be read via [`read_asset`](api/python-memory.md#read_asset) or [`zoom_in`](api/python-memory.md#zoom_in).
 
 Supply `EventChunk(..., context=ObservationContext(...))` or a `context` sampler callback to preserve per-chunk place and pose at arrival time. While an unfinished event fits within `max_chunks` and `max_buffer_bytes`, assessments retain all original chunks; longer events roll forward using an explicitly labelled `complete=False` continuation synopsis plus the last analyzed chunk as context while keeping all original chunks on disk for final storage.
 
@@ -112,7 +131,7 @@ for source_record in memory.add_stream((observation,)):
 
 ## Fast capture
 
-Use `capture()` when observations are final but the caller cannot block on transcription, embedding, indexing, and formation:
+Use `capture()` when observations are final but the caller cannot block on transcription, embedding, and indexing:
 
 ```python
 for observation in burst:
@@ -122,28 +141,11 @@ while memory.settle(limit=32):
     pass
 ```
 
-Inspect `pending_captures()` for `attempts`, `last_error`, and `awaiting` (`"enrichment"` vs `"formation"`). Retry a record past its retry ceiling with `settle(memory_ids=...)`. See [memory operations](api/python-memory.md).
-
-## Prefetch a changing query
-
-`AsyncOmniPrefetch` wraps an open `AsyncMemory` and overlaps retrieval with an unfinished turn without storing partial input. Every submission is the complete current snapshot:
-
-```python
-from sensemem import AsyncOmniPrefetch
-
-prefetch = AsyncOmniPrefetch(async_memory, limit=8)
-prefetch.submit((partial_text, latest_frame, current_audio_window))
-prefetch.submit((newer_text, latest_frame, current_audio_window))
-
-result = await prefetch.finalize((final_text, final_frame, final_audio_window))
-hits = result.hits
-```
-
-One retrieval runs at a time; newer submissions replace unstarted queued snapshots. Consume `updates()` for non-superseded `PrefetchUpdate(revision, result)` completions. Pass `budget=ContextBudget(...)` instead of `limit` to prefetch a `ContextBundle` directly. Call `await prefetch.close()` if a turn is abandoned so any dispatched search drains cleanly.
+Inspect `pending_captures()` for `attempts`, `last_error`, and `awaiting`. Retry a record past its retry ceiling with `settle(memory_ids=...)`. See [memory operations](api/python-memory.md).
 
 ## Capture-event reducer
 
-`AsyncCaptureStream` tracks independent `stream_id` lifecycles:
+`AsyncCaptureStream` tracks independent `stream_id` lifecycles using `StreamEvent`:
 
 | Phase | Payload | Retrieval | Durable write |
 | --- | --- | --- | --- |
@@ -239,8 +241,8 @@ async for commit in vision.consume(vision_packets()):
 
 With a text-only embedder, `VisionPartial` or a configured `VisionDescriptionBackend` supplies text; otherwise finalization fails explicitly rather than discarding frames.
 
-## Interaction-derived records and observability
+## Observability
 
-Organize interaction memories with `SEMANTIC` (preferences/facts), `EPISODIC` (situated observations), and `PROCEDURAL` (response guidance returned as evidence, never executed). For typed formation, affect cues, corroborated traits, and host-authorized response policies, see [typed memory](typed-memory.md) and [affective memory](affective-memory.md).
+Organize interaction memories with `SEMANTIC` (preferences/facts), `EPISODIC` (situated observations), and `PROCEDURAL` (instructions returned as evidence, never executed).
 
 Every completed stream item emits `sensemem.add` (or `sensemem.capture` when `capture=True`), and every started speculative search emits `sensemem.search`; see [observability](observability.md).
