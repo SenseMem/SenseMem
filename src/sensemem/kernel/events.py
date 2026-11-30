@@ -1,695 +1,872 @@
-"""Restartable semantic events with bounded model windows and lossless storage parts."""
+"""Dual-rate online hierarchical event engine: fast sealing and offline compaction."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass, field
-from datetime import datetime
-from itertools import pairwise
-from threading import RLock
+from collections import Counter
+from collections.abc import Sequence
+from datetime import date, datetime, timezone
+from pathlib import Path
 
 from opentelemetry.trace import Tracer
 
 from sensemem._telemetry import mark_model_requests
-from sensemem.content import MAX_CONTENT_PARTS, Blob, ContentAtom
-from sensemem.events import EventChunk, EventSegment
-from sensemem.exceptions import ModelError, StorageError, ValidationError
-from sensemem.infrastructure.local.event_checkpoint import (
-    Checkpoint,
-    CheckpointChunk,
-    CheckpointEvent,
-    CheckpointStream,
-    EventCheckpoint,
+from sensemem._validation import (
+    non_negative_finite,
+    nonempty_text,
+    positive_int,
+    trimmed_text,
 )
+from sensemem.content import AssetRef, Blob, ContentPart
+from sensemem.events import CompactionReport
+from sensemem.exceptions import ModelError, SenseMemError, StorageError, ValidationError
+from sensemem.infrastructure.local.store._codec import normalized_vector
+from sensemem.infrastructure.local.store.rows import StoredAsset, StoredEmbedding, StoredMemory
+from sensemem.kernel.boundary import FastBoundaryDetector
+from sensemem.kernel.content import embedding_row_id, encode_metadata, memory_modality
+from sensemem.kernel.contracts import Backends
 from sensemem.kernel.hydration import Hydrator
-from sensemem.kernel.lifecycle import Lifecycle
+from sensemem.kernel.lifecycle import Lifecycle, OperationLease
+from sensemem.kernel.live_window import LiveWindow
 from sensemem.kernel.materialization import Materializer
+from sensemem.kernel.projection import Projection
+from sensemem.kernel.runtime import Index, Storage, translate_storage_errors
+from sensemem.kernel.settings import ResolvedSettings
 from sensemem.kernel.tracing import Traced
-from sensemem.models.base import EventObservation, EventSegmentationBackend, ModelInput
+from sensemem.kernel.validation import MAX_TEXT_CHARACTERS
+from sensemem.models.base import (
+    EmbedTask,
+    EventObservation,
+    EventSegmentationBackend,
+    ModelInput,
+)
 from sensemem.prompts import events as event_prompts
-from sensemem.spatial import ObservationContext
-from sensemem.stream_values import StreamEvent, StreamInput, StreamPhase
-from sensemem.types import MemoryCategory
+from sensemem.records import LiveWindowSnapshot, MemoryRecord, SearchHit
+from sensemem.stream_values import StreamChunk
+from sensemem.types import EventLevel, MemoryCategory, Modality, RetentionTier
+
+_DOCUMENT_TASK = EmbedTask.DOCUMENT.value
+_MAX_COMPACTION_SCAN = 1_000
+_MEDIA_BATCH_LIMIT = 128
 
 
-@dataclass(slots=True)
-class _EventState:
-    chunks: list[EventChunk | CheckpointChunk] = field(default_factory=list)
-    last_end: datetime | None = None
-    continuation: str | None = None
-    continuation_chunks: int = 0
-    needs_assessment: bool = False
-
-
-@dataclass(slots=True)
-class _ReadyEvent:
-    chunks: tuple[EventChunk | CheckpointChunk, ...]
-    summary: str
-    max_chunks: int
-    next_part: int = 0
-    max_part_bytes: int | None = None
-    parts: tuple[tuple[EventChunk | CheckpointChunk, ...], ...] = field(init=False)
-    event_id: str | None = None
-
-    def __post_init__(self) -> None:
-        """Keep chunks intact; a location change also starts a separate retrieval record."""
-        parts: list[list[EventChunk | CheckpointChunk]] = []
-        media_count = 0
-        media_bytes = 0
-        for chunk in self.chunks:
-            if (
-                not parts
-                or len(parts[-1]) >= self.max_chunks
-                or parts[-1][-1].context != chunk.context
-                or media_count + len(chunk.media) > MAX_CONTENT_PARTS - 1
-                or (
-                    self.max_part_bytes is not None
-                    and media_bytes + _chunk_size(chunk) > self.max_part_bytes
-                )
-            ):
-                parts.append([])
-                media_count = 0
-                media_bytes = 0
-            parts[-1].append(chunk)
-            media_count += len(chunk.media)
-            media_bytes += _chunk_size(chunk)
-        self.parts = tuple(tuple(part) for part in parts)
-
-
-class EventSegmentation(Traced):
-    """Own input, continuation, and delivery state until each storage part is acknowledged."""
+class EventEngine(Traced):
+    """Own online stage-1 boundary sealing and offline hierarchical episode/day compaction."""
 
     def __init__(
         self,
-        *,
         tracer: Tracer,
-        segmenter: EventSegmentationBackend,
+        storage: Storage,
+        backends: Backends,
+        settings: ResolvedSettings,
         lifecycle: Lifecycle,
-        materializer: Materializer,
         hydrator: Hydrator,
-        max_streams: int,
-        max_chunks: int,
-        max_buffer_bytes: int,
-        max_pending_bytes: int,
-        checkpoint: EventCheckpoint | None = None,
+        materializer: Materializer,
+        live_window: LiveWindow,
+        detector: FastBoundaryDetector | None = None,
+        segmenter: EventSegmentationBackend | None = None,
+        projection: Projection | None = None,
+        index: Index | None = None,
     ) -> None:
         super().__init__(tracer)
-        self._segmenter = segmenter
+        self._storage = storage
+        self._backends = backends
+        self._settings = settings
         self._lifecycle = lifecycle
-        self._materializer = materializer
         self._hydrator = hydrator
-        self._max_streams = max_streams
-        self._max_chunks = max_chunks
-        self._max_buffer_bytes = max_buffer_bytes
-        self._max_pending_bytes = max_pending_bytes
-        self._checkpoint = checkpoint
-        self._lock = RLock()
-        self._states: dict[str, _EventState] = {}
-        self._ready: list[_ReadyEvent] = []
-        self._pending: list[EventChunk | CheckpointChunk] = []
-        self._buffer_bytes = 0
-        self._pending_bytes = 0
-        saved = None if checkpoint is None else checkpoint.load()
-        if saved is not None:
-            self._restore(saved)
-
-    @property
-    def pending_streams(self) -> tuple[str, ...]:
-        return tuple(key for key, state in self._states.items() if state.chunks)
-
-    @property
-    def positions(self) -> dict[str, datetime]:
-        with self._lock:
-            result = {
-                key: state.last_end
-                for key, state in self._states.items()
-                if state.last_end is not None
-            }
-            result.update((chunk.stream_id, chunk.occurred_end) for chunk in self._pending)
-            return result
-
-    def stage(self, chunk: EventChunk, *, deferred: bool) -> None:
-        """Accept source bytes independently of the sole semantic processor."""
-        with self._lock:
-            self._lifecycle.require_open()
-            positions = self.positions
-            if chunk.stream_id not in positions and len(positions) >= self._max_streams:
-                raise ValidationError("event stream exceeds max_streams")
-            if (previous := positions.get(chunk.stream_id)) is not None and (
-                chunk.occurred_at != previous
-            ):
-                raise ValidationError("event chunks must have contiguous ordered capture intervals")
-            size = sum(len(blob.data) for blob in chunk.media)
-            if size > self._max_buffer_bytes:
-                raise ValidationError("event stream exceeds max_buffer_bytes")
-            if self._pending_bytes + size > self._max_pending_bytes:
-                raise ValidationError(
-                    "event stream exceeds max_pending_bytes", reason="capacity_exceeded"
-                )
-            if not deferred:
-                state = self._states.get(chunk.stream_id, _EventState())
-                self._require_capacity(state, size)
-            reference = chunk if self._checkpoint is None else self._checkpoint.pack(chunk)
-            self._pending.append(reference)
-            self._pending_bytes += size
-            try:
-                self._save()
-            except StorageError:
-                self._pending.pop()
-                self._pending_bytes -= size
-                raise
-
-    def advance(self, *, end_of_stream: bool) -> tuple[str, bool] | None:
-        """Coalesce arrived windows, release acceptance ownership, then assess one snapshot."""
-        with self._lock:
-            if retry := next(
-                (key for key, state in self._states.items() if state.needs_assessment), None
-            ):
-                stream_id = retry
-                state = self._states[stream_id]
-            elif self._pending:
-                stream_id = self._pending[0].stream_id
-                state = self._states.get(stream_id, _EventState())
-                previous_count = len(state.chunks)
-                previous_end = state.last_end
-                room = self._max_chunks - (
-                    len(state.chunks) - state.continuation_chunks + bool(state.continuation)
-                )
-                self._require_capacity(state, _chunk_size(self._pending[0]))
-                admitted: list[EventChunk | CheckpointChunk] = []
-                size = 0
-                for reference in self._pending[:room]:
-                    if reference.stream_id != stream_id:
-                        break
-                    part_size = _chunk_size(reference)
-                    active_bytes = (
-                        self._buffer_bytes + size + part_size
-                        if self._checkpoint is None
-                        else self._analysis_window(state, (*admitted, reference))[1]
-                    )
-                    if active_bytes > self._max_buffer_bytes:
-                        break
-                    admitted.append(reference)
-                    size += part_size
-                state.chunks.extend(admitted)
-                state.last_end = admitted[-1].occurred_end
-                state.needs_assessment = True
-                self._states[stream_id] = state
-                del self._pending[: len(admitted)]
-                self._pending_bytes -= size
-                if self._checkpoint is None:
-                    self._buffer_bytes += size
-                try:
-                    self._save()
-                except StorageError:
-                    del state.chunks[previous_count:]
-                    state.last_end = previous_end
-                    state.needs_assessment = False
-                    self._pending[:0] = admitted
-                    self._pending_bytes += size
-                    if self._checkpoint is None:
-                        self._buffer_bytes -= size
-                    if previous_end is None:
-                        self._states.pop(stream_id)
-                    raise
-            else:
-                return None
-            final = end_of_stream and not any(
-                reference.stream_id == stream_id for reference in self._pending
+        self._materializer = materializer
+        self._live_window = live_window
+        self._detector = (
+            detector
+            if detector is not None
+            else FastBoundaryDetector(
+                min_event_seconds=settings.boundary_min_event_seconds,
+                max_event_seconds=settings.boundary_max_event_seconds,
+                max_event_bytes=settings.boundary_max_event_bytes,
             )
-        self._segment(stream_id, state, end_of_stream=final)
-        return stream_id, final
-
-    def _require_capacity(self, state: _EventState, size: int) -> None:
-        active_bytes = self._buffer_bytes + size
-        if self._checkpoint is not None:
-            _, active_bytes = self._analysis_window(state, extra_bytes=size, extra_count=1)
-        if active_bytes > self._max_buffer_bytes:
-            raise ValidationError(
-                "event stream exceeds max_buffer_bytes", reason="capacity_exceeded"
-            )
-        if (
-            len(state.chunks) - state.continuation_chunks + bool(state.continuation)
-            >= self._max_chunks
-        ):
-            raise ModelError(
-                "event segmenter must summarize the unfinished window before more input",
-                reason="response_invalid",
-            )
-
-    def _analysis_window(
-        self,
-        state: _EventState,
-        additional: tuple[EventChunk | CheckpointChunk, ...] = (),
-        *,
-        extra_bytes: int = 0,
-        extra_count: int = 0,
-    ) -> tuple[int, int]:
-        """Choose original context or a continuation anchor within one analysis budget."""
-        size = sum(_chunk_size(chunk) for chunk in state.chunks)
-        size += sum(_chunk_size(chunk) for chunk in additional) + extra_bytes
-        compressed = (
-            state.continuation_chunks
-            if (
-                len(state.chunks) + len(additional) + extra_count > self._max_chunks
-                or (self._checkpoint is not None and size > self._max_buffer_bytes)
-            )
-            else 0
         )
-        if compressed:
-            size -= sum(_chunk_size(chunk) for chunk in state.chunks[: compressed - 1])
-        return compressed, size
+        self._segmenter = segmenter
+        self._projection = (
+            projection
+            if projection is not None
+            else (
+                Projection(
+                    tracer=tracer,
+                    storage=storage,
+                    index=index,
+                    lifecycle=lifecycle,
+                )
+                if index is not None
+                else None
+            )
+        )
 
-    def finish(self, stream_id: str) -> None:
-        """EOF assesses finality; an incomplete suffix remains available for resumption."""
-        self._segment(stream_id, self._states[stream_id], end_of_stream=True)
+    def ingest_chunk(self, chunk: StreamChunk) -> tuple[LiveWindowSnapshot, MemoryRecord | None]:
+        """Append ``chunk`` to the live window immediately and seal if stage-1 triggers."""
+        self._lifecycle.require_open()
+        if not isinstance(chunk, StreamChunk):
+            raise ValidationError("chunk must be a StreamChunk")
+        snapshot = self._live_window.append(chunk)
+        open_state = self._live_window.open_event_chunks(chunk.stream_id)
+        accumulated_bytes = (
+            sum(_chunk_bytes(item) for item in open_state[1])
+            if open_state is not None
+            else _chunk_bytes(chunk)
+        )
+        decision = self._detector.observe(
+            chunk.stream_id,
+            chunk,
+            open_started_at=snapshot.started_at,
+            accumulated_bytes=accumulated_bytes,
+        )
+        if not decision.should_seal:
+            return snapshot, None
+        return snapshot, self.seal_stream(chunk.stream_id)
 
-    def peek(self) -> StreamEvent | None:
-        if not self._ready:
+    def flush_stream(self, stream_id: str) -> MemoryRecord | None:
+        """Force-seal any open chunks in ``live_window`` for ``stream_id``."""
+        self._lifecycle.require_open()
+        normalized = nonempty_text(stream_id, "stream_id")
+        if self._live_window.open_event_chunks(normalized) is None:
+            self._detector.reset(normalized)
             return None
-        ready = self._ready[0]
-        parts = ready.parts
-        event_chunks = tuple(self._load(chunk) for chunk in parts[ready.next_part])
-        if ready.event_id is None:
-            identity = hashlib.sha256()
-            identity.update(self._segmenter.event_recipe.encode())
-            for chunk in ready.chunks:
-                identity.update(chunk.occurred_at.isoformat().encode())
-                identity.update(chunk.occurred_end.isoformat().encode())
-                identity.update(
-                    json.dumps(
-                        None if chunk.context is None else _context_metadata(chunk.context),
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    ).encode()
-                )
-                digests = (
-                    (hashlib.sha256(blob.data).hexdigest() for blob in chunk.media)
-                    if isinstance(chunk, EventChunk)
-                    else (blob.digest for blob in chunk.media)
-                )
-                for digest in digests:
-                    identity.update(bytes.fromhex(digest))
-            ready.event_id = identity.hexdigest()
-        content: list[ContentAtom] = [blob for chunk in event_chunks for blob in chunk.media]
-        event_start = ready.chunks[0].occurred_at.isoformat()
-        event_end = ready.chunks[-1].occurred_end.isoformat()
-        part_start = event_chunks[0].occurred_at.isoformat()
-        part_end = event_chunks[-1].occurred_end.isoformat()
-        modalities = sorted(
-            {blob.media_type.split("/", 1)[0] for chunk in ready.chunks for blob in chunk.media}
-        )
-        if len(parts) == 1:
-            interpretation = event_prompts.synopsis(ready.summary)
-        else:
-            interpretation = event_prompts.grouping(
-                ready.next_part + 1,
-                len(parts),
-                part_start=part_start,
-                part_end=part_end,
-                event_start=event_start,
-                event_end=event_end,
-            )
-        item = StreamInput(
-            tuple(content),
-            occurred_at=event_chunks[0].occurred_at,
-            occurred_end=event_chunks[-1].occurred_end,
-            memory_type=MemoryCategory.EPISODIC,
-            context=event_chunks[0].context,
-            interpretation=interpretation,
-            metadata={
-                "event_segmentation": {
-                    "model": self._segmenter.event_model,
-                    "recipe": self._segmenter.event_recipe,
-                    "event_id": ready.event_id,
-                    "part_index": ready.next_part,
-                    "part_count": len(parts),
-                    "occurred_at": event_start,
-                    "occurred_end": event_end,
-                    "summary": ready.summary,
-                    "summary_coverage": "unverified",
-                    "supplied_modalities": modalities,
-                    "chunks": [
-                        {
-                            "occurred_at": chunk.occurred_at.isoformat(),
-                            "occurred_end": chunk.occurred_end.isoformat(),
-                            "media_count": len(chunk.media),
-                            "asset_ids": [
-                                hashlib.sha256(blob.data).hexdigest() for blob in chunk.media
-                            ],
-                            "context": (
-                                None if chunk.context is None else _context_metadata(chunk.context)
-                            ),
-                        }
-                        for chunk in event_chunks
-                    ],
-                }
-            },
-        )
-        return StreamEvent(StreamPhase.FINAL, item, event_chunks[0].stream_id)
+        return self.seal_stream(normalized)
 
-    def acknowledge(self) -> None:
-        with self._lock:
-            ready = self._ready[0]
-            previous_part = ready.next_part
-            ready.next_part += 1
-            if ready.next_part == len(ready.parts):
-                self._ready.pop(0)
-                if self._checkpoint is None:
-                    self._buffer_bytes -= sum(_chunk_size(chunk) for chunk in ready.chunks)
-            try:
-                saved = self._save()
-            except StorageError:
-                if ready.next_part == len(ready.parts):
-                    self._ready.insert(0, ready)
-                    if self._checkpoint is None:
-                        self._buffer_bytes += sum(_chunk_size(chunk) for chunk in ready.chunks)
-                ready.next_part = previous_part
-                raise
-            if saved is not None:
-                assert self._checkpoint is not None
-                self._checkpoint.prune(saved)
-
-    def _load(self, chunk: EventChunk | CheckpointChunk) -> EventChunk:
-        if isinstance(chunk, EventChunk):
-            return chunk
-        assert self._checkpoint is not None
-        return self._checkpoint.unpack(chunk)
-
-    def _segment(self, stream_id: str, state: _EventState, *, end_of_stream: bool) -> None:
-        chunks = tuple(state.chunks)
+    def seal_stream(self, stream_id: str) -> MemoryRecord | None:
+        """Atomically drain and persist open chunks for ``stream_id`` as an atomic event."""
+        self._lifecycle.require_open()
+        normalized = nonempty_text(stream_id, "stream_id")
+        sealed = self._live_window.seal_open_event(normalized)
+        self._detector.reset(normalized)
+        if sealed is None:
+            return None
+        open_event_id, chunks = sealed
         if not chunks:
-            return
-        with self._lifecycle.operation(model_work=True) as operation:
-            observations: list[EventObservation] = []
-            offsets: list[int] = []
-            compressed_prefix, _ = self._analysis_window(state)
-            if compressed_prefix:
-                assert state.continuation is not None
-                previous = self._load(chunks[state.continuation_chunks - 1])
-                previous_content = self._hydrator.model_input(
-                    self._materializer.materialize_content(previous.media, operation)
+            return None
+        return self._persist_atomic_event(open_event_id, normalized, chunks)
+
+    def compact_events(
+        self,
+        *,
+        stream_id: str | None = None,
+        episode_gap_seconds: float = 300.0,
+        min_atomic_per_episode: int = 2,
+    ) -> CompactionReport:
+        """Idempotently compact uncompacted atomic -> episode -> day hierarchical events."""
+        self._lifecycle.require_open()
+        normalized_stream = None if stream_id is None else trimmed_text(stream_id, "stream_id")
+        gap = non_negative_finite(episode_gap_seconds, "episode_gap_seconds")
+        min_atomic = positive_int(min_atomic_per_episode, "min_atomic_per_episode")
+
+        with (
+            self._trace("sensemem.event.compact", kind="operation"),
+            self._lifecycle.operation(model_work=True),
+        ):
+            episodes_created, atomic_compacted = self._compact_atomic_to_episodes(
+                stream_id=normalized_stream,
+                gap_seconds=gap,
+                min_atomic=min_atomic,
+            )
+            days_created, episodes_compacted = self._compact_episodes_to_days(
+                stream_id=normalized_stream,
+            )
+            if (episodes_created or days_created) and self._projection is not None:
+                with self._storage.write_lock:
+                    self._projection.drain(force=True)
+            return CompactionReport(
+                episodes_created=episodes_created,
+                days_created=days_created,
+                atomic_compacted=atomic_compacted,
+                episodes_compacted=episodes_compacted,
+            )
+
+    def _persist_atomic_event(
+        self,
+        open_event_id: str,
+        stream_id: str,
+        chunks: tuple[StreamChunk, ...],
+    ) -> MemoryRecord:
+        with (
+            self._trace("sensemem.event.seal", kind="operation"),
+            self._lifecycle.operation(model_work=True) as lease,
+        ):
+            assets, text_items, merged_metadata = self._materialize_chunks(chunks, lease)
+            occurred_at = min(chunk.occurred_at for chunk in chunks)
+            occurred_end = max(chunk.occurred_end for chunk in chunks)
+            summary = self._summarize_atomic(
+                stream_id=stream_id,
+                chunks=chunks,
+                assets=assets,
+                text_items=text_items,
+                occurred_at=occurred_at,
+                occurred_end=occurred_end,
+                metadata=merged_metadata,
+            )
+            modality = memory_modality(assets)
+            parts = (
+                ContentPart("text", summary),
+                *(ContentPart("asset", asset.sha256) for asset in assets),
+            )
+            now = datetime.now(timezone.utc)
+            memory_id = trimmed_text(open_event_id, "open_event_id")
+            stored_memory = StoredMemory(
+                memory_id=memory_id,
+                content=summary,
+                parts=parts,
+                modality=modality.value,
+                memory_type=MemoryCategory.EPISODIC.value,
+                event_level=EventLevel.ATOMIC.value,
+                stream_id=stream_id,
+                retention_tier=RetentionTier.HOT.value,
+                metadata_json=encode_metadata(merged_metadata),
+                occurred_at=occurred_at,
+                occurred_end=occurred_end if occurred_end > occurred_at else None,
+                created_at=now,
+                updated_at=now,
+                assets=assets,
+            )
+            embeddings = self._build_atomic_embeddings(
+                memory_id=memory_id,
+                summary=summary,
+                assets=assets,
+                created_at=now,
+            )
+            with translate_storage_errors("write sealed atomic event"):
+                self._storage.store.records.write_memories((stored_memory,), embeddings)
+            lease.persisted.update(asset.asset_id for asset in assets)
+            if self._projection is not None:
+                with self._storage.write_lock:
+                    self._projection.drain(force=True)
+            with translate_storage_errors("hydrate sealed atomic event"):
+                authoritative = self._storage.store.records.read_memory(memory_id)
+            if authoritative is None:
+                raise StorageError(
+                    "sealed atomic event could not be read from SQLite",
+                    reason="io_failed",
                 )
-                observations.append(
-                    EventObservation(
-                        ModelInput(
-                            text=event_prompts.continuation(
-                                state.continuation,
-                                occurred_at=previous.occurred_at,
-                                occurred_end=previous.occurred_end,
-                            ),
-                            assets=previous_content.assets,
-                        ),
-                        chunks[0].occurred_at,
-                        chunks[state.continuation_chunks - 1].occurred_end,
-                    )
+            return self._hydrator.memory_record(authoritative)
+
+    def _materialize_chunks(
+        self,
+        chunks: Sequence[StreamChunk],
+        lease: OperationLease,
+    ) -> tuple[tuple[StoredAsset, ...], tuple[str, ...], dict[str, object]]:
+        assets_by_id: dict[str, StoredAsset] = {}
+        text_items: list[str] = []
+        merged_metadata: dict[str, object] = {}
+        for chunk in chunks:
+            if chunk.text.strip():
+                clean_text = chunk.text.strip()
+                self._lifecycle.reserve_payload(lease, len(clean_text.encode("utf-8")))
+                text_items.append(clean_text)
+            for start in range(0, len(chunk.media), _MEDIA_BATCH_LIMIT):
+                batch = chunk.media[start : start + _MEDIA_BATCH_LIMIT]
+                if not batch:
+                    continue
+                prepared = self._materializer.materialize_content(batch, lease)
+                for asset in prepared.assets:
+                    assets_by_id.setdefault(asset.asset_id, asset)
+            if chunk.metadata:
+                merged_metadata.update(chunk.metadata)
+        return tuple(assets_by_id.values()), tuple(text_items), merged_metadata
+
+    def _summarize_atomic(
+        self,
+        *,
+        stream_id: str,
+        chunks: Sequence[StreamChunk],
+        assets: tuple[StoredAsset, ...],
+        text_items: tuple[str, ...],
+        occurred_at: datetime,
+        occurred_end: datetime,
+        metadata: dict[str, object],
+    ) -> str:
+        if self._segmenter is not None:
+            segmented = self._segmenter_summary(chunks, assets)
+            if segmented is not None:
+                return _clamp_summary(segmented)
+        if (
+            self._backends.answerer is not None
+            and Modality.TEXT in self._backends.generation_capabilities
+            and (
+                text_items or _has_supported_assets(assets, self._backends.generation_capabilities)
+            )
+        ):
+            generated = self._answerer_atomic_summary(
+                stream_id=stream_id,
+                chunks=chunks,
+                assets=assets,
+                text_items=text_items,
+                occurred_at=occurred_at,
+                occurred_end=occurred_end,
+            )
+            if generated is not None:
+                return _clamp_summary(generated)
+        return _clamp_summary(
+            _fallback_atomic_summary(
+                stream_id=stream_id,
+                chunk_count=len(chunks),
+                assets=assets,
+                text_items=text_items,
+                occurred_at=occurred_at,
+                occurred_end=occurred_end,
+                metadata=metadata,
+            )
+        )
+
+    def _segmenter_summary(
+        self,
+        chunks: Sequence[StreamChunk],
+        assets: tuple[StoredAsset, ...],
+    ) -> str | None:
+        if self._segmenter is None:
+            return None
+        asset_by_digest = {asset.sha256: self._hydrator.asset_ref(asset) for asset in assets}
+        observations: list[EventObservation] = []
+        for chunk in chunks:
+            refs = _resolve_chunk_refs(chunk, asset_by_digest)
+            text = chunk.text.strip()
+            if not text and not refs:
+                continue
+            observations.append(
+                EventObservation(
+                    content=ModelInput(text=text, assets=refs),
+                    occurred_at=chunk.occurred_at,
+                    occurred_end=chunk.occurred_end,
                 )
-                offsets.append(state.continuation_chunks)
-            for index, reference in enumerate(chunks[compressed_prefix:]):
-                chunk = self._load(reference)
-                observations.append(
-                    EventObservation(
-                        self._hydrator.model_input(
-                            self._materializer.materialize_content(chunk.media, operation)
-                        ),
-                        chunk.occurred_at,
-                        chunk.occurred_end,
-                    )
-                )
-                offsets.append(compressed_prefix + index + 1)
+            )
+        if not observations:
+            return None
+        try:
             with self._model_trace(
                 "event_segmentation",
                 "event.segment",
                 model=self._segmenter.event_model,
                 batch_size=len(observations),
-                modalities=(
-                    modality for item in observations for modality in item.content.modalities
-                ),
+                modalities=(m for obs in observations for m in obs.content.modalities),
             ):
                 mark_model_requests(1)
-                try:
-                    proposals = self._segmenter.segment_events(
-                        tuple(observations), end_of_stream=end_of_stream
-                    )
-                except ModelError:
-                    raise
-                except Exception as error:
-                    raise ModelError("event segmentation failed", reason="model_failed") from error
-                proposals = _validated_segments(proposals, len(observations))
-        self._commit_assessment(state, chunks, proposals, offsets)
-
-    def _commit_assessment(
-        self,
-        state: _EventState,
-        chunks: tuple[EventChunk | CheckpointChunk, ...],
-        proposals: tuple[EventSegment, ...],
-        offsets: list[int],
-    ) -> None:
-        """Publish boundaries atomically before any completed originals reach storage."""
-        with self._lock:
-            previous_ready = len(self._ready)
-            previous_continuation = state.continuation
-            previous_continuation_chunks = state.continuation_chunks
-            previous_assessment = state.needs_assessment
-            start = 0
-            continuation = None
-            for proposal in proposals:
-                end = offsets[proposal.end_chunk - 1]
-                if proposal.complete:
-                    self._ready.append(
-                        _ReadyEvent(
-                            chunks[start:end],
-                            proposal.summary,
-                            self._max_chunks,
-                            max_part_bytes=(
-                                None if self._checkpoint is None else self._max_buffer_bytes
-                            ),
-                        )
-                    )
-                    start = end
-                else:
-                    continuation = proposal.summary
-            del state.chunks[:start]
-            if continuation is not None:
-                state.continuation = continuation
-                state.continuation_chunks = len(state.chunks)
-            elif start:
-                state.continuation = None
-                state.continuation_chunks = 0
-            state.needs_assessment = False
-            try:
-                self._save()
-            except StorageError:
-                state.chunks[:0] = chunks[:start]
-                state.continuation = previous_continuation
-                state.continuation_chunks = previous_continuation_chunks
-                state.needs_assessment = previous_assessment
-                del self._ready[previous_ready:]
-                raise
-
-    def _save(self) -> Checkpoint | None:
-        checkpoint = self._checkpoint
-        if checkpoint is None:
+                segments = self._segmenter.segment_events(tuple(observations), end_of_stream=True)
+        except SenseMemError:
             return None
-        saved = Checkpoint(
-            version=5,
-            model=self._segmenter.event_model,
-            recipe=self._segmenter.event_recipe,
-            data_dir=checkpoint.data_dir,
-            max_buffer_bytes=self._max_buffer_bytes,
-            max_chunks=self._max_chunks,
-            streams=tuple(
-                CheckpointStream(
-                    stream_id=stream_id,
-                    chunks=tuple(
-                        chunk if isinstance(chunk, CheckpointChunk) else checkpoint.pack(chunk)
-                        for chunk in state.chunks
-                    ),
-                    last_end=state.last_end,
-                    continuation=state.continuation,
-                    continuation_chunks=state.continuation_chunks,
-                    needs_assessment=state.needs_assessment,
-                )
-                for stream_id, state in self._states.items()
-            ),
-            events=tuple(
-                CheckpointEvent(
-                    chunks=tuple(
-                        chunk if isinstance(chunk, CheckpointChunk) else checkpoint.pack(chunk)
-                        for chunk in event.chunks
-                    ),
-                    summary=event.summary,
-                    next_part=event.next_part,
-                )
-                for event in self._ready
-            ),
-            pending=tuple(
-                reference if isinstance(reference, CheckpointChunk) else checkpoint.pack(reference)
-                for reference in self._pending
-            ),
+        except Exception:
+            return None
+        joined = "\n".join(
+            segment.summary.strip() for segment in segments if segment.summary.strip()
         )
-        checkpoint.save(saved)
-        return saved
+        return joined or None
 
-    def _validate_checkpoint(self, saved: Checkpoint) -> None:
-        """Reject incompatible ownership or delivery boundaries before loading source files."""
-        assert self._checkpoint is not None
-        if saved.data_dir != self._checkpoint.data_dir:
-            raise ValidationError("event checkpoint belongs to a different data_dir")
-        if (saved.model, saved.recipe) != (
-            self._segmenter.event_model,
-            self._segmenter.event_recipe,
-        ):
-            raise ValidationError("event checkpoint requires the same segmenter model and recipe")
-        if saved.max_buffer_bytes != self._max_buffer_bytes:
-            raise ValidationError("event checkpoint requires the same max_buffer_bytes")
-        if saved.max_chunks != self._max_chunks:
-            raise ValidationError("event checkpoint requires the same max_chunks")
-        if len(saved.streams) > self._max_streams:
-            raise ValidationError("event checkpoint exceeds max_streams")
+    def _answerer_atomic_summary(
+        self,
+        *,
+        stream_id: str,
+        chunks: Sequence[StreamChunk],
+        assets: tuple[StoredAsset, ...],
+        text_items: tuple[str, ...],
+        occurred_at: datetime,
+        occurred_end: datetime,
+    ) -> str | None:
+        answerer = self._backends.answerer
+        if answerer is None:
+            return None
+        supported_assets = tuple(
+            self._hydrator.asset_ref(asset)
+            for asset in assets
+            if Modality(asset.modality) in self._backends.generation_capabilities
+        )
+        content = "\n".join(_dedupe_consecutive(text_items)) or (
+            f"Stream {stream_id} event ({len(chunks)} chunks)."
+        )
+        hit = SearchHit(
+            id=f"pending:{stream_id}",
+            content=content,
+            score=1.0,
+            created_at=occurred_end,
+            occurred_at=occurred_at,
+            occurred_end=occurred_end if occurred_end > occurred_at else None,
+            assets=supported_assets,
+            modality=_refs_modality(supported_assets),
+            memory_type=MemoryCategory.EPISODIC,
+            event_level=EventLevel.ATOMIC,
+            stream_id=stream_id,
+        )
+        prompt = event_prompts.atomic_summary_prompt(
+            stream_id=stream_id,
+            occurred_at=occurred_at,
+            occurred_end=occurred_end,
+            chunk_count=len(chunks),
+        )
+        return self._generate_summary(prompt, (hit,))
 
-    def _restore(self, saved: Checkpoint) -> None:
-        self._validate_checkpoint(saved)
-        for stream in saved.streams:
-            chunks: list[EventChunk | CheckpointChunk] = list(stream.chunks)
-            self._verify_chunks(stream.chunks)
-            if stream.continuation is not None:
-                EventSegment(1, stream.continuation, complete=False)
-            if (
-                stream.stream_id in self._states
-                or any(chunk.stream_id != stream.stream_id for chunk in chunks)
-                or not 0 <= stream.continuation_chunks <= len(chunks)
-                or (stream.continuation is None) != (stream.continuation_chunks == 0)
-                or len(chunks) - stream.continuation_chunks + bool(stream.continuation)
-                > self._max_chunks
-                or any(
-                    first.occurred_end != second.occurred_at for first, second in pairwise(chunks)
-                )
-                or (chunks and chunks[-1].occurred_end != stream.last_end)
-            ):
-                raise ValidationError("event checkpoint stream state is invalid")
-            state = _EventState(
-                chunks,
-                stream.last_end,
-                stream.continuation,
-                stream.continuation_chunks,
-                stream.needs_assessment,
+    def _generate_summary(self, prompt: str, hits: Sequence[SearchHit]) -> str | None:
+        answerer = self._backends.answerer
+        if answerer is None or Modality.TEXT not in self._backends.generation_capabilities:
+            return None
+        try:
+            mark_model_requests(1)
+            result = answerer.answer(
+                ModelInput(text=prompt),
+                tuple(hits),
+                answer_policy="best_effort",
+                exhaustive=False,
             )
-            if self._analysis_window(state)[1] > self._max_buffer_bytes:
-                raise ValidationError("event checkpoint exceeds max_buffer_bytes")
-            self._states[stream.stream_id] = state
-        for event in saved.events:
-            self._verify_chunks(event.chunks)
-            ready = _ReadyEvent(
-                event.chunks,
-                event.summary,
-                self._max_chunks,
-                next_part=event.next_part,
-                max_part_bytes=self._max_buffer_bytes,
-            )
+        except SenseMemError:
+            return None
+        except Exception:
+            return None
+        if result.abstained or not result.answer.strip():
+            return None
+        return result.answer.strip()
+
+    def _build_atomic_embeddings(
+        self,
+        *,
+        memory_id: str,
+        summary: str,
+        assets: tuple[StoredAsset, ...],
+        created_at: datetime,
+    ) -> tuple[StoredEmbedding, ...]:
+        asset_refs = tuple(self._hydrator.asset_ref(asset) for asset in assets)
+        inputs = self._atomic_embedding_inputs(summary, asset_refs)
+        try:
+            vectors = self._embed_inputs(inputs)
+        except ModelError as error:
             if (
-                not ready.chunks
-                or not 0 <= ready.next_part < len(ready.parts)
-                or any(chunk.stream_id != ready.chunks[0].stream_id for chunk in ready.chunks)
-                or any(
-                    first.occurred_end != second.occurred_at
-                    for first, second in pairwise(ready.chunks)
-                )
+                error.reason == "payload_too_large"
+                and Modality.TEXT in self._backends.embedding_capabilities
+                and inputs != (ModelInput(text=summary),)
             ):
-                raise ValidationError("event checkpoint delivery state is invalid")
-            EventSegment(1, ready.summary)
-            self._ready.append(ready)
-        self._restore_pending(saved.pending)
+                inputs = (ModelInput(text=summary),)
+                vectors = self._embed_inputs(inputs)
+            else:
+                raise
+        return tuple(
+            StoredEmbedding(
+                embedding_id=embedding_row_id(memory_id, object_part),
+                memory_id=memory_id,
+                values=vector,
+                model_id=self._backends.embedding_model,
+                space_id=self._backends.space_id,
+                task=_DOCUMENT_TASK,
+                created_at=created_at,
+                object_part=object_part,
+                normalized=True,
+            )
+            for object_part, vector in enumerate(vectors)
+        )
 
-    def _verify_chunks(self, chunks: tuple[CheckpointChunk, ...]) -> None:
-        assert self._checkpoint is not None
-        for chunk in chunks:
-            _validate_pending_reference(chunk)
-            if _chunk_size(chunk) > self._max_buffer_bytes:
-                raise ValidationError("event checkpoint exceeds max_buffer_bytes")
-            self._checkpoint.verify(chunk)
-
-    def _restore_pending(self, pending: tuple[CheckpointChunk, ...]) -> None:
-        positions = self.positions
-        for reference in pending:
-            _validate_pending_reference(reference)
-            if (previous := positions.get(reference.stream_id)) is not None and (
-                reference.occurred_at != previous
-            ):
-                raise ValidationError("event checkpoint pending intervals are not contiguous")
-            positions[reference.stream_id] = reference.occurred_end
-            self._pending.append(reference)
-            self._pending_bytes += _chunk_size(reference)
-        if len(positions) > self._max_streams:
-            raise ValidationError("event checkpoint exceeds max_streams")
-        if self._pending_bytes > self._max_pending_bytes:
-            raise ValidationError("event checkpoint exceeds max_pending_bytes")
-
-
-def _chunk_size(chunk: EventChunk | CheckpointChunk) -> int:
-    if isinstance(chunk, EventChunk):
-        return sum(len(blob.data) for blob in chunk.media)
-    return sum(blob.size_bytes for blob in chunk.media)
-
-
-def _validate_pending_reference(chunk: CheckpointChunk) -> None:
-    """Validate source metadata without loading staged media into the analysis buffer."""
-    EventChunk(
-        tuple(Blob(b"reference", blob.media_type, blob.name) for blob in chunk.media),
-        chunk.occurred_at,
-        chunk.occurred_end,
-        chunk.stream_id,
-        chunk.context,
-    )
-    if any(
-        blob.size_bytes <= 0
-        or len(blob.digest) != 64
-        or any(character not in "0123456789abcdef" for character in blob.digest)
-        for blob in chunk.media
-    ):
-        raise ValidationError("event checkpoint pending media reference is invalid")
-
-
-def _context_metadata(context: ObservationContext) -> dict[str, object]:
-    pose = context.spatial
-    return {
-        "basis": context.basis.value,
-        "source_id": context.source_id,
-        "confidence": context.confidence,
-        "valid_from": None if context.valid_from is None else context.valid_from.isoformat(),
-        "valid_until": None if context.valid_until is None else context.valid_until.isoformat(),
-        "place_id": context.place_id,
-        "spatial": (
-            None
-            if pose is None
-            else {
-                "frame_id": pose.frame_id,
-                "anchor": pose.anchor.value,
-                "x": pose.x,
-                "y": pose.y,
-                "z": pose.z,
-                "orientation_xyzw": pose.orientation_xyzw,
-                "position_uncertainty_m": pose.position_uncertainty_m,
-            }
-        ),
-    }
-
-
-def _validated_segments(proposals: object, count: int) -> tuple[EventSegment, ...]:
-    if not isinstance(proposals, tuple) or any(
-        not isinstance(proposal, EventSegment) for proposal in proposals
-    ):
-        raise ModelError("event segmentation returned invalid output", reason="response_invalid")
-    previous = 0
-    result: list[EventSegment] = []
-    for index, proposal in enumerate(proposals):
-        if not previous < proposal.end_chunk <= count or (
-            not proposal.complete and (index != len(proposals) - 1 or proposal.end_chunk != count)
-        ):
+    def _atomic_embedding_inputs(
+        self, summary: str, asset_refs: tuple[AssetRef, ...]
+    ) -> tuple[ModelInput, ...]:
+        supported = self._backends.embedding_capabilities
+        text_ok = Modality.TEXT in supported
+        supported_assets = tuple(
+            ref for ref in asset_refs if ref.modality is not None and ref.modality in supported
+        )
+        if text_ok and supported_assets:
+            combined = ModelInput(text=summary, assets=supported_assets)
+            if self._route_supports(combined):
+                return (combined,)
+        inputs: list[ModelInput] = []
+        if text_ok:
+            text_only = ModelInput(text=summary)
+            if self._route_supports(text_only):
+                inputs.append(text_only)
+        for ref in supported_assets:
+            single = ModelInput(assets=(ref,))
+            if self._route_supports(single):
+                inputs.append(single)
+        if not inputs:
             raise ModelError(
-                "event segmentation returned invalid boundaries", reason="response_invalid"
+                "configured embedding model has no supported route for this event",
+                reason="unsupported_modality",
             )
-        previous = proposal.end_chunk
-        result.append(proposal)
-    return tuple(result)
+        return tuple(inputs)
+
+    def _route_supports(self, model_input: ModelInput) -> bool:
+        modalities = model_input.modalities
+        asset_count = model_input.assets_per_modality
+        return any(
+            route.supports(modalities, assets_per_modality=asset_count)
+            for route in self._backends.capabilities.embedding_routes
+        )
+
+    def _embed_inputs(self, inputs: Sequence[ModelInput]) -> tuple[tuple[float, ...], ...]:
+        if not inputs:
+            return ()
+        with self._model_trace(
+            "embedding",
+            "embeddings",
+            model=self._backends.embedding_model,
+            batch_size=len(inputs),
+            modalities=(modality for value in inputs for modality in value.modalities),
+        ):
+            mark_model_requests(1)
+            try:
+                raw_vectors = self._backends.embedder.embed(inputs, task=EmbedTask.DOCUMENT)
+            except SenseMemError:
+                raise
+            except Exception as error:
+                raise ModelError("failed to embed event summary", reason="model_failed") from error
+        if len(raw_vectors) != len(inputs):
+            raise ModelError(
+                "embedding model returned the wrong number of vectors",
+                reason="response_invalid",
+            )
+        dimension = self._backends.embedding_dimension
+        result: list[tuple[float, ...]] = []
+        for raw in raw_vectors:
+            if len(raw) != dimension or any(
+                isinstance(v, bool) or not isinstance(v, int | float) for v in raw
+            ):
+                raise ModelError(
+                    f"embedding model must return {dimension} numeric values",
+                    reason="response_invalid",
+                )
+            try:
+                result.append(normalized_vector(raw, "embedding vector"))
+            except ValueError as error:
+                raise ModelError(
+                    "embedding model returned a non-finite or zero vector",
+                    reason="response_invalid",
+                ) from error
+        return tuple(result)
+
+    def _compact_atomic_to_episodes(
+        self,
+        *,
+        stream_id: str | None,
+        gap_seconds: float,
+        min_atomic: int,
+    ) -> tuple[int, int]:
+        with translate_storage_errors("list uncompacted atomic events"):
+            atomics = self._storage.store.records.list_timeline(
+                event_level=EventLevel.ATOMIC.value,
+                uncompacted_only=True,
+                stream_id=stream_id,
+                limit=_MAX_COMPACTION_SCAN,
+            )
+        groups = _group_atomic_episodes(atomics, gap_seconds=gap_seconds, min_atomic=min_atomic)
+        if not groups:
+            return 0, 0
+
+        now = datetime.now(timezone.utc)
+        memories: list[StoredMemory] = []
+        for group in groups:
+            source_ids = tuple(event.memory_id for event in group)
+            ep_stream = group[0].stream_id
+            start_at = min(_effective_start(event) for event in group)
+            end_at = max(_effective_end(event) for event in group)
+            summary = self._summarize_episode(group, ep_stream, start_at, end_at)
+            memories.append(
+                StoredMemory(
+                    memory_id=_compacted_event_id(EventLevel.EPISODE, ep_stream, source_ids),
+                    content=summary,
+                    parts=(ContentPart("text", summary),),
+                    modality=Modality.TEXT.value,
+                    memory_type=MemoryCategory.EPISODIC.value,
+                    event_level=EventLevel.EPISODE.value,
+                    stream_id=ep_stream,
+                    source_event_ids=source_ids,
+                    retention_tier=RetentionTier.HOT.value,
+                    metadata_json="{}",
+                    occurred_at=start_at,
+                    occurred_end=end_at if end_at > start_at else None,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+        embeddings = self._embed_compacted_memories(memories, created_at=now)
+        with translate_storage_errors("write compacted episodes"):
+            self._storage.store.records.write_memories(memories, embeddings)
+        return len(memories), sum(len(group) for group in groups)
+
+    def _compact_episodes_to_days(self, *, stream_id: str | None) -> tuple[int, int]:
+        with translate_storage_errors("list uncompacted episode events"):
+            episodes = self._storage.store.records.list_timeline(
+                event_level=EventLevel.EPISODE.value,
+                uncompacted_only=True,
+                stream_id=stream_id,
+                limit=_MAX_COMPACTION_SCAN,
+            )
+        groups = _group_day_episodes(episodes)
+        if not groups:
+            return 0, 0
+
+        now = datetime.now(timezone.utc)
+        memories: list[StoredMemory] = []
+        for (ep_stream, utc_day), day_group in groups:
+            source_ids = tuple(episode.memory_id for episode in day_group)
+            start_at = min(_effective_start(episode) for episode in day_group)
+            end_at = max(_effective_end(episode) for episode in day_group)
+            summary = self._summarize_day(day_group, ep_stream, utc_day)
+            memories.append(
+                StoredMemory(
+                    memory_id=_compacted_event_id(EventLevel.DAY, ep_stream, source_ids),
+                    content=summary,
+                    parts=(ContentPart("text", summary),),
+                    modality=Modality.TEXT.value,
+                    memory_type=MemoryCategory.EPISODIC.value,
+                    event_level=EventLevel.DAY.value,
+                    stream_id=ep_stream,
+                    source_event_ids=source_ids,
+                    retention_tier=RetentionTier.HOT.value,
+                    metadata_json="{}",
+                    occurred_at=start_at,
+                    occurred_end=end_at if end_at > start_at else None,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+        embeddings = self._embed_compacted_memories(memories, created_at=now)
+        with translate_storage_errors("write compacted day events"):
+            self._storage.store.records.write_memories(memories, embeddings)
+        return len(memories), sum(len(group) for _, group in groups)
+
+    def _embed_compacted_memories(
+        self,
+        memories: Sequence[StoredMemory],
+        *,
+        created_at: datetime,
+    ) -> tuple[StoredEmbedding, ...]:
+        if not memories or Modality.TEXT not in self._backends.embedding_capabilities:
+            return ()
+        inputs = tuple(ModelInput(text=memory.content) for memory in memories)
+        vectors = self._embed_inputs(inputs)
+        return tuple(
+            StoredEmbedding(
+                embedding_id=embedding_row_id(memory.memory_id, 0),
+                memory_id=memory.memory_id,
+                values=vector,
+                model_id=self._backends.embedding_model,
+                space_id=self._backends.space_id,
+                task=_DOCUMENT_TASK,
+                created_at=created_at,
+                object_part=0,
+                normalized=True,
+            )
+            for memory, vector in zip(memories, vectors, strict=True)
+        )
+
+    def _summarize_episode(
+        self,
+        group: Sequence[StoredMemory],
+        stream_id: str | None,
+        occurred_at: datetime,
+        occurred_end: datetime,
+    ) -> str:
+        if self._backends.answerer is not None:
+            hits = tuple(_text_search_hit(item) for item in group)
+            prompt = event_prompts.episode_summary_prompt(
+                stream_id=stream_id,
+                occurred_at=occurred_at,
+                occurred_end=occurred_end,
+                atomic_count=len(group),
+            )
+            generated = self._generate_summary(prompt, hits)
+            if generated is not None:
+                return _clamp_summary(generated)
+        lines = [f"[{_effective_start(item).isoformat()}] {item.content.strip()}" for item in group]
+        return _clamp_summary("\n".join(lines))
+
+    def _summarize_day(
+        self,
+        group: Sequence[StoredMemory],
+        stream_id: str | None,
+        utc_day: date,
+    ) -> str:
+        day_label = utc_day.isoformat()
+        if self._backends.answerer is not None:
+            hits = tuple(_text_search_hit(item) for item in group)
+            prompt = event_prompts.day_summary_prompt(
+                stream_id=stream_id,
+                utc_date=day_label,
+                episode_count=len(group),
+            )
+            generated = self._generate_summary(prompt, hits)
+            if generated is not None:
+                return _clamp_summary(generated)
+        lines = [f"{day_label} ({stream_id or 'default'}):"]
+        lines.extend(
+            f"- [{_effective_start(item).isoformat()}] {item.content.strip()}" for item in group
+        )
+        return _clamp_summary("\n".join(lines))
+
+
+def _chunk_bytes(chunk: StreamChunk) -> int:
+    total = len(chunk.text.encode("utf-8"))
+    for item in chunk.media:
+        if isinstance(item, Blob):
+            total += len(item.data)
+        elif isinstance(item, Path):
+            try:
+                total += item.stat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def _resolve_chunk_refs(
+    chunk: StreamChunk,
+    asset_by_digest: dict[str, AssetRef],
+) -> tuple[AssetRef, ...]:
+    refs: list[AssetRef] = []
+    for item in chunk.media:
+        data = item.data if isinstance(item, Blob) else _read_path_bytes(item)
+        if data is None:
+            continue
+        digest = hashlib.sha256(data).hexdigest()
+        ref = asset_by_digest.get(digest)
+        if ref is not None:
+            refs.append(ref)
+    return tuple(refs)
+
+
+def _read_path_bytes(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _has_supported_assets(
+    assets: tuple[StoredAsset, ...],
+    capabilities: frozenset[Modality],
+) -> bool:
+    return any(Modality(asset.modality) in capabilities for asset in assets)
+
+
+def _refs_modality(refs: tuple[AssetRef, ...]) -> Modality:
+    kinds = {ref.modality for ref in refs if ref.modality is not None}
+    if not kinds:
+        return Modality.TEXT
+    if len(kinds) == 1:
+        return next(iter(kinds))
+    return Modality.OMNI
+
+
+def _dedupe_consecutive(items: Sequence[str]) -> tuple[str, ...]:
+    deduped: list[str] = []
+    for item in items:
+        if not deduped or deduped[-1] != item:
+            deduped.append(item)
+    return tuple(deduped)
+
+
+def _fallback_atomic_summary(
+    *,
+    stream_id: str,
+    chunk_count: int,
+    assets: tuple[StoredAsset, ...],
+    text_items: tuple[str, ...],
+    occurred_at: datetime,
+    occurred_end: datetime,
+    metadata: dict[str, object],
+) -> str:
+    if text_items:
+        return "\n".join(_dedupe_consecutive(text_items))
+    duration_s = max(0.0, (occurred_end - occurred_at).total_seconds())
+    counts = Counter(asset.modality for asset in assets)
+    modality_desc = (
+        ", ".join(f"{counts[kind]} {kind}" for kind in sorted(counts)) if counts else "no media"
+    )
+    summary = (
+        f"Event on stream '{stream_id}' from {occurred_at.isoformat()} to "
+        f"{occurred_end.isoformat()} ({chunk_count} chunks, {duration_s:.1f}s, {modality_desc})."
+    )
+    if metadata:
+        tags = ", ".join(f"{key}={metadata[key]}" for key in sorted(metadata)[:8])
+        summary = f"{summary} Metadata: {tags}"
+    return summary
+
+
+def _clamp_summary(text: str) -> str:
+    cleaned = text.strip()
+    if not cleaned:
+        return "Event summary unavailable."
+    if len(cleaned) <= MAX_TEXT_CHARACTERS:
+        return cleaned
+    return cleaned[:MAX_TEXT_CHARACTERS].rstrip()
+
+
+def _effective_start(memory: StoredMemory) -> datetime:
+    return memory.occurred_at or memory.created_at
+
+
+def _effective_end(memory: StoredMemory) -> datetime:
+    return memory.occurred_end or memory.occurred_at or memory.created_at
+
+
+def _group_atomic_episodes(
+    atomics: Sequence[StoredMemory],
+    *,
+    gap_seconds: float,
+    min_atomic: int,
+) -> tuple[tuple[StoredMemory, ...], ...]:
+    by_stream: dict[str | None, list[StoredMemory]] = {}
+    for event in atomics:
+        by_stream.setdefault(event.stream_id, []).append(event)
+
+    qualifying: list[tuple[StoredMemory, ...]] = []
+    for events in by_stream.values():
+        ordered = sorted(events, key=_effective_start)
+        current: list[StoredMemory] = []
+        for event in ordered:
+            if not current:
+                current.append(event)
+                continue
+            gap = (_effective_start(event) - _effective_end(current[-1])).total_seconds()
+            if gap <= gap_seconds:
+                current.append(event)
+            else:
+                if len(current) >= min_atomic:
+                    qualifying.append(tuple(current))
+                current = [event]
+        if len(current) >= min_atomic:
+            qualifying.append(tuple(current))
+    qualifying.sort(key=lambda group: _effective_start(group[0]))
+    return tuple(qualifying)
+
+
+def _group_day_episodes(
+    episodes: Sequence[StoredMemory],
+) -> tuple[tuple[tuple[str | None, date], tuple[StoredMemory, ...]], ...]:
+    grouped: dict[tuple[str | None, date], list[StoredMemory]] = {}
+    for episode in sorted(episodes, key=_effective_start):
+        utc_day = _effective_start(episode).astimezone(timezone.utc).date()
+        grouped.setdefault((episode.stream_id, utc_day), []).append(episode)
+    return tuple((key, tuple(items)) for key, items in grouped.items())
+
+
+def _compacted_event_id(
+    level: EventLevel,
+    stream_id: str | None,
+    source_ids: Sequence[str],
+) -> str:
+    payload = json.dumps(
+        {
+            "level": level.value,
+            "stream_id": stream_id,
+            "source_event_ids": list(source_ids),
+        },
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _text_search_hit(memory: StoredMemory) -> SearchHit:
+    return SearchHit(
+        id=memory.memory_id,
+        content=memory.content,
+        score=1.0,
+        created_at=memory.created_at,
+        occurred_at=memory.occurred_at,
+        occurred_end=memory.occurred_end,
+        modality=Modality.TEXT,
+        memory_type=MemoryCategory(memory.memory_type),
+        event_level=EventLevel(memory.event_level),
+        stream_id=memory.stream_id,
+        source_event_ids=memory.source_event_ids,
+        retention_tier=RetentionTier(memory.retention_tier),
+    )
