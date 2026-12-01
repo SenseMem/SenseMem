@@ -6,6 +6,7 @@ import hashlib
 import json
 from collections import Counter
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -21,11 +22,18 @@ from sensemem._validation import (
 from sensemem.content import AssetRef, Blob, ContentPart
 from sensemem.events import CompactionReport
 from sensemem.exceptions import ModelError, SenseMemError, StorageError, ValidationError
+from sensemem.infrastructure.local import media_codec
 from sensemem.infrastructure.local.store._codec import normalized_vector
 from sensemem.infrastructure.local.store.rows import StoredAsset, StoredEmbedding, StoredMemory
 from sensemem.kernel.boundary import FastBoundaryDetector
-from sensemem.kernel.content import embedding_row_id, encode_metadata, memory_modality
+from sensemem.kernel.content import (
+    PreparedContent,
+    embedding_row_id,
+    encode_metadata,
+    memory_modality,
+)
 from sensemem.kernel.contracts import Backends
+from sensemem.kernel.derived import OperationAssets
 from sensemem.kernel.hydration import Hydrator
 from sensemem.kernel.lifecycle import Lifecycle, OperationLease
 from sensemem.kernel.live_window import LiveWindow
@@ -33,8 +41,10 @@ from sensemem.kernel.materialization import Materializer
 from sensemem.kernel.projection import Projection
 from sensemem.kernel.runtime import Storage, translate_storage_errors
 from sensemem.kernel.settings import ResolvedSettings
+from sensemem.kernel.speech import Speech
 from sensemem.kernel.tracing import Traced
 from sensemem.kernel.validation import MAX_TEXT_CHARACTERS
+from sensemem.kernel.vision import Vision
 from sensemem.models.base import (
     EmbedTask,
     EventObservation,
@@ -68,6 +78,8 @@ class EventEngine(Traced):
         detector: FastBoundaryDetector,
         projection: Projection,
         segmenter: EventSegmentationBackend | None = None,
+        speech: Speech | None = None,
+        vision: Vision | None = None,
     ) -> None:
         super().__init__(tracer)
         self._storage = storage
@@ -80,6 +92,8 @@ class EventEngine(Traced):
         self._detector = detector
         self._segmenter = segmenter
         self._projection = projection
+        self._speech = speech
+        self._vision = vision
 
     def ingest_chunk(self, chunk: StreamChunk) -> tuple[LiveWindowSnapshot, MemoryRecord | None]:
         """Append ``chunk`` to the live window immediately and seal if stage-1 triggers."""
@@ -108,13 +122,19 @@ class EventEngine(Traced):
         return self._seal_stream(normalized)
 
     def _seal_stream(self, stream_id: str) -> MemoryRecord | None:
-        """Atomically drain and persist open chunks for ``stream_id`` as an atomic event."""
-        sealed = self._live_window.seal_open_event(stream_id)
+        """Two-phase seal: keep chunks live until durable SQLite and index writes complete."""
+        sealed = self._live_window.begin_seal(stream_id)
         self._detector.reset(stream_id)
         if sealed is None:
             return None
         open_event_id, chunks = sealed
-        return self._persist_atomic_event(open_event_id, stream_id, chunks)
+        try:
+            record = self._persist_atomic_event(open_event_id, stream_id, chunks)
+        except BaseException:
+            self._live_window.abort_seal(open_event_id)
+            raise
+        self._live_window.complete_seal(open_event_id)
+        return record
 
     def compact_events(
         self,
@@ -162,6 +182,10 @@ class EventEngine(Traced):
             self._lifecycle.operation(model_work=True) as lease,
         ):
             assets, text_items, merged_metadata = self._materialize_chunks(chunks, lease)
+            operation = OperationAssets(lease)
+            assets, derived_texts = self._perceive_atomic_media(assets, text_items, operation)
+            if derived_texts:
+                text_items = (*text_items, *derived_texts)
             occurred_at = min(chunk.occurred_at for chunk in chunks)
             occurred_end = max(chunk.occurred_end for chunk in chunks)
             summary = self._summarize_atomic(
@@ -172,6 +196,7 @@ class EventEngine(Traced):
                 occurred_at=occurred_at,
                 occurred_end=occurred_end,
                 metadata=merged_metadata,
+                lease=lease,
             )
             modality = memory_modality(assets)
             parts = (
@@ -201,10 +226,15 @@ class EventEngine(Traced):
                 summary=summary,
                 assets=assets,
                 created_at=now,
+                lease=lease,
             )
             with translate_storage_errors("write sealed atomic event"):
                 self._storage.store.records.write_memories((stored_memory,), embeddings)
             lease.persisted.update(asset.asset_id for asset in assets)
+            if self._speech is not None and (
+                operation.transcript_updates or operation.speech_updates
+            ):
+                self._speech.persist_transcripts(operation)
             with self._storage.write_lock:
                 self._projection.drain(force=True)
             with translate_storage_errors("hydrate sealed atomic event"):
@@ -216,6 +246,60 @@ class EventEngine(Traced):
                 )
             return self._hydrator.memory_record(authoritative)
 
+    def _perceive_atomic_media(
+        self,
+        assets: tuple[StoredAsset, ...],
+        text_items: tuple[str, ...],
+        operation: OperationAssets,
+    ) -> tuple[tuple[StoredAsset, ...], tuple[str, ...]]:
+        if not assets:
+            return assets, ()
+        derived: list[str] = []
+        if self._speech is not None and any(
+            asset.modality in {"audio", "video"}
+            and (
+                Modality(asset.modality) not in self._backends.generation_capabilities
+                or Modality(asset.modality) not in self._backends.embedding_capabilities
+            )
+            for asset in assets
+        ):
+            try:
+                speech_prepared = self._speech.with_audio_transcripts(
+                    PreparedContent(
+                        text="",
+                        assets=assets,
+                        modality=memory_modality(assets),
+                        canonical_parts=(),
+                    ),
+                    operation,
+                )
+                assets = speech_prepared.assets
+                if speech_prepared.text.strip():
+                    derived.append(speech_prepared.text.strip())
+            except ModelError:
+                pass
+        if (
+            self._vision is not None
+            and not text_items
+            and Modality.IMAGE not in self._backends.generation_capabilities
+            and Modality.VIDEO not in self._backends.generation_capabilities
+        ):
+            descriptions = self._vision.pending_descriptions(
+                (
+                    PreparedContent(
+                        text="",
+                        assets=assets,
+                        modality=memory_modality(assets),
+                        canonical_parts=(),
+                    ),
+                ),
+                operation,
+            )
+            for desc in descriptions.values():
+                if desc.content:
+                    derived.append(desc.content)
+        return assets, tuple(derived)
+
     def _materialize_chunks(
         self,
         chunks: Sequence[StreamChunk],
@@ -224,7 +308,13 @@ class EventEngine(Traced):
         assets_by_id: dict[str, StoredAsset] = {}
         text_items: list[str] = []
         merged_metadata: dict[str, object] = {}
+        event_start = min(chunk.occurred_at for chunk in chunks)
         for chunk in chunks:
+            c_start_ms = max(0, round((chunk.occurred_at - event_start).total_seconds() * 1000.0))
+            c_end_ms = max(
+                c_start_ms + 1,
+                round((chunk.occurred_end - event_start).total_seconds() * 1000.0),
+            )
             if chunk.text.strip():
                 clean_text = chunk.text.strip()
                 self._lifecycle.reserve_payload(lease, len(clean_text.encode("utf-8")))
@@ -233,7 +323,17 @@ class EventEngine(Traced):
                 batch = chunk.media[start : start + _MEDIA_BATCH_LIMIT]
                 prepared = self._materializer.materialize_content(batch, lease)
                 for asset in prepared.assets:
-                    assets_by_id.setdefault(asset.asset_id, asset)
+                    existing = assets_by_id.get(asset.asset_id)
+                    if existing is None:
+                        if asset.start_ms is None and asset.end_ms is None:
+                            asset = replace(asset, start_ms=c_start_ms, end_ms=c_end_ms)
+                        assets_by_id[asset.asset_id] = asset
+                    elif existing.start_ms is not None and existing.end_ms is not None:
+                        assets_by_id[asset.asset_id] = replace(
+                            existing,
+                            start_ms=min(existing.start_ms, c_start_ms),
+                            end_ms=max(existing.end_ms, c_end_ms),
+                        )
             if chunk.metadata:
                 merged_metadata.update(chunk.metadata)
         return tuple(assets_by_id.values()), tuple(text_items), merged_metadata
@@ -248,6 +348,7 @@ class EventEngine(Traced):
         occurred_at: datetime,
         occurred_end: datetime,
         metadata: dict[str, object],
+        lease: OperationLease,
     ) -> str:
         if self._segmenter is not None:
             segmented = self._segmenter_summary(self._segmenter, chunks, assets)
@@ -257,7 +358,12 @@ class EventEngine(Traced):
             (answerer := self._backends.answerer) is not None
             and Modality.TEXT in self._backends.generation_capabilities
             and (
-                text_items or _has_supported_assets(assets, self._backends.generation_capabilities)
+                text_items
+                or _has_supported_assets(assets, self._backends.generation_capabilities)
+                or (
+                    Modality.IMAGE in self._backends.generation_capabilities
+                    and any(asset.modality == "video" for asset in assets)
+                )
             )
         ):
             generated = self._answerer_atomic_summary(
@@ -268,6 +374,7 @@ class EventEngine(Traced):
                 text_items=text_items,
                 occurred_at=occurred_at,
                 occurred_end=occurred_end,
+                lease=lease,
             )
             if generated is not None:
                 return _clamp_summary(generated)
@@ -332,12 +439,29 @@ class EventEngine(Traced):
         text_items: tuple[str, ...],
         occurred_at: datetime,
         occurred_end: datetime,
+        lease: OperationLease,
     ) -> str | None:
-        supported_assets = tuple(
+        supported = self._backends.generation_capabilities
+        supported_assets = [
             self._hydrator.asset_ref(asset)
             for asset in assets
-            if Modality(asset.modality) in self._backends.generation_capabilities
-        )
+            if Modality(asset.modality) in supported
+        ]
+        if Modality.IMAGE in supported and Modality.VIDEO not in supported:
+            for asset in assets:
+                if asset.modality != "video":
+                    continue
+                frames = media_codec.try_extract_sparse_keyframes(
+                    self._storage.assets.resolve(asset), max_frames=4
+                )
+                if frames:
+                    prepared = self._materializer.materialize_content(frames, lease)
+                    supported_assets.extend(
+                        self._hydrator.asset_ref(frame_asset) for frame_asset in prepared.assets
+                    )
+        if not text_items and not supported_assets:
+            return None
+        resolved_assets = tuple(supported_assets)
         content = "\n".join(_dedupe_consecutive(text_items)) or (
             f"Stream {stream_id} event ({len(chunks)} chunks)."
         )
@@ -348,8 +472,8 @@ class EventEngine(Traced):
             created_at=occurred_end,
             occurred_at=occurred_at,
             occurred_end=occurred_end if occurred_end > occurred_at else None,
-            assets=supported_assets,
-            modality=_refs_modality(supported_assets),
+            assets=resolved_assets,
+            modality=_refs_modality(resolved_assets),
             memory_type=MemoryCategory.EPISODIC,
             event_level=EventLevel.ATOMIC,
             stream_id=stream_id,
@@ -391,9 +515,31 @@ class EventEngine(Traced):
         summary: str,
         assets: tuple[StoredAsset, ...],
         created_at: datetime,
+        lease: OperationLease,
     ) -> tuple[StoredEmbedding, ...]:
-        asset_refs = tuple(self._hydrator.asset_ref(asset) for asset in assets)
-        inputs = self._atomic_embedding_inputs(summary, asset_refs)
+        asset_refs = [self._hydrator.asset_ref(asset) for asset in assets]
+        supported = self._backends.embedding_capabilities
+        has_audio_asset = any(asset.modality == "audio" for asset in assets)
+        for asset in assets:
+            if asset.modality != "video":
+                continue
+            resolved_path = self._storage.assets.resolve(asset)
+            if Modality.VIDEO not in supported and Modality.IMAGE in supported:
+                frames = media_codec.try_extract_sparse_keyframes(resolved_path, max_frames=2)
+                if frames:
+                    prepared = self._materializer.materialize_content(frames, lease)
+                    asset_refs.extend(
+                        self._hydrator.asset_ref(frame_asset) for frame_asset in prepared.assets
+                    )
+            if Modality.AUDIO in supported and not has_audio_asset:
+                audio_blob = media_codec.try_extract_audio_wav(resolved_path)
+                if audio_blob is not None:
+                    prepared = self._materializer.materialize_content((audio_blob,), lease)
+                    asset_refs.extend(
+                        self._hydrator.asset_ref(audio_asset) for audio_asset in prepared.assets
+                    )
+                    has_audio_asset = True
+        inputs = self._atomic_embedding_inputs(summary, tuple(asset_refs))
         try:
             vectors = self._embed_inputs(inputs)
         except ModelError as error:

@@ -42,3 +42,16 @@ def test_unmatched_question_preserves_the_prefix_without_inventing_a_quote() -> 
     assert len(windows) == 1 and windows[0].text == source[:80]
     with pytest.raises(ValidationError, match="positive"):
         query_evidence_windows("query", source, max_chars=0)
+
+
+def test_empty_query_preserves_head_and_trailing_derived_sections() -> None:
+    head = "Caller opening note. " + ("padding " * 60)
+    tail = "\n\n[transcript:asset_1]\nThe kettle boiled at 08:15."
+    source = head + tail
+    windows = query_evidence_windows("", source, max_chars=160, max_windows=3)
+    assert len(windows) == 2
+    assert windows[0].start == 0
+    assert windows[0].text == source[:80]
+    assert windows[1].end == len(source)
+    assert "kettle boiled at 08:15" in windows[1].text
+    assert sum(len(window.text) for window in windows) <= 160

@@ -22,7 +22,7 @@ from sensemem.memory import Memory
 from sensemem.models.base import SpeechBackend, TranscriptionBackend
 from sensemem.prompts import tools as tool_prompts
 from sensemem.records import MemoryRecord, SearchHit
-from sensemem.tools import RegisteredTool, Tool
+from sensemem.tools import MediaToolOutput, RegisteredTool, Tool
 from sensemem.types import (
     AbstentionReason,
     EventLevel,
@@ -205,9 +205,20 @@ def _memory_out(record: MemoryRecord) -> _MemoryOut:
     )
 
 
+def _blob_modality(media_type: str) -> Modality | None:
+    if media_type.startswith("image/"):
+        return Modality.IMAGE
+    if media_type.startswith("audio/"):
+        return Modality.AUDIO
+    if media_type.startswith("video/"):
+        return Modality.VIDEO
+    return None
+
+
 def _zoom_asset_out(item: AssetRef | Blob) -> _ZoomAssetOut:
     if isinstance(item, Blob):
         return _ZoomAssetOut(
+            modality=_blob_modality(item.media_type),
             media_type=item.media_type,
             size_bytes=len(item.data),
             name=item.name,
@@ -298,7 +309,7 @@ def memory_tools(memory: Memory) -> tuple[RegisteredTool, ...]:
             )
         )
 
-    def zoom_in(arguments: _ZoomIn) -> _ZoomOut:
+    def zoom_in(arguments: _ZoomIn) -> MediaToolOutput[_ZoomOut]:
         result = memory.zoom_in(
             arguments.event_id,
             start_ms=arguments.start_ms,
@@ -307,16 +318,19 @@ def memory_tools(memory: Memory) -> tuple[RegisteredTool, ...]:
             fps=arguments.fps,
             max_frames=arguments.max_frames,
         )
-        return _ZoomOut(
-            event_id=result.event_id,
-            resolution=result.resolution,
-            start_ms=result.start_ms,
-            end_ms=result.end_ms,
-            retention_tier=result.retention_tier,
-            degraded=result.degraded,
-            assets=tuple(_zoom_asset_out(item) for item in result.assets),
-            transcript=result.transcript,
-            metadata=_to_json_metadata(result.metadata),
+        return MediaToolOutput(
+            output=_ZoomOut(
+                event_id=result.event_id,
+                resolution=result.resolution,
+                start_ms=result.start_ms,
+                end_ms=result.end_ms,
+                retention_tier=result.retention_tier,
+                degraded=result.degraded,
+                assets=tuple(_zoom_asset_out(item) for item in result.assets),
+                transcript=result.transcript,
+                metadata=_to_json_metadata(result.metadata),
+            ),
+            media=result.assets,
         )
 
     def operate(arguments: _Operate) -> _OperationOut:

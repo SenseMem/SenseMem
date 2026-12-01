@@ -678,3 +678,45 @@ def test_request_limit_is_shared_across_callers(monkeypatch: pytest.MonkeyPatch)
         assert peak == 2
     finally:
         adapter.close()
+
+
+def test_fusion_prevents_textless_media_starvation_and_dummy_logit_poisoning(
+    tmp_path: Path,
+) -> None:
+    image = _asset(tmp_path, Modality.IMAGE)
+    sent: list[dict[str, object]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        sent.append(payload)
+        if len(sent) == 1:
+            # First pass: textful items get high text score; textless image gets low dummy score.
+            return _reply(0.8, 0.7, 0.05)
+        # Second pass: both top textful item and textless image reach VL scoring.
+        return _reply(0.6, 0.95)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        adapter = VLLMReranker(
+            client,
+            model_id="org/model",
+            base_url="https://fixture.test",
+            media_candidates=2,
+            media_weight=0.5,
+        )
+        try:
+            scores = adapter.rerank(
+                ModelInput(text="visual detail"),
+                (
+                    ModelInput(text="caption one", assets=(image,)),
+                    ModelInput(text="caption two", assets=(image,)),
+                    ModelInput(assets=(image,)),
+                ),
+            )
+            # Textless item receives its raw VL probability (0.95) instead of being starved or
+            # blended with the dummy 0.05 fallback logit.
+            assert scores[2] == pytest.approx(0.95)
+            assert scores[1] == pytest.approx(0.7)
+            docs = sent[1]["documents"]
+            assert isinstance(docs, list) and len(docs) == 2
+        finally:
+            adapter.close()

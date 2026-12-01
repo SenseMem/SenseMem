@@ -159,6 +159,10 @@ class BaselineGenerator:
             generation_store=self._generation_store,
         )
 
+    @property
+    def generation_capabilities(self) -> frozenset[Modality]:
+        return self._generation_capabilities
+
     async def answer(
         self,
         question: str,

@@ -6,7 +6,7 @@ answer attempts and sends their evidence through the selected generation backend
 
 from __future__ import annotations
 
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -52,13 +52,15 @@ from sensemem.kernel.derived import (
 from sensemem.kernel.execution import ASYNC_QUEUE_TIME_MS, Execution
 from sensemem.kernel.hydration import Hydrator
 from sensemem.kernel.lifecycle import Lifecycle
+from sensemem.kernel.live_window import LiveWindow
 from sensemem.kernel.materialization import Materializer
-from sensemem.kernel.recall import Recall, RecallReads, RecallRequest
+from sensemem.kernel.recall import ProgressiveRecall, Recall, RecallReads, RecallRequest
 from sensemem.kernel.retrieval import RERANK_CANDIDATES, Retrieval
 from sensemem.kernel.runtime import Storage, translate_storage_errors
 from sensemem.kernel.settings import ResolvedSettings
 from sensemem.kernel.speech import Speech
 from sensemem.kernel.temporal import (
+    occurrence_overlaps,
     query_temporal_range,
     resolved_reference_at,
     temporal_context,
@@ -82,13 +84,15 @@ from sensemem.prompts import recall as recall_prompts
 from sensemem.recall import RecallResult, fallback_recall_program
 from sensemem.records import AnswerChunk, AnswerResult, SearchHit
 from sensemem.spatial import RetrievalScope
-from sensemem.types import AnswerPolicy, MemoryCategory, Modality
+from sensemem.types import AnswerPolicy, MemoryCategory, Modality, RetentionTier, ZoomResolution
 
 # How many media rows an exhaustive plan may ground on, as a multiple of the window the caller
 # asked for. Media is the one kind of evidence whose grounding costs writes -- face and speech
 # recognition run on each row before the answer call, and again on a replan -- so a set read that
 # matched every clip in the corpus is bounded here rather than by the character budget alone.
 _RECALL_MEDIA_FACTOR = 2
+_ANSWER_ZOOM_MAX_TOTAL_FRAMES = 12
+_ANSWER_ZOOM_MAX_PER_HIT = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,6 +122,8 @@ class Answering(Traced):
         retrieval: Retrieval,
         execution: Execution,
         recall: Recall,
+        live_window: LiveWindow | None = None,
+        progressive_recall: ProgressiveRecall | None = None,
     ) -> None:
         super().__init__(tracer)
         self._store = storage.store
@@ -132,6 +138,8 @@ class Answering(Traced):
         self._retrieval = retrieval
         self._execution = execution
         self._recall = recall
+        self._live_window = live_window
+        self._progressive_recall = progressive_recall
 
     def ask(
         self,
@@ -285,14 +293,30 @@ class Answering(Traced):
                     ) as identities:
                         outcome = prepared_search()
                         hits = outcome.hits
-                        _record_retrieval_results(hits)
                         identities.result()
                 else:
                     if speech_assets:
                         self._speech.recognize(speech_assets, assets)
                     outcome = prepared_search()
                     hits = outcome.hits
-                    _record_retrieval_results(hits)
+                if (
+                    self._live_window is not None
+                    and scope is None
+                    and (outcome.query_text or prepared.text or outcome.query_vectors)
+                ):
+                    live_hits = self._live_window.search_live(
+                        outcome.query_text or prepared.text,
+                        query_vectors=outcome.query_vectors,
+                        limit=limit,
+                    )
+                    if live_hits:
+                        hits = _merge_live_and_closed_hits(
+                            hits,
+                            live_hits,
+                            memory_type=memory_type,
+                            temporal_range=temporal_range,
+                        )
+                _record_retrieval_results(hits)
             routed = self._route_generation(prepared, assets)
             image_ids = {asset.id for asset in routed.assets if asset.modality is Modality.IMAGE}
             round_context = AnswerContext(
@@ -384,35 +408,63 @@ class Answering(Traced):
         *,
         capabilities: frozenset[Modality] | None = None,
     ) -> tuple[SearchHit, ...]:
-        asset_ids = tuple(asset.id for hit in hits for asset in hit.assets)
+        supported = self._backends.generation_capabilities if capabilities is None else capabilities
+        asset_ids = tuple(asset.id for hit in hits if not hit.is_live for asset in hit.assets)
         with (
             self._trace("sensemem.storage.hydrate", kind="stage"),
             translate_storage_errors("hydrate media for answer generation"),
         ):
             stored = self._store.media.read_assets(asset_ids)
         by_id = {asset.asset_id: asset for asset in stored}
-        prepared_hits = []
+        self._perceive_assets(tuple(stored), operation)
+        remaining_frames = _ANSWER_ZOOM_MAX_TOTAL_FRAMES
+        prepared_hits: list[PreparedContent] = []
         for hit in hits:
+            if hit.is_live:
+                prepared, used_frames = self._prepare_live_hit(
+                    hit, operation, supported=supported, remaining_frames=remaining_frames
+                )
+                remaining_frames = max(0, remaining_frames - used_frames)
+                prepared_hits.append(prepared)
+                continue
             try:
                 assets = tuple(by_id[asset.id] for asset in hit.assets)
             except KeyError:
                 raise StorageError(
                     "memory references missing media metadata", reason="asset_unavailable"
                 ) from None
+            text = hit.content
+            canonical = tuple((part.kind, part.value) for part in hit.parts)
+            if (
+                self._progressive_recall is not None
+                and remaining_frames > 0
+                and hit.retention_tier is not RetentionTier.COLD
+                and Modality.IMAGE in supported
+                and Modality.VIDEO not in supported
+                and any(asset.modality == "video" for asset in assets)
+            ):
+                zoomed_assets, zoom_note, used_frames = self._zoom_video_hit_frames(
+                    hit.id,
+                    assets,
+                    operation,
+                    max_frames=min(_ANSWER_ZOOM_MAX_PER_HIT, remaining_frames),
+                )
+                if zoomed_assets is not None:
+                    assets = zoomed_assets
+                    remaining_frames = max(0, remaining_frames - used_frames)
+                    if zoom_note:
+                        text = f"{text}\n\n{zoom_note}" if text else zoom_note
+                        canonical = (*canonical, ("text", zoom_note))
             prepared_hits.append(
                 PreparedContent(
-                    text=hit.content,
+                    text=text,
                     assets=assets,
                     modality=memory_modality(assets),
-                    canonical_parts=tuple((part.kind, part.value) for part in hit.parts),
-                    audio_transcript=has_stream_transcript(hit.content, assets),
-                    visual_description=has_stream_description(hit.content, assets),
+                    canonical_parts=canonical,
+                    audio_transcript=has_stream_transcript(text, assets),
+                    visual_description=has_stream_description(text, assets),
                 )
             )
-        self._perceive_assets(
-            tuple(asset for prepared in prepared_hits for asset in prepared.assets),
-            operation,
-        )
         routed = []
         for hit, prepared in zip(hits, prepared_hits, strict=True):
             if self._vision.answer_face_assets(prepared.assets):
@@ -428,6 +480,85 @@ class Answering(Traced):
                 )
             )
         return tuple(routed)
+
+    def _prepare_live_hit(
+        self,
+        hit: SearchHit,
+        operation: OperationAssets,
+        *,
+        supported: frozenset[Modality],
+        remaining_frames: int,
+    ) -> tuple[PreparedContent, int]:
+        text = hit.content
+        assets: tuple[StoredAsset, ...] = ()
+        used_frames = 0
+        if self._progressive_recall is not None and (
+            (Modality.IMAGE in supported and remaining_frames > 0) or Modality.AUDIO in supported
+        ):
+            resolution = (
+                ZoomResolution.HIGH_FPS_FRAMES
+                if Modality.IMAGE in supported and remaining_frames > 0
+                else ZoomResolution.AUDIO
+            )
+            frame_budget = max(1, min(_ANSWER_ZOOM_MAX_PER_HIT, remaining_frames or 1))
+            zoomed = self._progressive_recall.zoom_in(
+                hit.id, resolution=resolution, max_frames=frame_budget
+            )
+            if (
+                not zoomed.assets
+                and resolution is ZoomResolution.HIGH_FPS_FRAMES
+                and Modality.AUDIO in supported
+            ):
+                zoomed = self._progressive_recall.zoom_in(
+                    hit.id, resolution=ZoomResolution.AUDIO, max_frames=1
+                )
+            if zoomed.assets:
+                materialized = self._materializer.materialize_content(
+                    zoomed.assets, operation.lease
+                )
+                assets = tuple(
+                    asset for asset in materialized.assets if Modality(asset.modality) in supported
+                )
+                used_frames = sum(1 for asset in assets if asset.modality == "image")
+                anchor = _format_zoom_anchor(zoomed.metadata, zoomed.transcript)
+                if anchor:
+                    text = f"{text}\n\n{anchor}" if text else anchor
+        parts = tuple((part.kind, part.value) for part in hit.parts)
+        return (
+            PreparedContent(
+                text=text,
+                assets=assets,
+                modality=memory_modality(assets),
+                canonical_parts=parts,
+                audio_transcript=has_stream_transcript(text, assets),
+                visual_description=has_stream_description(text, assets),
+            ),
+            used_frames,
+        )
+
+    def _zoom_video_hit_frames(
+        self,
+        hit_id: str,
+        existing_assets: tuple[StoredAsset, ...],
+        operation: OperationAssets,
+        *,
+        max_frames: int,
+    ) -> tuple[tuple[StoredAsset, ...] | None, str, int]:
+        assert self._progressive_recall is not None
+        zoomed = self._progressive_recall.zoom_in(
+            hit_id,
+            resolution=ZoomResolution.HIGH_FPS_FRAMES,
+            max_frames=max_frames,
+        )
+        if not zoomed.assets:
+            return None, "", 0
+        materialized = self._materializer.materialize_content(zoomed.assets, operation.lease)
+        frame_assets = tuple(asset for asset in materialized.assets if asset.modality == "image")
+        if not frame_assets:
+            return None, "", 0
+        non_video = tuple(asset for asset in existing_assets if asset.modality != "video")
+        anchor = _format_zoom_anchor(zoomed.metadata, "")
+        return (*non_video, *frame_assets), anchor, len(frame_assets)
 
     def _perceive_assets(
         self,
@@ -918,3 +1049,35 @@ class Answering(Traced):
                 "generation model returned an invalid answer", reason="response_invalid"
             )
         return result
+
+
+def _merge_live_and_closed_hits(
+    closed_hits: tuple[SearchHit, ...],
+    live_hits: tuple[SearchHit, ...],
+    *,
+    memory_type: MemoryCategory | None,
+    temporal_range: tuple[datetime, datetime] | None,
+) -> tuple[SearchHit, ...]:
+    by_id: dict[str, SearchHit] = {hit.id: hit for hit in closed_hits}
+    for hit in live_hits:
+        if memory_type is not None and hit.memory_type is not memory_type:
+            continue
+        if temporal_range is not None and not occurrence_overlaps(
+            hit.occurred_at, hit.occurred_end, temporal_range[0], temporal_range[1]
+        ):
+            continue
+        existing = by_id.get(hit.id)
+        if existing is None or hit.score > existing.score:
+            by_id[hit.id] = hit
+    return tuple(sorted(by_id.values(), key=lambda item: (-item.score, item.id)))
+
+
+def _format_zoom_anchor(metadata: Mapping[str, object], transcript: str) -> str:
+    timestamps = metadata.get("frame_timestamps_ms")
+    parts: list[str] = []
+    if isinstance(timestamps, Sequence) and not isinstance(timestamps, (str, bytes)) and timestamps:
+        labels = ", ".join(f"{ts}ms" for ts in timestamps)
+        parts.append(f"[zoomed frames at {labels}]")
+    if transcript.strip():
+        parts.append(transcript.strip())
+    return "\n".join(parts)

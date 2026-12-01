@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import random
+import tempfile
 import time
 from bisect import bisect_right
 from collections.abc import (
@@ -16,7 +18,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import contextmanager, nullcontext
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import cast
@@ -27,12 +29,15 @@ from sensemem import (
     AbstentionReason,
     AnswerPolicy,
     AnswerResult,
+    AssetRef,
     AsyncMemory,
+    Blob,
     Modality,
     RetentionTier,
     SearchHit,
     TimelineEntry,
     ZoomResolution,
+    ZoomResult,
 )
 from sensemem._telemetry import (
     OPERATION_TTFT,
@@ -460,25 +465,234 @@ def _generated_outcome(
     )
 
 
+_BLOB_SUFFIX = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "audio/wav": ".wav",
+    "audio/mpeg": ".mp3",
+    "audio/mp4": ".m4a",
+    "video/mp4": ".mp4",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _ZoomedEvidence:
+    notes: tuple[tuple[str, str], ...]
+    media_by_hit: dict[str, tuple[AssetRef | Blob, ...]]
+
+
+def _zoom_item_modality(item: AssetRef | Blob) -> Modality | None:
+    if isinstance(item, AssetRef):
+        return item.modality
+    if item.media_type.startswith("image/"):
+        return Modality.IMAGE
+    if item.media_type.startswith("audio/"):
+        return Modality.AUDIO
+    if item.media_type.startswith("video/"):
+        return Modality.VIDEO
+    return None
+
+
+def _hit_modality(assets: Sequence[AssetRef]) -> Modality:
+    kinds = {asset.modality for asset in assets if asset.modality is not None}
+    if not kinds:
+        return Modality.TEXT
+    if len(kinds) == 1:
+        return next(iter(kinds))
+    return Modality.OMNI
+
+
+def _hit_modalities(hit: SearchHit) -> tuple[bool, bool, bool]:
+    raw_live = hit.metadata.get("live_modalities") if hit.is_live else None
+    live_modalities = (
+        set(raw_live)
+        if isinstance(raw_live, Sequence) and not isinstance(raw_live, (str, bytes))
+        else set()
+    )
+    has_video = (
+        any(asset.modality is Modality.VIDEO for asset in hit.assets)
+        or Modality.VIDEO.value in live_modalities
+    )
+    has_image = (
+        any(asset.modality is Modality.IMAGE for asset in hit.assets)
+        or Modality.IMAGE.value in live_modalities
+    )
+    has_audio = (
+        any(asset.modality is Modality.AUDIO for asset in hit.assets)
+        or Modality.AUDIO.value in live_modalities
+    )
+    return has_video, has_image, has_audio
+
+
+async def _zoom_one_hit(
+    memory: AsyncMemory,
+    hit: SearchHit,
+    *,
+    capabilities: frozenset[Modality],
+    max_frames_per_hit: int,
+    remaining_frames: int,
+) -> tuple[ZoomResult | None, tuple[AssetRef | Blob, ...], int] | None:
+    has_video, has_image, has_audio = _hit_modalities(hit)
+    if not (has_video or has_image or has_audio):
+        return None
+    if (has_video or (hit.retention_tier is RetentionTier.WARM and has_image)) and (
+        Modality.IMAGE in capabilities
+    ):
+        if remaining_frames > 0:
+            budget = min(max_frames_per_hit, remaining_frames)
+            zoomed = await memory.zoom_in(
+                hit.id, resolution=ZoomResolution.HIGH_FPS_FRAMES, max_frames=budget
+            )
+            selected = tuple(
+                item for item in zoomed.assets if _zoom_item_modality(item) is Modality.IMAGE
+            )[:budget]
+            return zoomed, selected, len(selected)
+        if has_audio and Modality.AUDIO in capabilities:
+            zoomed = await memory.zoom_in(hit.id, resolution=ZoomResolution.AUDIO, max_frames=1)
+            selected = tuple(
+                item for item in zoomed.assets if _zoom_item_modality(item) is Modality.AUDIO
+            )
+            return zoomed, selected, 0
+        return None
+    if has_image and Modality.IMAGE in capabilities:
+        if remaining_frames <= 0:
+            return None
+        budget = min(max_frames_per_hit, remaining_frames)
+        if hit.is_live:
+            zoomed = await memory.zoom_in(
+                hit.id, resolution=ZoomResolution.HIGH_FPS_FRAMES, max_frames=budget
+            )
+            selected = tuple(
+                item for item in zoomed.assets if _zoom_item_modality(item) is Modality.IMAGE
+            )[:budget]
+            return zoomed, selected, len(selected)
+        selected = tuple(asset for asset in hit.assets if asset.modality is Modality.IMAGE)[:budget]
+        return None, selected, len(selected)
+    if has_audio:
+        zoomed = await memory.zoom_in(hit.id, resolution=ZoomResolution.AUDIO, max_frames=1)
+        selected = (
+            tuple(item for item in zoomed.assets if _zoom_item_modality(item) is Modality.AUDIO)
+            if Modality.AUDIO in capabilities
+            else ()
+        )
+        return zoomed, selected, 0
+    return None
+
+
+def _format_zoom_note(
+    hit: SearchHit,
+    zoomed: ZoomResult | None,
+    selected: tuple[AssetRef | Blob, ...],
+) -> str | None:
+    transcript_text = zoomed.transcript.strip() if zoomed is not None else ""
+    if not selected and not transcript_text:
+        return None
+    anchor_start = (hit.occurred_at or hit.created_at).isoformat()
+    anchor_span = (
+        f"{anchor_start}..{hit.occurred_end.isoformat()}"
+        if hit.occurred_end is not None
+        else anchor_start
+    )
+    parts = [f"window={anchor_span}", f"tier={hit.retention_tier.value}"]
+    if zoomed is not None and zoomed.degraded:
+        parts.append("degraded=true")
+    if selected:
+        parts.append(f"attached={len(selected)}")
+    if zoomed is not None:
+        raw_ts = zoomed.metadata.get("frame_timestamps_ms")
+        if isinstance(raw_ts, Sequence) and not isinstance(raw_ts, (str, bytes)) and raw_ts:
+            parts.append(f"frames_ms={list(raw_ts)[: len(selected) or len(raw_ts)]}")
+    if transcript_text:
+        parts.append(transcript_text)
+    return " | ".join(parts)
+
+
 async def _zoom_media_hits(
     memory: AsyncMemory,
     hits: Sequence[SearchHit],
     *,
+    capabilities: frozenset[Modality],
     max_zooms: int = 3,
-) -> list[tuple[str, str]]:
+    max_frames_per_hit: int = 4,
+    max_total_frames: int = 12,
+) -> _ZoomedEvidence:
     notes: list[tuple[str, str]] = []
+    media_by_hit: dict[str, tuple[AssetRef | Blob, ...]] = {}
+    zoomed_count = 0
+    remaining_frames = max_total_frames
     for hit in hits:
-        if len(notes) >= max_zooms or hit.retention_tier is RetentionTier.COLD:
+        if zoomed_count >= max_zooms:
             break
-        has_video = any(asset.modality is Modality.VIDEO for asset in hit.assets)
-        has_audio = any(asset.modality is Modality.AUDIO for asset in hit.assets)
-        if not (has_video or has_audio):
+        if hit.retention_tier is RetentionTier.COLD:
             continue
-        resolution = ZoomResolution.HIGH_FPS_FRAMES if has_video else ZoomResolution.AUDIO
-        zoomed = await memory.zoom_in(hit.id, resolution=resolution, max_frames=4)
-        if zoomed.transcript.strip():
-            notes.append((hit.id, zoomed.transcript.strip()))
-    return notes
+        outcome = await _zoom_one_hit(
+            memory,
+            hit,
+            capabilities=capabilities,
+            max_frames_per_hit=max_frames_per_hit,
+            remaining_frames=remaining_frames,
+        )
+        if outcome is None:
+            continue
+        zoomed, selected, used_frames = outcome
+        zoomed_count += 1
+        remaining_frames -= used_frames
+        if selected:
+            media_by_hit[hit.id] = selected
+        note = _format_zoom_note(hit, zoomed, selected)
+        if note is not None:
+            notes.append((hit.id, note))
+    return _ZoomedEvidence(notes=tuple(notes), media_by_hit=media_by_hit)
+
+
+@contextmanager
+def _materialize_zoomed_hits(
+    hits: Sequence[SearchHit],
+    media_by_hit: Mapping[str, Sequence[AssetRef | Blob]],
+    *,
+    capabilities: frozenset[Modality],
+) -> Iterator[tuple[SearchHit, ...]]:
+    with tempfile.TemporaryDirectory(prefix="sensemem-prog-zoom-") as tmp_dir:
+        root = Path(tmp_dir)
+        prepared: list[SearchHit] = []
+        for hit_idx, hit in enumerate(hits):
+            if hit.id in media_by_hit:
+                resolved: list[AssetRef] = []
+                for item_idx, item in enumerate(media_by_hit[hit.id]):
+                    modality = _zoom_item_modality(item)
+                    if modality is None or modality not in capabilities:
+                        continue
+                    if isinstance(item, AssetRef):
+                        resolved.append(item)
+                        continue
+                    suffix = _BLOB_SUFFIX.get(item.media_type, ".bin")
+                    target = root / f"{hit_idx}_{item_idx}{suffix}"
+                    target.write_bytes(item.data)
+                    digest = hashlib.sha256(item.data).hexdigest()
+                    resolved.append(
+                        AssetRef(
+                            id=digest,
+                            modality=modality,
+                            media_type=item.media_type,
+                            size_bytes=len(item.data),
+                            sha256=digest,
+                            name=item.name or target.name,
+                            path=target,
+                        )
+                    )
+                final_assets = tuple(resolved)
+                prepared.append(
+                    replace(hit, assets=final_assets, modality=_hit_modality(final_assets))
+                )
+            else:
+                kept = tuple(
+                    asset
+                    for asset in hit.assets
+                    if asset.modality is not None and asset.modality in capabilities
+                )
+                prepared.append(replace(hit, assets=kept, modality=_hit_modality(kept)))
+        yield tuple(prepared)
 
 
 async def _arm_answer(  # noqa: C901 - baseline and streamed product paths share one clock
@@ -504,7 +718,11 @@ async def _arm_answer(  # noqa: C901 - baseline and streamed product paths share
     requested_policy = task_answer_policy(task_name, options.answer_policy)
     question_assets = tuple(atom for atom in question.content if isinstance(atom, Path))
 
-    async def attempt(operation: Callable[[], Awaitable[Retried]]) -> Retried:
+    async def attempt(
+        operation: Callable[[], Awaitable[Retried]],
+        *,
+        reset_observed: bool = True,
+    ) -> Retried:
         # Only the attempt that answered is timed: a retry's backoff is outage time, not latency.
         async def timed() -> Retried:
             async def admitted() -> Retried:
@@ -512,7 +730,8 @@ async def _arm_answer(  # noqa: C901 - baseline and streamed product paths share
                 if systemic_stop is not None:
                     _require_active_embedding_service(systemic_stop)
                 latency_started = time.perf_counter()
-                ranked, ranked_complete, generation_evidence = (), False, None
+                if reset_observed:
+                    ranked, ranked_complete, generation_evidence = (), False, None
                 return await operation()
 
             return await model_operation(model_semaphore, admitted)
@@ -576,19 +795,32 @@ async def _arm_answer(  # noqa: C901 - baseline and streamed product paths share
                 )
             ).hits
             ranked_complete = True
-            zoom_notes = await attempt(lambda: _zoom_media_hits(memory, ranked))
-            rendered = _render_progressive_context(timeline, ranked, zoom_notes)
-            generation_evidence = tuple(evidence_from_hit(hit) for hit in ranked)
-            prediction = await attempt(
-                lambda: prog_generator.answer(
-                    _question_text(question),
-                    rendered,
-                    question_assets=question_assets,
-                    evidence_hits=ranked,
-                    system_prompt=ASSISTANT_SURFACE_SYSTEM_PROMPT,
-                    answer_policy=requested_policy,
-                )
+            zoom_evidence = await attempt(
+                lambda: _zoom_media_hits(
+                    memory,
+                    ranked,
+                    capabilities=prog_generator.generation_capabilities,
+                ),
+                reset_observed=False,
             )
+            rendered = _render_progressive_context(timeline, ranked, zoom_evidence.notes)
+            with _materialize_zoomed_hits(
+                ranked,
+                zoom_evidence.media_by_hit,
+                capabilities=prog_generator.generation_capabilities,
+            ) as zoomed_hits:
+                generation_evidence = tuple(evidence_from_hit(hit) for hit in zoomed_hits)
+                prediction = await attempt(
+                    lambda: prog_generator.answer(
+                        _question_text(question),
+                        rendered,
+                        question_assets=question_assets,
+                        evidence_hits=zoomed_hits,
+                        system_prompt=ASSISTANT_SURFACE_SYSTEM_PROMPT,
+                        answer_policy=requested_policy,
+                    ),
+                    reset_observed=False,
+                )
             return _generated_outcome(
                 prediction,
                 ranked,
@@ -622,7 +854,8 @@ async def _arm_answer(  # noqa: C901 - baseline and streamed product paths share
                     evidence_hits=ranked,
                     system_prompt=ASSISTANT_SURFACE_SYSTEM_PROMPT,
                     answer_policy=requested_policy,
-                )
+                ),
+                reset_observed=False,
             )
             return _generated_outcome(
                 prediction,

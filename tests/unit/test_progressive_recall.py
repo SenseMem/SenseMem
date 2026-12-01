@@ -13,11 +13,14 @@ import av
 import numpy as np
 
 from sensemem import (
+    AnswerResult,
     EmbedTask,
+    EventLevel,
     Memory,
     MemorySettings,
     Modality,
     ModelInput,
+    SearchHit,
     StreamChunk,
     ZoomResolution,
 )
@@ -234,3 +237,137 @@ def test_progressive_recall_unifies_live_closed_zoom_and_operate(tmp_path: Path)
         assert zoom_res.output is not None
         assert zoom_res.output["event_id"] == closed_rec.id
         assert zoom_res.output["degraded"] is False
+
+
+def test_live_vector_search_compacted_zoom_and_ask_video_zoom(tmp_path: Path) -> None:
+    from PIL import Image
+
+    class _UnitVectorEmbedder:
+        embedding_capabilities = frozenset(
+            {Modality.TEXT, Modality.IMAGE, Modality.VIDEO, Modality.AUDIO}
+        )
+        embedding_model = "vec-embed"
+        embedding_space = "vec-embed:4:l2-v1"
+        embedding_dimension = 4
+
+        def embed(
+            self,
+            inputs: Sequence[ModelInput],
+            task: EmbedTask = EmbedTask.DOCUMENT,
+        ) -> tuple[tuple[float, ...], ...]:
+            del task
+            out: list[tuple[float, ...]] = []
+            for item in inputs:
+                if item.assets:
+                    out.append((0.0, 1.0, 0.0, 0.0))
+                else:
+                    out.append((1.0, 0.0, 0.0, 0.0))
+            return tuple(out)
+
+        def close(self) -> None:
+            pass
+
+    asked_modalities: list[tuple[tuple[Modality, ...], bool]] = []
+
+    class _RecordingImageVLM:
+        generation_capabilities = frozenset({Modality.TEXT, Modality.IMAGE})
+        generation_model = "image-only-vlm"
+
+        def answer(
+            self,
+            question: ModelInput,
+            hits: Sequence[SearchHit],
+            *,
+            answer_policy: str = "strict",
+            exhaustive: bool = False,
+        ) -> AnswerResult:
+            del question, answer_policy, exhaustive
+            for hit in hits:
+                asked_modalities.append(
+                    (
+                        tuple(asset.modality for asset in hit.assets if asset.modality is not None),
+                        hit.is_live,
+                    )
+                )
+            return AnswerResult("Found video frames and live event.", tuple(hits))
+
+        def close(self) -> None:
+            pass
+
+    img_path = tmp_path / "query.png"
+    Image.new("RGB", (8, 8), (10, 20, 30)).save(img_path, format="PNG")
+
+    settings = MemorySettings(
+        boundary_min_event_seconds=30.0,
+        boundary_max_event_seconds=120.0,
+        minimum_relevance=0.0,
+    )
+    with Memory(
+        tmp_path / "omni",
+        embedder=_UnitVectorEmbedder(),
+        answerer=_RecordingImageVLM(),
+        settings=settings,
+    ) as mem:
+        # 1. Closed events compacted into an EPISODE + DAY hierarchy.
+        mem.ingest_chunk(
+            StreamChunk(
+                stream_id="cam-a",
+                occurred_at=T0,
+                occurred_end=T0 + timedelta(seconds=5),
+                text="Part one kettle clip",
+                media=(_synthetic_mp4_blob("a1.mp4"),),
+            )
+        )
+        a1 = mem.flush_stream("cam-a")
+        assert a1 is not None
+        mem.ingest_chunk(
+            StreamChunk(
+                stream_id="cam-a",
+                occurred_at=T0 + timedelta(seconds=10),
+                occurred_end=T0 + timedelta(seconds=15),
+                text="Part two kettle clip",
+                media=(_synthetic_mp4_blob("a2.mp4"),),
+            )
+        )
+        a2 = mem.flush_stream("cam-a")
+        assert a2 is not None
+        mem.compact_events(stream_id="cam-a", episode_gap_seconds=60.0, min_atomic_per_episode=2)
+        episodes = mem.browse_timeline(
+            level=EventLevel.EPISODE, stream_id="cam-a", include_live=False
+        )
+        days = mem.browse_timeline(level=EventLevel.DAY, stream_id="cam-a", include_live=False)
+        assert len(episodes) == 1 and len(days) == 1
+
+        # Hierarchical zoom_in on EPISODE & DAY returns child frames + frame_timestamps_ms.
+        ep_zoom = mem.zoom_in(
+            episodes[0].id, resolution=ZoomResolution.HIGH_FPS_FRAMES, max_frames=4
+        )
+        assert ep_zoom.degraded is False
+        assert len(ep_zoom.assets) >= 1
+        assert ep_zoom.metadata.get("frame_timestamps_ms")
+        day_zoom = mem.zoom_in(days[0].id, resolution=ZoomResolution.HIGH_FPS_FRAMES, max_frames=4)
+        assert day_zoom.degraded is False
+        assert len(day_zoom.assets) >= 1
+
+        # 2. Open live chunk searchable by pure image query vector (no lexical text!).
+        live_snap, _ = mem.ingest_chunk(
+            StreamChunk(
+                stream_id="cam-live",
+                occurred_at=T0 + timedelta(seconds=30),
+                occurred_end=T0 + timedelta(seconds=35),
+                media=(_synthetic_mp4_blob("live.mp4"),),
+                embedding=(0.0, 1.0, 0.0, 0.0),
+            )
+        )
+        image_search = mem.search_events(img_path, include_live=True)
+        live_hits = [hit for hit in image_search.hits if hit.id == live_snap.open_event_id]
+        assert len(live_hits) == 1
+        assert live_hits[0].metadata.get("live_modalities") == ["video"]
+
+        # 3. Memory.ask() reaches both live event and zoomed HOT video frames for {TEXT, IMAGE} VLM.
+        answer = mem.ask(img_path, limit=5)
+        assert answer.answer == "Found video frames and live event."
+        assert any(
+            mods and all(m is Modality.IMAGE for m in mods) for mods, _is_live in asked_modalities
+        )
+        assert any(is_live and Modality.IMAGE in mods for mods, is_live in asked_modalities)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Literal, cast
@@ -9,6 +10,7 @@ from typing import TYPE_CHECKING, Literal, cast
 from sensemem._telemetry import mark_model_requests, nested_model_span
 from sensemem._validation import nonempty_text, positive_int, strict_bool
 from sensemem.agents import AgentStep, AgentTurn
+from sensemem.content import AssetRef, Blob
 from sensemem.exceptions import ModelError, ValidationError
 from sensemem.models import _openai_media as media
 from sensemem.models import _openai_output as output
@@ -16,7 +18,7 @@ from sensemem.models import _openai_telemetry as telemetry
 from sensemem.models._openai_protocol import OpenAIClient, _provider_reason, require_capabilities
 from sensemem.models.base import ModelInput, _modalities
 from sensemem.prompts.agent import DEFAULT_AGENT_INSTRUCTIONS
-from sensemem.tools import ToolCall, ToolDefinition
+from sensemem.tools import ToolCall, ToolDefinition, ToolResult
 from sensemem.types import Modality
 
 if TYPE_CHECKING:
@@ -79,6 +81,7 @@ class OpenAIAgent(OpenAIClient):
             {"role": "system", "content": self._system_prompt},
             {"role": "user", "content": content},
         ]
+        observed_modalities = set(input.modalities)
         for turn in history:
             messages.append(
                 {
@@ -101,14 +104,29 @@ class OpenAIAgent(OpenAIClient):
                     ],
                 }
             )
+            turn_parts, turn_modalities, stripped_calls = _tool_media_parts(
+                turn.results,
+                capabilities=self._capabilities,
+                cache=cache,
+                audio_data_url=self._audio_data_url,
+            )
             messages.extend(
                 {
                     "role": "tool",
                     "tool_call_id": result.call_id,
-                    "content": json.dumps(result.document(), ensure_ascii=False, allow_nan=False),
+                    "content": json.dumps(
+                        _tool_result_document_for_model(
+                            result, strip_base64=result.call_id in stripped_calls
+                        ),
+                        ensure_ascii=False,
+                        allow_nan=False,
+                    ),
                 }
                 for result in turn.results
             )
+            if turn_parts:
+                messages.append({"role": "user", "content": turn_parts})
+                observed_modalities.update(turn_modalities)
         request: dict[str, object] = {
             "model": self.agent_model,
             "messages": messages,
@@ -149,7 +167,7 @@ class OpenAIAgent(OpenAIClient):
                 ) from None
             telemetry._record_openai_usage(
                 response,
-                input_modalities=input.modalities,
+                input_modalities=frozenset(observed_modalities),
                 output_modalities=frozenset({Modality.TEXT}),
             )
             return self._response(response)
@@ -188,3 +206,136 @@ class OpenAIAgent(OpenAIClient):
                     "agent response was invalid", reason="response_invalid", stage="agent"
                 ) from None
         raise ModelError("agent response was invalid", reason="response_invalid", stage="agent")
+
+
+def _blob_modality(media_type: str) -> Modality | None:
+    if media_type.startswith("image/"):
+        return Modality.IMAGE
+    if media_type.startswith("audio/"):
+        return Modality.AUDIO
+    if media_type.startswith("video/"):
+        return Modality.VIDEO
+    return None
+
+
+def _blob_generation_part(blob: Blob, *, audio_data_url: bool) -> dict[str, object] | None:
+    modality = _blob_modality(blob.media_type)
+    if modality is None:
+        return None
+    encoded = base64.b64encode(blob.data).decode("ascii")
+    if modality is Modality.IMAGE:
+        return {
+            "type": "image_url",
+            "image_url": {"url": f"data:{blob.media_type};base64,{encoded}"},
+        }
+    if modality is Modality.VIDEO:
+        return {
+            "type": "video_url",
+            "video_url": {"url": f"data:{blob.media_type};base64,{encoded}"},
+        }
+    return {
+        "type": "input_audio",
+        "input_audio": {
+            "data": f"data:;base64,{encoded}" if audio_data_url else encoded,
+            "format": media._audio_format(blob.name or "audio.wav", blob.media_type),
+        },
+    }
+
+
+def _tool_result_document_for_model(result: ToolResult, *, strip_base64: bool) -> dict[str, object]:
+    doc = result.document()
+    if not strip_base64:
+        return doc
+    output_obj = doc.get("output")
+    if not isinstance(output_obj, dict):
+        return doc
+    assets = output_obj.get("assets")
+    if not isinstance(assets, list):
+        return doc
+    for entry in assets:
+        if isinstance(entry, dict) and isinstance(entry.get("data_base64"), str):
+            entry["data_base64"] = None
+            entry["attached_natively"] = True
+    return doc
+
+
+def _encode_tool_media_item(
+    item: AssetRef | Blob,
+    *,
+    capabilities: frozenset[Modality],
+    cache: dict[str, str],
+    audio_data_url: bool,
+    remaining_visual: int,
+    remaining_bytes: int,
+) -> tuple[dict[str, object], Modality, int] | None:
+    modality = item.modality if isinstance(item, AssetRef) else _blob_modality(item.media_type)
+    if modality is None or modality not in capabilities:
+        return None
+    if modality in {Modality.IMAGE, Modality.VIDEO} and remaining_visual <= 0:
+        return None
+    raw_size = item.size_bytes if isinstance(item, AssetRef) else len(item.data)
+    if raw_size is None:
+        return None
+    encoded_size = media._encoded_size(raw_size)
+    if encoded_size > media._MAX_INLINE_MODEL_ITEM_BYTES or encoded_size > remaining_bytes:
+        return None
+    if isinstance(item, AssetRef):
+        try:
+            part = media._generation_asset_part(item, cache, audio_data_url=audio_data_url)
+        except ModelError:
+            return None
+        return part, modality, encoded_size
+    blob_part = _blob_generation_part(item, audio_data_url=audio_data_url)
+    if blob_part is None:
+        return None
+    return blob_part, modality, encoded_size
+
+
+def _tool_media_parts(
+    results: Sequence[ToolResult],
+    *,
+    capabilities: frozenset[Modality],
+    cache: dict[str, str],
+    audio_data_url: bool,
+    max_visual_frames: int = 16,
+) -> tuple[list[dict[str, object]], frozenset[Modality], frozenset[str]]:
+    parts: list[dict[str, object]] = []
+    observed: set[Modality] = set()
+    stripped_calls: set[str] = set()
+    visual_count = 0
+    total_bytes = 0
+    for result in results:
+        if not result.media:
+            continue
+        item_parts: list[dict[str, object]] = []
+        item_labels: list[str] = []
+        for item in result.media:
+            encoded = _encode_tool_media_item(
+                item,
+                capabilities=capabilities,
+                cache=cache,
+                audio_data_url=audio_data_url,
+                remaining_visual=max_visual_frames - visual_count,
+                remaining_bytes=media._MAX_INLINE_MODEL_BYTES - total_bytes,
+            )
+            if encoded is None:
+                continue
+            part, modality, encoded_size = encoded
+            item_parts.append(part)
+            observed.add(modality)
+            total_bytes += encoded_size
+            if modality in {Modality.IMAGE, Modality.VIDEO}:
+                visual_count += 1
+            if item.name:
+                item_labels.append(item.name)
+            stripped_calls.add(result.call_id)
+        if item_parts:
+            suffix = f" ({', '.join(item_labels)})" if item_labels else ""
+            parts.append(
+                {
+                    "type": "text",
+                    "text": f"Tool {result.name} ({result.call_id}) media observation{suffix}:",
+                }
+            )
+            parts.extend(item_parts)
+    return parts, frozenset(observed), frozenset(stripped_calls)

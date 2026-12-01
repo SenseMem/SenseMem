@@ -13,12 +13,12 @@ from openai import OpenAI
 from pydantic import BaseModel, ConfigDict, Field
 
 from sensemem.agents import AgentRunner
-from sensemem.content import AssetRef, ContentPart
+from sensemem.content import AssetRef, Blob, ContentPart
 from sensemem.exceptions import ModelError, ModelOutputTruncatedError
 from sensemem.models.base import ModelInput
 from sensemem.models.openai_agent import OpenAIAgent
 from sensemem.prompts.agent import DEFAULT_AGENT_INSTRUCTIONS
-from sensemem.tools import Tool, ToolRegistry
+from sensemem.tools import MediaToolOutput, Tool, ToolRegistry
 from sensemem.types import Modality
 
 
@@ -231,3 +231,110 @@ def test_provider_errors_use_the_sdk_taxonomy(code: str, reason: str) -> None:
         OpenAIAgent(client, model="model").step(ModelInput(text="Question"), tools=(), history=())
     assert failure.value.reason == reason
     assert "private provider body" not in "".join(format_exception(failure.value))
+
+
+def test_agent_zoom_in_attaches_native_media_and_strips_base64_from_tool_json(
+    tmp_path: Path,
+) -> None:
+    warm_kf = tmp_path / "warm_kf.jpg"
+    warm_kf.write_bytes(b"warm-jpeg-data")
+    warm_ref = AssetRef(
+        id="warm-kf-1",
+        modality=Modality.IMAGE,
+        media_type="image/jpeg",
+        path=warm_kf,
+        size_bytes=warm_kf.stat().st_size,
+        sha256=hashlib.sha256(warm_kf.read_bytes()).hexdigest(),
+        name="warm_kf.jpg",
+    )
+    hot_blob = Blob(b"hot-jpeg-data", "image/jpeg", "hot_t500ms_f0.jpg")
+    audio_blob = Blob(b"wav-bytes", "audio/wav", "audio.wav")
+
+    class _ZoomArgs(BaseModel):
+        model_config = ConfigDict(strict=True, extra="forbid")
+        event_id: str
+
+    class _ZoomJsonOut(BaseModel):
+        event_id: str
+        assets: tuple[dict[str, object], ...]
+
+    def zoom_tool(args: _ZoomArgs) -> MediaToolOutput[_ZoomJsonOut]:
+        import base64
+
+        return MediaToolOutput(
+            output=_ZoomJsonOut(
+                event_id=args.event_id,
+                assets=(
+                    {
+                        "name": hot_blob.name,
+                        "media_type": hot_blob.media_type,
+                        "data_base64": base64.b64encode(hot_blob.data).decode("ascii"),
+                    },
+                    {
+                        "asset_id": warm_ref.id,
+                        "name": warm_ref.name,
+                        "media_type": warm_ref.media_type,
+                    },
+                    {
+                        "name": audio_blob.name,
+                        "media_type": audio_blob.media_type,
+                        "data_base64": base64.b64encode(audio_blob.data).decode("ascii"),
+                    },
+                ),
+            ),
+            media=(hot_blob, warm_ref, audio_blob),
+        )
+
+    requests: list[dict[str, object]] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        requests.append(cast(dict[str, object], json.loads(request.content)))
+        if len(requests) == 1:
+            return httpx2.Response(
+                200,
+                json=_response(
+                    {
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call-zoom",
+                                "type": "function",
+                                "function": {
+                                    "name": "zoom_in",
+                                    "arguments": '{"event_id":"ev-1"}',
+                                },
+                            }
+                        ],
+                    },
+                    finish="tool_calls",
+                ),
+            )
+        return httpx2.Response(200, json=_response({"content": "Red mug seen."}))
+
+    registry = ToolRegistry((Tool("zoom_in", "Zoom event", _ZoomArgs, _ZoomJsonOut, zoom_tool),))
+    with _client(handle) as client:
+        backend = OpenAIAgent(
+            client,
+            model="local-omni-vlm",
+            capabilities=frozenset({Modality.TEXT, Modality.IMAGE, Modality.AUDIO}),
+        )
+        result = AgentRunner(backend, registry).run(ModelInput(text="What color is the mug?"))
+        backend.close()
+
+    assert result.content == "Red mug seen."
+    second_messages = cast(list[dict[str, object]], requests[1]["messages"])
+    tool_msg = second_messages[3]
+    assert tool_msg["role"] == "tool"
+    tool_payload = json.loads(cast(str, tool_msg["content"]))["output"]
+    assert all(asset.get("data_base64") is None for asset in tool_payload["assets"])
+    assert tool_payload["assets"][0]["attached_natively"] is True
+
+    obs_msg = second_messages[4]
+    assert obs_msg["role"] == "user"
+    obs_parts = cast(list[dict[str, object]], obs_msg["content"])
+    assert [part["type"] for part in obs_parts] == [
+        "text",
+        "image_url",
+        "image_url",
+        "input_audio",
+    ]

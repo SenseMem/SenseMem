@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import inspect
 import json
 import logging
@@ -48,10 +49,11 @@ from sensemem.api.responses import (
     zoom_response,
 )
 from sensemem.capabilities import MemoryCapabilities
+from sensemem.content import Blob
 from sensemem.exceptions import SenseMemError, StorageError
 from sensemem.memory import Memory
 from sensemem.prompts import mcp as prompts
-from sensemem.records import RetentionPolicy
+from sensemem.records import RetentionPolicy, ZoomResult
 from sensemem.spatial import ObservationContext, RetrievalScope
 from sensemem.types import AnswerPolicy, EventLevel, MemoryCategory, ZoomResolution
 
@@ -296,15 +298,18 @@ def _register_recall_tools(
             _MaxFrames, Field(description=prompts.ZOOM_IN_MAX_FRAMES_DESCRIPTION)
         ] = 16,
     ) -> ZoomResponse:
-        return zoom_response(
-            memory.zoom_in(
-                event_id,
-                start_ms=start_ms,
-                end_ms=end_ms,
-                resolution=resolution,
-                fps=fps,
-                max_frames=max_frames,
-            )
+        return cast(
+            "ZoomResponse",
+            _zoom_call_tool_result(
+                memory.zoom_in(
+                    event_id,
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                    resolution=resolution,
+                    fps=fps,
+                    max_frames=max_frames,
+                )
+            ),
         )
 
     @server.tool(description=prompts.OPERATE_DESCRIPTION, annotations=read_only)
@@ -658,6 +663,51 @@ def _instructions(
     return prompts.server_instructions(
         capabilities.document(served=served),
         write_operations=write_operations,
+    )
+
+
+def _zoom_call_tool_result(result: ZoomResult) -> CallToolResult:
+    from mcp.types import AudioContent, CallToolResult, ContentBlock, ImageContent, TextContent
+
+    response = zoom_response(result)
+    blocks: list[ContentBlock] = [TextContent(type="text", text=response.model_dump_json())]
+    max_total_bytes = 16 * 1024 * 1024
+    used_bytes = 0
+    for item in result.assets:
+        if isinstance(item, Blob):
+            mime_type = item.media_type
+            raw = item.data
+        else:
+            mime_type = item.media_type or ""
+            if item.path is None or not mime_type.startswith(("image/", "audio/")):
+                continue
+            try:
+                raw = item.path.read_bytes()
+            except OSError:
+                continue
+        if used_bytes + len(raw) > max_total_bytes:
+            continue
+        if mime_type.startswith("image/"):
+            blocks.append(
+                ImageContent(
+                    type="image",
+                    data=base64.b64encode(raw).decode("ascii"),
+                    mime_type=mime_type,
+                )
+            )
+            used_bytes += len(raw)
+        elif mime_type.startswith("audio/"):
+            blocks.append(
+                AudioContent(
+                    type="audio",
+                    data=base64.b64encode(raw).decode("ascii"),
+                    mime_type=mime_type,
+                )
+            )
+            used_bytes += len(raw)
+    return CallToolResult(
+        content=blocks,
+        structured_content=response.model_dump(mode="json"),
     )
 
 

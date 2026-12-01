@@ -19,7 +19,7 @@ from _api_support import (
     _record,
 )
 from mcp import Client, MCPError
-from mcp.types import CallToolResult, TextContent
+from mcp.types import AudioContent, CallToolResult, ImageContent, TextContent
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -813,3 +813,52 @@ def _error_text(result: CallToolResult) -> str:
 
 def _error_envelope(result: CallToolResult) -> dict[str, object]:
     return cast(dict[str, object], json.loads(_error_text(result)))
+
+
+async def test_mcp_zoom_in_emits_native_image_and_audio_content_blocks() -> None:
+    from sensemem.records import ZoomResult
+
+    class ZoomMediaMemory(FakeMemory):
+        def zoom_in(
+            self,
+            event_id: str,
+            *,
+            start_ms: int | None = None,
+            end_ms: int | None = None,
+            resolution: ZoomResolution = ZoomResolution.CLIP,
+            fps: float = 2.0,
+            max_frames: int = 16,
+        ) -> ZoomResult:
+            del start_ms, end_ms, fps, max_frames
+            return ZoomResult(
+                event_id=event_id,
+                resolution=resolution,
+                retention_tier=RetentionTier.HOT,
+                degraded=False,
+                assets=(
+                    Blob(b"jpeg-bytes", "image/jpeg", "frame_t100ms_f0.jpg"),
+                    Blob(b"wav-bytes", "audio/wav", "clip.wav"),
+                ),
+                transcript="Hello world",
+                metadata={"frame_timestamps_ms": [100]},
+            )
+
+    from sensemem.types import RetentionTier
+
+    async with Client(build_mcp_server(cast(Memory, ZoomMediaMemory()))) as client:
+        res = await client.call_tool(
+            "zoom_in", {"event_id": "event_1", "resolution": "high_fps_frames"}
+        )
+
+    assert res.is_error is False
+    assert res.structured_content is not None
+    assert res.structured_content["event_id"] == "event_1"
+    assert isinstance(res.content[0], TextContent)
+    images = [block for block in res.content if isinstance(block, ImageContent)]
+    audios = [block for block in res.content if isinstance(block, AudioContent)]
+    assert len(images) == 1
+    assert images[0].mime_type == "image/jpeg"
+    assert base64.b64decode(images[0].data) == b"jpeg-bytes"
+    assert len(audios) == 1
+    assert audios[0].mime_type == "audio/wav"
+    assert base64.b64decode(audios[0].data) == b"wav-bytes"

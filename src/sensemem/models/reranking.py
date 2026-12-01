@@ -72,10 +72,24 @@ def rerank_with_media_fusion(
             tuple(ModelInput(text=row.text or prompts.MEDIA_DOCUMENT_FALLBACK) for row in batch),
         )
     )
-    eligible = sorted(
-        (index for index, row in enumerate(batch) if row.assets or query.assets),
+    media_indices = [index for index, row in enumerate(batch) if row.assets or query.assets]
+    textful = sorted(
+        (index for index in media_indices if batch[index].text.strip()),
         key=lambda index: (-scores[index], index),
-    )[:media_candidates]
+    )
+    textless = [index for index in media_indices if not batch[index].text.strip()]
+    if not textful:
+        eligible = textless[:media_candidates]
+    elif textless and media_candidates >= 2:
+        textless_quota = min(len(textless), media_candidates // 2)
+        textful_quota = min(len(textful), media_candidates - textless_quota)
+        eligible = [*textful[:textful_quota], *textless[:textless_quota]]
+        if len(eligible) < media_candidates:
+            used = set(eligible)
+            eligible.extend(index for index in (*textful, *textless) if index not in used)
+            eligible = eligible[:media_candidates]
+    else:
+        eligible = textful[:media_candidates]
     if eligible:
         from opentelemetry.trace import get_current_span
 
@@ -88,6 +102,9 @@ def rerank_with_media_fusion(
                     reason="response_invalid",
                     stage="reranking",
                 )
+            if not batch[index].text.strip():
+                scores[index] = value
+                continue
             base = min(max(scores[index], 1e-7), 1 - 1e-7)
             media = min(max(value, 1e-7), 1 - 1e-7)
             logit = (1 - media_weight) * math.log(base / (1 - base)) + media_weight * math.log(

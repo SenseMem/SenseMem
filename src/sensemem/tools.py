@@ -14,6 +14,7 @@ from typing import Generic, Literal, Protocol, TypeVar, runtime_checkable
 from pydantic import BaseModel
 
 from sensemem._resources import Closable, unique_resources
+from sensemem.content import AssetRef, Blob
 from sensemem.exceptions import ModelError, ValidationError
 
 _Input = TypeVar("_Input", bound=BaseModel)
@@ -173,6 +174,20 @@ class ToolError:
 
 
 @dataclass(frozen=True, slots=True)
+class MediaToolOutput(Generic[_Output]):
+    """Typed JSON tool output paired with multimodal attachments for agent observation."""
+
+    output: _Output
+    media: tuple[Blob | AssetRef, ...] = ()
+
+    def __post_init__(self) -> None:
+        items = tuple(self.media)
+        if any(not isinstance(item, (Blob, AssetRef)) for item in items):
+            raise ValidationError("tool media must contain Blob or AssetRef values")
+        object.__setattr__(self, "media", items)
+
+
+@dataclass(frozen=True, slots=True)
 class ToolResult:
     """Exactly one validated JSON object or safe error for one call."""
 
@@ -180,6 +195,7 @@ class ToolResult:
     name: str
     output: Mapping[str, object] | None = None
     error: ToolError | None = None
+    media: tuple[Blob | AssetRef, ...] = ()
 
     def __post_init__(self) -> None:
         _validate_tool_call_id(self.call_id)
@@ -190,6 +206,12 @@ class ToolResult:
             raise ValidationError("tool result error must be a ToolError")
         if self.output is not None:
             object.__setattr__(self, "output", _freeze_json_object(self.output))
+        media = tuple(self.media)
+        if any(not isinstance(item, (Blob, AssetRef)) for item in media):
+            raise ValidationError("tool result media must contain Blob or AssetRef values")
+        if self.error is not None and media:
+            raise ValidationError("errored tool result cannot attach media")
+        object.__setattr__(self, "media", media)
 
     def document(self) -> dict[str, object]:
         return {
@@ -236,7 +258,7 @@ class Tool(Generic[_Input, _Output]):
         description: str,
         input_model: type[_Input],
         output_model: type[_Output],
-        handler: Callable[[_Input], _Output],
+        handler: Callable[[_Input], _Output | MediaToolOutput[_Output]],
         *,
         resources: Sequence[Closable] = (),
     ) -> None:
@@ -297,6 +319,10 @@ class Tool(Generic[_Input, _Output]):
                 call_id, name, error=ToolError("execution_failed", "Tool execution failed.")
             )
         try:
+            raw_media: tuple[Blob | AssetRef, ...] = ()
+            if isinstance(output, MediaToolOutput):
+                raw_media = output.media
+                output = output.output
             if not isinstance(output, self._output_model):
                 raise ValueError("unexpected output model")
             payload = output.model_dump_json(by_alias=False, warnings=False)
@@ -304,7 +330,7 @@ class Tool(Generic[_Input, _Output]):
                 payload, strict=True, by_alias=False, by_name=True
             )
             document = validated.model_dump(mode="json", by_alias=True, warnings=False)
-            return ToolResult(call_id, name, output=document)
+            return ToolResult(call_id, name, output=document, media=raw_media)
         except Exception:
             return ToolResult(
                 call_id,

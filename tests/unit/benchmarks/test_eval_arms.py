@@ -1810,3 +1810,157 @@ def test_the_planner_runs_once_per_question_through_the_real_harness_path(
         assert grounding.recall_shape == "set"
     finally:
         telemetry.close()
+
+
+def test_progressive_arm_attaches_zoomed_frames_and_continues_past_cold_hits(
+    tmp_path: Path,
+) -> None:
+    import io
+    from datetime import timedelta
+
+    import av
+    import numpy as np
+
+    from sensemem import Blob, RetentionPolicy, StreamChunk
+
+    def mp4_blob(name: str, rgb_val: int) -> Blob:
+        buf = io.BytesIO()
+        with av.open(buf, mode="w", format="mp4") as container:
+            vstream = container.add_stream("libx264", rate=10)
+            vstream.width = 32
+            vstream.height = 32
+            vstream.pix_fmt = "yuv420p"
+            for idx in range(6):
+                arr = np.full((32, 32, 3), (rgb_val + idx * 10) % 255, dtype=np.uint8)
+                frame = av.VideoFrame.from_ndarray(arr, format="rgb24")
+                for pkt in vstream.encode(frame):
+                    container.mux(pkt)
+            for pkt in vstream.encode():
+                container.mux(pkt)
+        return Blob(buf.getvalue(), "video/mp4", name)
+
+    captured_calls: list[tuple[str | None, tuple[tuple[str, tuple[Modality, ...]], ...]]] = []
+
+    class _FakeProgGenerator:
+        generation_capabilities = frozenset({Modality.TEXT, Modality.IMAGE})
+
+        async def answer(
+            self,
+            question: str,
+            context: str | None,
+            *,
+            question_assets: Sequence[Path] = (),
+            evidence_hits: Sequence[SearchHit] = (),
+            system_prompt: str | None = None,
+            answer_policy: AnswerPolicy = "strict",
+        ) -> str:
+            del question, question_assets, system_prompt, answer_policy
+            hit_assets = tuple(
+                (
+                    hit.id,
+                    tuple(asset.modality for asset in hit.assets if asset.modality is not None),
+                )
+                for hit in evidence_hits
+            )
+            captured_calls.append((context, hit_assets))
+            for hit in evidence_hits:
+                for asset in hit.assets:
+                    assert asset.path is not None and asset.path.is_file()
+            return "Zoomed frames inspected."
+
+    arm = Arm(
+        "progressive", generator=cast(eval_arms_module.BaselineGenerator, _FakeProgGenerator())
+    )
+    t0 = datetime(2026, 6, 4, 12, 0, 0, tzinfo=timezone.utc)
+    _, _, question = _task()
+
+    async def run() -> eval_results_module.AnswerOutcome | BaseException:
+        async with AsyncMemory.from_plugins(
+            tmp_path,
+            plugins=MemoryPlugins(embedder=_TinyEmbedder()),
+            settings=MemorySettings(
+                minimum_relevance=0,
+                boundary_min_event_seconds=30.0,
+                boundary_max_event_seconds=120.0,
+            ),
+            close_plugins=False,
+        ) as memory:
+            future_now = datetime.now(timezone.utc) + timedelta(seconds=60)
+            await memory.ingest_chunk(
+                StreamChunk(
+                    stream_id="cam-cold",
+                    occurred_at=t0,
+                    occurred_end=t0 + timedelta(seconds=2),
+                    text="Ada signed the contract cold event",
+                    media=(mp4_blob("cold.mp4", 20),),
+                )
+            )
+            cold_rec = await memory.flush_stream("cam-cold")
+            assert cold_rec is not None
+            await memory.apply_retention(
+                RetentionPolicy(hot_ttl_seconds=0, warm_ttl_seconds=0),
+                now=future_now,
+            )
+
+            await memory.ingest_chunk(
+                StreamChunk(
+                    stream_id="cam-warm",
+                    occurred_at=t0 + timedelta(seconds=10),
+                    occurred_end=t0 + timedelta(seconds=12),
+                    text="Ada signed the contract warm event",
+                    media=(mp4_blob("warm.mp4", 90),),
+                )
+            )
+            warm_rec = await memory.flush_stream("cam-warm")
+            assert warm_rec is not None
+            await memory.apply_retention(
+                RetentionPolicy(hot_ttl_seconds=0, warm_ttl_seconds=10_000),
+                now=future_now,
+            )
+
+            await memory.ingest_chunk(
+                StreamChunk(
+                    stream_id="cam-hot",
+                    occurred_at=t0 + timedelta(seconds=20),
+                    occurred_end=t0 + timedelta(seconds=22),
+                    text="Ada signed the contract hot event",
+                    media=(mp4_blob("hot.mp4", 180),),
+                )
+            )
+            hot_rec = await memory.flush_stream("cam-hot")
+            assert hot_rec is not None
+
+            # Also verify _zoom_media_hits skips a leading COLD hit and enforces frame budget.
+            ranked_all = (await memory.search_events("Ada signed", limit=5)).hits
+            zoomed = await eval_answers_module._zoom_media_hits(
+                memory,
+                ranked_all,
+                capabilities=frozenset({Modality.TEXT, Modality.IMAGE}),
+                max_zooms=3,
+                max_frames_per_hit=4,
+                max_total_frames=2,
+            )
+            total_zoomed_frames = sum(len(items) for items in zoomed.media_by_hit.values())
+            assert 1 <= total_zoomed_frames <= 2
+            assert cold_rec.id not in zoomed.media_by_hit
+
+            answered = await answer_many(
+                memory,
+                (question,),
+                options=EvaluationOptions(request_concurrency=1, recall_limit=5),
+                arm=arm,
+                task_name="atm-bench",
+                unit_id="unit",
+            )
+            return answered[0]
+
+    outcome = asyncio.run(run())
+    assert not isinstance(outcome, BaseException)
+    assert outcome.prediction == "Zoomed frames inspected."
+    assert len(captured_calls) == 1
+    rendered_ctx, hit_assets = captured_calls[0]
+    assert rendered_ctx is not None and "## Zoom Details" in rendered_ctx
+    assert "frames_ms=" in rendered_ctx
+    image_hits = [mods for _hit_id, mods in hit_assets if mods]
+    assert len(image_hits) == 2
+    assert all(all(m is Modality.IMAGE for m in mods) for mods in image_hits)

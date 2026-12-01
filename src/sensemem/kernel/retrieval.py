@@ -160,6 +160,30 @@ class Retrieval(Traced):
         scope: RetrievalScope | None = None,
         explain: bool = False,
     ) -> SearchResult:
+        outcome = self.search_with_outcome(
+            query,
+            limit=limit,
+            memory_type=memory_type,
+            reference_at=reference_at,
+            occurred_from=occurred_from,
+            occurred_until=occurred_until,
+            scope=scope,
+            explain=explain,
+        )
+        return SearchResult(hits=outcome.hits, trace=outcome.trace)
+
+    def search_with_outcome(
+        self,
+        query: ContentInput,
+        *,
+        limit: int = 10,
+        memory_type: MemoryCategory | None = None,
+        reference_at: datetime | None = None,
+        occurred_from: datetime | None = None,
+        occurred_until: datetime | None = None,
+        scope: RetrievalScope | None = None,
+        explain: bool = False,
+    ) -> SearchOutcome:
         with (
             self._trace("sensemem.search", kind="operation"),
             self._lifecycle.operation(model_work=True) as lease,
@@ -195,7 +219,7 @@ class Retrieval(Traced):
                 capture_trace=explain,
             )
             self._speech.persist_transcripts(assets)
-            return SearchResult(hits=outcome.hits, trace=outcome.trace)
+            return outcome
 
     def search_prepared(
         self,
@@ -236,6 +260,8 @@ class Retrieval(Traced):
                 trace_candidates,
                 candidate_limit=candidate_limit,
                 exhaustive=candidates.exhausted,
+                query_vectors=query.vectors,
+                query_text=query.text,
             )
         hydrated_documents, documents = pool.hydrated, pool.documents
         index_ids_by_memory = (
@@ -265,6 +291,8 @@ class Retrieval(Traced):
                 trace_candidates,
                 candidate_limit=candidate_limit,
                 exhaustive=candidates.exhausted,
+                query_vectors=query.vectors,
+                query_text=query.text,
             )
         return self._hydrate_and_rank(
             prepared=prepared,
@@ -380,6 +408,8 @@ class Retrieval(Traced):
                 if hit.id in matched_dense_index_ids
             },
             image_retrieval_matches=image_matches,
+            query_vectors=query.vectors,
+            query_text=query.text,
         )
 
     def _hydrate_candidates(

@@ -152,6 +152,8 @@ class SearchOutcome:
     trace: RetrievalTrace | None = None
     matched_dense_index_ids: tuple[tuple[str, str], ...] = ()
     image_retrieval_matches: tuple[VisualRetrievalMatch, ...] = ()
+    query_vectors: tuple[tuple[float, ...], ...] = ()
+    query_text: str = ""
 
 
 def search_outcome(
@@ -163,6 +165,8 @@ def search_outcome(
     ambiguous: bool = False,
     matched_dense_index_ids: Mapping[str, str] | None = None,
     image_retrieval_matches: tuple[VisualRetrievalMatch, ...] = (),
+    query_vectors: tuple[tuple[float, ...], ...] = (),
+    query_text: str = "",
 ) -> SearchOutcome:
     trace = (
         None
@@ -179,6 +183,8 @@ def search_outcome(
         trace=trace,
         matched_dense_index_ids=tuple((matched_dense_index_ids or {}).items()),
         image_retrieval_matches=image_retrieval_matches,
+        query_vectors=query_vectors,
+        query_text=query_text,
     )
 
 
@@ -784,7 +790,7 @@ def query_evidence_windows(
         return (TextWindow(0, len(text), text),) if text else ()
     terms = lexical_query_terms(query)
     if max_windows == 1 or not terms:
-        return (TextWindow(0, max_chars, text[:max_chars]),)
+        return _unmatched_query_windows(text, max_chars, max_windows)
     width = max(1, max_chars // max_windows)
     selected = [TextWindow(0, width, text[:width])]
     candidates = []
@@ -803,3 +809,16 @@ def query_evidence_windows(
     if len(selected) == 1:
         return (TextWindow(0, max_chars, text[:max_chars]),)
     return tuple(sorted(selected, key=lambda window: window.start))
+
+
+def _unmatched_query_windows(text: str, max_chars: int, max_windows: int) -> tuple[TextWindow, ...]:
+    if max_windows == 1:
+        return (TextWindow(0, max_chars, text[:max_chars]),)
+    head = max_chars // 2
+    tail = max_chars - head
+    if head <= 0 or tail <= 0 or head + tail >= len(text):
+        return (TextWindow(0, max_chars, text[:max_chars]),)
+    return (
+        TextWindow(0, head, text[:head]),
+        TextWindow(len(text) - tail, len(text), text[len(text) - tail :]),
+    )

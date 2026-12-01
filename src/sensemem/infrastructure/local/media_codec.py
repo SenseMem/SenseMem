@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
@@ -30,6 +31,15 @@ _StreamT = TypeVar("_StreamT", bound="Stream")
 _ASR_SAMPLE_RATE = 16_000
 _MP4_REMUX_VIDEO_CODECS = frozenset({"h264", "hevc", "mpeg4", "mpeg2video", "mpeg1video", "av1"})
 _MP4_REMUX_AUDIO_CODECS = frozenset({"aac", "mp3", "ac3", "eac3", "alac", "flac"})
+_FRAME_TIMESTAMP_RE = re.compile(r"_t(\d+)ms_(?:f|kf_)\d+\.jpe?g\Z", re.IGNORECASE)
+
+
+def parse_frame_timestamp_ms(name: str | None) -> int | None:
+    """Extract the embedded millisecond PTS anchor from a sampled frame filename, if present."""
+    if not name:
+        return None
+    match = _FRAME_TIMESTAMP_RE.search(name)
+    return int(match.group(1)) if match is not None else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,14 +174,34 @@ def extract_sparse_keyframes(path: Path, *, max_frames: int = 4) -> tuple[Blob, 
         keyframes_only=keyframe_count >= frame_limit,
     )
     return tuple(
-        _encode_jpeg_blob(image, name=f"{path.stem}_kf_{idx}.jpg")
-        for idx, image in enumerate(frames)
+        _encode_jpeg_blob(image, name=f"{path.stem}_t{ts_ms}ms_kf_{idx}.jpg")
+        for idx, (ts_ms, image) in enumerate(frames)
     )
 
 
 def extract_audio_wav(path: Path) -> Blob | None:
     """Extract the full audio track as 16kHz mono PCM WAV, or None if no audio exists."""
     return _extract_audio_wav_slice(path, start_ms=None, end_ms=None)
+
+
+def try_extract_sparse_keyframes(path: Path, *, max_frames: int = 4) -> tuple[Blob, ...]:
+    """Best-effort sparse keyframe extraction; returns () for unreadable/synthetic video bytes."""
+    import av
+
+    try:
+        return extract_sparse_keyframes(path, max_frames=max_frames)
+    except (av.FFmpegError, OSError, ValueError):
+        return ()
+
+
+def try_extract_audio_wav(path: Path) -> Blob | None:
+    """Best-effort 16kHz mono WAV extraction; returns None for unreadable/audio-less media."""
+    import av
+
+    try:
+        return extract_audio_wav(path)
+    except (av.FFmpegError, OSError, ValueError):
+        return None
 
 
 def _open_source_arg(source: Path | bytes) -> str | BytesIO:
@@ -717,10 +747,13 @@ def _sample_decoded_window(
             continue
         if win_end is not None and rel_sec > win_end + 1e-6:
             break
+        ts_ms = round(rel_sec * 1000.0)
         if fallback_blob is None:
-            fallback_blob = _encode_video_frame_jpeg(frame, name=f"{stem}_frame_0.jpg")
+            fallback_blob = _encode_video_frame_jpeg(frame, name=f"{stem}_t{ts_ms}ms_f0.jpg")
         if rel_sec + 1e-6 >= next_target:
-            sampled.append(_encode_video_frame_jpeg(frame, name=f"{stem}_frame_{len(sampled)}.jpg"))
+            sampled.append(
+                _encode_video_frame_jpeg(frame, name=f"{stem}_t{ts_ms}ms_f{len(sampled)}.jpg")
+            )
             next_target += step * (int((rel_sec + 1e-6 - next_target) / step) + 1)
             if len(sampled) >= max_frames:
                 break
@@ -732,17 +765,19 @@ def _decode_sampled_frames(
     *,
     max_frames: int,
     keyframes_only: bool,
-) -> tuple[np.ndarray[tuple[int, int, int], np.dtype[np.uint8]], ...]:
+) -> tuple[tuple[int, np.ndarray[tuple[int, int, int], np.dtype[np.uint8]]], ...]:
     import av
 
-    frames: list[np.ndarray[tuple[int, int, int], np.dtype[np.uint8]]] = []
+    frames: list[tuple[int, np.ndarray[tuple[int, int, int], np.dtype[np.uint8]]]] = []
     with av.open(str(path), "r") as container:
         stream = container.streams.video[0]
+        base_sec = _stream_base_seconds(stream)
         if keyframes_only:
             stream.codec_context.skip_frame = "NONKEY"
-        for frame in container.decode(stream):
+        for idx, frame in enumerate(container.decode(stream)):
+            ts_ms = round(_frame_rel_seconds(frame, stream, base_sec, idx) * 1000.0)
             rgb = np.asarray(frame.to_ndarray(format="rgb24"), dtype=np.uint8)
-            frames.append(rgb)
+            frames.append((ts_ms, rgb))
     if len(frames) <= max_frames:
         return tuple(frames)
     if max_frames == 1:

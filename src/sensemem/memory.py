@@ -394,6 +394,18 @@ class Memory:
             if isinstance(plugins.answerer, RecallPlanningBackend)
             else None,
         )
+        self._live_window = LiveWindow(
+            max_chunks_per_stream=self._settings.live_max_chunks_per_stream,
+            max_bytes_per_stream=self._settings.live_max_bytes_per_stream,
+            max_streams=self._settings.live_max_streams,
+        )
+        self._progressive_recall = ProgressiveRecall(
+            tracer=tracer,
+            storage=self._storage,
+            hydrator=self._hydrator,
+            live_window=self._live_window,
+            retrieval=self._retrieval,
+        )
         self._answering = Answering(
             tracer=tracer,
             storage=self._storage,
@@ -407,6 +419,8 @@ class Memory:
             retrieval=self._retrieval,
             execution=self._execution,
             recall=self._recall,
+            live_window=self._live_window,
+            progressive_recall=self._progressive_recall,
         )
         self._records = Records(
             tracer=tracer,
@@ -414,11 +428,6 @@ class Memory:
             lifecycle=self._lifecycle,
             hydrator=self._hydrator,
             projection=self._projection,
-        )
-        self._live_window = LiveWindow(
-            max_chunks_per_stream=self._settings.live_max_chunks_per_stream,
-            max_bytes_per_stream=self._settings.live_max_bytes_per_stream,
-            max_streams=self._settings.live_max_streams,
         )
         self._detector = FastBoundaryDetector(
             min_event_seconds=self._settings.boundary_min_event_seconds,
@@ -436,19 +445,14 @@ class Memory:
             live_window=self._live_window,
             detector=self._detector,
             projection=self._projection,
+            speech=speech,
+            vision=self._vision,
         )
         self._retention = TieredRetention(
             tracer=tracer,
             storage=self._storage,
             lifecycle=self._lifecycle,
             settings=self._settings,
-        )
-        self._progressive_recall = ProgressiveRecall(
-            tracer=tracer,
-            storage=self._storage,
-            hydrator=self._hydrator,
-            live_window=self._live_window,
-            retrieval=self._retrieval,
         )
         self._lifecycle.mark_open()
         try:

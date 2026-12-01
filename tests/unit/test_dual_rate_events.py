@@ -14,6 +14,7 @@ import numpy as np
 from PIL import Image
 
 from sensemem import (
+    AnswerResult,
     CompactionReport,
     EmbedTask,
     EventLevel,
@@ -21,6 +22,7 @@ from sensemem import (
     MemorySettings,
     Modality,
     ModelInput,
+    SearchHit,
     StreamChunk,
 )
 from sensemem.content import Blob
@@ -209,3 +211,88 @@ def test_event_engine_ingest_flush_and_hierarchical_compaction(tmp_path: Path) -
             atomic_compacted=0,
             episodes_compacted=0,
         )
+
+
+def test_two_phase_sealing_has_no_dark_window_and_preserves_chunk_spans(tmp_path: Path) -> None:
+    import av
+
+    def mp4_blob(name: str) -> Blob:
+        buf = io.BytesIO()
+        with av.open(buf, mode="w", format="mp4") as container:
+            vstream = container.add_stream("libx264", rate=10)
+            vstream.width = 32
+            vstream.height = 32
+            vstream.pix_fmt = "yuv420p"
+            for idx in range(5):
+                frame = av.VideoFrame.from_ndarray(
+                    np.full((32, 32, 3), idx * 40, dtype=np.uint8), format="rgb24"
+                )
+                for pkt in vstream.encode(frame):
+                    container.mux(pkt)
+            for pkt in vstream.encode():
+                container.mux(pkt)
+        return Blob(buf.getvalue(), "video/mp4", name)
+
+    observed_during_seal: list[str] = []
+    seen_summary_modalities: list[tuple[Modality, ...]] = []
+
+    class _ImageVLM:
+        generation_capabilities = frozenset({Modality.TEXT, Modality.IMAGE})
+        generation_model = "image-vlm"
+
+        def answer(
+            self,
+            question: ModelInput,
+            hits: Sequence[SearchHit],
+            *,
+            answer_policy: str = "strict",
+            exhaustive: bool = False,
+        ) -> AnswerResult:
+            del question, answer_policy, exhaustive
+            # Verify EventEngine remained visible in LiveWindow while summarizing.
+            observed_during_seal.extend(
+                entry.id for entry in mem.browse_timeline(stream_id="cam-seal", include_live=True)
+            )
+            seen_summary_modalities.extend(
+                tuple(asset.modality for asset in hit.assets if asset.modality is not None)
+                for hit in hits
+            )
+            return AnswerResult("Keyframe shows moving cube.", ())
+
+        def close(self) -> None:
+            pass
+
+    settings = MemorySettings(boundary_min_event_seconds=30.0, boundary_max_event_seconds=120.0)
+    with Memory(
+        tmp_path / "seal",
+        embedder=_DeterministicEmbedder(),
+        answerer=_ImageVLM(),
+        settings=settings,
+    ) as mem:
+        snap1, _ = mem.ingest_chunk(
+            StreamChunk(
+                stream_id="cam-seal",
+                occurred_at=T0,
+                occurred_end=T0 + timedelta(seconds=2),
+                media=(Blob(_solid_png((200, 10, 10)), "image/png", "c0.png"),),
+            )
+        )
+        mem.ingest_chunk(
+            StreamChunk(
+                stream_id="cam-seal",
+                occurred_at=T0 + timedelta(seconds=4),
+                occurred_end=T0 + timedelta(seconds=7),
+                media=(mp4_blob("c1.mp4"),),
+            )
+        )
+        sealed = mem.flush_stream("cam-seal")
+        assert sealed is not None
+        assert snap1.open_event_id in observed_during_seal
+        assert any(Modality.IMAGE in mods for mods in seen_summary_modalities)
+        assert sealed.content == "Keyframe shows moving cube."
+        stored = mem._store.records.read_memory(sealed.id)
+        assert stored is not None
+        assert [(asset.start_ms, asset.end_ms) for asset in stored.assets] == [
+            (0, 2000),
+            (4000, 7000),
+        ]

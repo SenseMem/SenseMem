@@ -70,6 +70,7 @@ class LiveWindow:
         self._max_streams = max_streams
         self._lock = RLock()
         self._streams: dict[str, _StreamBuffer] = {}
+        self._sealing: dict[str, tuple[str, tuple[StreamChunk, ...]]] = {}
         self._touch_counter = 0
 
     def append(self, chunk: StreamChunk) -> LiveWindowSnapshot:
@@ -128,24 +129,61 @@ class LiveWindow:
             state.open_event_id = _new_event_id(stream_id)
             return sealed_id, drained
 
+    def begin_seal(self, stream_id: str) -> tuple[str, tuple[StreamChunk, ...]] | None:
+        """Begin two-phase sealing so chunks stay searchable/zoomable until SQLite+Zvec commit."""
+        with self._lock:
+            sealed = self.seal_open_event(stream_id)
+            if sealed is None:
+                return None
+            sealed_id, drained = sealed
+            self._sealing[sealed_id] = (stream_id, drained)
+            return sealed_id, drained
+
+    def complete_seal(self, event_id: str) -> None:
+        """Drop an in-flight seal snapshot after durable SQLite and index commit succeed."""
+        with self._lock:
+            self._sealing.pop(event_id, None)
+
+    def abort_seal(self, event_id: str) -> None:
+        """Roll back a failed seal, restoring chunks if the stream remained empty."""
+        with self._lock:
+            entry = self._sealing.pop(event_id, None)
+            if entry is None:
+                return
+            stream_id, chunks = entry
+            state = self._streams.get(stream_id)
+            if state is not None and not state.chunks:
+                state.open_event_id = event_id
+                for chunk in chunks:
+                    size_bytes = _chunk_size_bytes(chunk)
+                    state.chunks.append(chunk)
+                    state.chunk_bytes.append(size_bytes)
+                    state.total_bytes += size_bytes
+                self._enforce_stream_bounds(state)
+
     def search_live(
         self,
         query_text: str,
         query_vector: Sequence[float] | None = None,
         *,
+        query_vectors: Sequence[Sequence[float]] = (),
         stream_id: str | None = None,
         limit: int = 5,
     ) -> tuple[SearchHit, ...]:
         """Score active open events in memory by cosine similarity and token overlap."""
         query_tokens = _tokenize(query_text)
-        query_unit = None if query_vector is None else _normalize_vector(query_vector)
-        if not query_tokens and query_unit is None:
+        raw_vectors: list[Sequence[float]] = []
+        if query_vector is not None:
+            raw_vectors.append(query_vector)
+        raw_vectors.extend(query_vectors)
+        query_units = tuple(_normalize_vector(vector) for vector in raw_vectors)
+        if not query_tokens and not query_units:
             return ()
         candidates = self._snapshot_candidates(stream_id)
         hits = [
             hit
             for open_id, sid, chunks in candidates
-            if (hit := _score_open_event(open_id, sid, chunks, query_tokens, query_unit))
+            if (hit := _score_open_event(open_id, sid, chunks, query_tokens, query_units))
             is not None
         ]
         hits.sort(
@@ -217,6 +255,18 @@ class LiveWindow:
             fps=fps,
             max_frames=max_frames,
         )
+        metadata: dict[str, object] = {
+            "stream_id": stream_id,
+            "is_live": True,
+            "chunk_count": len(selected),
+        }
+        frame_timestamps = [
+            ts
+            for item in assets
+            if (ts := media_codec.parse_frame_timestamp_ms(item.name)) is not None
+        ]
+        if frame_timestamps:
+            metadata["frame_timestamps_ms"] = frame_timestamps
         return ZoomResult(
             event_id=event_id,
             resolution=resolution,
@@ -226,11 +276,7 @@ class LiveWindow:
             degraded=degraded,
             assets=assets,
             transcript=transcript,
-            metadata={
-                "stream_id": stream_id,
-                "is_live": True,
-                "chunk_count": len(selected),
-            },
+            metadata=metadata,
         )
 
     def _evict_lru_stream_if_full(self) -> None:
@@ -252,22 +298,31 @@ class LiveWindow:
         stream_id: str | None,
     ) -> tuple[tuple[str, str, tuple[StreamChunk, ...]], ...]:
         with self._lock:
+            sealing = tuple(
+                (event_id, sid, chunks)
+                for event_id, (sid, chunks) in self._sealing.items()
+                if stream_id is None or sid == stream_id
+            )
             if stream_id is not None:
                 state = self._streams.get(stream_id)
                 if state is None or not state.chunks:
-                    return ()
-                return ((state.open_event_id, state.stream_id, tuple(state.chunks)),)
-            return tuple(
+                    return sealing
+                return (*sealing, (state.open_event_id, state.stream_id, tuple(state.chunks)))
+            active = tuple(
                 (state.open_event_id, state.stream_id, tuple(state.chunks))
                 for state in self._streams.values()
                 if state.chunks
             )
+            return (*sealing, *active)
 
     def _locate_open_event(
         self,
         event_id: str,
     ) -> tuple[str, tuple[StreamChunk, ...]] | None:
         with self._lock:
+            sealing = self._sealing.get(event_id)
+            if sealing is not None:
+                return sealing
             for state in self._streams.values():
                 if state.open_event_id == event_id and state.chunks:
                     return state.stream_id, tuple(state.chunks)
@@ -381,15 +436,19 @@ def _score_open_event(
     stream_id: str,
     chunks: tuple[StreamChunk, ...],
     query_tokens: frozenset[str],
-    query_unit: np.ndarray[tuple[int], np.dtype[np.float64]] | None,
+    query_units: tuple[np.ndarray[tuple[int], np.dtype[np.float64]], ...],
 ) -> SearchHit | None:
     recent_text = " ".join(text for chunk in chunks if (text := chunk.text.strip()))
     lexical = 0.0
     if query_tokens and recent_text:
         doc_tokens = _tokenize(recent_text)
         lexical = len(query_tokens & doc_tokens) / len(query_tokens)
-    cosine = 0.0 if query_unit is None else _max_cosine_for_chunks(chunks, query_unit)
-    if query_tokens and query_unit is not None:
+    cosine = (
+        max((_max_cosine_for_chunks(chunks, unit) for unit in query_units), default=0.0)
+        if query_units
+        else 0.0
+    )
+    if query_tokens and query_units:
         score = min(1.0, max(cosine, lexical) + 0.1 * min(cosine, lexical))
     else:
         score = max(cosine, lexical)
@@ -397,6 +456,10 @@ def _score_open_event(
         return None
     started_at, updated_at = _window_bounds(chunks)
     content = recent_text if recent_text else f"[live stream {stream_id}: {len(chunks)} chunk(s)]"
+    metadata: dict[str, object] = {"stream_id": stream_id, "chunk_count": len(chunks)}
+    live_modalities = _chunks_media_modalities(chunks)
+    if live_modalities:
+        metadata["live_modalities"] = live_modalities
     return SearchHit(
         id=open_event_id,
         content=content,
@@ -404,7 +467,7 @@ def _score_open_event(
         created_at=started_at,
         occurred_at=started_at,
         occurred_end=updated_at,
-        metadata={"stream_id": stream_id, "chunk_count": len(chunks)},
+        metadata=metadata,
         assets=(),
         modality=Modality.TEXT,
         memory_type=MemoryCategory.EPISODIC,
@@ -413,6 +476,20 @@ def _score_open_event(
         retention_tier=RetentionTier.HOT,
         is_live=True,
     )
+
+
+def _chunks_media_modalities(chunks: Sequence[StreamChunk]) -> list[str]:
+    kinds: set[str] = set()
+    for chunk in chunks:
+        for item in chunk.media:
+            media_type = item.media_type if isinstance(item, Blob) else _guess_media_type(item)
+            if media_type.startswith("image/"):
+                kinds.add(Modality.IMAGE.value)
+            elif media_type.startswith("video/"):
+                kinds.add(Modality.VIDEO.value)
+            elif media_type.startswith("audio/"):
+                kinds.add(Modality.AUDIO.value)
+    return sorted(kinds)
 
 
 def _chunks_in_ms_range(

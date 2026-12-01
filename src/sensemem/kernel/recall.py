@@ -23,7 +23,10 @@ from sensemem._validation import non_negative_int, positive_finite, positive_int
 from sensemem.content import AssetRef, Blob, ContentInput, content_atoms
 from sensemem.evidence_ops import EvidenceOperationOutcome, operate_over_hits
 from sensemem.exceptions import MemoryNotFoundError, ModelError, ValidationError
-from sensemem.infrastructure.local.media_codec import extract_zoom_media
+from sensemem.infrastructure.local.media_codec import (
+    extract_zoom_media,
+    parse_frame_timestamp_ms,
+)
 from sensemem.infrastructure.local.store._codec import datetime_text
 from sensemem.infrastructure.local.store.local_store import LocalStore
 from sensemem.infrastructure.local.store.rows import RecallRead, StoredAsset, StoredMemory
@@ -571,17 +574,19 @@ class ProgressiveRecall(Traced):
         occurred_from, occurred_until = search_occurrence_range(occurred_from, occurred_until)
         with self._trace("sensemem.search_events", kind="operation"):
             fetch_limit = limit if level is None and stream_id is None else 100
-            closed = self._retrieval.search(
+            outcome = self._retrieval.search_with_outcome(
                 query,
                 limit=fetch_limit,
                 occurred_from=occurred_from,
                 occurred_until=occurred_until,
             )
-            by_id = self._filtered_closed_hits(closed.hits, level=level, stream_id=stream_id)
-            if include_live and (text := _query_text(query)):
+            by_id = self._filtered_closed_hits(outcome.hits, level=level, stream_id=stream_id)
+            text = _query_text(query)
+            if include_live and (text or outcome.query_vectors):
                 self._merge_live_hits(
                     by_id,
-                    text,
+                    text or outcome.query_text,
+                    query_vectors=outcome.query_vectors,
                     level=level,
                     occurred_from=occurred_from,
                     occurred_until=occurred_until,
@@ -589,7 +594,7 @@ class ProgressiveRecall(Traced):
                     limit=limit,
                 )
             ranked = sorted(by_id.values(), key=lambda hit: (-hit.score, hit.id))
-            return SearchResult(hits=tuple(ranked[:limit]), trace=closed.trace)
+            return SearchResult(hits=tuple(ranked[:limit]), trace=outcome.trace)
 
     def live_window(self, stream_id: str | None = None) -> tuple[LiveWindowSnapshot, ...]:
         """Inspect active open-event snapshots in the non-blocking live ring buffer."""
@@ -669,6 +674,7 @@ class ProgressiveRecall(Traced):
         by_id: dict[str, SearchHit],
         query_text: str,
         *,
+        query_vectors: tuple[tuple[float, ...], ...] = (),
         level: EventLevel | None,
         occurred_from: datetime | None,
         occurred_until: datetime | None,
@@ -676,7 +682,11 @@ class ProgressiveRecall(Traced):
         limit: int,
     ) -> None:
         for hit in self._live_window.search_live(
-            query_text, None, stream_id=stream_id, limit=limit
+            query_text,
+            None,
+            query_vectors=query_vectors,
+            stream_id=stream_id,
+            limit=limit,
         ):
             if level is not None and hit.event_level is not level:
                 continue
@@ -698,8 +708,17 @@ class ProgressiveRecall(Traced):
         fps: float,
         max_frames: int,
     ) -> ZoomResult:
+        if not memory.assets and memory.source_event_ids:
+            return self._zoom_compacted_memory(
+                memory,
+                start_ms=start_ms,
+                end_ms=end_ms,
+                resolution=resolution,
+                fps=fps,
+                max_frames=max_frames,
+            )
         tier = RetentionTier(memory.retention_tier)
-        metadata = decode_metadata(memory.metadata_json)
+        metadata = dict(decode_metadata(memory.metadata_json))
         transcript = memory.content or "\n".join(
             asset.transcript for asset in memory.assets if asset.transcript
         )
@@ -729,6 +748,7 @@ class ProgressiveRecall(Traced):
                 fps=fps,
                 max_frames=max_frames,
             )
+            _attach_frame_timestamps(metadata, blobs)
             return ZoomResult(
                 event_id=memory.memory_id,
                 resolution=resolution,
@@ -749,6 +769,7 @@ class ProgressiveRecall(Traced):
                 if asset.modality == "image"
             )
         )
+        _attach_frame_timestamps(metadata, fallback_refs)
         return ZoomResult(
             event_id=memory.memory_id,
             resolution=resolution,
@@ -760,6 +781,103 @@ class ProgressiveRecall(Traced):
             transcript=transcript,
             metadata=metadata,
         )
+
+    def _zoom_compacted_memory(
+        self,
+        memory: StoredMemory,
+        *,
+        start_ms: int | None,
+        end_ms: int | None,
+        resolution: ZoomResolution,
+        fps: float,
+        max_frames: int,
+    ) -> ZoomResult:
+        """Resolve compacted EPISODE/DAY events down to underlying atomic media slices."""
+        parent_start = memory.occurred_at or memory.created_at
+        collected_assets: list[AssetRef | Blob] = []
+        frame_timestamps: list[int] = []
+        transcripts: list[str] = []
+        tiers: list[RetentionTier] = []
+        any_non_degraded = False
+        remaining_frames = max_frames
+
+        for child in self._collect_zoom_descendants(memory):
+            bounds = _child_relative_ms_bounds(
+                parent_start,
+                child.occurred_at or child.created_at,
+                child.occurred_end or child.occurred_at or child.created_at,
+                start_ms=start_ms,
+                end_ms=end_ms,
+            )
+            if bounds is None:
+                continue
+            rel_start_ms, child_start, child_end = bounds
+            if resolution is ZoomResolution.HIGH_FPS_FRAMES and remaining_frames <= 0:
+                break
+            child_zoom = self._zoom_stored_memory(
+                child,
+                start_ms=child_start,
+                end_ms=child_end,
+                resolution=resolution,
+                fps=fps,
+                max_frames=max(1, remaining_frames),
+            )
+            tiers.append(child_zoom.retention_tier)
+            if child_zoom.transcript.strip():
+                transcripts.append(child_zoom.transcript.strip())
+            if child_zoom.assets and not child_zoom.degraded:
+                any_non_degraded = True
+            _extend_compacted_timestamps(frame_timestamps, child_zoom, rel_start_ms)
+            added = _take_zoom_assets(
+                collected_assets,
+                child_zoom.assets,
+                remaining_frames=(
+                    remaining_frames if resolution is ZoomResolution.HIGH_FPS_FRAMES else None
+                ),
+            )
+            remaining_frames -= added
+
+        effective_tier = _dominant_retention_tier(tiers)
+        metadata = dict(decode_metadata(memory.metadata_json))
+        if frame_timestamps:
+            metadata["frame_timestamps_ms"] = frame_timestamps[: len(collected_assets)]
+        return ZoomResult(
+            event_id=memory.memory_id,
+            resolution=resolution,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            retention_tier=effective_tier,
+            degraded=not any_non_degraded or not collected_assets,
+            assets=tuple(collected_assets),
+            transcript=memory.content.strip() or "\n".join(transcripts),
+            metadata=metadata,
+        )
+
+    def _collect_zoom_descendants(self, root: StoredMemory) -> tuple[StoredMemory, ...]:
+        visited: set[str] = {root.memory_id}
+        frontier: list[StoredMemory] = [root]
+        leaves: list[StoredMemory] = []
+        for _depth in range(4):
+            next_ids: list[str] = []
+            for node in frontier:
+                for source_id in node.source_event_ids:
+                    if source_id not in visited:
+                        visited.add(source_id)
+                        next_ids.append(source_id)
+            if not next_ids:
+                break
+            with self._write_lock, translate_storage_errors("read descendant zoom events"):
+                children = self._store.records.read_memories(next_ids, active_only=True)
+            frontier = []
+            for child in children:
+                if child.assets or not child.source_event_ids:
+                    leaves.append(child)
+                else:
+                    frontier.append(child)
+            if not frontier:
+                break
+        leaves.sort(key=lambda item: (item.occurred_at or item.created_at, item.memory_id))
+        return tuple(leaves)
 
     def _warm_clip_fallback(
         self,
@@ -778,6 +896,8 @@ class ProgressiveRecall(Traced):
         )
         if not warm_refs:
             warm_refs = tuple(self._hydrator.asset_ref(asset) for asset in memory.assets)
+        out_metadata = dict(metadata)
+        _attach_frame_timestamps(out_metadata, warm_refs)
         return ZoomResult(
             event_id=memory.memory_id,
             resolution=resolution,
@@ -787,7 +907,7 @@ class ProgressiveRecall(Traced):
             degraded=True,
             assets=warm_refs,
             transcript=transcript,
-            metadata=metadata,
+            metadata=out_metadata,
         )
 
     def _slice_zoom_assets(
@@ -835,3 +955,69 @@ class ProgressiveRecall(Traced):
         if query.strip():
             return self.search_events(query).hits
         return ()
+
+
+def _attach_frame_timestamps(
+    metadata: dict[str, object],
+    items: Sequence[AssetRef | Blob],
+) -> None:
+    timestamps = [ts for item in items if (ts := parse_frame_timestamp_ms(item.name)) is not None]
+    if timestamps:
+        metadata["frame_timestamps_ms"] = timestamps
+
+
+def _child_relative_ms_bounds(
+    parent_start: datetime,
+    child_start: datetime,
+    child_end: datetime,
+    *,
+    start_ms: int | None,
+    end_ms: int | None,
+) -> tuple[int, int | None, int | None] | None:
+    rel_start_ms = max(0, round((child_start - parent_start).total_seconds() * 1000.0))
+    rel_end_ms = max(rel_start_ms + 1, round((child_end - parent_start).total_seconds() * 1000.0))
+    if start_ms is not None and rel_end_ms <= start_ms:
+        return None
+    if end_ms is not None and rel_start_ms >= end_ms:
+        return None
+    rel_child_start = None if start_ms is None else max(0, start_ms - rel_start_ms)
+    rel_child_end = None if end_ms is None else min(rel_end_ms, end_ms) - rel_start_ms
+    if (
+        rel_child_start is not None
+        and rel_child_end is not None
+        and rel_child_end <= rel_child_start
+    ):
+        return None
+    return rel_start_ms, rel_child_start, rel_child_end
+
+
+def _extend_compacted_timestamps(
+    target: list[int],
+    child_zoom: ZoomResult,
+    rel_start_ms: int,
+) -> None:
+    child_ts = child_zoom.metadata.get("frame_timestamps_ms")
+    if isinstance(child_ts, Sequence) and not isinstance(child_ts, (str, bytes)):
+        target.extend(rel_start_ms + ts for ts in child_ts if isinstance(ts, int))
+
+
+def _take_zoom_assets(
+    target: list[AssetRef | Blob],
+    assets: Sequence[AssetRef | Blob],
+    *,
+    remaining_frames: int | None,
+) -> int:
+    if remaining_frames is None:
+        target.extend(assets)
+        return 0
+    taken = list(assets[:remaining_frames])
+    target.extend(taken)
+    return len(taken)
+
+
+def _dominant_retention_tier(tiers: Sequence[RetentionTier]) -> RetentionTier:
+    if RetentionTier.HOT in tiers:
+        return RetentionTier.HOT
+    if RetentionTier.WARM in tiers:
+        return RetentionTier.WARM
+    return RetentionTier.COLD
