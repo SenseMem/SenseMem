@@ -17,7 +17,6 @@ from sensemem import (
     SpeakerEmbedding,
     SpeechAnalysis,
     SpeechTurn,
-    StreamInput,
     VisualRetrievalMatch,
     build_memory_composition,
 )
@@ -125,28 +124,10 @@ def test_memory_record_metadata_is_detached_and_serializable() -> None:
     with pytest.raises(FrozenInstanceError):
         memory.content = "changed"  # type: ignore[misc]
 
-
-def test_stream_input_snapshots_omni_parts_and_metadata() -> None:
-    parts: list[str | Blob] = ["observation", Blob(b"image", "image/png")]
-    metadata = {"source": "camera"}
-    item = StreamInput(
-        parts,
-        occurred_at=NOW,
-        occurred_end=NOW + timedelta(seconds=30),
-        metadata=metadata,
-        memory_type=MemoryCategory.EPISODIC,
+    assert (
+        MemoryRecord(id="memory_1", content="A red screwdriver.", created_at=NOW).content
+        == "A red screwdriver."
     )
-
-    parts[0] = "changed"
-    metadata["source"] = "changed"
-
-    assert item.content == ("observation", Blob(b"image", "image/png"))
-    assert item.metadata == {"source": "camera"}
-    assert pickle.loads(pickle.dumps(item)) == item
-    with pytest.raises(ValidationError, match="timezone"):
-        StreamInput("clip", occurred_at=NOW.replace(tzinfo=None))
-    with pytest.raises(ValidationError, match="timezone"):
-        StreamInput("clip", occurred_at="2026-08-31T09:00:00Z")  # type: ignore[arg-type]
 
 
 def test_search_hit_is_flat_and_rejects_invalid_scores() -> None:
@@ -305,20 +286,26 @@ def test_answer_and_page_reuse_the_public_values() -> None:
     assert Page(items=(memory,), next_cursor="cursor_1").items == (memory,)
 
 
-def test_an_answer_chunk_is_either_a_delta_or_the_result_and_never_both() -> None:
+def test_an_answer_chunk_is_exactly_one_of_delta_status_or_result() -> None:
     result = AnswerResult(answer="It is in the toolbox.")
 
     assert AnswerChunk(text="It is ").text == "It is "
     assert AnswerChunk(result=result).result is result
     assert AnswerChunk(text="It is ").result is None
     assert AnswerChunk(result=result).text == ""
+    assert AnswerChunk(status="zooming").status == "zooming"
+    assert AnswerChunk(status="zooming").text == ""
 
     # Both shapes in one chunk, or neither, would make "join the deltas" and "wait for the
     # result" two different readings of the same stream.
-    with pytest.raises(ValidationError, match="either text or a result"):
+    with pytest.raises(ValidationError, match="exactly one of text, status, or result"):
         AnswerChunk(text="It is ", result=result)
-    with pytest.raises(ValidationError, match="either text or a result"):
+    with pytest.raises(ValidationError, match="exactly one of text, status, or result"):
+        AnswerChunk(text="It is ", status="zooming")
+    with pytest.raises(ValidationError, match="exactly one of text, status, or result"):
         AnswerChunk()
+    with pytest.raises(ValidationError, match="status must be non-empty text"):
+        AnswerChunk(status=" ")
 
 
 def test_public_exceptions_have_stable_categories() -> None:
@@ -409,13 +396,13 @@ def test_search_hit_validates_place_id() -> None:
 
 
 def test_memory_settings_validates_bounds_on_construction() -> None:
-    with pytest.raises(ValidationError, match="evidence_expansion_max_rows must be at most 500"):
-        MemorySettings(evidence_expansion_max_rows=999)
-    with pytest.raises(ValidationError, match="evidence_expansion_max_rows"):
+    with pytest.raises(ValidationError, match="minimum_relevance"):
+        MemorySettings(minimum_relevance=2.0)
+    with pytest.raises(ValidationError, match="minimum_relevance"):
         build_memory_composition(
             {
                 "embedding": {"provider": "openai"},
-                "settings": {"evidence_expansion_max_rows": 999},
+                "settings": {"minimum_relevance": 2.0},
             }
         )
 

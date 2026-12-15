@@ -14,7 +14,6 @@ from typing import Protocol, TypeVar
 
 from sensemem.exceptions import IndexUnavailableError, StorageError
 from sensemem.infrastructure.local._lock import DataDirectoryInUseError
-from sensemem.infrastructure.local.assets import AssetStore, AssetStoreError
 from sensemem.infrastructure.local.scoring import InvalidVectorError
 from sensemem.infrastructure.local.store.errors import (
     LocalStoreCapacityError,
@@ -109,7 +108,7 @@ def open_store(data_dir: Path) -> LocalStore:
         raise StorageError(
             "failed to open the local memory store", reason="io_failed", stage="open"
         ) from error
-    except (sqlite3.Error, AssetStoreError, StoredDataError) as error:
+    except (sqlite3.Error, StoredDataError) as error:
         raise StorageError(
             "failed to open the local memory store", reason="io_failed", stage="open"
         ) from error
@@ -133,7 +132,7 @@ def translate_storage_errors(action: str) -> Iterator[None]:
                 stage="admission",
             ) from error
         raise StorageError(f"failed to {action}", reason="io_failed") from error
-    except (sqlite3.Error, AssetStoreError, StoredDataError, InvalidVectorError) as error:
+    except (sqlite3.Error, StoredDataError, InvalidVectorError) as error:
         # Query vectors have crossed model validation before score completion. Only persisted
         # vectors can fail this representation check; programming ValueErrors stay visible.
         raise StorageError(f"failed to {action}", reason="io_failed") from error
@@ -155,10 +154,9 @@ def translate_index_errors(action: str) -> Iterator[None]:
 
 @dataclass(frozen=True, slots=True)
 class Storage:
-    """The authoritative store, the media store, and the process-local lock over them."""
+    """The authoritative store and the process-local lock over it."""
 
     store: LocalStore
-    assets: AssetStore
     write_lock: RLock
 
 

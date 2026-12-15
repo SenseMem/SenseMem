@@ -4,14 +4,12 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import cast
 
 import pytest
-from _feature_support import TinyEmbedder
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from sensemem import Memory, ModelError, StorageError, ValidationError
+from sensemem import ModelError, ValidationError
 from sensemem._resources import Closable, unique_resources
 from sensemem.tools import Tool, ToolCall, ToolDefinition, ToolError, ToolRegistry, ToolResult
 
@@ -273,22 +271,3 @@ def test_close_attempts_all_resources_and_sanitizes_failures() -> None:
     assert "private close" not in str(raised.value)
     assert failed.closed == healthy.closed == 1
     assert registry.closed
-
-
-def test_memory_and_registered_tool_share_one_backend_owner(tmp_path: Path) -> None:
-    class Backend(TinyEmbedder):
-        closed = 0
-
-        def close(self) -> None:
-            self.closed += 1
-
-    backend = Backend()
-    tool = Tool("add", "Add integers", Numbers, Total, add, resources=(backend,))
-    registry = ToolRegistry((tool,))
-    with Memory(tmp_path, embedder=backend, tools=registry) as memory:
-        assert memory.tools is registry
-        assert memory.call_tool("add", {"values": [2, 3]}).output == {"total": 5}
-    assert backend.closed == 1
-    assert registry.closed and tool.closed
-    with pytest.raises(StorageError):
-        memory.call_tool("add", {"values": [2, 3]})

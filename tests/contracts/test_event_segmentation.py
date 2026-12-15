@@ -2,13 +2,11 @@
 
 from dataclasses import FrozenInstanceError
 from datetime import datetime, timedelta, timezone
-from inspect import Parameter, isasyncgenfunction, iscoroutinefunction, signature
 from typing import cast
 
 import pytest
 
 from sensemem import (
-    AsyncEventStream,
     Blob,
     EventChunk,
     EventObservation,
@@ -23,22 +21,6 @@ END = REFERENCE_AT + timedelta(seconds=1)
 AUDIO = Blob(b"audio", "audio/wav")
 IMAGE = Blob(b"frame", "image/png")
 VIDEO = Blob(b"clip", "video/mp4")
-
-
-def test_durable_event_stream_entry_points_have_explicit_async_contracts() -> None:
-    assert iscoroutinefunction(AsyncEventStream.append)
-    assert tuple(signature(AsyncEventStream.append).parameters) == ("self", "chunk")
-    assert isasyncgenfunction(AsyncEventStream.process)
-    processing = signature(AsyncEventStream.process).parameters
-    assert tuple(processing) == ("self", "end_of_stream")
-    assert processing["end_of_stream"].kind is Parameter.KEYWORD_ONLY
-    assert processing["end_of_stream"].default is False
-    stream_parameters = signature(AsyncEventStream).parameters
-    assert tuple(stream_parameters) == ("memory", "limit", "capture")
-    assert stream_parameters["limit"].kind is Parameter.KEYWORD_ONLY
-    assert stream_parameters["limit"].default == 10
-    assert stream_parameters["capture"].kind is Parameter.KEYWORD_ONLY
-    assert stream_parameters["capture"].default is False
 
 
 @pytest.mark.parametrize("content", [AUDIO, IMAGE, VIDEO, (AUDIO, IMAGE), (AUDIO, VIDEO)])

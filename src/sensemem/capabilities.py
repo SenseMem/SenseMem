@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
+from enum import Enum
 from itertools import combinations
 
 from sensemem._validation import non_negative_int, nonempty_text, positive_int
@@ -79,11 +80,36 @@ class MemoryCapabilities:
     # A TranscriptionBackend yields text; only a SpeechBackend resolves speakers, and the two
     # occupy the same slot, so whether speech perception will work is not visible from the modalities.
     speaker_recognition: bool = False
+    embedding_spaces: tuple[tuple[str, int], ...] = ()
+    dynamic_capabilities: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         nonempty_text(self.embedding_model, "embedding_model")
         nonempty_text(self.embedding_space, "embedding_space")
         positive_int(self.embedding_dimension, "embedding_dimension")
+        normalized_spaces: list[tuple[str, int]] = []
+        for entry in self.embedding_spaces:
+            if not isinstance(entry, tuple) or len(entry) != 2:
+                raise ValidationError(
+                    "embedding_spaces entries must be (space_id, dimension) pairs"
+                )
+            space_id, dimension = entry
+            normalized_spaces.append(
+                (
+                    nonempty_text(space_id, "embedding_spaces space_id"),
+                    positive_int(dimension, "embedding_spaces dimension"),
+                )
+            )
+        object.__setattr__(self, "embedding_spaces", tuple(dict.fromkeys(normalized_spaces)))
+        if not isinstance(self.dynamic_capabilities, frozenset) or any(
+            not isinstance(item, str) or not item.strip() for item in self.dynamic_capabilities
+        ):
+            raise ValidationError("dynamic_capabilities must be a frozenset of non-empty strings")
+        object.__setattr__(
+            self,
+            "dynamic_capabilities",
+            frozenset(item.strip() for item in self.dynamic_capabilities),
+        )
         for name in (
             "embedding",
             "generation",
@@ -176,13 +202,13 @@ class MemoryCapabilities:
             "perceive": (self.speaker_recognition and bool(self.transcription)) or bool(self.face),
             "transcribe": bool(self.transcription),
             "describe_vision": bool(self.vision),
-            "browse_timeline": True,
-            "search_events": True,
-            "live_window": True,
-            "zoom_in": True,
-            "operate": True,
-            "compact_events": True,
-            "apply_retention": True,
+            "search": True,
+            "search_context": True,
+            "ask_context": True,
+            "associative_recall": True,
+            "apply_evidence_retention": True,
+            "step_backfill": True,
+            "zoom_evidence_span": True,
         }
         return frozenset(name for name, ready in available.items() if ready)
 
@@ -200,13 +226,16 @@ class MemoryCapabilities:
         """
         values: dict[str, object] = {
             declared.name: (
-                sorted(item.value for item in value)
+                sorted(item.value if isinstance(item, Enum) else item for item in value)
                 if isinstance(value := getattr(self, declared.name), frozenset)
                 else value
             )
             for declared in fields(self)
         }
         operations = self.operations
+        values["embedding_spaces"] = [
+            [space_id, dimension] for space_id, dimension in self.embedding_spaces
+        ]
         values["generation_routes"] = [
             sorted(value.value for value in route) for route in self.generation_routes
         ]

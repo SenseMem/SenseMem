@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections.abc import Sequence
@@ -91,6 +92,49 @@ def inspect_media_keyframes(path: Path) -> MediaProbe:
     )
 
 
+def probe_video_metadata(path: Path) -> tuple[int | None, str | None]:
+    """Return ``(duration_ms, keyframe_index_json)`` for a media file, or ``(None, None)``."""
+    import av
+
+    try:
+        probe = inspect_media_keyframes(path)
+    except (av.FFmpegError, OSError, ValueError):
+        return None, None
+    duration_ms = probe.duration_ms if probe.duration_ms > 0 else None
+    keyframe_index_json = (
+        json.dumps(list(probe.keyframe_timestamps_ms), separators=(",", ":"))
+        if probe.keyframe_timestamps_ms
+        else None
+    )
+    return duration_ms, keyframe_index_json
+
+
+def _parse_keyframe_index_ms(keyframe_index_json: str | None) -> tuple[int, ...]:
+    if not keyframe_index_json:
+        return ()
+    try:
+        decoded: object = json.loads(keyframe_index_json)
+    except ValueError:
+        return ()
+    raw_items: object
+    if isinstance(decoded, list):
+        raw_items = decoded
+    elif isinstance(decoded, dict):
+        raw_items = decoded.get("keyframes_ms") or decoded.get("keyframes")
+    else:
+        return ()
+    if not isinstance(raw_items, list):
+        return ()
+    values = sorted(
+        {
+            int(item)
+            for item in raw_items
+            if not isinstance(item, bool) and isinstance(item, int | float) and item >= 0
+        }
+    )
+    return tuple(values)
+
+
 def segment_video_by_gop(
     source: Path | bytes,
     *,
@@ -136,10 +180,16 @@ def extract_zoom_media(
     resolution: ZoomResolution,
     fps: float = 2.0,
     max_frames: int = 16,
+    keyframe_index_json: str | None = None,
 ) -> tuple[Blob, ...]:
     """Extract clip, 16kHz mono WAV audio, or high-FPS JPEG frames for a time slice."""
     if resolution is ZoomResolution.CLIP:
-        return _extract_clip_mp4(path, start_ms=start_ms, end_ms=end_ms)
+        return _extract_clip_mp4(
+            path,
+            start_ms=start_ms,
+            end_ms=end_ms,
+            keyframe_index_json=keyframe_index_json,
+        )
     if resolution is ZoomResolution.AUDIO:
         audio_blob = _extract_audio_wav_slice(path, start_ms=start_ms, end_ms=end_ms)
         return () if audio_blob is None else (audio_blob,)
@@ -149,6 +199,7 @@ def extract_zoom_media(
         end_ms=end_ms,
         fps=fps,
         max_frames=max_frames,
+        keyframe_index_json=keyframe_index_json,
     )
 
 
@@ -299,17 +350,30 @@ def _collect_packets(
     container: InputContainer,
     v_in: VideoStream,
     a_in: AudioStream | None,
+    *,
+    stop_after_abs_sec: float | None = None,
 ) -> tuple[list[Packet[VideoStream]], list[Packet[AudioStream]]]:
     v_pkts: list[Packet[VideoStream]] = []
     a_pkts: list[Packet[AudioStream]] = []
     streams: tuple[Stream, ...] = (v_in, a_in) if a_in is not None else (v_in,)
+    v_done = False
+    a_done = a_in is None
     for packet in container.demux(*streams):
         if packet.pts is None and packet.dts is None:
             continue
+        abs_sec = _packet_abs_seconds(packet)
         if packet.stream.index == v_in.index:
-            v_pkts.append(cast("Packet[VideoStream]", packet))
+            if stop_after_abs_sec is not None and abs_sec > stop_after_abs_sec and v_pkts:
+                v_done = True
+            else:
+                v_pkts.append(cast("Packet[VideoStream]", packet))
         elif a_in is not None and packet.stream.index == a_in.index:
-            a_pkts.append(cast("Packet[AudioStream]", packet))
+            if stop_after_abs_sec is not None and abs_sec > stop_after_abs_sec and a_pkts:
+                a_done = True
+            else:
+                a_pkts.append(cast("Packet[AudioStream]", packet))
+        if v_done and a_done:
+            break
     return v_pkts, a_pkts
 
 
@@ -447,6 +511,11 @@ def _mux_shifted_packets(
         offset_ticks = round(offset_sec / float(in_tb))
         pts = None if packet.pts is None else packet.pts - offset_ticks
         dts = None if packet.dts is None else packet.dts - offset_ticks
+        if last_dts is None and dts is not None and dts < 0:
+            shift = -dts
+            dts += shift
+            if pts is not None:
+                pts += shift
         if dts is not None and last_dts is not None and dts <= last_dts:
             shift = (last_dts + 1) - dts
             dts += shift
@@ -536,11 +605,25 @@ def _encode_decoded_video(
         dst.mux(out_pkt)
 
 
+def _target_keyframe_ms(
+    start_ms: int | None,
+    keyframe_index_json: str | None,
+) -> int | None:
+    if start_ms is None or start_ms <= 0:
+        return None
+    keyframes_ms = _parse_keyframe_index_ms(keyframe_index_json)
+    if not keyframes_ms:
+        return start_ms
+    prior = [kf for kf in keyframes_ms if kf <= start_ms]
+    return prior[-1] if prior else 0
+
+
 def _extract_clip_mp4(
     path: Path,
     *,
     start_ms: int | None,
     end_ms: int | None,
+    keyframe_index_json: str | None = None,
 ) -> tuple[Blob, ...]:
     import av
 
@@ -549,11 +632,50 @@ def _extract_clip_mp4(
             return _extract_audio_only_mp4(container, path, start_ms=start_ms, end_ms=end_ms)
         v_in = container.streams.video[0]
         a_in = container.streams.audio[0] if container.streams.audio else None
-        v_pkts, a_pkts = _collect_packets(container, v_in, a_in)
+        base_hint = _stream_base_seconds(v_in)
+        seek_ms = _target_keyframe_ms(start_ms, keyframe_index_json)
+        stop_abs_sec = None if end_ms is None else base_hint + (end_ms / 1000.0) + 0.5
+        seeked = False
+        if seek_ms is not None and seek_ms > 0:
+            container.seek(
+                round((base_hint + seek_ms / 1000.0) * av.time_base),
+                backward=True,
+                any_frame=False,
+            )
+            seeked = True
+        v_pkts, a_pkts = _collect_packets(
+            container,
+            v_in,
+            a_in,
+            stop_after_abs_sec=stop_abs_sec,
+        )
+        if seeked and (
+            not v_pkts
+            or (
+                start_ms is not None
+                and _packet_rel_seconds(v_pkts[0], base_hint) * 1000.0 > start_ms + 1.0
+            )
+        ):
+            container.seek(0, backward=True, any_frame=False)
+            seeked = False
+            v_pkts, a_pkts = _collect_packets(
+                container,
+                v_in,
+                a_in,
+                stop_after_abs_sec=stop_abs_sec,
+            )
         if not v_pkts:
             return ()
-        v_base = _stream_origin_sec(v_in, v_pkts[0])
-        a_base = v_base if a_in is None else _stream_origin_sec(a_in, a_pkts[0] if a_pkts else None)
+        v_base = base_hint if seeked else _stream_origin_sec(v_in, v_pkts[0])
+        a_base = (
+            v_base
+            if a_in is None
+            else (
+                _stream_base_seconds(a_in)
+                if seeked
+                else _stream_origin_sec(a_in, a_pkts[0] if a_pkts else None)
+            )
+        )
         slice_v, clip_start_ms = _slice_video_for_clip(v_pkts, v_base, start_ms, end_ms)
         if not slice_v:
             return ()
@@ -702,17 +824,25 @@ def _extract_high_fps_frames(
     end_ms: int | None,
     fps: float,
     max_frames: int,
+    keyframe_index_json: str | None = None,
 ) -> tuple[Blob, ...]:
     import av
 
     win_start = 0.0 if start_ms is None else start_ms / 1000.0
     win_end = None if end_ms is None else end_ms / 1000.0
+    seek_ms = _target_keyframe_ms(start_ms, keyframe_index_json)
     with av.open(str(path), "r") as container:
         if not container.streams.video:
             return ()
         stream = container.streams.video[0]
         base_sec = _stream_base_seconds(stream)
-        if win_start > 0.0:
+        if seek_ms is not None and seek_ms > 0:
+            container.seek(
+                round((base_sec + seek_ms / 1000.0) * av.time_base),
+                backward=True,
+                any_frame=False,
+            )
+        elif win_start > 0.0:
             container.seek(round((base_sec + win_start) * av.time_base))
         return _sample_decoded_window(
             container,

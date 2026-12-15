@@ -4,7 +4,6 @@ from collections.abc import Sequence
 from io import BytesIO
 from pathlib import Path
 
-import pytest
 from _feature_support import TinyEmbedder
 from PIL import Image
 
@@ -37,29 +36,20 @@ def _image(color: str) -> Blob:
     return Blob(output.getvalue(), "image/png", f"{color}.png")
 
 
-@pytest.mark.parametrize("capture", [False, True])
 def test_interleaved_source_positions_survive_settlement_and_reopening(
-    tmp_path: Path, capture: bool
+    tmp_path: Path,
 ) -> None:
     embedder = _RecordingEmbedder()
     red, blue = _image("red"), _image("blue")
     with Memory(
         tmp_path, embedder=embedder, settings=MemorySettings(minimum_relevance=0)
     ) as memory:
-        record = (memory.capture if capture else memory.add)(
-            ("Repair before:", red, "Repair after:", blue)
-        )
-        if capture:
-            assert memory.settle() == 1
+        record = memory.add(("Repair before:", red, "Repair after:", blue))
         combined = next(value for value in embedder.calls if len(value.assets) == 2)
-        assert combined.ordered_content == (
-            "Repair before:",
-            combined.assets[0],
-            "Repair after:",
-            combined.assets[1],
-        )
+        assert combined.text == "Repair before:\n\nRepair after:"
+        assert len(combined.assets) == 2
         wire, _ = _input_parts(combined, {})
-        assert [part["type"] for part in wire] == ["text", "image_url", "text", "image_url"]
+        assert [part["type"] for part in wire] == ["text", "image_url", "image_url"]
         expected = (
             ContentPart("text", "Repair before:"),
             ContentPart("asset", record.assets[0].id),

@@ -74,25 +74,21 @@ def open_owner(owner: Memory, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestC
         yield client
 
 
-def test_capture_and_settle_round_trip(
+def test_capture_and_reindex_round_trip(
     open_owner: TestClient, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    status, captured, _ = _run(capsys, "--url", URL, "-q", "capture", "the kettle is empty")
+    status, captured, _ = _run(capsys, "--url", URL, "-q", "add", "--defer", "the kettle is empty")
     assert status == 0
     memory_id = cast(dict[str, object], captured)["id"]
     assert isinstance(memory_id, str)
 
-    # pending-captures is local-only and fails cleanly with exit 10 in remote mode.
-    status, _stdout, _stderr = _run(capsys, "--url", URL, "-q", "pending-captures", memory_id)
-    assert status == 10
-
-    status, settled, _ = _run(capsys, "--url", URL, "-q", "settle")
+    status, fetched, _ = _run(capsys, "--url", URL, "-q", "get", memory_id)
     assert status == 0
-    assert settled == {"settled": 1}
+    assert cast(dict[str, object], fetched)["id"] == memory_id
 
-    status, settled_again, _ = _run(capsys, "--url", URL, "-q", "settle")
+    status, reindexed, _ = _run(capsys, "--url", URL, "-q", "reindex")
     assert status == 0
-    assert settled_again == {"settled": 0}
+    assert reindexed == {"memories": 0}
 
 
 def test_traced_search_round_trip(
@@ -132,13 +128,16 @@ def test_a_scope_carries_the_place_and_identity_axes_to_the_route(
 
 def test_retention_round_trip(open_owner: TestClient, capsys: pytest.CaptureFixture[str]) -> None:
     _status, added, _ = _run(capsys, "--url", URL, "-q", "add", "the kettle is on the shelf")
-    assert cast(str, cast(dict[str, object], added)["id"])
+    memory_id = cast(str, cast(dict[str, object], added)["id"])
+    assert memory_id
 
-    status, report, _ = _run(capsys, "--url", URL, "-q", "retention", "--max-hot-bytes", "1000000")
+    status, report, _ = _run(
+        capsys, "--url", URL, "-q", "apply-retention", "--budget-bytes", "1000000"
+    )
     assert status == 0
     report_doc = cast(dict[str, object], report)
-    assert report_doc["demoted_to_warm"] == 0
-    assert report_doc["demoted_to_cold"] == 0
+    assert report_doc["demoted_warm"] == []
+    assert memory_id in cast(list[str], report_doc["kept_hot"])
 
 
 def test_a_missing_memory_still_forwards_the_owners_own_envelope(

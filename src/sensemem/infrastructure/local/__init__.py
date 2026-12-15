@@ -7,29 +7,28 @@ from sensemem.infrastructure.local.assets import (
     AssetTooLargeError,
 )
 from sensemem.infrastructure.local.store import (
-    IndexCandidate,
+    EmbeddingProjectionStore,
     IndexDocument,
-    IndexOperation,
     LocalStore,
     LocalStoreClosedError,
     StoredAsset,
     StoredEmbedding,
-    StoredMemory,
     UnsupportedSchemaError,
 )
+from sensemem.infrastructure.local.zvec_index import IndexHit, ZvecIndex
 
 __all__ = [
     "AssetStore",
     "AssetStoreError",
     "AssetTooLargeError",
     "DataDirectoryInUseError",
-    "IndexCandidate",
+    "EmbeddingProjectionStore",
     "IndexDocument",
-    "IndexOperation",
+    "IndexHit",
     "LocalStore",
     "LocalStoreClosedError",
     "StoredAsset",
     "StoredEmbedding",
-    "StoredMemory",
     "UnsupportedSchemaError",
+    "ZvecIndex",
 ]

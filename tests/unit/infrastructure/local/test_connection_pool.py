@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from sensemem._capacity import Capacity
-from sensemem.infrastructure.local import LocalStore, StoredMemory
+from sensemem.infrastructure.local import IndexDocument, LocalStore, StoredEmbedding
 from sensemem.infrastructure.local._lock import DataDirectoryInUseError
 from sensemem.infrastructure.local.store import _connections as connections_module
 from sensemem.infrastructure.local.store._connections import Connections
@@ -25,13 +25,21 @@ from sensemem.infrastructure.local.store._connections import Connections
 _NOW = datetime(2026, 9, 9, 12, 0, 0, tzinfo=timezone.utc)
 
 
-def _memory(memory_id: str) -> StoredMemory:
-    return StoredMemory(
-        memory_id=memory_id,
+def _doc(memory_id: str) -> IndexDocument:
+    return IndexDocument(
+        embedding=StoredEmbedding(
+            embedding_id=f"{memory_id}#0",
+            memory_id=memory_id,
+            values=(0.6, 0.8),
+            model_id="pool-test",
+            space_id="pool-test:2",
+            task="retrieval.document",
+            created_at=_NOW,
+            normalized=True,
+        ),
         content=f"observation {memory_id}",
         metadata_json="{}",
-        created_at=_NOW,
-        updated_at=_NOW,
+        memory_type="semantic",
     )
 
 
@@ -48,10 +56,10 @@ def test_repeated_reads_open_one_connection_rather_than_one_each(
         return real_open(store, secure_delete=secure_delete)
 
     with LocalStore(tmp_path) as store:
-        store.records.write_memory(_memory("m-0"))
+        store.embeddings.upsert((_doc("m-0"),))
         monkeypatch.setattr(Connections, "_open_connection", counting_open)
         for _ in range(20):
-            assert store.records.read_memories(("m-0",))[0].memory_id == "m-0"
+            assert store.embeddings.list_embedding_ids("m-0") == ("m-0#0",)
 
     assert opened == 0, "a warm pool must satisfy a read without connecting"
 
@@ -74,7 +82,7 @@ def test_two_nested_checkouts_get_two_connections(tmp_path: Path) -> None:
 
 def test_concurrent_readers_never_hold_the_same_connection(tmp_path: Path) -> None:
     with LocalStore(tmp_path) as store:
-        store.records.write_memory(_memory("m-0"))
+        store.embeddings.upsert((_doc("m-0"),))
         both_inside = Barrier(2, timeout=30)
 
         def borrow() -> int:
@@ -92,16 +100,16 @@ def test_concurrent_readers_never_hold_the_same_connection(tmp_path: Path) -> No
 
 def test_a_failed_statement_does_not_poison_the_next_read(tmp_path: Path) -> None:
     with LocalStore(tmp_path) as store:
-        store.records.write_memory(_memory("m-0"))
+        store.embeddings.upsert((_doc("m-0"),))
         with pytest.raises(sqlite3.OperationalError), store._connections.connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute("SELECT * FROM a_table_that_does_not_exist")
 
         # The failed borrower left a write transaction open. Returning that connection to the pool
         # would hand the open transaction to whoever borrowed it next.
-        assert store.records.read_memories(("m-0",))[0].memory_id == "m-0"
-        store.records.write_memory(_memory("m-1"))
-        assert {memory.memory_id for memory in store.records.read_memories(("m-0", "m-1"))} == {
+        assert store.embeddings.list_embedding_ids("m-0") == ("m-0#0",)
+        store.embeddings.upsert((_doc("m-1"),))
+        assert {doc.embedding.memory_id for doc in store.embeddings.list_documents()} == {
             "m-0",
             "m-1",
         }
@@ -109,8 +117,8 @@ def test_a_failed_statement_does_not_poison_the_next_read(tmp_path: Path) -> Non
 
 def test_close_reclaims_the_pooled_connections(tmp_path: Path) -> None:
     store = LocalStore(tmp_path)
-    store.records.write_memory(_memory("m-0"))
-    store.records.read_memories(("m-0",))
+    store.embeddings.upsert((_doc("m-0"),))
+    store.embeddings.list_embedding_ids("m-0")
     pooled = tuple(store._connections._pool)
     assert pooled, "a completed read must leave its connection idle in the pool"
 
@@ -164,7 +172,7 @@ def test_close_keeps_directory_ownership_until_borrowers_stop(tmp_path: Path) ->
             borrower.result(timeout=2)
             closing.result(timeout=2)
         with LocalStore(tmp_path) as reopened:
-            assert reopened.records.read_memories(("absent",)) == ()
+            assert reopened.embeddings.list_embedding_ids("absent") == ()
     finally:
         release.set()
         store.close()
@@ -174,7 +182,7 @@ def test_idle_connections_leave_capacity_for_other_directories(tmp_path: Path) -
     with ExitStack() as owners:
         stores = [owners.enter_context(LocalStore(tmp_path / str(index))) for index in range(16)]
         for index, store in enumerate(stores):
-            store.records.write_memory(_memory(f"m-{index}"))
+            store.embeddings.upsert((_doc(f"m-{index}"),))
             with ExitStack() as borrowers:
                 connections = [
                     borrowers.enter_context(store._connections.connection()) for _ in range(12)
@@ -184,9 +192,7 @@ def test_idle_connections_leave_capacity_for_other_directories(tmp_path: Path) -
                     connection.execute("SELECT 1").fetchone()[0] == 1 for connection in connections
                 )
         for index, store in enumerate(stores):
-            assert [row.memory_id for row in store.records.read_memories((f"m-{index}",))] == [
-                f"m-{index}"
-            ]
+            assert list(store.embeddings.list_embedding_ids(f"m-{index}")) == [f"m-{index}#0"]
 
 
 def test_repeated_bursts_reuse_warm_connections(

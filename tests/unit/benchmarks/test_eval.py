@@ -28,7 +28,7 @@ import yaml
 from openai import APIStatusError, AsyncOpenAI
 from opentelemetry import trace
 from opentelemetry.trace import Tracer
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 
 import sensemem.benchmarks.eval as eval_module
 import sensemem.models.base as base_module
@@ -39,12 +39,6 @@ from sensemem import (
     AnswerResult,
     AssetRef,
     AsyncMemory,
-    CandidateBatch,
-    CandidateReadPort,
-    CandidateRequest,
-    DefaultCandidateSource,
-    DefaultQueryPolicy,
-    DefaultRankingPolicy,
     IndexUnavailableError,
     Memory,
     MemoryCategory,
@@ -54,18 +48,10 @@ from sensemem import (
     MemorySpec,
     Modality,
     ModelError,
-    QueryRepresentationPlan,
-    QueryRequest,
-    RankingRequest,
-    RankingScore,
     SearchHit,
     SpeechAnalysis,
     SpeechTurn,
-    StageResult,
     StorageError,
-    Tool,
-    ToolCall,
-    ToolRegistry,
 )
 from sensemem._telemetry import _record_retrieval_results
 from sensemem.benchmarks import eval_answers as eval_answers_module
@@ -945,7 +931,7 @@ def test_backend_pool_forwards_every_memory_setting_and_plugin(
     monkeypatch.setattr(eval_backends_module, "AsyncMemory", Recorder)
     pool = object.__new__(eval_backends_module.BackendPool)
     settings = MemorySettings(
-        evidence_budget_chars=4_242, minimum_relevance=0.11, recall_set_max_rows=17
+        evidence_budget_chars=4_242, minimum_relevance=0.11, ambiguity_margin=0.17
     )
     # Every declared plugin slot gets its own distinguishable sentinel, so a dropped or
     # mis-mapped backend cannot pass by looking like its neighbour or like "not configured".
@@ -1139,7 +1125,7 @@ def test_eval_config_reuses_the_declarative_memory_schema(
                     "timeout": 45.0,
                 },
                 "speech": {"provider": "funasr", "device": "cpu"},
-                "settings": {"index_speech": True, "minimum_relevance": 0.2},
+                "settings": {"minimum_relevance": 0.2},
             }
         ),
         encoding="utf-8",
@@ -1301,49 +1287,31 @@ def test_backend_pool_borrows_every_configured_plugin_slot(
     A slot the pool never captures is silently absent: the artifact reports the configured
     composition while the run measures the default one.
     """
-    calls: list[str] = []
     closed: list[str] = []
 
     class Embedder(FixtureEmbedder):
         def close(self) -> None:
             closed.append("embedder")
 
-    class Computations(DefaultQueryPolicy, DefaultCandidateSource, DefaultRankingPolicy):
-        name = "fixture"
-        space = "fixture-interpretation-v1"
+    class Reranker:
+        reranking_capabilities = frozenset({Modality.TEXT})
+        reranking_model = "fake-rerank"
 
-        def plan(self, request: QueryRequest) -> QueryRepresentationPlan:
-            calls.append("query")
-            return DefaultQueryPolicy.plan(self, request)
-
-        def search(self, request: CandidateRequest, reader: CandidateReadPort) -> CandidateBatch:
-            calls.append("candidates")
-            return DefaultCandidateSource.search(self, request, reader)
-
-        def rank(self, request: RankingRequest) -> tuple[RankingScore, ...]:
-            calls.append("ranking")
-            return DefaultRankingPolicy.rank(self, request)
-
-        def process(self, input: base_module.ModelInput) -> StageResult:
-            calls.append("stage")
-            return StageResult("The configured stage ran.")
+        def rerank(
+            self,
+            query: base_module.ModelInput,
+            documents: Sequence[base_module.ModelInput],
+        ) -> tuple[float, ...]:
+            del query
+            return tuple(1.0 for _ in documents)
 
         def close(self) -> None:
-            closed.append("computations")
+            closed.append("reranker")
 
-    class Echo(BaseModel):
-        text: str
-
-    tool = Tool("echo", "Echo the supplied text", Echo, Echo, lambda value: value)
-    registry = ToolRegistry((tool,))
-    computations = Computations()
+    reranker = Reranker()
     plugins = MemoryPlugins(
         embedder=Embedder(),
-        query_policy=computations,
-        candidate_source=computations,
-        ranking_policy=computations,
-        ingestion_stages=(computations,),
-        tools=registry,
+        reranker=reranker,
     )
     resolved = MemoryComposition(tmp_path, plugins, MemorySettings(minimum_relevance=0))
     monkeypatch.setattr(eval_backends_module, "build_memory_composition", lambda _config: resolved)
@@ -1356,28 +1324,14 @@ def test_backend_pool_borrows_every_configured_plugin_slot(
         for index in range(2):
             async with pool.memory(tmp_path / f"unit-{index}") as memory:
                 record = await memory.add("The toolbox is blue.")
-                assert "The configured stage ran." in record.content
                 assert (await memory.search("toolbox")).hits[0].id == record.id
-                borrowed = memory.tools
-                assert borrowed is registry
-                assert borrowed.definitions == registry.definitions
-                assert borrowed.get("echo") is tool
-                assert (await memory.call_tool("echo", {"text": "retained"})).output == {
-                    "text": "retained"
-                }
             assert closed == []
-            assert not registry.closed and not tool.closed
-            assert registry.execute(
-                ToolCall("call-1", "echo", {"text": "still usable"})
-            ).output == {"text": "still usable"}
 
     try:
         asyncio.run(use_memories())
-        assert {"query", "candidates", "ranking", "stage"} <= set(calls)
     finally:
         pool.close()
-    assert sorted(closed) == ["computations", "embedder"]
-    assert registry.closed and tool.closed
+    assert sorted(closed) == ["embedder", "reranker"]
 
 
 @pytest.mark.parametrize("key", ("temperature", "seed", "max_tokens", "do_sample"))

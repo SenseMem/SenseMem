@@ -66,10 +66,6 @@ One physical `data_dir` is one running SenseMem instance. Never introduce logica
 request, or benchmark scope into the product contract as a substitute for physical isolation.
 Parallel tests and benchmark cases must each allocate a distinct temporary directory.
 
-SQLite is authoritative for records, embeddings, store metadata, and the durable search-index
-outbox. Zvec is derived and rebuildable. A durable write must commit SQLite before changing Zvec,
-and an outbox operation must be acknowledged only after the Zvec flush succeeds.
-
 Do not add a database service, worker queue, or object store for behavior the embedded runtime can
 provide directly. New dependencies need a demonstrated public requirement and must live in the
 narrowest relevant optional extra.
@@ -113,9 +109,7 @@ Record the model revision, input fixtures, pass criteria, and any real-service c
 passing mocked transport tests alone does not establish model quality.
 
 Use a fresh `tmp_path` for every local store. Test that a second owner of the same directory fails
-immediately and that different directories work concurrently. Retrieval tests must verify that
-SQLite hydration drops stale Zvec IDs and that a missing index rebuilds without re-embedding
-stored content.
+immediately and that different directories work concurrently.
 
 ## Public contracts
 

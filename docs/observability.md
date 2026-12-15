@@ -45,65 +45,20 @@ Every span sets `sensemem.span.kind` to `operation`, `stage`, `model`, or `trans
 
 | Level | Useful span names |
 | --- | --- |
-| Operation | `sensemem.add`, `.add_many`, `.search`, `.ask`, `.delete`, `.ingest_chunk`, `.flush_stream`, `.compact_events`, `.apply_retention`, `.browse_timeline`, `.search_events`, `.live_window`, `.zoom_in`, `.operate`, `.reindex`, `.optimize` |
-| Stage | `sensemem.content.prepare`, `.retrieve`, `.storage.*`, `.index.*`, `.retrieval.score_completion`, `.retrieval.rank` |
-| Model | `sensemem.model.embedding`, `.transcription`, `.face`, `.generation`, `.vision` |
+| Operation | `sensemem.add_many` (`add` / `add_many`), `.get`, `.read_asset`, `.list`, `.delete`, `.search`, `.ask`, `.stats`, `.reindex`, `.optimize` |
+| Stage | `sensemem.model.*` stages and transport middleware |
+| Model | `sensemem.model.embedding`, `.transcription`, `.face`, `.generation`, `.vision`, `.reranking` |
 | Transport | `sensemem.http.request`, `sensemem.mcp.request` |
 
-Each `add_stream()` item creates an ordinary `sensemem.add` span. `search(..., explain=True)` and
-speculative prefetch use `sensemem.search`. `AsyncMemory` preserves tracing context across its
-worker thread. Both buffered `AsyncMemory.ask()` and `AsyncMemory.ask_stream()` record their
-initial executor queue delay.
-
-Inside `sensemem.ask`, `sensemem.retrieve` measures the complete path to ranked hits:
-question content preparation, reference-time and temporal parsing, scope normalization,
-required query speech work, query embedding, index lookup, and ranking. Its existing
-`sensemem.content.prepare`, model, `sensemem.index.search`, and `sensemem.retrieval.rank`
-children remain available for attribution.
-
-Hybrid searches emit `sensemem.retrieval.score_completion` only when a parent admitted by the
-lexical route was absent from the bounded ANN result. The stage covers reading that parent's
-persisted document vectors from SQLite and exact local cosine scoring; it makes no model request.
-
-`sensemem.index.sync` retains one parent span and separates its durable stages without changing
-the SQLite-before-Zvec-before-ack order:
-
-| Child stage | Work measured |
-| --- | --- |
-| `sensemem.index.sync.sqlite.read` | Read and hydrate the durable SQLite outbox batch. |
-| `sensemem.index.sync.zvec.apply` | Delete or upsert the derived Zvec documents. |
-| `sensemem.index.sync.zvec.flush` | Flush the applied Zvec changes; present only in the drain that reaches the flush bound, in `optimize()` and `reindex()`, and at `close()`. |
-| `sensemem.index.sync.zvec.optimize` | Run the conditional Zvec optimization check after a flush. |
-| `sensemem.index.sync.sqlite.ack` | Acknowledge the flushed outbox rows in SQLite. |
+`AsyncMemory` preserves tracing context across its worker thread. Both buffered `AsyncMemory.ask()` and `AsyncMemory.ask_stream()` record their initial executor queue delay (`sensemem.async.queue_time_ms`).
 
 ## Retrieval diagnostics
 
-`search(..., explain=True)` returns candidate IDs, score components, and rejection reasons in
-`SearchResult.trace`; without it, `trace` is `None`. The
-[value reference](api/python-values.md#records-and-retrieval) lists its fields. `rejected_by` names
-`stale_index`, `occurrence_range`, `missing_memory`, `memory_type`, `minimum_relevance`,
-`ambiguity`, or `limit`. Evidence content is omitted.
+`search(..., explain=True)` returns candidate IDs, score components, and rejection reasons in `SearchResult.trace`; without it, `trace` is `None`. The [value reference](api/python-values.md#records-and-retrieval) lists its fields. `rejected_by` names `stale_index`, `occurrence_range`, `missing_memory`, `memory_type`, `minimum_relevance`, `ambiguity`, or `limit`. Evidence content is omitted.
 
-`candidate_limit` is the final depth requested per native route. `exhaustive` means every route
-returned fewer candidates than its bound; approximate search remains approximate. `ambiguous`
-reports suppression of a close tie.
+`candidate_limit` is the final depth requested per native route. `exhaustive` means every route returned fewer candidates than its bound; approximate search remains approximate. `ambiguous` reports suppression of a close tie.
 
-The returned hit `score` is the final ranking score; the relevance gate uses `gate_relevance`.
-Set `minimum_relevance` and `ambiguity_margin` on the owner, using the trace to distinguish
-threshold rejection from query or filter problems. REST and MCP cannot override these settings
-per request.
-
-## Capture timing
-
-Capture acknowledgement, settle duration, and time to settled are three different numbers and
-are measured separately. `sensemem.capture` and `sensemem.settle` are distinct operation
-spans, and the settle span carries the capture-to-settled interval its batch closed:
-
-| Attribute | Meaning |
-| --- | --- |
-| `sensemem.capture.records_settled` | Records this call made searchable. |
-| `sensemem.capture.records_failed` | Records that failed and kept their queue row. |
-| `sensemem.capture.max_time_to_searchable_ms` | Longest capture-to-settled interval this call closed, over every row settled including `add()` recoveries. Absent when nothing settled. |
+The returned hit `score` is the final ranking score; the relevance gate uses `gate_relevance`. Set `minimum_relevance` and `ambiguity_margin` on the owner, using the trace to distinguish threshold rejection from query or filter problems. REST and MCP cannot override these settings per request.
 
 ## Model usage and provenance
 

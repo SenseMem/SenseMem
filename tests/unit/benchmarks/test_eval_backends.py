@@ -13,7 +13,6 @@ from sensemem import (
     AnswerPolicy,
     AnswerResult,
     AssetRef,
-    Blob,
     GenerationRouter,
     MemoryComposition,
     MemoryPlugins,
@@ -32,28 +31,37 @@ from sensemem.benchmarks.quality_support import FixtureEmbedder
 from sensemem.models.base import GenerationRoutingBackend
 
 
-@pytest.mark.parametrize("slot", ("transcriber", "vision_describer"))
+@pytest.mark.parametrize("slot", ("answerer", "reranker"))
 async def test_model_slots_execute_through_the_sdk_without_closing_the_pool_owner(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    slot: Literal["transcriber", "vision_describer"],
+    slot: Literal["answerer", "reranker"],
 ) -> None:
     calls: list[str] = []
     closed: list[bool] = []
 
     class Backend:
-        transcription_capabilities = frozenset({Modality.AUDIO})
-        transcription_model = transcription_space = "transcription-fixture-v1"
-        vision_capabilities = frozenset({Modality.IMAGE})
-        vision_model = vision_space = "vision-fixture-v1"
+        generation_capabilities = frozenset({Modality.TEXT})
+        generation_model = "generation-fixture-v1"
+        reranking_capabilities = frozenset({Modality.TEXT})
+        reranking_model = "rerank-fixture-v1"
 
-        def transcribe(self, assets: Sequence[AssetRef]) -> tuple[str, ...]:
-            calls.append("transcriber")
-            return tuple("Spoken fixture." for _asset in assets)
+        def answer(
+            self,
+            question: ModelInput,
+            hits: Sequence[SearchHit],
+            *,
+            answer_policy: AnswerPolicy = "strict",
+            exhaustive: bool = False,
+        ) -> AnswerResult:
+            del question, answer_policy, exhaustive
+            calls.append("answerer")
+            return AnswerResult("Answered from fixture.", hits=tuple(hits))
 
-        def describe(self, inputs: Sequence[ModelInput]) -> tuple[str, ...]:
-            calls.append("vision_describer")
-            return tuple("A blue toolbox." for _input in inputs)
+        def rerank(self, query: ModelInput, documents: Sequence[ModelInput]) -> tuple[float, ...]:
+            del query
+            calls.append("reranker")
+            return tuple(1.0 for _ in documents)
 
         def close(self) -> None:
             closed.append(True)
@@ -61,8 +69,8 @@ async def test_model_slots_execute_through_the_sdk_without_closing_the_pool_owne
     backend = Backend()
     plugins = MemoryPlugins(
         embedder=FixtureEmbedder(),
-        transcriber=backend if slot == "transcriber" else None,
-        vision_describer=backend if slot == "vision_describer" else None,
+        answerer=backend if slot == "answerer" else None,
+        reranker=backend if slot == "reranker" else None,
     )
     resolved = MemoryComposition(tmp_path, plugins, MemorySettings(minimum_relevance=0))
     monkeypatch.setattr(eval_backends, "build_memory_composition", lambda _config: resolved)
@@ -72,12 +80,12 @@ async def test_model_slots_execute_through_the_sdk_without_closing_the_pool_owne
     )
     try:
         async with pool.memory(tmp_path / "unit") as memory:
-            content = (
-                Blob(b"audio fixture", "audio/wav")
-                if slot == "transcriber"
-                else Blob(b"image fixture", "image/png")
-            )
-            await memory.add(content)
+            await memory.add("blue toolbox")
+            await memory.add("red hammer")
+            if slot == "answerer":
+                await memory.ask("what color is the toolbox?")
+            else:
+                await memory.search("toolbox")
         assert slot in calls
         assert closed == []
     finally:

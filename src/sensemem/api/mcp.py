@@ -1,8 +1,7 @@
-"""The typed MCP tool surface over one local SenseMem 2.0 Memory boundary."""
+"""The typed MCP tool surface over one local converged SenseMem Memory boundary."""
 
 from __future__ import annotations
 
-import base64
 import inspect
 import json
 import logging
@@ -36,26 +35,33 @@ from sensemem.api.errors import (
 )
 from sensemem.api.responses import (
     AnswerResponse,
-    CompactionResponse,
+    BackfillReportResponse,
+    ClaimListResponse,
+    ClaimViewValueResponse,
+    ContextAskResponse,
     DeleteResponse,
-    LiveWindowResponse,
+    EntityClusterListResponse,
+    EvidenceRetentionResponse,
     MemoryResponse,
-    OperateResponse,
     PageResponse,
-    RetentionResponse,
+    PluginExecutionListResponse,
+    PluginManifestListResponse,
+    RecallHitListResponse,
+    SalienceSnapshotResponse,
     SearchResponse,
-    TimelineResponse,
-    ZoomResponse,
-    zoom_response,
+    StatsResponse,
+    claim_view_response,
+    plugin_execution_response,
+    plugin_manifest_response,
 )
 from sensemem.capabilities import MemoryCapabilities
-from sensemem.content import Blob
 from sensemem.exceptions import SenseMemError, StorageError
 from sensemem.memory import Memory
+from sensemem.plugin_abi import AssociativeQuery, ClaimStatus, json_ready_value
 from sensemem.prompts import mcp as prompts
-from sensemem.records import RetentionPolicy, ZoomResult
+from sensemem.settings import ProgressiveZoomMode
 from sensemem.spatial import ObservationContext, RetrievalScope
-from sensemem.types import AnswerPolicy, EventLevel, MemoryCategory, ZoomResolution
+from sensemem.types import AnswerPolicy, MemoryCategory
 
 if TYPE_CHECKING:
     from mcp.server import MCPServer
@@ -65,37 +71,23 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 _MCP_TOTAL = "sensemem.transport.server_total_ms"
 _Cursor = Annotated[str, StringConstraints(min_length=1)]
-_TimelineLimit = Annotated[int, Field(strict=True, ge=1, le=1_000)]
-_GapSeconds = Annotated[float, Field(ge=0.0, allow_inf_nan=False)]
-_MinAtomic = Annotated[int, Field(strict=True, ge=1)]
-_StartMs = Annotated[int, Field(strict=True, ge=0)]
-_Fps = Annotated[float, Field(gt=0.0, allow_inf_nan=False)]
-_MaxFrames = Annotated[int, Field(strict=True, ge=1, le=64)]
 _NonNegInt = Annotated[int, Field(strict=True, ge=0)]
-_NonNegFloat = Annotated[float, Field(ge=0.0, allow_inf_nan=False)]
-
-_CAPTURE_DESCRIPTION = (
-    "Commit one memory immediately without calling any model; settle makes it searchable later."
-)
-_COMPACT_EVENTS_DESCRIPTION = (
-    "Idempotently compact uncompacted atomic events into episodes and day summaries."
-)
-_APPLY_RETENTION_DESCRIPTION = (
-    "Apply Hot -> Warm -> Cold tiered media retention under budget or TTL limits."
-)
+_BackfillSteps = Annotated[int, Field(strict=True, ge=1, le=10_000)]
+_FiniteFloat = Annotated[float, Field(allow_inf_nan=False)]
+_UnitFloat = Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)]
+_NonEmptyText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 _TOOLED_OPERATIONS = frozenset(
     {
         "ask",
-        "transcribe",
-        "browse_timeline",
-        "search_events",
-        "live_window",
-        "zoom_in",
-        "operate",
+        "search",
+        "search_context",
+        "ask_context",
+        "associative_recall",
+        "zoom_evidence_span",
     }
 )
-_WRITTEN_TOOLED_OPERATIONS = frozenset({"describe_vision", "compact_events", "apply_retention"})
+_WRITTEN_TOOLED_OPERATIONS = frozenset({"apply_evidence_retention", "step_backfill"})
 
 
 def _error_codes(root: type[SenseMemError]) -> frozenset[str]:
@@ -143,7 +135,7 @@ def build_mcp_server(
     write_operations: bool = True,
     tracer: Tracer | None = None,
 ) -> MCPServer[None]:
-    """Expose the 13-tool SenseMem 2.0 MCP surface without taking ownership of memory."""
+    """Expose the converged SenseMem MCP surface without taking ownership of memory."""
     from mcp.server import MCPServer
     from mcp.server._otel import OpenTelemetryMiddleware
 
@@ -196,6 +188,31 @@ def build_mcp_server(
     return server
 
 
+def _build_associative_query(
+    *,
+    text: str = "",
+    mono_from_ns: int | None = None,
+    mono_until_ns: int | None = None,
+    place: str | None = None,
+    trajectory: tuple[str, str] | None = None,
+    activity: str | None = None,
+    co_present_entities: Sequence[str] = (),
+    entity_ids: Sequence[str] = (),
+    limit: int = 10,
+) -> AssociativeQuery:
+    return AssociativeQuery(
+        text=text,
+        mono_from_ns=mono_from_ns,
+        mono_until_ns=mono_until_ns,
+        place=place,
+        trajectory=trajectory,
+        activity=activity,
+        co_present_entities=frozenset(co_present_entities),
+        entity_ids=frozenset(entity_ids),
+        limit=limit,
+    )
+
+
 def _register_recall_tools(
     server: MCPServer[None],
     memory: Memory,
@@ -204,129 +221,128 @@ def _register_recall_tools(
     read_only = annotations["read_only"]
     non_idempotent = annotations["non_idempotent_write"]
 
-    @server.tool(description=prompts.BROWSE_TIMELINE_DESCRIPTION, annotations=read_only)
+    @server.tool(description=prompts.SEARCH_DESCRIPTION, annotations=read_only)
     @_stable_errors
-    def browse_timeline(
-        start: Annotated[
-            AwareDatetime | None, Field(description=prompts.BROWSE_TIMELINE_START_DESCRIPTION)
-        ] = None,
-        end: Annotated[
-            AwareDatetime | None, Field(description=prompts.BROWSE_TIMELINE_END_DESCRIPTION)
-        ] = None,
-        level: Annotated[
-            EventLevel | None, Field(description=prompts.EVENT_LEVEL_DESCRIPTION)
-        ] = None,
-        stream_id: Annotated[
-            Identifier | None, Field(description=prompts.STREAM_ID_DESCRIPTION)
-        ] = None,
-        include_live: Annotated[
-            bool, Field(strict=True, description=prompts.INCLUDE_LIVE_DESCRIPTION)
-        ] = True,
-        limit: Annotated[
-            _TimelineLimit, Field(description=prompts.BROWSE_TIMELINE_LIMIT_DESCRIPTION)
-        ] = 50,
-    ) -> TimelineResponse:
-        entries = memory.browse_timeline(
-            start=start,
-            end=end,
-            level=level,
-            stream_id=stream_id,
-            include_live=include_live,
-            limit=limit,
-        )
-        return TimelineResponse.model_validate({"entries": entries})
-
-    @server.tool(description=prompts.SEARCH_EVENTS_DESCRIPTION, annotations=non_idempotent)
-    @_stable_errors
-    def search_events(
+    def search(
         query: Annotated[Content, Field(description=prompts.QUERY_DESCRIPTION)],
-        limit: Annotated[Limit, Field(description=prompts.SEARCH_EVENTS_LIMIT_DESCRIPTION)] = 10,
-        level: Annotated[
-            EventLevel | None, Field(description=prompts.EVENT_LEVEL_DESCRIPTION)
+        limit: Annotated[Limit, Field(description=prompts.SEARCH_LIMIT_DESCRIPTION)] = 10,
+        memory_type: Annotated[
+            MemoryCategory | None, Field(description=prompts.MEMORY_TYPE_FILTER_DESCRIPTION)
+        ] = None,
+        reference_at: Annotated[
+            AwareDatetime | None, Field(description=prompts.REFERENCE_AT_DESCRIPTION)
         ] = None,
         occurred_from: Annotated[
-            AwareDatetime | None,
-            Field(description=prompts.SEARCH_EVENTS_OCCURRED_FROM_DESCRIPTION),
+            AwareDatetime | None, Field(description=prompts.OCCURRED_FROM_DESCRIPTION)
         ] = None,
         occurred_until: Annotated[
-            AwareDatetime | None,
-            Field(description=prompts.SEARCH_EVENTS_OCCURRED_UNTIL_DESCRIPTION),
+            AwareDatetime | None, Field(description=prompts.OCCURRED_UNTIL_DESCRIPTION)
         ] = None,
-        stream_id: Annotated[
-            Identifier | None, Field(description=prompts.STREAM_ID_DESCRIPTION)
+        scope: Annotated[
+            RetrievalScope | None, Field(description=prompts.SCOPE_DESCRIPTION)
         ] = None,
-        include_live: Annotated[
-            bool, Field(strict=True, description=prompts.INCLUDE_LIVE_DESCRIPTION)
-        ] = True,
+        explain: Annotated[
+            bool, Field(strict=True, description=prompts.EXPLAIN_DESCRIPTION)
+        ] = False,
     ) -> SearchResponse:
-        result = memory.search_events(
+        result = memory.search(
             content_input(query),
             limit=limit,
-            level=level,
+            memory_type=memory_type,
+            reference_at=reference_at,
             occurred_from=occurred_from,
             occurred_until=occurred_until,
-            stream_id=stream_id,
-            include_live=include_live,
+            scope=scope,
+            explain=explain,
         )
         return SearchResponse.model_validate(result)
 
-    @server.tool(description=prompts.LIVE_WINDOW_DESCRIPTION, annotations=read_only)
+    @server.tool(description=prompts.SEARCH_CONTEXT_DESCRIPTION, annotations=read_only)
     @_stable_errors
-    def live_window(
-        stream_id: Annotated[
-            Identifier | None, Field(description=prompts.STREAM_ID_DESCRIPTION)
+    def search_context(
+        text: Annotated[str, Field(description=prompts.CONTEXT_TEXT_DESCRIPTION)] = "",
+        mono_from_ns: Annotated[
+            _NonNegInt | None, Field(description=prompts.CONTEXT_MONO_FROM_DESCRIPTION)
         ] = None,
-    ) -> LiveWindowResponse:
-        snapshots = memory.live_window(stream_id=stream_id)
-        return LiveWindowResponse.model_validate({"snapshots": snapshots})
-
-    @server.tool(description=prompts.ZOOM_IN_DESCRIPTION, annotations=read_only)
-    @_stable_errors
-    def zoom_in(
-        event_id: Annotated[Identifier, Field(description=prompts.ZOOM_IN_EVENT_ID_DESCRIPTION)],
-        start_ms: Annotated[
-            _StartMs | None, Field(description=prompts.ZOOM_IN_START_MS_DESCRIPTION)
+        mono_until_ns: Annotated[
+            _NonNegInt | None, Field(description=prompts.CONTEXT_MONO_UNTIL_DESCRIPTION)
         ] = None,
-        end_ms: Annotated[
-            _StartMs | None, Field(description=prompts.ZOOM_IN_END_MS_DESCRIPTION)
+        place: Annotated[
+            Identifier | None, Field(description=prompts.CONTEXT_PLACE_DESCRIPTION)
         ] = None,
-        resolution: Annotated[
-            ZoomResolution, Field(description=prompts.ZOOM_IN_RESOLUTION_DESCRIPTION)
-        ] = ZoomResolution.CLIP,
-        fps: Annotated[_Fps, Field(description=prompts.ZOOM_IN_FPS_DESCRIPTION)] = 2.0,
-        max_frames: Annotated[
-            _MaxFrames, Field(description=prompts.ZOOM_IN_MAX_FRAMES_DESCRIPTION)
-        ] = 16,
-    ) -> ZoomResponse:
-        return cast(
-            "ZoomResponse",
-            _zoom_call_tool_result(
-                memory.zoom_in(
-                    event_id,
-                    start_ms=start_ms,
-                    end_ms=end_ms,
-                    resolution=resolution,
-                    fps=fps,
-                    max_frames=max_frames,
-                )
-            ),
+        trajectory: Annotated[
+            tuple[Identifier, Identifier] | None,
+            Field(description=prompts.CONTEXT_TRAJECTORY_DESCRIPTION),
+        ] = None,
+        activity: Annotated[
+            Identifier | None, Field(description=prompts.CONTEXT_ACTIVITY_DESCRIPTION)
+        ] = None,
+        co_present_entities: Annotated[
+            tuple[Identifier, ...], Field(description=prompts.CONTEXT_CO_PRESENT_DESCRIPTION)
+        ] = (),
+        entity_ids: Annotated[
+            tuple[Identifier, ...], Field(description=prompts.CONTEXT_ENTITY_IDS_DESCRIPTION)
+        ] = (),
+        limit: Annotated[Limit, Field(description=prompts.SEARCH_LIMIT_DESCRIPTION)] = 10,
+        read_policy_id: Annotated[
+            Identifier | None, Field(description=prompts.READ_POLICY_ID_DESCRIPTION)
+        ] = None,
+    ) -> RecallHitListResponse:
+        query = _build_associative_query(
+            text=text,
+            mono_from_ns=mono_from_ns,
+            mono_until_ns=mono_until_ns,
+            place=place,
+            trajectory=trajectory,
+            activity=activity,
+            co_present_entities=co_present_entities,
+            entity_ids=entity_ids,
+            limit=limit,
         )
+        hits = memory.search_context(query, read_policy_id=read_policy_id)
+        return RecallHitListResponse.model_validate({"hits": hits})
 
-    @server.tool(description=prompts.OPERATE_DESCRIPTION, annotations=read_only)
+    @server.tool(description=prompts.ASSOCIATIVE_RECALL_DESCRIPTION, annotations=read_only)
     @_stable_errors
-    def operate(
-        operation: Annotated[
-            str | dict[str, JsonValue],
-            Field(description=prompts.OPERATE_OPERATION_DESCRIPTION),
-        ],
-        evidence_ids: Annotated[
-            tuple[Identifier, ...] | None,
-            Field(description=prompts.OPERATE_EVIDENCE_IDS_DESCRIPTION),
+    def associative_recall(
+        text: Annotated[str, Field(description=prompts.CONTEXT_TEXT_DESCRIPTION)] = "",
+        mono_from_ns: Annotated[
+            _NonNegInt | None, Field(description=prompts.CONTEXT_MONO_FROM_DESCRIPTION)
         ] = None,
-        query: Annotated[str, Field(description=prompts.OPERATE_QUERY_DESCRIPTION)] = "",
-    ) -> OperateResponse:
-        outcome = memory.operate(operation, evidence_ids=evidence_ids, query=query)
-        return OperateResponse.model_validate(outcome)
+        mono_until_ns: Annotated[
+            _NonNegInt | None, Field(description=prompts.CONTEXT_MONO_UNTIL_DESCRIPTION)
+        ] = None,
+        place: Annotated[
+            Identifier | None, Field(description=prompts.CONTEXT_PLACE_DESCRIPTION)
+        ] = None,
+        trajectory: Annotated[
+            tuple[Identifier, Identifier] | None,
+            Field(description=prompts.CONTEXT_TRAJECTORY_DESCRIPTION),
+        ] = None,
+        activity: Annotated[
+            Identifier | None, Field(description=prompts.CONTEXT_ACTIVITY_DESCRIPTION)
+        ] = None,
+        co_present_entities: Annotated[
+            tuple[Identifier, ...], Field(description=prompts.CONTEXT_CO_PRESENT_DESCRIPTION)
+        ] = (),
+        entity_ids: Annotated[
+            tuple[Identifier, ...], Field(description=prompts.CONTEXT_ENTITY_IDS_DESCRIPTION)
+        ] = (),
+        limit: Annotated[Limit, Field(description=prompts.SEARCH_LIMIT_DESCRIPTION)] = 10,
+    ) -> RecallHitListResponse:
+        query = _build_associative_query(
+            text=text,
+            mono_from_ns=mono_from_ns,
+            mono_until_ns=mono_until_ns,
+            place=place,
+            trajectory=trajectory,
+            activity=activity,
+            co_present_entities=co_present_entities,
+            entity_ids=entity_ids,
+            limit=limit,
+        )
+        hits = memory.associative_recall(query)
+        return RecallHitListResponse.model_validate({"hits": hits})
 
     @server.tool(description=prompts.ASK_MEMORY_DESCRIPTION, annotations=non_idempotent)
     @_stable_errors
@@ -345,6 +361,9 @@ def _register_recall_tools(
         answer_policy: Annotated[
             AnswerPolicy, Field(description=prompts.ANSWER_POLICY_DESCRIPTION)
         ] = "strict",
+        progressive_zoom: Annotated[
+            ProgressiveZoomMode | None, Field(description=prompts.PROGRESSIVE_ZOOM_DESCRIPTION)
+        ] = None,
     ) -> AnswerResponse:
         result = memory.ask(
             content_input(question),
@@ -353,8 +372,54 @@ def _register_recall_tools(
             reference_at=reference_at,
             scope=scope,
             answer_policy=answer_policy,
+            progressive_zoom=progressive_zoom,
         )
         return AnswerResponse.model_validate(result)
+
+    @server.tool(description=prompts.ASK_CONTEXT_DESCRIPTION, annotations=read_only)
+    @_stable_errors
+    def ask_context(
+        question: Annotated[_NonEmptyText, Field(description=prompts.CONTEXT_QUESTION_DESCRIPTION)],
+        limit: Annotated[Limit, Field(description=prompts.ASK_MEMORY_LIMIT_DESCRIPTION)] = 5,
+        place: Annotated[
+            Identifier | None, Field(description=prompts.CONTEXT_PLACE_DESCRIPTION)
+        ] = None,
+        activity: Annotated[
+            Identifier | None, Field(description=prompts.CONTEXT_ACTIVITY_DESCRIPTION)
+        ] = None,
+        entity_ids: Annotated[
+            tuple[Identifier, ...], Field(description=prompts.CONTEXT_ENTITY_IDS_DESCRIPTION)
+        ] = (),
+        read_policy_id: Annotated[
+            Identifier | None, Field(description=prompts.READ_POLICY_ID_DESCRIPTION)
+        ] = None,
+    ) -> ContextAskResponse:
+        query = (
+            _build_associative_query(
+                text=question,
+                place=place,
+                activity=activity,
+                entity_ids=entity_ids,
+                limit=limit,
+            )
+            if (place is not None or activity is not None or entity_ids or limit != 5)
+            else None
+        )
+        result = memory.ask_context(question, query=query, read_policy_id=read_policy_id)
+        return ContextAskResponse.model_validate(result)
+
+    @server.tool(description=prompts.ZOOM_EVIDENCE_SPAN_DESCRIPTION, annotations=non_idempotent)
+    @_stable_errors
+    def zoom_evidence_span(
+        span_id: Annotated[Identifier, Field(description=prompts.SPAN_ID_DESCRIPTION)],
+        plugin_ids: Annotated[
+            tuple[Identifier, ...] | None, Field(description=prompts.PLUGIN_IDS_DESCRIPTION)
+        ] = None,
+    ) -> PluginExecutionListResponse:
+        results = memory.zoom_evidence_span(span_id, plugin_ids=plugin_ids)
+        return PluginExecutionListResponse(
+            results=tuple(plugin_execution_response(res) for res in results)
+        )
 
 
 def _register_read_tools(
@@ -381,6 +446,65 @@ def _register_read_tools(
     ) -> PageResponse:
         return PageResponse.model_validate(memory.list(limit=limit, cursor=cursor))
 
+    @server.tool(description=prompts.QUERY_CLAIMS_DESCRIPTION, annotations=read_only)
+    @_stable_errors
+    def query_claims(
+        kind: Annotated[
+            Identifier | None, Field(description=prompts.CLAIM_KIND_DESCRIPTION)
+        ] = None,
+        subject_id: Annotated[
+            Identifier | None, Field(description=prompts.CLAIM_SUBJECT_ID_DESCRIPTION)
+        ] = None,
+        plugin_id: Annotated[
+            Identifier | None, Field(description=prompts.CLAIM_PLUGIN_ID_DESCRIPTION)
+        ] = None,
+        status: Annotated[
+            ClaimStatus | None, Field(description=prompts.CLAIM_STATUS_DESCRIPTION)
+        ] = None,
+    ) -> ClaimListResponse:
+        claims = memory.query_claims(
+            kind=kind,
+            subject_id=subject_id,
+            plugin_id=plugin_id,
+            status=status,
+        )
+        return ClaimListResponse(claims=tuple(claim_view_response(claim) for claim in claims))
+
+    @server.tool(description=prompts.CLAIM_VIEW_DESCRIPTION, annotations=read_only)
+    @_stable_errors
+    def claim_view(
+        subject_id: Annotated[Identifier, Field(description=prompts.CLAIM_SUBJECT_ID_DESCRIPTION)],
+        predicate: Annotated[Identifier, Field(description=prompts.CLAIM_PREDICATE_DESCRIPTION)],
+    ) -> ClaimViewValueResponse:
+        value = memory.claim_view(subject_id, predicate)
+        return ClaimViewValueResponse(
+            subject_id=subject_id,
+            predicate=predicate,
+            value=cast("JsonValue | None", json_ready_value(value)),
+        )
+
+    @server.tool(description=prompts.ENTITY_CLUSTERS_DESCRIPTION, annotations=read_only)
+    @_stable_errors
+    def entity_clusters() -> EntityClusterListResponse:
+        clusters = memory.entity_clusters()
+        return EntityClusterListResponse(
+            clusters=tuple(
+                cast("dict[str, JsonValue]", json_ready_value(cluster)) for cluster in clusters
+            )
+        )
+
+    @server.tool(description=prompts.LIST_PLUGINS_DESCRIPTION, annotations=read_only)
+    @_stable_errors
+    def list_plugins() -> PluginManifestListResponse:
+        return PluginManifestListResponse(
+            plugins=tuple(plugin_manifest_response(m) for m in memory.list_plugins())
+        )
+
+    @server.tool(description=prompts.STATS_DESCRIPTION, annotations=read_only)
+    @_stable_errors
+    def stats() -> StatsResponse:
+        return StatsResponse.model_validate(memory.stats())
+
 
 def _register_write_tools(
     server: MCPServer[None],
@@ -392,6 +516,7 @@ def _register_write_tools(
     if not enabled:
         return
     idempotent = annotations["idempotent_write"]
+    non_idempotent = annotations["non_idempotent_write"]
     delete = annotations["delete"]
 
     @server.tool(description=prompts.ADD_MEMORY_DESCRIPTION, annotations=idempotent)
@@ -426,7 +551,7 @@ def _register_write_tools(
         )
         return MemoryResponse.model_validate(record)
 
-    @server.tool(description=_CAPTURE_DESCRIPTION, annotations=idempotent)
+    @server.tool(description=prompts.CAPTURE_DESCRIPTION, annotations=idempotent)
     @_stable_errors
     def capture(
         content: Annotated[Content, Field(description=prompts.CONTENT_DESCRIPTION)],
@@ -448,13 +573,14 @@ def _register_write_tools(
         ] = MemoryCategory.SEMANTIC,
         context: ObservationContext | None = None,
     ) -> MemoryResponse:
-        record = memory.capture(
+        record = memory.add(
             content_input(content),
             occurred_at=occurred_at,
             occurred_end=occurred_end,
             metadata=metadata,
             memory_type=memory_type,
             context=context,
+            defer=True,
         )
         return MemoryResponse.model_validate(record)
 
@@ -465,45 +591,50 @@ def _register_write_tools(
     ) -> DeleteResponse:
         return DeleteResponse(deleted=memory.delete(memory_id))
 
-    @server.tool(description=_COMPACT_EVENTS_DESCRIPTION, annotations=idempotent)
+    @server.tool(description=prompts.STEP_BACKFILL_DESCRIPTION, annotations=non_idempotent)
     @_stable_errors
-    def compact_events(
-        stream_id: Annotated[
-            Identifier | None, Field(description=prompts.STREAM_ID_DESCRIPTION)
-        ] = None,
-        episode_gap_seconds: _GapSeconds = 300.0,
-        min_atomic_per_episode: _MinAtomic = 2,
-    ) -> CompactionResponse:
-        report = memory.compact_events(
-            stream_id=stream_id,
-            episode_gap_seconds=episode_gap_seconds,
-            min_atomic_per_episode=min_atomic_per_episode,
+    def step_backfill(
+        max_steps: Annotated[
+            _BackfillSteps, Field(description=prompts.BACKFILL_MAX_STEPS_DESCRIPTION)
+        ] = 10,
+        respect_budget: Annotated[
+            bool, Field(strict=True, description=prompts.BACKFILL_RESPECT_BUDGET_DESCRIPTION)
+        ] = True,
+    ) -> BackfillReportResponse:
+        return BackfillReportResponse.model_validate(
+            memory.step_backfill(max_steps=max_steps, respect_budget=respect_budget)
         )
-        return CompactionResponse.model_validate(report)
 
-    @server.tool(description=_APPLY_RETENTION_DESCRIPTION, annotations=idempotent)
+    @server.tool(description=prompts.APPLY_EVIDENCE_RETENTION_DESCRIPTION, annotations=idempotent)
     @_stable_errors
-    def apply_retention(
-        max_hot_bytes: _NonNegInt | None = None,
-        max_warm_bytes: _NonNegInt | None = None,
-        hot_ttl_seconds: _NonNegFloat | None = None,
-        warm_ttl_seconds: _NonNegFloat | None = None,
-        now: AwareDatetime | None = None,
-    ) -> RetentionResponse:
-        policy = (
-            None
-            if all(
-                value is None
-                for value in (max_hot_bytes, max_warm_bytes, hot_ttl_seconds, warm_ttl_seconds)
-            )
-            else RetentionPolicy(
-                max_hot_bytes=max_hot_bytes,
-                max_warm_bytes=max_warm_bytes,
-                hot_ttl_seconds=hot_ttl_seconds,
-                warm_ttl_seconds=warm_ttl_seconds,
+    def apply_evidence_retention(
+        budget_bytes: Annotated[
+            _NonNegInt, Field(description=prompts.RETENTION_BUDGET_BYTES_DESCRIPTION)
+        ],
+    ) -> EvidenceRetentionResponse:
+        return EvidenceRetentionResponse.model_validate(
+            memory.apply_evidence_retention(budget_bytes)
+        )
+
+    @server.tool(description=prompts.BOOST_SPAN_SALIENCE_DESCRIPTION, annotations=non_idempotent)
+    @_stable_errors
+    def boost_span_salience(
+        span_id: Annotated[Identifier, Field(description=prompts.SPAN_ID_DESCRIPTION)],
+        delta: Annotated[_FiniteFloat, Field(description=prompts.SALIENCE_DELTA_DESCRIPTION)],
+        related_span_ids: Annotated[
+            tuple[Identifier, ...],
+            Field(description=prompts.SALIENCE_RELATED_SPANS_DESCRIPTION),
+        ] = (),
+        decay: Annotated[_UnitFloat, Field(description=prompts.SALIENCE_DECAY_DESCRIPTION)] = 0.5,
+    ) -> SalienceSnapshotResponse:
+        return SalienceSnapshotResponse.model_validate(
+            memory.boost_span_salience(
+                span_id,
+                delta,
+                related_span_ids=related_span_ids,
+                decay=decay,
             )
         )
-        return RetentionResponse.model_validate(memory.apply_retention(policy, now=now))
 
 
 def _request_admission(memory: Memory) -> ServerMiddleware[None]:
@@ -663,51 +794,6 @@ def _instructions(
     return prompts.server_instructions(
         capabilities.document(served=served),
         write_operations=write_operations,
-    )
-
-
-def _zoom_call_tool_result(result: ZoomResult) -> CallToolResult:
-    from mcp.types import AudioContent, CallToolResult, ContentBlock, ImageContent, TextContent
-
-    response = zoom_response(result)
-    blocks: list[ContentBlock] = [TextContent(type="text", text=response.model_dump_json())]
-    max_total_bytes = 16 * 1024 * 1024
-    used_bytes = 0
-    for item in result.assets:
-        if isinstance(item, Blob):
-            mime_type = item.media_type
-            raw = item.data
-        else:
-            mime_type = item.media_type or ""
-            if item.path is None or not mime_type.startswith(("image/", "audio/")):
-                continue
-            try:
-                raw = item.path.read_bytes()
-            except OSError:
-                continue
-        if used_bytes + len(raw) > max_total_bytes:
-            continue
-        if mime_type.startswith("image/"):
-            blocks.append(
-                ImageContent(
-                    type="image",
-                    data=base64.b64encode(raw).decode("ascii"),
-                    mime_type=mime_type,
-                )
-            )
-            used_bytes += len(raw)
-        elif mime_type.startswith("audio/"):
-            blocks.append(
-                AudioContent(
-                    type="audio",
-                    data=base64.b64encode(raw).decode("ascii"),
-                    mime_type=mime_type,
-                )
-            )
-            used_bytes += len(raw)
-    return CallToolResult(
-        content=blocks,
-        structured_content=response.model_dump(mode="json"),
     )
 
 

@@ -81,7 +81,7 @@ def test_small_benchmark_reports_valid_metrics(tmp_path: Path) -> None:
     json.dumps(result)
 
     with LocalStore(tmp_path) as store:
-        assert store.index.pending_index_operations() == ()
+        assert store.embeddings.count() == 32
 
 
 @pytest.mark.parametrize(

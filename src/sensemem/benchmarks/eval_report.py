@@ -485,10 +485,10 @@ def _arm_provenance(
         },
         "progressive": {
             "answers_from": (
-                "progressive recall via Memory.browse_timeline, Memory.search_events, and "
-                "Memory.zoom_in"
+                "progressive recall via Memory.list, Memory.search_context, Memory.search, "
+                "Memory.ask_context, and Memory.zoom_evidence_span"
             ),
-            "retrieval": "Memory.search_events",
+            "retrieval": "Memory.search",
             "prompt": ASSISTANT_SURFACE_PROMPT_VERSION,
             "recall_limit": arguments.recall_limit,
             "official_metrics": False,
@@ -594,7 +594,9 @@ def _model_result(
     }
     if memory_config is None:
         return result
-    embedding = memory_config.embedding.model_dump(mode="json")
+    embedding = (
+        {} if memory_config.embedding is None else memory_config.embedding.model_dump(mode="json")
+    )
     speech = None if memory_config.speech is None else memory_config.speech.model_dump(mode="json")
     result.update(
         embedding_model=embedding.get("model"),

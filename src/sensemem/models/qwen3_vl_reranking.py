@@ -7,12 +7,14 @@ import re
 import threading
 from collections import OrderedDict
 from collections.abc import Generator, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, wait
 from contextlib import ExitStack, closing, nullcontext
+from functools import partial
 from importlib import import_module
 from pathlib import Path
 from typing import Protocol, TypedDict, cast
 
+from sensemem._executors import submit_model_work
 from sensemem._telemetry import mark_model_requests, record_unmetered_model_usage
 from sensemem._validation import non_negative_int, nonempty_text, optional_text, positive_int
 from sensemem.content import AssetRef
@@ -249,13 +251,14 @@ class _VLLMScoringEngine:
         query_loaded: dict[AssetRef, object],
     ) -> Generator[list[_Prompt], None, None]:
         # At most one batch is prepared ahead of the batch currently running on the GPU.
-        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="sensemem-reranking")
-        pending: Future[tuple[list[_Prompt], ExitStack]] | None = executor.submit(
-            self._prepare_batch,
-            documents[: self._batch_size],
-            prompts[: self._batch_size],
-            query_media,
-            query_loaded,
+        pending: Future[tuple[list[_Prompt], ExitStack]] | None = submit_model_work(
+            partial(
+                self._prepare_batch,
+                documents[: self._batch_size],
+                prompts[: self._batch_size],
+                query_media,
+                query_loaded,
+            )
         )
         next_start = self._batch_size
         try:
@@ -263,12 +266,14 @@ class _VLLMScoringEngine:
                 rows, cleanup = pending.result()
                 with cleanup:
                     pending = (
-                        executor.submit(
-                            self._prepare_batch,
-                            documents[next_start : next_start + self._batch_size],
-                            prompts[next_start : next_start + self._batch_size],
-                            query_media,
-                            query_loaded,
+                        submit_model_work(
+                            partial(
+                                self._prepare_batch,
+                                documents[next_start : next_start + self._batch_size],
+                                prompts[next_start : next_start + self._batch_size],
+                                query_media,
+                                query_loaded,
+                            )
                         )
                         if next_start < len(documents)
                         else None
@@ -276,9 +281,11 @@ class _VLLMScoringEngine:
                     next_start += self._batch_size
                     yield rows
         finally:
-            executor.shutdown(wait=True, cancel_futures=True)
-            if pending is not None and not pending.cancelled() and pending.exception() is None:
-                pending.result()[1].close()
+            if pending is not None:
+                pending.cancel()
+                wait((pending,))
+                if not pending.cancelled() and pending.exception() is None:
+                    pending.result()[1].close()
 
     def score(
         self,

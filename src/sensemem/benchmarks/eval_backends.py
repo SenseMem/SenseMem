@@ -307,6 +307,11 @@ class BackendPool:
             vision_describer=vision_describer,
         )
         self._settings = composition.settings
+        if self._plugins.embedder is None:
+            self.close()
+            raise ValueError(
+                "benchmark execution requires --config with an explicit embedding section"
+            )
         self._plugins.embedder.embed(
             (ModelInput(text="SenseMem benchmark warmup"),),
             task=EmbedTask.QUERY,

@@ -505,9 +505,7 @@ async def test_real_sdk_reverse_delay_preserves_sqlite_order_for_overlapping_clo
             backend.release.set()
             assert await pending == 0
     with closing(sqlite3.connect(directory / "state.sqlite3")) as connection:
-        rows = connection.execute(
-            "SELECT metadata_json FROM memory_records ORDER BY rowid"
-        ).fetchall()
+        rows = connection.execute("SELECT metadata_json FROM embeddings ORDER BY rowid").fetchall()
     order = [json.loads(row[0])["source_id"] for row in rows]
     expected = list(range(4, 8)) + list(range(4)) if clock == "independent" else list(range(8))
     assert order == [str(index) for index in expected]

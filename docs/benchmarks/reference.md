@@ -29,7 +29,7 @@ Invocation-only flags: `--blind`, `--blind-baseline`, `--resume`, `--fallback-re
 
 ### Ingestion, concurrency, and clocks
 
-- `--ingest add` (default) uses `add`/`add_many`; `--ingest capture` measures `capture` followed by `settle`.
+- `--ingest add` (default) uses `Memory.add_many` / `Memory.add`; `--ingest capture` calls `Memory.add` per item followed by `Memory.optimize()`; `--ingest stream` calls `Memory.add` per item with `ObservationContext` followed by `Memory.optimize()`.
 - `--ingest-concurrency` defaults to `1`; higher values require `add` mode, tasks without causal cutoffs, and no speech or face backends.
 - `--request-concurrency` bounds answer requests across units within the runtime's 16-store and 28-operation budgets (8 concurrent streams per store).
 - `--no-stream-answers` selects buffered `AsyncMemory.ask()` instead of `ask_stream()`; `--no-stream-results` defers judging until all answers finish; `--quiet` suppresses progress tables.
@@ -60,7 +60,7 @@ Select comma-separated arms with `--arms` (default `sensemem`):
 | `blind` | Reader with no evidence; answer metrics only |
 | `full-context` | Oldest-first corpus text under `--full-context-chars`; answer metrics only |
 | `random` | Seeded shuffle of an independently retrieved top-100 pool for gold-labelled questions (`recall_limit` otherwise); retrieval metrics only |
-| `progressive` | Progressive recall via `browse_timeline`, `search_events`, and `zoom_in` |
+| `progressive` | Progressive recall via `list`, `search_context`, `search`, `ask_context`, `zoom_evidence_span`, `get`, and `read_asset` |
 
 Baseline arms use versioned harness prompts and are marked non-official. Reuse a separate blind run by passing its output directory to `--blind-baseline` with matching reader, judge, task selection, seed, and answer policy.
 
@@ -109,7 +109,7 @@ for repeat in 0 1 2; do
 done
 ```
 
-Each task/arm `performance` block reports `ingest`, `answer`, `ask_retrieval_core`, `search_e2e` (when replay is enabled), `capture`/`time_to_searchable_ms` (capture mode), `asr`, `recall`, `nodes`, `token_usage`, and client `resources` (CPU, RSS high-water mark, storage growth, local GPU readings, plus optional `benchmark.server_metrics` vLLM deltas). Token totals are never estimated.
+Each task/arm `performance` block reports `ingest`, `answer`, `ask_retrieval_core`, `search_e2e` (when replay is enabled), `asr`, `recall`, `nodes`, `token_usage`, and client `resources` (CPU, RSS high-water mark, storage growth, local GPU readings, plus optional `benchmark.server_metrics` vLLM deltas). Token totals are never estimated.
 
 Enforce relative performance budgets on a compatible `--compare` run (or under `benchmark.performance_budgets`):
 

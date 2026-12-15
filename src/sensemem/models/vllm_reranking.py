@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 import threading
 from collections.abc import Iterable, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING
@@ -126,9 +125,8 @@ class VLLMReranker:
                 ) from None
             client = httpx2.Client()
         self._client = client
-        self._workers = ThreadPoolExecutor(
-            max_workers=self._request_concurrency, thread_name_prefix="sensemem-reranking"
-        )
+        # Requests run on the shared model pool; this bound is per adapter across all callers.
+        self._request_slots = threading.BoundedSemaphore(self._request_concurrency)
         self._gate = LifecycleGate()
 
     @property
@@ -188,9 +186,10 @@ class VLLMReranker:
                 usage.requests += 1
                 mark_model_requests(usage.requests)
             try:
-                response = self._client.post(
-                    self._url, json=payload, headers=headers, timeout=self._timeout
-                )
+                with self._request_slots:
+                    response = self._client.post(
+                        self._url, json=payload, headers=headers, timeout=self._timeout
+                    )
             except httpx2.TimeoutException:
                 raise ModelError(
                     "reranking request timed out", reason="timeout", stage="reranking"
@@ -204,13 +203,11 @@ class VLLMReranker:
         chunks = ordered_calls(
             tuple(partial(score_chunk, start) for start in range(0, len(batch), self._batch_size)),
             concurrency=self._request_concurrency,
-            executor=self._workers,
         )
         return tuple(score for chunk in chunks for score in chunk)
 
     def close(self) -> None:
         def shutdown() -> None:
-            self._workers.shutdown(wait=True)
             if not self._client.is_closed:
                 self._client.close()
 

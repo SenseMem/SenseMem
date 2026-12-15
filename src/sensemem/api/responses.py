@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import base64
-from typing import Annotated, Literal
+from collections.abc import Mapping
+from typing import Annotated, Literal, cast
 
 from pydantic import (
     AwareDatetime,
@@ -14,15 +15,31 @@ from pydantic import (
 )
 
 from sensemem.capabilities import MemoryCapabilities
-from sensemem.content import AssetRef, Blob, ContentPart
-from sensemem.records import RetrievalTrace, ZoomResult
+from sensemem.content import ContentPart, DerivedView
+from sensemem.plugin_abi import (
+    BreakerStatus,
+    ChannelSlice,
+    ClaimDraft,
+    ClaimStatus,
+    ClaimView,
+    EvidenceFlushReport,
+    IsolationMode,
+    PluginDerivedView,
+    PluginExecutionResult,
+    PluginManifest,
+    PluginOutput,
+    PluginRole,
+    TriggerTier,
+    json_ready_value,
+)
+from sensemem.records import RetrievalTrace
 from sensemem.types import (
     AbstentionReason,
     EventLevel,
     MemoryCategory,
     Modality,
     RetentionTier,
-    ZoomResolution,
+    SpatialAnchor,
 )
 
 
@@ -39,7 +56,17 @@ class AssetResponse(_ResponseModel):
     name: str | None = None
 
 
-class MemoryResponse(_ResponseModel):
+class SpatialContextResponse(_ResponseModel):
+    frame_id: str
+    anchor: SpatialAnchor
+    x: float
+    y: float
+    z: float = 0.0
+    orientation_xyzw: tuple[float, float, float, float] | None = None
+    position_uncertainty_m: float | None = None
+
+
+class _BaseMemoryResponse(_ResponseModel):
     id: str
     content: str
     modality: Modality
@@ -50,6 +77,7 @@ class MemoryResponse(_ResponseModel):
     retention_tier: RetentionTier = RetentionTier.HOT
     assets: tuple[AssetResponse, ...] = ()
     parts: tuple[ContentPart, ...] = ()
+    derived_views: tuple[DerivedView, ...] = ()
     created_at: AwareDatetime
     occurred_at: AwareDatetime | None = None
     occurred_end: AwareDatetime | None = None
@@ -58,7 +86,20 @@ class MemoryResponse(_ResponseModel):
     forgotten_at: AwareDatetime | None = None
 
 
-class SearchHitResponse(MemoryResponse):
+class MemoryResponse(_BaseMemoryResponse):
+    valid_from: AwareDatetime | None = None
+    valid_until: AwareDatetime | None = None
+    superseded_by: str | None = None
+    confidence: Annotated[float, Field(ge=0.0, le=1.0)] = 1.0
+    access_count: int = 0
+    spatial: SpatialContextResponse | None = None
+
+
+class MemoryListResponse(_ResponseModel):
+    memories: tuple[MemoryResponse, ...]
+
+
+class SearchHitResponse(_BaseMemoryResponse):
     score: Annotated[float, Field(ge=0.0, le=1.0)]
     is_live: bool = False
 
@@ -79,10 +120,6 @@ class DeleteResponse(_ResponseModel):
     deleted: bool
 
 
-class SettleResponse(_ResponseModel):
-    settled: int
-
-
 class PageResponse(_ResponseModel):
     items: tuple[MemoryResponse, ...]
     next_cursor: str | None = None
@@ -100,109 +137,234 @@ class StatsResponse(_ResponseModel):
     cold_bytes: int = 0
     live_streams: int = 0
     live_chunks: int = 0
+    spans: int = 0
+    claims: int = 0
+    active_claims: int = 0
+    plugins: int = 0
+    embeddings: int = 0
+    zvec_docs: int = 0
 
 
-class TimelineEntryResponse(_ResponseModel):
-    id: str
-    level: EventLevel
-    stream_id: str | None = None
-    occurred_at: AwareDatetime
-    occurred_end: AwareDatetime | None = None
-    summary: str
-    thumbnail_asset_id: str | None = None
-    retention_tier: RetentionTier
-    source_event_ids: tuple[str, ...] = ()
-    is_live: bool = False
+class ReindexResponse(_ResponseModel):
+    memories: int
 
 
-class TimelineResponse(_ResponseModel):
-    entries: tuple[TimelineEntryResponse, ...]
+class StatusResponse(_ResponseModel):
+    ok: bool = True
 
 
-class LiveWindowSnapshotResponse(_ResponseModel):
+class EvidenceFlushResponse(_ResponseModel):
+    sensor_chunks_committed: int
+    blobs_committed: int
+    durable_watermarks_ns: dict[str, int]
+
+
+class ClockReportResponse(_ResponseModel):
     stream_id: str
-    open_event_id: str
-    started_at: AwareDatetime
-    updated_at: AwareDatetime
-    chunk_count: int
-    summary: str
-    recent_text: str
-    asset_ids: tuple[str, ...]
-    duration_ms: int
+    max_mono_ns: int
+    watermark_ns: int
+    clock_jumps: int
+    late_frames: int
 
 
-class LiveWindowResponse(_ResponseModel):
-    snapshots: tuple[LiveWindowSnapshotResponse, ...]
+class ClockReportMapResponse(_ResponseModel):
+    clocks: dict[str, ClockReportResponse]
 
 
-class StreamChunkResponse(_ResponseModel):
-    snapshot: LiveWindowSnapshotResponse
-    sealed: MemoryResponse | None = None
-
-
-class FlushStreamResponse(_ResponseModel):
-    sealed: MemoryResponse | None = None
-
-
-class CompactionResponse(_ResponseModel):
-    episodes_created: int
-    days_created: int
-    atomic_compacted: int
-    episodes_compacted: int
-
-
-class ZoomAssetResponse(_ResponseModel):
-    asset_id: str | None = None
-    modality: Modality | None = None
-    media_type: str | None = None
-    size_bytes: int | None = None
-    name: str | None = None
-    data_base64: str | None = None
-
-
-class ZoomResponse(_ResponseModel):
-    event_id: str
-    resolution: ZoomResolution
-    start_ms: int | None = None
-    end_ms: int | None = None
+class EventSpanResponse(_ResponseModel):
+    span_id: str
+    stream_id: str
+    mono_start_ns: int
+    mono_end_ns: int
+    wall_start_ns: int
+    wall_end_ns: int
     retention_tier: RetentionTier
-    degraded: bool
-    assets: tuple[ZoomAssetResponse, ...]
-    transcript: str
-    metadata: dict[str, JsonValue]
+    consolidated: bool
+    created_at_ns: int
+    blob_ids: tuple[str, ...] = ()
 
 
-class OperateResponse(_ResponseModel):
-    status: Literal["executed", "needs_evidence"]
-    answer: str | None = None
-    hits: tuple[SearchHitResponse, ...]
-    reason: AbstentionReason | None = None
-    missing: tuple[str, ...]
-    scope_assurance: Literal["model_assessed", "runtime_closed"]
+class ChannelSliceResponse(_ResponseModel):
+    channel_id: str
+    media_type: str
+    mono_start_ns: int
+    mono_end_ns: int
+    wall_start_ns: int
+    wall_end_ns: int
+    blob_ids: tuple[str, ...] = ()
+    sample_count: int = 0
+    axis_count: int = 0
+    samples_base64: str = ""
+    wall_ns_base64: str = ""
+    rollup: dict[str, JsonValue] | None = None
 
 
-class RetentionResponse(_ResponseModel):
-    demoted_to_warm: int
-    demoted_to_cold: int
-    bytes_reclaimed: int
-    hot_bytes: int
-    warm_bytes: int
+class ChannelSliceMapResponse(_ResponseModel):
+    slices: dict[str, ChannelSliceResponse]
 
 
-class EntityResponse(_ResponseModel):
-    entity_id: str
-    label: str | None = None
-    state: dict[str, JsonValue]
-    created_at: AwareDatetime | None = None
-    updated_at: AwareDatetime | None = None
+class ClaimViewResponse(_ResponseModel):
+    claim_id: str
+    kind: str
+    subject_id: str
+    predicate: str
+    object_value: JsonValue
+    plugin_id: str
+    plugin_version: str
+    confidence: float
+    evidence_refs: tuple[str, ...]
+    valid_from_ns: int
+    valid_until_ns: int | None
+    known_at_ns: int
+    status: ClaimStatus
+    epoch: int
 
 
-class EntityListResponse(_ResponseModel):
-    entities: tuple[EntityResponse, ...]
+class ClaimListResponse(_ResponseModel):
+    claims: tuple[ClaimViewResponse, ...]
 
 
-class EntityDeleteResponse(_ResponseModel):
-    deleted: bool
+class ClaimViewValueResponse(_ResponseModel):
+    subject_id: str
+    predicate: str
+    value: JsonValue | None = None
+
+
+class EntityClusterListResponse(_ResponseModel):
+    clusters: tuple[dict[str, JsonValue], ...]
+
+
+class ReduceStatsResponse(_ResponseModel):
+    keys_reduced: int
+    clusters_reduced: int
+    claims_read: int
+    epoch: int
+
+
+class RevocationReportResponse(_ResponseModel):
+    revoked_claim_ids: tuple[str, ...]
+    contested_claim_ids: tuple[str, ...]
+    retracted_claim_ids: tuple[str, ...]
+    reduce_stats: ReduceStatsResponse
+
+
+class RecallHitResponse(_ResponseModel):
+    span_id: str
+    score: float
+    matched_axes: tuple[str, ...]
+    evidence_refs: tuple[str, ...] = ()
+    summary: str = ""
+
+
+class RecallHitListResponse(_ResponseModel):
+    hits: tuple[RecallHitResponse, ...]
+
+
+class ContextAskResponse(_ResponseModel):
+    abstained: bool
+    answer: str
+    hits: tuple[RecallHitResponse, ...]
+
+
+class SalienceSnapshotResponse(_ResponseModel):
+    span_id: str
+    initial_surprise: float
+    boost_score: float
+    access_count: int
+    salience: float
+    pinned: bool
+    updated_at_ns: int
+
+
+class BackfillReportResponse(_ResponseModel):
+    executed: int
+    succeeded: int
+    failed: int
+    preempted: int
+    remaining: int
+    budget_exhausted: bool
+
+
+class EvidenceRetentionResponse(_ResponseModel):
+    kept_hot: tuple[str, ...]
+    demoted_warm: tuple[str, ...]
+    deferred_unconsolidated: tuple[str, ...]
+    hot_bytes_after: int
+
+
+class PluginManifestResponse(_ResponseModel):
+    plugin_id: str
+    version: str
+    capabilities: tuple[str, ...]
+    accepted_media_types: tuple[str, ...]
+    trigger_tiers: tuple[TriggerTier, ...]
+    isolation: IsolationMode
+    timeout_ms: int
+    max_concurrency: int
+    cost_units: float
+    embedding_space_id: str | None = None
+    max_standby: int = 0
+    role: PluginRole = "stream"
+
+
+class PluginManifestListResponse(_ResponseModel):
+    plugins: tuple[PluginManifestResponse, ...]
+
+
+class BreakerSnapshotResponse(_ResponseModel):
+    plugin_id: str
+    state: BreakerStatus
+    consecutive_failures: int
+    opened_at_ns: int | None
+    total_calls: int
+    total_timeouts: int
+    latency_ewma_ms: float
+
+
+class PluginBreakerResponse(_ResponseModel):
+    breaker: BreakerSnapshotResponse | None = None
+
+
+class ClaimDraftResponse(_ResponseModel):
+    kind: str
+    subject_id: str
+    predicate: str
+    object_value: JsonValue
+    confidence: float
+    evidence_refs: tuple[str, ...]
+    valid_from_ns: int
+    valid_until_ns: int | None = None
+    depends_on: tuple[str, ...] = ()
+
+
+class PluginDerivedViewResponse(_ResponseModel):
+    kind: str
+    text: str
+    evidence_refs: tuple[str, ...] = ()
+    metadata: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+class PluginOutputResponse(_ResponseModel):
+    claims: tuple[ClaimDraftResponse, ...] = ()
+    surprise_signal: float | None = None
+    derived_views: tuple[PluginDerivedViewResponse, ...] = ()
+
+
+class PluginExecutionResponse(_ResponseModel):
+    plugin_id: str
+    version: str
+    tier: TriggerTier
+    ok: bool
+    output: PluginOutputResponse | None
+    error_code: str | None = None
+    error_detail: str | None = None
+    elapsed_ms: float = 0.0
+    breaker_state: BreakerStatus = "closed"
+    killed_on_timeout: bool = False
+
+
+class PluginExecutionListResponse(_ResponseModel):
+    results: tuple[PluginExecutionResponse, ...]
 
 
 class EmbeddingRouteResponse(_ResponseModel):
@@ -230,6 +392,8 @@ class CapabilitiesResponse(_ResponseModel):
     vision_model: str | None
     face_model: str | None
     speaker_recognition: bool
+    embedding_spaces: tuple[tuple[str, int], ...] = ()
+    dynamic_capabilities: tuple[str, ...] = ()
     operations: tuple[str, ...]
 
 
@@ -238,37 +402,126 @@ class HealthResponse(BaseModel):
     capabilities: CapabilitiesResponse
 
 
-def _zoom_asset_response(item: AssetRef | Blob) -> ZoomAssetResponse:
-    if isinstance(item, Blob):
-        return ZoomAssetResponse(
-            media_type=item.media_type,
-            size_bytes=len(item.data),
-            name=item.name,
-            data_base64=base64.b64encode(item.data).decode("ascii"),
-        )
-    return ZoomAssetResponse(
-        asset_id=item.id,
-        modality=item.modality,
-        media_type=item.media_type,
-        size_bytes=item.size_bytes,
-        name=item.name,
+def _json_dict(mapping: Mapping[str, object] | None) -> dict[str, JsonValue] | None:
+    if mapping is None:
+        return None
+    converted = json_ready_value(dict(mapping))
+    return cast("dict[str, JsonValue]", converted)
+
+
+def evidence_flush_response(report: EvidenceFlushReport) -> EvidenceFlushResponse:
+    """Project EvidenceFlushReport onto its JSON transport response."""
+    return EvidenceFlushResponse(
+        sensor_chunks_committed=report.sensor_chunks_committed,
+        blobs_committed=report.blobs_committed,
+        durable_watermarks_ns=dict(report.durable_watermarks_ns),
     )
 
 
-def zoom_response(result: ZoomResult) -> ZoomResponse:
-    """Project a ZoomResult onto its JSON transport response."""
-    return ZoomResponse.model_validate(
-        {
-            "event_id": result.event_id,
-            "resolution": result.resolution,
-            "start_ms": result.start_ms,
-            "end_ms": result.end_ms,
-            "retention_tier": result.retention_tier,
-            "degraded": result.degraded,
-            "assets": tuple(_zoom_asset_response(item) for item in result.assets),
-            "transcript": result.transcript,
-            "metadata": result.metadata,
-        }
+def channel_slice_response(sl: ChannelSlice) -> ChannelSliceResponse:
+    """Project ChannelSlice onto its JSON transport response."""
+    return ChannelSliceResponse(
+        channel_id=sl.channel_id,
+        media_type=sl.media_type,
+        mono_start_ns=sl.mono_start_ns,
+        mono_end_ns=sl.mono_end_ns,
+        wall_start_ns=sl.wall_start_ns,
+        wall_end_ns=sl.wall_end_ns,
+        blob_ids=sl.blob_ids,
+        sample_count=sl.sample_count,
+        axis_count=sl.axis_count,
+        samples_base64=base64.b64encode(sl.samples_bytes).decode("ascii")
+        if sl.samples_bytes
+        else "",
+        wall_ns_base64=base64.b64encode(sl.wall_ns_bytes).decode("ascii")
+        if sl.wall_ns_bytes
+        else "",
+        rollup=_json_dict(sl.rollup),
+    )
+
+
+def claim_view_response(claim: ClaimView) -> ClaimViewResponse:
+    """Project ClaimView onto its JSON transport response."""
+    return ClaimViewResponse(
+        claim_id=claim.claim_id,
+        kind=claim.kind,
+        subject_id=claim.subject_id,
+        predicate=claim.predicate,
+        object_value=cast("JsonValue", json_ready_value(claim.object_value)),
+        plugin_id=claim.plugin_id,
+        plugin_version=claim.plugin_version,
+        confidence=claim.confidence,
+        evidence_refs=claim.evidence_refs,
+        valid_from_ns=claim.valid_from_ns,
+        valid_until_ns=claim.valid_until_ns,
+        known_at_ns=claim.known_at_ns,
+        status=claim.status,
+        epoch=claim.epoch,
+    )
+
+
+def plugin_manifest_response(manifest: PluginManifest) -> PluginManifestResponse:
+    """Project PluginManifest with deterministically sorted capability/media/tier sets."""
+    return PluginManifestResponse(
+        plugin_id=manifest.plugin_id,
+        version=manifest.version,
+        capabilities=tuple(sorted(manifest.capabilities)),
+        accepted_media_types=tuple(sorted(manifest.accepted_media_types)),
+        trigger_tiers=tuple(sorted(manifest.trigger_tiers)),
+        isolation=manifest.isolation,
+        timeout_ms=manifest.timeout_ms,
+        max_concurrency=manifest.max_concurrency,
+        cost_units=manifest.cost_units,
+        embedding_space_id=manifest.embedding_space_id,
+        max_standby=manifest.max_standby,
+        role=manifest.role,
+    )
+
+
+def _claim_draft_response(draft: ClaimDraft) -> ClaimDraftResponse:
+    return ClaimDraftResponse(
+        kind=draft.kind,
+        subject_id=draft.subject_id,
+        predicate=draft.predicate,
+        object_value=cast("JsonValue", json_ready_value(draft.object_value)),
+        confidence=draft.confidence,
+        evidence_refs=draft.evidence_refs,
+        valid_from_ns=draft.valid_from_ns,
+        valid_until_ns=draft.valid_until_ns,
+        depends_on=draft.depends_on,
+    )
+
+
+def _plugin_derived_view_response(view: PluginDerivedView) -> PluginDerivedViewResponse:
+    return PluginDerivedViewResponse(
+        kind=view.kind,
+        text=view.text,
+        evidence_refs=view.evidence_refs,
+        metadata=_json_dict(view.metadata) or {},
+    )
+
+
+def _plugin_output_response(output: PluginOutput) -> PluginOutputResponse:
+    return PluginOutputResponse(
+        claims=tuple(_claim_draft_response(draft) for draft in output.claims),
+        surprise_signal=output.surprise_signal,
+        derived_views=tuple(_plugin_derived_view_response(view) for view in output.derived_views),
+    )
+
+
+def plugin_execution_response(result: PluginExecutionResult) -> PluginExecutionResponse:
+    """Project PluginExecutionResult onto its JSON transport response."""
+    return PluginExecutionResponse(
+        plugin_id=result.plugin_id,
+        version=result.version,
+        tier=result.tier,
+        ok=result.ok,
+        output=None if result.output is None else _plugin_output_response(result.output),
+        error_code=result.error_code,
+        error_detail=result.error_detail,
+        elapsed_ms=result.elapsed_ms,
+        breaker_state=result.breaker_state,
+        killed_on_timeout=result.killed_on_timeout,
     )
 
 

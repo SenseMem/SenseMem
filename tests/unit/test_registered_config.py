@@ -5,18 +5,16 @@ from pathlib import Path
 
 import pytest
 from _feature_support import TinyEmbedder
-from pydantic import BaseModel, ConfigDict
 
 import sensemem.configuration as configuration
 from sensemem import (
     AssetRef,
-    Blob,
     Memory,
     MemorySpec,
     Modality,
+    ModelInput,
     PluginConfig,
     PluginFactory,
-    Tool,
     ValidationError,
     build_memory_composition,
 )
@@ -51,25 +49,35 @@ class ExternalASR:
         self.closed += 1
 
 
-class LookupInput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    term: str
+class ExternalReranker:
+    reranking_capabilities = frozenset({Modality.TEXT})
+    reranking_model = "external-reranker-test"
 
+    def __init__(self, entries: Mapping[str, float]) -> None:
+        self.entries = dict(entries)
+        self.calls = 0
+        self.closed = 0
 
-class LookupOutput(BaseModel):
-    definition: str | None
+    def rerank(
+        self,
+        query: ModelInput,
+        documents: Sequence[ModelInput],
+    ) -> tuple[float, ...]:
+        del query
+        self.calls += 1
+        return tuple(self.entries.get(doc.text, 0.5) for doc in documents)
 
-
-class LookupOptions(BaseModel):
-    entries: dict[str, str]
+    def close(self) -> None:
+        self.closed += 1
 
 
 @pytest.mark.parametrize("typed", [False, True])
-def test_registered_embedder_asr_and_tool_factories_receive_options_and_reach_the_sdk(
+def test_registered_embedder_asr_and_reranker_factories_receive_options_and_reach_the_sdk(
     tmp_path: Path, typed: bool
 ) -> None:
     embedder = ExternalEmbedder()
     asr = ExternalASR("The spare key is in the workshop")
+    reranker = ExternalReranker({"The spare key is in the workshop": 0.9})
     received: dict[str, Mapping[str, object]] = {}
 
     def build_embedder(options: Mapping[str, object]) -> ExternalEmbedder:
@@ -80,48 +88,38 @@ def test_registered_embedder_asr_and_tool_factories_receive_options_and_reach_th
         received["asr"] = dict(options)
         return asr
 
-    def build_lookup(options: Mapping[str, object]) -> Tool[LookupInput, LookupOutput]:
-        received["lookup"] = dict(options)
-        values = LookupOptions.model_validate(options)
-
-        def lookup(value: LookupInput) -> LookupOutput:
-            return LookupOutput(definition=values.entries.get(value.term))
-
-        return Tool("lookup", "Look up application knowledge", LookupInput, LookupOutput, lookup)
+    def build_reranker(options: Mapping[str, object]) -> ExternalReranker:
+        received["reranker"] = dict(options)
+        return reranker
 
     factories: dict[str, PluginFactory] = {
         "application_encoder": build_embedder,
         "application_asr": build_asr,
-        "application_lookup": build_lookup,
+        "application_reranker": build_reranker,
     }
     config: dict[str, object] = {
         "data_dir": str(tmp_path / "memory"),
         "embedding": {"factory": "application_encoder", "options": {"checkpoint": "encoder-a"}},
         "speech": {"factory": "application_asr", "options": {"language": "en"}},
-        "tools": [
-            {
-                "factory": "application_lookup",
-                "options": {"entries": {"episodic": "An observed event"}},
-            }
-        ],
+        "reranking": {
+            "factory": "application_reranker",
+            "options": {"entries": {"episodic": 1.0}},
+        },
         "settings": {"minimum_relevance": 0, "ambiguity_margin": 0},
     }
     declared = MemorySpec.model_validate(config) if typed else config
     with Memory.from_config(declared, factories=factories) as memory:
-        record = memory.add(Blob(b"external recorded audio", "audio/wav"))
-        assert "spare key" in record.content
+        record = memory.add("The spare key is in the workshop")
+        memory.add("Unrelated garage inventory note")
         assert memory.search("spare key").hits[0].id == record.id
-        assert memory.call_tool("lookup", {"term": "episodic"}).output == {
-            "definition": "An observed event"
-        }
-        assert asr.calls == 1
+        assert reranker.calls >= 1
         assert memory.capabilities.transcription_space == ExternalASR.transcription_space
     assert received == {
         "embedder": {"checkpoint": "encoder-a"},
         "asr": {"language": "en"},
-        "lookup": {"entries": {"episodic": "An observed event"}},
+        "reranker": {"entries": {"episodic": 1.0}},
     }
-    assert embedder.closed == asr.closed == 1
+    assert embedder.closed == asr.closed == reranker.closed == 1
 
 
 def test_unknown_registered_factory_fails_before_opening_storage(tmp_path: Path) -> None:
@@ -137,7 +135,7 @@ def test_unknown_registered_factory_fails_before_opening_storage(tmp_path: Path)
     assert not data_dir.exists()
 
 
-@pytest.mark.parametrize("slot", ["speech", "tool"])
+@pytest.mark.parametrize("slot", ["speech", "reranking"])
 def test_incompatible_factory_result_and_previously_created_plugins_are_closed(
     tmp_path: Path, slot: str
 ) -> None:
@@ -152,11 +150,8 @@ def test_incompatible_factory_result_and_previously_created_plugins_are_closed(
     config: dict[str, object] = {
         "data_dir": str(tmp_path / "unopened"),
         "embedding": {"factory": "encoder"},
+        slot: {"factory": "wrong"},
     }
-    if slot == "tool":
-        config["tools"] = [{"factory": "wrong"}]
-    else:
-        config[slot] = {"factory": "wrong"}
     with pytest.raises(ValidationError, match="incompatible capability"):
         Memory.from_config(
             config,
@@ -166,25 +161,16 @@ def test_incompatible_factory_result_and_previously_created_plugins_are_closed(
     assert not (tmp_path / "unopened").exists()
 
 
-@pytest.mark.parametrize("failure", ["raises", "wrong_protocol", "duplicate"])
-def test_a_later_tool_factory_failure_closes_shared_resources_only_once(
+@pytest.mark.parametrize("failure", ["raises", "wrong_protocol"])
+def test_a_later_reranker_factory_failure_closes_earlier_resources_only_once(
     tmp_path: Path, failure: str
 ) -> None:
     embedder = ExternalEmbedder()
 
-    def lookup(value: LookupInput) -> LookupOutput:
-        return LookupOutput(definition=value.term)
-
-    tool = Tool(
-        "lookup", "Look up knowledge", LookupInput, LookupOutput, lookup, resources=(embedder,)
-    )
-
     def fail(_options: Mapping[str, object]) -> Closable:
         if failure == "raises":
             raise RuntimeError("factory failed")
-        if failure == "wrong_protocol":
-            return embedder
-        return tool
+        return embedder
 
     expected_error = RuntimeError if failure == "raises" else ValidationError
     with pytest.raises(expected_error):
@@ -192,21 +178,19 @@ def test_a_later_tool_factory_failure_closes_shared_resources_only_once(
             {
                 "data_dir": str(tmp_path / "unopened"),
                 "embedding": {"factory": "encoder"},
-                "tools": [{"factory": "lookup"}, {"factory": "fail"}],
+                "reranking": {"factory": "fail"},
             },
             factories={
                 "encoder": lambda _options: embedder,
-                "lookup": lambda _options: tool,
                 "fail": fail,
             },
         )
     assert embedder.closed == 1
-    assert tool.closed
     assert not (tmp_path / "unopened").exists()
 
 
 @pytest.mark.parametrize("missing", [False, True])
-def test_native_config_supports_registered_tools_and_cleans_up_unknown_factories(
+def test_native_config_supports_registered_rerankers_and_cleans_up_unknown_factories(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: bool
 ) -> None:
     embedder = ExternalEmbedder()
@@ -217,22 +201,15 @@ def test_native_config_supports_registered_tools_and_cleans_up_unknown_factories
     monkeypatch.setattr(configuration, "_build_embedding", build_embedding)
     received: list[Mapping[str, object]] = []
 
-    def build_tool(options: Mapping[str, object]) -> Tool[LookupInput, LookupOutput]:
+    def build_reranker(options: Mapping[str, object]) -> ExternalReranker:
         received.append(dict(options))
-        values = LookupOptions.model_validate(options)
-
-        def lookup(value: LookupInput) -> LookupOutput:
-            return LookupOutput(definition=values.entries.get(value.term))
-
-        return Tool(
-            "lookup", "Look up knowledge", LookupInput, LookupOutput, lookup, resources=(embedder,)
-        )
+        return ExternalReranker({"workshop": 0.9})
 
     config = MemorySpec.model_validate(
         {
             "data_dir": str(tmp_path / "memory"),
             "embedding": {"provider": "openai"},
-            "tools": [{"factory": "lookup", "options": {"entries": {"key": "workshop"}}}],
+            "reranking": {"factory": "rerank", "options": {"tag": "workshop"}},
         }
     )
     if missing:
@@ -241,9 +218,9 @@ def test_native_config_supports_registered_tools_and_cleans_up_unknown_factories
         assert received == []
         assert not (tmp_path / "memory").exists()
     else:
-        with Memory.from_config(config, factories={"lookup": build_tool}) as memory:
-            assert memory.call_tool("lookup", {"term": "key"}).output == {"definition": "workshop"}
-        assert received == [{"entries": {"key": "workshop"}}]
+        with Memory.from_config(config, factories={"rerank": build_reranker}) as memory:
+            assert memory._backends.reranker is not None
+        assert received == [{"tag": "workshop"}]
     assert embedder.closed == 1
 
 
@@ -300,7 +277,7 @@ def test_invalid_settings_spec_fails_before_invoking_factories(tmp_path: Path) -
             {
                 "data_dir": str(tmp_path / "unopened"),
                 "embedding": {"factory": "encoder"},
-                "settings": {"evidence_expansion_max_rows": 1_000_000},
+                "settings": {"evidence_budget_chars": 0},
             },
             factories={"encoder": build_encoder},
         )

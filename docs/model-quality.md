@@ -26,8 +26,7 @@ Focused pytest integration suites verify individual capabilities when enabled by
 | --- | --- | --- |
 | Prompt stage contracts | `SENSEMEM_PROMPT_EVAL=1 uv run --frozen pytest -W error -rP tests/integration/test_prompt_quality.py` | `SENSEMEM_PROMPT_EVAL_MODEL`, `SENSEMEM_PROMPT_EVAL_MODEL_REVISION` |
 | EmbeddingGemma 2 loading | `SENSEMEM_EMBEDDINGGEMMA2_EVAL=1 uv run --frozen pytest -W error -rP tests/integration/test_embeddinggemma2_quality.py` | Local CUDA GPU with BF16 (`sensemem[local]`) |
-| Event segmentation | `SENSEMEM_EVENT_SEGMENTATION_EVAL=1 uv run --frozen pytest -W error -rP tests/integration/test_event_segmentation_quality.py` | `SENSEMEM_EVENT_MODEL` |
-| Native audio/video segmentation | `SENSEMEM_EVENT_NATIVE_EVAL=1 uv run --frozen pytest -W error -rP tests/integration/test_event_segmentation_quality.py -k native` | `SENSEMEM_EVENT_NATIVE_API_KEY`, `SENSEMEM_EVENT_NATIVE_BASE_URL`, `SENSEMEM_EVENT_NATIVE_MODEL`, `SENSEMEM_EVENT_NATIVE_MODEL_REVISION` |
+| Microkernel real-model convergence | `uv run --frozen pytest -W error -rP tests/integration/test_real_model_convergence.py` | Local `google/embeddinggemma-2` endpoint on port `8000` |
 | Agent tool reasoning | `SENSEMEM_AGENT_TOOL_EVAL=1 uv run --frozen pytest -W error -rP tests/integration/test_agent_tool_quality.py` | Standard OpenAI SDK variables |
 
 ### Check EmbeddingGemma 2 loading
@@ -36,7 +35,7 @@ Focused pytest integration suites verify individual capabilities when enabled by
 
 ### Check agent tool reasoning
 
-`tests/integration/test_agent_tool_quality.py` exercises `OpenAIAgent` and `AgentRunner` across required tool execution, recovery from local argument validation errors, and resistance to instructions embedded in tool output. See [optional agents](api/python-agents.md).
+`tests/integration/test_agent_tool_quality.py` exercises `OpenAIAgent` and `AgentRunner` across required tool execution, recovery from local argument validation errors, and resistance to instructions embedded in tool output.
 
 ## Configure CI
 

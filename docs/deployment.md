@@ -24,7 +24,7 @@ Before starting the owner, verify:
 - Python links SQLite 3.35 or newer with the JSON1 extension (compiled in by default from 3.38).
 - Only the service account can read the directory, model credentials, and backups.
 - Disk capacity covers SQLite, original media, the derived index, and temporary rebuild or compaction space; RAM, accelerator memory, and file-descriptor limits cover model inference and the memory-mapped index.
-- The embedding, transcription, face, and index recipes match any existing store.
+- The embedding and index configurations match any existing store.
 - A shutdown hook calls `Memory.close()` and closes caller-owned provider clients.
 
 Network filesystems and shared-volume multi-writer deployments are unsupported. On POSIX, SenseMem sets the top-level directory to `0700` and its SQLite, lock, staging, and asset files to restrictive modes. The operator owns parent permissions, service accounts, disk encryption, backup access, and retention.
@@ -114,7 +114,7 @@ Run the single-process owner so context managers close memory before the provide
 uv run python my_application.py
 ```
 
-`create_app()` does not own or close either resource. For an importable ASGI app, run the same cleanup in the host lifespan and run one worker. The adapter adds no authentication, authorization, TLS, rate limiting, quota, or access audit log: bind to a trusted interface or place it behind an authenticating gateway or middleware. Keep `/healthz` protected consistently; it reports liveness and declared capabilities, not model readiness. The app publishes 22 routes (including `/healthz` and 21 routes under `/v1`).
+`create_app()` does not own or close either resource. For an importable ASGI app, run the same cleanup in the host lifespan and run one worker. The adapter adds no authentication, authorization, TLS, rate limiting, quota, or access audit log: bind to a trusted interface or place it behind an authenticating gateway or middleware. Keep `/healthz` protected consistently; it reports liveness and declared capabilities, not model readiness. The app publishes 34 routes (including `/healthz` and 33 routes under `/v1` across 32 paths).
 
 Do not retry a timed-out request blindly: adds are content-idempotent, but SQLite commit can precede a transport timeout or index failure.
 
@@ -142,12 +142,12 @@ with Memory.from_config(
     build_mcp_server(memory).run("stdio")
 ```
 
-`build_mcp_server()` does not close `memory`. It snapshots `memory.capabilities` once while building the server and publishes it as server instructions. A stdio server inherits the host user's filesystem, environment, and credentials; if exposed over SSE or streamable HTTP, the host must add authentication, authorization, TLS, request limits, and rate limiting. The server publishes thirteen tools, and MCP error subjects may include owner-local paths.
+`build_mcp_server()` does not close `memory`. It snapshots `memory.capabilities` once while building the server and publishes it as server instructions. A stdio server inherits the host user's filesystem, environment, and credentials; if exposed over SSE or streamable HTTP, the host must add authentication, authorization, TLS, request limits, and rate limiting. The server publishes nineteen tools (thirteen read/recall tools plus six write/lifecycle tools gated by `write_operations=True`), and MCP error subjects may include owner-local paths.
 
 ## Media and model placement
 
 Python accepts regular local `Path` values, inline `Blob` bytes, and `AssetRef` values from the same directory. REST and MCP accept inline bytes or stored asset IDs, never server paths or HTTP(S) URLs; fetch remote media in application code so redirects, SSRF controls, credentials, and download limits stay in the host's network policy.
 
-After a successful add, SenseMem owns an immutable copy under `assets/` and the original source file is no longer required. Keep SQLite and `assets/` together through backup and restore.
+After a successful add, SenseMem owns an immutable copy under `evidence_blobs/` and the original source file is no longer required. Keep `state.sqlite3` and `evidence_blobs/` together through backup and restore.
 
 Model placement is explicit: local adapters accept or delegate device selection, and custom backends may run locally or remotely. SenseMem does not schedule GPUs or move inference between edge and cloud.

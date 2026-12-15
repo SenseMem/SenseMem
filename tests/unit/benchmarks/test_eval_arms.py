@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import logging
 import math
 from collections.abc import AsyncIterator, Generator, Mapping, Sequence
 from dataclasses import replace
@@ -983,12 +982,9 @@ def test_ingest_capture_produces_real_capture_settle_spans_for_the_product_arm(
     assert sample.ingest_failure_count == 0
     assert sample.prediction == "Ada"
 
-    capture = cast(Mapping[str, object], performance["capture"])
-    assert cast(int, capture["count"]) >= 1
-    formation = cast(Mapping[str, object], performance["formation"])
-    assert cast(int, formation["count"]) >= 1
-    time_to_searchable = cast(Mapping[str, object], performance["time_to_searchable_ms"])
-    assert cast(int, time_to_searchable["count"]) >= 1
+    ingest = cast(Mapping[str, object], performance["ingest"])
+    assert cast(int, ingest["success_count"]) >= 1
+    assert cast(int, ingest["attempted_item_count"]) >= 1
 
 
 def _sample_with(
@@ -1200,6 +1196,7 @@ def test_answer_span_attributes_name_the_task_and_the_sample() -> None:
     assert seen[0][BENCHMARK_SAMPLE] == "blind:atm-bench/unit/q1"
 
 
+@pytest.mark.filterwarnings("ignore:Can't initialize NVML:UserWarning")
 @pytest.mark.parametrize("search_replay", [True, False])
 def test_results_report_each_arm_beside_the_product_arm(search_replay: bool) -> None:
     task, _, _ = _task("atm-bench-main", labelled=False)
@@ -1726,92 +1723,6 @@ def test_the_task_policy_reaches_the_lent_answerer_through_the_real_harness_path
     assert closed == []
 
 
-def test_the_planner_runs_once_per_question_through_the_real_harness_path(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """The whole chain: _arm_answer -> AsyncMemory.ask_stream -> pooled planner."""
-    planned: list[str] = []
-    closed: list[bool] = []
-
-    class Planner:
-        generation_capabilities = _ATOMIC_MODALITIES
-        generation_model = "fake-planner"
-
-        def plan_recall(
-            self,
-            question: str,
-            *,
-            reference_at: datetime,
-            corpus_digest: str,
-            attempted: str = "",
-        ) -> str | None:
-            planned.append(question)
-            return json.dumps({"shape": "set", "steps": [{"op": "match", "terms": ["signed"]}]})
-
-        def answer(
-            self,
-            question: ModelInput,
-            hits: Sequence[SearchHit],
-            *,
-            answer_policy: str = "strict",
-            exhaustive: bool = False,
-        ) -> AnswerResult:
-            return AnswerResult("Ada.", tuple(hits))
-
-        def close(self) -> None:
-            closed.append(True)
-
-    planner = Planner()
-    _, _, question = _task()
-    telemetry = EvaluationTelemetry()
-
-    async def run() -> eval_results_module.AnswerOutcome | BaseException:
-        async with AsyncMemory.from_plugins(
-            tmp_path,
-            plugins=MemoryPlugins(
-                embedder=_TinyEmbedder(),
-                answerer=cast(GenerationBackend, planner),
-            ),
-            settings=MemorySettings(minimum_relevance=0, recall_planning=True),
-            tracer=telemetry.tracer,
-            close_plugins=False,
-        ) as memory:
-            await memory.add("Ada signed the contract")
-            answered = await answer_many(
-                memory,
-                (question,),
-                options=EvaluationOptions(request_concurrency=1, recall_limit=5),
-                arm=PRODUCT_ARM,
-                task_name="atm-bench",
-                unit_id="unit",
-                tracer=telemetry.tracer,
-            )
-            return answered[0]
-
-    try:
-        with caplog.at_level(logging.WARNING, logger="sensemem.memory"):
-            outcome = asyncio.run(run())
-        # The store saw a planner at wiring time, not a proxy it had to fall back around.
-        assert not [message for message in caplog.messages if "cannot plan" in message]
-        assert not isinstance(outcome, BaseException)
-        assert outcome.prediction == "Ada."
-        assert planned == [str(question.content[0])]
-        recall = cast(
-            dict[str, object],
-            cast(dict[str, object], telemetry.result("atm-bench", question_count=1))["recall"],
-        )
-        assert recall["plan_count"] == 1
-        assert recall["shapes"] == {"set": 1}
-        assert recall["fallback_count"] == 0
-        # The recall stage runs inside the answer span, so its shape reaches the sample row.
-        grounding = telemetry.sample_grounding("atm-bench/unit/q1")
-        assert grounding is not None
-        assert grounding.recall_shape == "set"
-    finally:
-        telemetry.close()
-
-
 def test_progressive_arm_attaches_zoomed_frames_and_continues_past_cold_hits(
     tmp_path: Path,
 ) -> None:
@@ -1821,7 +1732,7 @@ def test_progressive_arm_attaches_zoomed_frames_and_continues_past_cold_hits(
     import av
     import numpy as np
 
-    from sensemem import Blob, RetentionPolicy, StreamChunk
+    from sensemem import Blob, RetentionTier
 
     def mp4_blob(name: str, rgb_val: int) -> Blob:
         buf = io.BytesIO()
@@ -1878,60 +1789,35 @@ def test_progressive_arm_attaches_zoomed_frames_and_continues_past_cold_hits(
         async with AsyncMemory.from_plugins(
             tmp_path,
             plugins=MemoryPlugins(embedder=_TinyEmbedder()),
-            settings=MemorySettings(
-                minimum_relevance=0,
-                boundary_min_event_seconds=30.0,
-                boundary_max_event_seconds=120.0,
-            ),
+            settings=MemorySettings(minimum_relevance=0),
             close_plugins=False,
         ) as memory:
-            future_now = datetime.now(timezone.utc) + timedelta(seconds=60)
-            await memory.ingest_chunk(
-                StreamChunk(
-                    stream_id="cam-cold",
-                    occurred_at=t0,
-                    occurred_end=t0 + timedelta(seconds=2),
-                    text="Ada signed the contract cold event",
-                    media=(mp4_blob("cold.mp4", 20),),
-                )
+            cold_rec = await memory.add(
+                ("Ada signed the contract cold event", mp4_blob("cold.mp4", 20)),
+                occurred_at=t0,
+                occurred_end=t0 + timedelta(seconds=2),
             )
-            cold_rec = await memory.flush_stream("cam-cold")
-            assert cold_rec is not None
-            await memory.apply_retention(
-                RetentionPolicy(hot_ttl_seconds=0, warm_ttl_seconds=0),
-                now=future_now,
+            memory._memory._store.evidence_axis.update_span_tiers(
+                (cold_rec.id,), RetentionTier.COLD
             )
 
-            await memory.ingest_chunk(
-                StreamChunk(
-                    stream_id="cam-warm",
-                    occurred_at=t0 + timedelta(seconds=10),
-                    occurred_end=t0 + timedelta(seconds=12),
-                    text="Ada signed the contract warm event",
-                    media=(mp4_blob("warm.mp4", 90),),
-                )
+            warm_rec = await memory.add(
+                ("Ada signed the contract warm event", mp4_blob("warm.mp4", 90)),
+                occurred_at=t0 + timedelta(seconds=10),
+                occurred_end=t0 + timedelta(seconds=12),
             )
-            warm_rec = await memory.flush_stream("cam-warm")
-            assert warm_rec is not None
-            await memory.apply_retention(
-                RetentionPolicy(hot_ttl_seconds=0, warm_ttl_seconds=10_000),
-                now=future_now,
+            memory._memory._store.evidence_axis.update_span_tiers(
+                (warm_rec.id,), RetentionTier.WARM
             )
 
-            await memory.ingest_chunk(
-                StreamChunk(
-                    stream_id="cam-hot",
-                    occurred_at=t0 + timedelta(seconds=20),
-                    occurred_end=t0 + timedelta(seconds=22),
-                    text="Ada signed the contract hot event",
-                    media=(mp4_blob("hot.mp4", 180),),
-                )
+            await memory.add(
+                ("Ada signed the contract hot event", mp4_blob("hot.mp4", 180)),
+                occurred_at=t0 + timedelta(seconds=20),
+                occurred_end=t0 + timedelta(seconds=22),
             )
-            hot_rec = await memory.flush_stream("cam-hot")
-            assert hot_rec is not None
 
             # Also verify _zoom_media_hits skips a leading COLD hit and enforces frame budget.
-            ranked_all = (await memory.search_events("Ada signed", limit=5)).hits
+            ranked_all = (await memory.search("Ada signed", limit=5)).hits
             zoomed = await eval_answers_module._zoom_media_hits(
                 memory,
                 ranked_all,

@@ -28,7 +28,6 @@ from sensemem.api import mcp as mcp_adapter
 from sensemem.api.errors import ErrorEnvelope, exception_response
 from sensemem.capabilities import MemoryCapabilities
 from sensemem.content import AssetRef
-from sensemem.events import CompactionReport
 from sensemem.exceptions import (
     RETRYABLE_REASONS,
     IndexUnavailableError,
@@ -40,56 +39,72 @@ from sensemem.exceptions import (
     ValidationError,
 )
 from sensemem.kernel.contracts import declared_capabilities
-from sensemem.records import (
-    EntityState,
-    LiveWindowSnapshot,
-    MemoryRecord,
-    Page,
-    RetentionReport,
-    SearchHit,
-    TimelineEntry,
+from sensemem.plugin_abi import (
+    BackfillReport,
+    BreakerSnapshot,
+    ClaimDraft,
+    ClaimView,
+    ClockReport,
+    EventSpan,
+    EvidenceFlushReport,
+    PluginDerivedView,
+    PluginExecutionResult,
+    PluginManifest,
+    PluginOutput,
+    RecallHit,
+    ReduceStats,
+    RetentionOutcome,
+    RevocationReport,
+    SalienceSnapshot,
 )
+from sensemem.records import MemoryRecord, Page, SearchHit
 from sensemem.types import Modality
 
 # Mapping from each exposed SDK operation to (REST operation_id, MCP tool name).
 SHARED_OPERATIONS: dict[str, tuple[str | None, str | None]] = {
     "add": ("createMemory", "remember"),
-    "capture": ("captureMemory", "capture"),
-    "settle": ("settleCaptures", None),
-    "search": ("searchMemories", None),
+    "add_many": ("createMemories", None),
+    "search": ("searchMemories", "search"),
     "ask": ("askMemory", "ask"),
     "ask_stream": ("askStream", None),
     "get": ("getMemory", "get_memory"),
     "read_asset": ("readAsset", None),
     "list": ("listMemories", "list_memories"),
     "delete": ("deleteMemory", "delete_memory"),
-    "stats": ("getStats", None),
-    "ingest_chunk": ("ingestStreamChunk", None),
-    "flush_stream": ("flushStream", None),
-    "compact_events": ("compactEvents", "compact_events"),
-    "browse_timeline": ("browseTimeline", "browse_timeline"),
-    "search_events": ("searchEvents", "search_events"),
-    "live_window": ("liveWindow", "live_window"),
-    "zoom_in": ("zoomInEvent", "zoom_in"),
-    "operate": ("operate", "operate"),
-    "apply_retention": ("applyRetention", "apply_retention"),
-    "upsert_entity": ("upsertEntity", None),
-    "list_entities": ("listEntities", None),
-    "get_entity": ("getEntity", None),
-    "delete_entity": ("deleteEntity", None),
+    "stats": ("getStats", "stats"),
+    "reindex": ("reindexMemories", None),
+    "optimize": ("optimizeMemory", None),
+    "ingest_frame": ("ingestStreamFrame", None),
+    "flush_evidence": ("flushEvidence", None),
+    "evidence_clock_report": ("evidenceClockReport", None),
+    "load_evidence_window": ("loadEvidenceWindow", None),
+    "seal_evidence_span": ("sealEvidenceSpan", None),
+    "zoom_evidence_span": ("zoomEvidenceSpan", "zoom_evidence_span"),
+    "boost_span_salience": ("boostSpanSalience", "boost_span_salience"),
+    "apply_evidence_retention": ("applyEvidenceRetention", "apply_evidence_retention"),
+    "step_backfill": ("stepBackfill", "step_backfill"),
+    "query_claims": ("queryClaims", "query_claims"),
+    "claim_view": ("claimView", "claim_view"),
+    "inject_counter_evidence": ("injectCounterEvidence", None),
+    "revoke_plugin_claims": ("revokePluginClaims", None),
+    "entity_clusters": ("entityClusters", "entity_clusters"),
+    "associative_recall": ("associativeRecall", "associative_recall"),
+    "search_context": ("searchContext", "search_context"),
+    "ask_context": ("askContext", "ask_context"),
+    "list_plugins": ("listPlugins", "list_plugins"),
+    "plugin_breaker": ("pluginBreaker", None),
+    "run_plugin_on_span": ("runPluginOnSpan", None),
 }
-REST_TRANSPORT_ROUTES: frozenset[str] = frozenset()
+REST_TRANSPORT_ROUTES: frozenset[str] = frozenset({"captureMemory"})
+MCP_TRANSPORT_TOOLS: frozenset[str] = frozenset({"capture"})
 # Operations no transport exposes, each with the reason.
 UNEXPOSED_OPERATIONS: dict[str, str] = {
-    "add_many": "batch ingestion stays on the in-process SDK",
-    "add_stream": "a lazy generator does not fit one finite request or response",
-    "pending_captures": "capture settlement queue inspection stays with the host process",
-    "call_tool": "application-defined capabilities are granted by the host, outside fixed transports",
-    "prepare_input": "a leased model-input context manager is an in-process lifecycle boundary",
-    "reindex": "unbounded index maintenance an operator schedules, not a caller",
-    "optimize": "index maintenance an operator schedules, not a caller",
+    "register_plugin": "OmniPlugin code registration grants host callables outside fixed transports",
+    "register_read_policy": "ReadPolicyPlugin code registration grants host callables outside fixed transports",
+    "unregister_plugin": "OmniPlugin removal stays on the in-process host",
+    "run_plugin": "direct OmniPlugin invocation stays on the in-process host",
 }
-NON_OPERATIONS = frozenset({"capabilities", "tools", "close", "from_config", "from_plugins"})
+NON_OPERATIONS = frozenset({"capabilities", "close", "from_config", "from_plugins"})
 CAPABILITIES = MemoryCapabilities(
     embedding=frozenset({Modality.TEXT, Modality.IMAGE}),
     embedding_model="test-omni",
@@ -103,19 +118,27 @@ CAPABILITIES = MemoryCapabilities(
 )
 REST_REQUEST_MODELS: dict[str, type[BaseModel]] = {
     "createMemory": schemas.MemoryCreate,
+    "createMemories": schemas.MemoryBatchCreate,
     "captureMemory": schemas.MemoryCreate,
-    "settleCaptures": schemas.SettleRequest,
     "searchMemories": schemas.QueryRequest,
     "askMemory": schemas.AnswerRequest,
     "askStream": schemas.AnswerRequest,
-    "ingestStreamChunk": schemas.StreamChunkRequest,
-    "compactEvents": schemas.CompactEventsRequest,
-    "searchEvents": schemas.SearchEventsRequest,
-    "zoomInEvent": schemas.ZoomRequest,
-    "operate": schemas.OperateRequest,
-    "applyRetention": schemas.RetentionApplyRequest,
-    "upsertEntity": schemas.EntityUpsertRequest,
+    "ingestStreamFrame": schemas.StreamFrameRequest,
+    "flushEvidence": schemas.FlushEvidenceRequest,
+    "loadEvidenceWindow": schemas.LoadWindowRequest,
+    "sealEvidenceSpan": schemas.SealSpanRequest,
+    "zoomEvidenceSpan": schemas.ZoomSpanRequest,
+    "boostSpanSalience": schemas.BoostSalienceRequest,
+    "applyEvidenceRetention": schemas.EvidenceRetentionRequest,
+    "stepBackfill": schemas.BackfillStepRequest,
+    "injectCounterEvidence": schemas.CounterEvidenceRequest,
+    "revokePluginClaims": schemas.RevokePluginRequest,
+    "associativeRecall": schemas.AssociativeQueryRequest,
+    "searchContext": schemas.ContextSearchRequest,
+    "askContext": schemas.ContextAskRequest,
+    "runPluginOnSpan": schemas.RunPluginOnSpanRequest,
 }
+_FLATTENED_QUERY_OPS = frozenset({"associative_recall", "search_context", "ask_context"})
 
 
 def _sdk_defaults(operation: str) -> dict[str, object]:
@@ -163,7 +186,12 @@ def _rest_defaults(operation_id: str) -> dict[str, object]:
 def _rest_fields(operation_id: str) -> set[str]:
     model = REST_REQUEST_MODELS.get(operation_id)
     if model is not None:
-        return set(model.model_fields)
+        fields = set(model.model_fields)
+        endpoint_params = set(inspect.signature(_rest_route(operation_id).endpoint).parameters) - {
+            "request",
+            "connection",
+        }
+        return fields | endpoint_params
     return set(inspect.signature(_rest_route(operation_id).endpoint).parameters)
 
 
@@ -196,9 +224,6 @@ class _UnusedMemory:
 @pytest.mark.parametrize("operation", sorted(SHARED_OPERATIONS))
 def test_transport_defaults_match_the_sdk(operation: str) -> None:
     operation_id, tool = SHARED_OPERATIONS[operation]
-    if operation == "apply_retention":
-        # Both transports unpack RetentionPolicy fields flat and pass policy=None when omitted.
-        return
     expected = _sdk_defaults(operation)
     for surface, defaults in (
         ("rest", {} if operation_id is None else _rest_defaults(operation_id)),
@@ -219,23 +244,30 @@ def _mcp_tool_parameters(tool: str) -> set[str]:
 def test_transport_fields_name_sdk_arguments(operation: str) -> None:
     operation_id, tool = SHARED_OPERATIONS[operation]
     allowed = _sdk_parameters(operation)
-    if operation == "ingest_chunk":
-        allowed = {
-            "stream_id",
-            "occurred_at",
-            "occurred_end",
-            "text",
-            "media",
-            "metadata",
-            "embedding",
-        }
-    elif operation == "apply_retention":
-        allowed = {"max_hot_bytes", "max_warm_bytes", "hot_ttl_seconds", "warm_ttl_seconds", "now"}
+    if operation == "add_many":
+        allowed = {"items", "memory_type", "defer"}
+    elif operation == "ingest_frame":
+        allowed = set(schemas.StreamFrameRequest.model_fields)
+    elif operation == "associative_recall":
+        allowed = set(schemas.AssociativeQueryRequest.model_fields)
 
     if operation_id is not None:
         assert _rest_fields(operation_id) <= allowed, operation
     if tool is not None:
-        assert _mcp_tool_parameters(tool) <= allowed, operation
+        mcp_allowed = allowed
+        if operation in _FLATTENED_QUERY_OPS:
+            mcp_allowed = (allowed - {"query", "query_embedding"}) | {
+                "text",
+                "mono_from_ns",
+                "mono_until_ns",
+                "place",
+                "trajectory",
+                "activity",
+                "co_present_entities",
+                "entity_ids",
+                "limit",
+            }
+        assert _mcp_tool_parameters(tool) <= mcp_allowed, operation
 
 
 def test_every_transport_operation_is_covered() -> None:
@@ -253,7 +285,11 @@ def test_every_transport_operation_is_covered() -> None:
         == {operation_id for operation_id, _tool in SHARED_OPERATIONS.values() if operation_id}
         | REST_TRANSPORT_ROUTES
     )
-    assert tools == {tool for _id, tool in SHARED_OPERATIONS.values() if tool is not None}
+    assert (
+        tools
+        == {tool for _id, tool in SHARED_OPERATIONS.values() if tool is not None}
+        | MCP_TRANSPORT_TOOLS
+    )
 
 
 def test_every_sdk_operation_is_exposed_or_documented_as_a_gap() -> None:
@@ -349,11 +385,22 @@ def test_the_error_envelope_has_one_shape() -> None:
     [
         (MemoryRecord, responses.MemoryResponse),
         (SearchHit, responses.SearchHitResponse),
-        (TimelineEntry, responses.TimelineEntryResponse),
-        (LiveWindowSnapshot, responses.LiveWindowSnapshotResponse),
-        (CompactionReport, responses.CompactionResponse),
-        (RetentionReport, responses.RetentionResponse),
-        (EntityState, responses.EntityResponse),
+        (EvidenceFlushReport, responses.EvidenceFlushResponse),
+        (ClockReport, responses.ClockReportResponse),
+        (EventSpan, responses.EventSpanResponse),
+        (ClaimView, responses.ClaimViewResponse),
+        (ReduceStats, responses.ReduceStatsResponse),
+        (RevocationReport, responses.RevocationReportResponse),
+        (RecallHit, responses.RecallHitResponse),
+        (SalienceSnapshot, responses.SalienceSnapshotResponse),
+        (BackfillReport, responses.BackfillReportResponse),
+        (RetentionOutcome, responses.EvidenceRetentionResponse),
+        (PluginManifest, responses.PluginManifestResponse),
+        (BreakerSnapshot, responses.BreakerSnapshotResponse),
+        (ClaimDraft, responses.ClaimDraftResponse),
+        (PluginDerivedView, responses.PluginDerivedViewResponse),
+        (PluginOutput, responses.PluginOutputResponse),
+        (PluginExecutionResult, responses.PluginExecutionResponse),
     ],
 )
 def test_result_records_expose_the_same_fields_on_both_transports(
@@ -409,13 +456,17 @@ class _TinyReranker:
 
 
 def test_every_surface_publishes_one_capability_document() -> None:
+    from sensemem.plugins import MemoryPlugins
+
     served = responses._capabilities_response(
         CAPABILITIES, served=rest._ROUTED_OPERATIONS
     ).model_dump(mode="json")
     instructions = mcp_adapter.build_mcp_server(cast(Memory, _UnusedMemory())).instructions
     assert instructions is not None
     greeted = json.loads(instructions[instructions.index("{") :])
-    probed = cli._doctor_capabilities({"embedder": _TinyEmbedder(), "reranker": _TinyReranker()})
+    probed = cli._doctor_capabilities(
+        MemoryPlugins(embedder=_TinyEmbedder(), reranker=_TinyReranker())
+    )
 
     assert served == CAPABILITIES.document()
     assert greeted == CAPABILITIES.document()
@@ -431,13 +482,13 @@ def test_the_capability_document_names_the_backend_each_operation_needs() -> Non
     assert CAPABILITIES.operations == frozenset(
         {
             "ask",
-            "browse_timeline",
-            "search_events",
-            "live_window",
-            "zoom_in",
-            "operate",
-            "compact_events",
-            "apply_retention",
+            "search",
+            "search_context",
+            "ask_context",
+            "associative_recall",
+            "apply_evidence_retention",
+            "step_backfill",
+            "zoom_evidence_span",
         }
     )
     assert MemoryCapabilities(
@@ -452,13 +503,13 @@ def test_the_capability_document_names_the_backend_each_operation_needs() -> Non
         {
             "perceive",
             "transcribe",
-            "browse_timeline",
-            "search_events",
-            "live_window",
-            "zoom_in",
-            "operate",
-            "compact_events",
-            "apply_retention",
+            "search",
+            "search_context",
+            "ask_context",
+            "associative_recall",
+            "apply_evidence_retention",
+            "step_backfill",
+            "zoom_evidence_span",
         }
     )
 
@@ -469,7 +520,7 @@ def test_the_mcp_instructions_publish_the_declared_capability_view() -> None:
 
     assert instructions is not None
     assert instructions.startswith("SenseMem is local multimodal memory")
-    assert "Use progressive recall:" in instructions
+    assert "Use unified recall:" in instructions
     assert json.loads(instructions[instructions.index("{") :]) == CAPABILITIES.document()
 
 
@@ -487,16 +538,22 @@ def test_protocol_adapters_publish_the_shared_response_contracts() -> None:
     tools = {tool.name: tool for tool in server._tool_manager.list_tools()}
     for operation, model in (
         ("get", responses.MemoryResponse),
+        ("search", responses.SearchResponse),
         ("ask", responses.AnswerResponse),
         ("list", responses.PageResponse),
         ("delete", responses.DeleteResponse),
-        ("browse_timeline", responses.TimelineResponse),
-        ("search_events", responses.SearchResponse),
-        ("live_window", responses.LiveWindowResponse),
-        ("zoom_in", responses.ZoomResponse),
-        ("operate", responses.OperateResponse),
-        ("compact_events", responses.CompactionResponse),
-        ("apply_retention", responses.RetentionResponse),
+        ("stats", responses.StatsResponse),
+        ("search_context", responses.RecallHitListResponse),
+        ("associative_recall", responses.RecallHitListResponse),
+        ("ask_context", responses.ContextAskResponse),
+        ("zoom_evidence_span", responses.PluginExecutionListResponse),
+        ("query_claims", responses.ClaimListResponse),
+        ("claim_view", responses.ClaimViewValueResponse),
+        ("entity_clusters", responses.EntityClusterListResponse),
+        ("list_plugins", responses.PluginManifestListResponse),
+        ("step_backfill", responses.BackfillReportResponse),
+        ("apply_evidence_retention", responses.EvidenceRetentionResponse),
+        ("boost_span_salience", responses.SalienceSnapshotResponse),
     ):
         operation_id, tool_name = SHARED_OPERATIONS[operation]
         assert operation_id is not None and tool_name is not None

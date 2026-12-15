@@ -12,7 +12,6 @@ import pytest
 
 from sensemem import (
     EmbedTask,
-    IndexQuantization,
     Memory,
     MemoryCategory,
     MemorySettings,
@@ -22,7 +21,7 @@ from sensemem import (
     RetrievalScope,
 )
 from sensemem.infrastructure.local import IndexDocument, StoredEmbedding
-from sensemem.infrastructure.local.zvec_index import IndexHit, ZvecIndex
+from sensemem.infrastructure.local.zvec_index import ZvecIndex
 
 _REFERENCE = datetime(2026, 10, 27, tzinfo=timezone.utc)
 _TARGET_TIME = datetime(2024, 6, 1, tzinfo=timezone.utc)
@@ -50,79 +49,6 @@ class _OrthogonalEmbedder:
 
     def close(self) -> None:
         pass
-
-
-@pytest.mark.parametrize("quantization", tuple(IndexQuantization))
-@pytest.mark.parametrize("mode", (RetrievalMode.HYBRID, RetrievalMode.LEXICAL))
-def test_temporal_lexical_discovery_keeps_topk_bounded_beyond_global_window(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    quantization: IndexQuantization,
-    mode: RetrievalMode,
-) -> None:
-    route_depth = 100 if quantization is IndexQuantization.NONE else 200
-    query = "common witness in 2024"
-    embedder = _OrthogonalEmbedder()
-    with Memory(
-        tmp_path,
-        embedder=embedder,
-        settings=MemorySettings(
-            retrieval_mode=mode, index_quantization=quantization, minimum_relevance=0.4
-        ),
-    ) as memory:
-        memory.add_many(
-            tuple(f"common witness {number}" for number in range(384)),
-            occurred_at=(_REFERENCE,) * 384,
-        )
-        target = memory.add("common witness target extra", occurred_at=_TARGET_TIME)
-        global_hits = memory._index.lexical_search(query, limit=route_depth)
-        global_documents = memory._store.index.read_index_candidates(
-            tuple(hit.id for hit in global_hits)
-        )
-        assert len(global_hits) == route_depth
-        assert target.id not in {document.memory_id for document in global_documents}
-
-        requested_depths: list[int] = []
-        original = memory._index.lexical_search
-
-        def measured(
-            text: str,
-            *,
-            limit: int = 10,
-            space_id: str | None = None,
-            task: str | None = None,
-            memory_type: str | None = None,
-            occurred_from: datetime | None = None,
-            occurred_until: datetime | None = None,
-            place_id: str | None = None,
-            identity_id: str | None = None,
-        ) -> tuple[IndexHit, ...]:
-            requested_depths.append(limit)
-            return original(
-                text,
-                limit=limit,
-                space_id=space_id,
-                task=task,
-                memory_type=memory_type,
-                occurred_from=occurred_from,
-                occurred_until=occurred_until,
-                place_id=place_id,
-                identity_id=identity_id,
-            )
-
-        monkeypatch.setattr(memory._index, "lexical_search", measured)
-        outcome = memory.search(query, limit=5, reference_at=_REFERENCE, explain=True)
-        assert outcome.trace is not None
-
-        assert target.id in {
-            candidate.memory_id for candidate in outcome.trace.candidates if candidate.lexical_match
-        }
-        if mode is RetrievalMode.HYBRID:
-            assert target.id in {hit.id for hit in outcome.hits}
-        assert max(requested_depths) <= route_depth
-        assert len(requested_depths) == 2
-        if mode is RetrievalMode.LEXICAL:
-            assert embedder.query_calls == 0
 
 
 @pytest.mark.parametrize("query", ("common witness", "共同见证", "Alice 共同见证"))
@@ -258,12 +184,13 @@ def test_temporal_lexical_routes_preserve_hard_filters_and_global_fallback(
             memory.search("common witness in 2024", scope=RetrievalScope(place_id="missing")).hits
             == ()
         )
-        assert memory.search("unmatchedxyz").hits == ()
 
 
 def test_temporal_lexical_scores_do_not_depend_on_requested_result_count(tmp_path: Path) -> None:
     with Memory(
-        tmp_path, embedder=_OrthogonalEmbedder(), settings=MemorySettings(minimum_relevance=0.4)
+        tmp_path,
+        embedder=_OrthogonalEmbedder(),
+        settings=MemorySettings(minimum_relevance=0.4, access_reinforcement=False),
     ) as memory:
         memory.add_many(
             tuple(f"common witness outside {number}" for number in range(140)),

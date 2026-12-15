@@ -1,0 +1,1416 @@
+"""ClaimGraph kernel plane: append-only beliefs, M3 BFS rollback, and M4_no_spread recall."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import sqlite3
+import threading
+import time
+from collections import deque
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+
+from sensemem._validation import non_negative_int, nonempty_text, optional_text
+from sensemem.exceptions import ValidationError
+from sensemem.infrastructure.local.store._codec import recall_fold
+from sensemem.infrastructure.local.store.claim_graph import (
+    STATUS_RANK,
+    ClaimGraphStore,
+    PendingClaim,
+    StoredClaimView,
+    tokenize_unicode_text,
+)
+from sensemem.plugin_abi import (
+    AssociativeQuery,
+    ClaimDraft,
+    ClaimStatus,
+    ClaimView,
+    RecallHit,
+    ReduceStats,
+    RevocationReport,
+    json_ready_value,
+)
+
+_IDENTITY_PREDICATES = frozenset({"same_as", "observed_as"})
+_ATOMIC_IDENTITY_PREDICATES = frozenset(
+    {"face_obs", "voice_obs", "face_observed", "voice_observed"}
+)
+_CANDIDATE_IDENTITY_PREDICATES = frozenset({"candidate_link", "candidate_same_as"})
+_LABEL_PREDICATES = frozenset({"label", "name"})
+_PLACE_PREDICATES = frozenset({"place", "context.place", "at_place", "location"})
+_TRAJECTORY_PREDICATES = frozenset({"trajectory", "context.trajectory", "transition", "route"})
+_ACTIVITY_PREDICATES = frozenset({"activity", "context.activity", "action"})
+_COPRESENCE_PREDICATES = frozenset(
+    {"copresence", "co_presence", "context.copresence", "co_present", "entities"}
+)
+_IDENTITY_TARGET_KEYS = (
+    "same_as",
+    "target_id",
+    "entity_id",
+    "target",
+    "object_id",
+    "id",
+    "alias",
+    "value",
+)
+_AXIS_WEIGHTS: dict[str, float] = {
+    "semantic": 1.0,
+    "temporal": 0.5,
+    "spatiotemporal": 1.0,
+    "entity": 1.0,
+}
+_AXIS_ORDER = ("semantic", "temporal", "spatiotemporal", "entity")
+
+
+@dataclass(slots=True)
+class _SpanProfile:
+    """Aggregated active-claim evidence for one span during M4_no_spread recall."""
+
+    span_id: str
+    places: set[str] = field(default_factory=set)
+    trajectories: set[tuple[str, str]] = field(default_factory=set)
+    activities: set[str] = field(default_factory=set)
+    co_present: set[str] = field(default_factory=set)
+    entities: set[str] = field(default_factory=set)
+    intervals: list[tuple[int, int | None]] = field(default_factory=list)
+    tokens: set[str] = field(default_factory=set)
+    evidence_refs: set[str] = field(default_factory=set)
+    summary_parts: list[str] = field(default_factory=list)
+
+
+def _is_candidate_identity_claim(kind: str, predicate: str) -> bool:
+    return kind in _CANDIDATE_IDENTITY_PREDICATES or predicate in _CANDIDATE_IDENTITY_PREDICATES
+
+
+def _is_atomic_identity_claim(kind: str, predicate: str) -> bool:
+    if _is_candidate_identity_claim(kind, predicate):
+        return False
+    return predicate in _ATOMIC_IDENTITY_PREDICATES
+
+
+def _is_identity_claim(kind: str, predicate: str) -> bool:
+    if _is_candidate_identity_claim(kind, predicate) or _is_atomic_identity_claim(kind, predicate):
+        return False
+    return kind == "identity_binding" or predicate in _IDENTITY_PREDICATES
+
+
+def _is_label_claim(kind: str, predicate: str) -> bool:
+    return kind == "entity_label" or predicate in _LABEL_PREDICATES
+
+
+def _canonical_object_key(value: object) -> str:
+    return json.dumps(
+        json_ready_value(value),
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+
+
+def _extract_string_field(value: object, keys: tuple[str, ...]) -> str | None:
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped if stripped else None
+    if isinstance(value, Mapping):
+        for key in keys:
+            candidate = value.get(key)
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+    return None
+
+
+def _extract_string_list(value: object, keys: tuple[str, ...]) -> tuple[str, ...]:
+    if isinstance(value, str):
+        stripped = value.strip()
+        return (stripped,) if stripped else ()
+    if isinstance(value, list | tuple):
+        return tuple(item.strip() for item in value if isinstance(item, str) and item.strip())
+    if isinstance(value, Mapping):
+        found: list[str] = []
+        for key in keys:
+            item = value.get(key)
+            if isinstance(item, str) and item.strip():
+                found.append(item.strip())
+            elif isinstance(item, list | tuple):
+                found.extend(x.strip() for x in item if isinstance(x, str) and x.strip())
+        return tuple(dict.fromkeys(found))
+    return ()
+
+
+def _extract_identity_target(value: object) -> str | None:
+    return _extract_string_field(value, _IDENTITY_TARGET_KEYS)
+
+
+def _extract_label(value: object) -> str | None:
+    return _extract_string_field(value, ("name", "label", "value"))
+
+
+def _extract_trajectory(value: object) -> tuple[str, str] | None:
+    if isinstance(value, list | tuple) and len(value) == 2:
+        start, end = value[0], value[1]
+        if isinstance(start, str) and isinstance(end, str) and start.strip() and end.strip():
+            return (start.strip(), end.strip())
+        return None
+    if isinstance(value, Mapping):
+        start_val = _extract_string_field(value, ("from", "from_place", "origin", "start"))
+        end_val = _extract_string_field(value, ("to", "to_place", "destination", "end"))
+        if start_val is not None and end_val is not None:
+            return (start_val, end_val)
+    return None
+
+
+def _make_claim_id(
+    *,
+    epoch: int,
+    index: int,
+    plugin_id: str,
+    plugin_version: str,
+    draft: ClaimDraft,
+    known_at_ns: int,
+) -> str:
+    payload = "|".join(
+        (
+            str(epoch),
+            str(index),
+            plugin_id,
+            plugin_version,
+            draft.kind,
+            draft.subject_id,
+            draft.predicate,
+            _canonical_object_key(draft.object_value),
+            str(known_at_ns),
+            ",".join(draft.evidence_refs),
+        )
+    )
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
+    return f"clm_{digest}"
+
+
+def _reduction_sort_key(claim: ClaimView) -> tuple[int, float, int, str]:
+    return (STATUS_RANK[claim.status], -claim.confidence, -claim.known_at_ns, claim.claim_id)
+
+
+def _union_find_components(
+    nodes: set[str],
+    edges: Sequence[tuple[str, str]],
+) -> list[list[str]]:
+    parent: dict[str, str] = {node: node for node in nodes}
+
+    def find(item: str) -> str:
+        root = item
+        while parent[root] != root:
+            root = parent[root]
+        while parent[item] != root:
+            nxt = parent[item]
+            parent[item] = root
+            item = nxt
+        return root
+
+    for left, right in edges:
+        if left == right:
+            continue
+        parent.setdefault(left, left)
+        parent.setdefault(right, right)
+        root_l, root_r = find(left), find(right)
+        if root_l != root_r:
+            if root_l < root_r:
+                parent[root_r] = root_l
+            else:
+                parent[root_l] = root_r
+
+    grouped: dict[str, list[str]] = {}
+    for node in parent:
+        grouped.setdefault(find(node), []).append(node)
+    return [sorted(members) for members in grouped.values()]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _IdentityCluster:
+    """Internal typed representation of one active identity connected component."""
+
+    cluster_id: str
+    members: tuple[str, ...]
+    label: str | None
+    status: str
+    claim_ids: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "cluster_id": self.cluster_id,
+            "members": list(self.members),
+            "label": self.label,
+            "status": self.status,
+            "claim_ids": list(self.claim_ids),
+        }
+
+
+def _build_cluster(
+    members: list[str],
+    claim_ids: Sequence[str],
+    label_claims: Sequence[ClaimView],
+) -> _IdentityCluster:
+    votes: dict[str, float] = {}
+    for claim in label_claims:
+        label = _extract_label(claim.object_value)
+        if label is not None:
+            votes[label] = votes.get(label, 0.0) + claim.confidence
+    ranked = sorted(votes.items(), key=lambda kv: (-kv[1], kv[0]))
+    top_label: str | None = ranked[0][0] if ranked else None
+    status = "unlabeled"
+    if ranked:
+        if len(ranked) > 1 and ranked[1][1] >= 0.5 * ranked[0][1]:
+            status = "conflict"
+        else:
+            status = "resolved"
+    return _IdentityCluster(
+        cluster_id=members[0],
+        members=tuple(members),
+        label=top_label,
+        status=status,
+        claim_ids=tuple(sorted(claim_ids)),
+    )
+
+
+def _tokenize(text: str) -> frozenset[str]:
+    return frozenset(tokenize_unicode_text(text))
+
+
+def _extract_text_fragments(value: object) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, Mapping):
+        parts: list[str] = []
+        for item in value.values():
+            parts.extend(_extract_text_fragments(item))
+        return parts
+    if isinstance(value, list | tuple):
+        parts = []
+        for item in value:
+            parts.extend(_extract_text_fragments(item))
+        return parts
+    return []
+
+
+def _extract_ref_span_id(ref: str, known_spans: set[str]) -> str | None:
+    if ref.startswith("span:"):
+        return ref[5:]
+    if ":" in ref:
+        prefix = ref.split(":", 1)[0]
+        if prefix in known_spans or prefix.startswith("span"):
+            return prefix
+    if ref in known_spans or ref.startswith("span"):
+        return ref
+    return None
+
+
+def _claim_span_ids(claim: ClaimView, known_spans: set[str]) -> tuple[str, ...]:
+    found: list[str] = []
+    for ref in claim.evidence_refs:
+        span_id = _extract_ref_span_id(ref, known_spans)
+        if span_id is not None and span_id not in found:
+            found.append(span_id)
+    if found:
+        return tuple(found)
+    if claim.kind == "context_primitive" or claim.subject_id in known_spans:
+        return (claim.subject_id,)
+    if claim.evidence_refs:
+        first_ref = claim.evidence_refs[0]
+        return (first_ref.split(":", 1)[0] if ":" in first_ref else first_ref,)
+    return (claim.subject_id,)
+
+
+def _accumulate_context_fields(profile: _SpanProfile, claim: ClaimView) -> None:
+    pred = claim.predicate.strip().casefold()
+    if pred in _PLACE_PREDICATES:
+        place = _extract_string_field(
+            claim.object_value, ("place", "label", "name", "value", "location", "id")
+        )
+        if place is not None:
+            profile.places.add(recall_fold(place))
+            profile.summary_parts.append(f"place={place}")
+    elif pred in _TRAJECTORY_PREDICATES:
+        traj = _extract_trajectory(claim.object_value)
+        if traj is not None:
+            profile.trajectories.add((recall_fold(traj[0]), recall_fold(traj[1])))
+            profile.places.add(recall_fold(traj[1]))
+            profile.summary_parts.append(f"trajectory={traj[0]}->{traj[1]}")
+    elif pred in _ACTIVITY_PREDICATES:
+        activity = _extract_string_field(
+            claim.object_value, ("activity", "label", "name", "value", "kind")
+        )
+        if activity is not None:
+            profile.activities.add(recall_fold(activity))
+            profile.summary_parts.append(f"activity={activity}")
+    elif pred in _COPRESENCE_PREDICATES:
+        members = _extract_string_list(
+            claim.object_value,
+            ("entities", "entity_ids", "members", "people", "co_present", "participants", "entity"),
+        )
+        for member in members:
+            folded = recall_fold(member)
+            profile.co_present.add(folded)
+            profile.entities.add(folded)
+        if members:
+            profile.summary_parts.append(f"co_presence={','.join(members)}")
+
+
+def _accumulate_entity_fields(profile: _SpanProfile, claim: ClaimView) -> None:
+    if claim.subject_id != profile.span_id and claim.kind != "context_primitive":
+        profile.entities.add(recall_fold(claim.subject_id))
+    if _is_identity_claim(claim.kind, claim.predicate):
+        target = _extract_identity_target(claim.object_value)
+        if target is not None:
+            profile.entities.add(recall_fold(target))
+    elif _is_atomic_identity_claim(claim.kind, claim.predicate) or (
+        claim.kind in ("observation", "state", "relation")
+        and not _is_candidate_identity_claim(claim.kind, claim.predicate)
+    ):
+        entity = _extract_string_field(claim.object_value, ("entity_id", "entity", "person"))
+        if entity is not None:
+            profile.entities.add(recall_fold(entity))
+
+
+def _accumulate_claim_into_profile(profile: _SpanProfile, claim: ClaimView) -> None:
+    profile.intervals.append((claim.valid_from_ns, claim.valid_until_ns))
+    profile.evidence_refs.update(claim.evidence_refs)
+    if claim.kind != "context_primitive":
+        profile.tokens.update(_tokenize(claim.subject_id))
+    profile.tokens.update(_tokenize(claim.predicate))
+    for fragment in _extract_text_fragments(claim.object_value):
+        profile.tokens.update(_tokenize(fragment))
+        if claim.kind != "context_primitive" and fragment.strip():
+            profile.summary_parts.append(fragment.strip())
+    _accumulate_context_fields(profile, claim)
+    _accumulate_entity_fields(profile, claim)
+
+
+def _cosine_similarity(left: tuple[float, ...], right: tuple[float, ...]) -> float:
+    if len(left) != len(right) or not left:
+        return 0.0
+    dot = sum(a * b for a, b in zip(left, right, strict=True))
+    norm_l = math.sqrt(sum(a * a for a in left))
+    norm_r = math.sqrt(sum(b * b for b in right))
+    if norm_l <= 0.0 or norm_r <= 0.0:
+        return 0.0
+    return max(0.0, dot / (norm_l * norm_r))
+
+
+def _score_semantic(
+    query: AssociativeQuery,
+    query_tokens: frozenset[str],
+    profile: _SpanProfile,
+    span_embedding: tuple[float, ...] | None,
+    *,
+    fts_score: float = 0.0,
+    max_fts_score: float = 0.0,
+) -> float | None:
+    has_text = bool(query_tokens) or fts_score > 0.0
+    has_emb = query.embedding is not None
+    if not has_text and not has_emb:
+        return None
+    parts: list[float] = []
+    if has_text:
+        token_score = (
+            len(query_tokens & profile.tokens) / len(query_tokens) if query_tokens else 0.0
+        )
+        if fts_score > 0.0 and max_fts_score > 0.0 and token_score == 0.0:
+            parts.append(fts_score / max_fts_score)
+        else:
+            parts.append(token_score)
+    if has_emb and query.embedding is not None:
+        if span_embedding is not None:
+            parts.append(_cosine_similarity(query.embedding, span_embedding))
+        elif not has_text:
+            parts.append(0.0)
+    return sum(parts) / len(parts) if parts else 0.0
+
+
+def _interval_overlaps(
+    c_start: int,
+    c_end: int | None,
+    q_start: int | None,
+    q_end: int | None,
+) -> bool:
+    after_start = q_start is None or c_end is None or c_end >= q_start
+    before_end = q_end is None or c_start <= q_end
+    return after_start and before_end
+
+
+def _score_temporal(query: AssociativeQuery, profile: _SpanProfile) -> float | None:
+    if query.mono_from_ns is None and query.mono_until_ns is None:
+        return None
+    for c_start, c_end in profile.intervals:
+        if _interval_overlaps(c_start, c_end, query.mono_from_ns, query.mono_until_ns):
+            return 1.0
+    return 0.0
+
+
+def _score_spatiotemporal(query: AssociativeQuery, profile: _SpanProfile) -> float | None:
+    cues: list[float] = []
+    if query.place is not None:
+        cues.append(1.0 if recall_fold(query.place) in profile.places else 0.0)
+    if query.trajectory is not None:
+        pair = (recall_fold(query.trajectory[0]), recall_fold(query.trajectory[1]))
+        cues.append(1.0 if pair in profile.trajectories else 0.0)
+    if query.activity is not None:
+        cues.append(1.0 if recall_fold(query.activity) in profile.activities else 0.0)
+    if not cues:
+        return None
+    return sum(cues) / len(cues)
+
+
+def _score_entity(
+    query: AssociativeQuery,
+    profile: _SpanProfile,
+    expanded_entities: Mapping[str, frozenset[str]],
+) -> float | None:
+    if not query.entity_ids and not query.co_present_entities:
+        return None
+    sub_scores: list[float] = []
+    if query.entity_ids:
+        matched = sum(
+            1 for entity in query.entity_ids if bool(expanded_entities[entity] & profile.entities)
+        )
+        sub_scores.append(matched / len(query.entity_ids))
+    if query.co_present_entities:
+        present = profile.co_present | profile.entities
+        matched_co = sum(
+            1 for entity in query.co_present_entities if bool(expanded_entities[entity] & present)
+        )
+        sub_scores.append(matched_co / len(query.co_present_entities))
+    return sum(sub_scores) / len(sub_scores)
+
+
+def _has_non_text_cues(query: AssociativeQuery) -> bool:
+    return bool(
+        query.embedding is not None
+        or query.mono_from_ns is not None
+        or query.mono_until_ns is not None
+        or query.place is not None
+        or query.trajectory is not None
+        or query.activity is not None
+        or query.co_present_entities
+        or query.entity_ids
+    )
+
+
+def _score_span_profile(
+    query: AssociativeQuery,
+    query_tokens: frozenset[str],
+    profile: _SpanProfile,
+    *,
+    span_embedding: tuple[float, ...] | None,
+    span_text: str | None,
+    expanded_entities: Mapping[str, frozenset[str]],
+    fts_score: float = 0.0,
+    max_fts_score: float = 0.0,
+) -> RecallHit | None:
+    axis_scores: dict[str, float] = {}
+    sem = _score_semantic(
+        query,
+        query_tokens,
+        profile,
+        span_embedding,
+        fts_score=fts_score,
+        max_fts_score=max_fts_score,
+    )
+    if sem is not None:
+        axis_scores["semantic"] = sem
+    temp = _score_temporal(query, profile)
+    if temp is not None:
+        axis_scores["temporal"] = temp
+    spat = _score_spatiotemporal(query, profile)
+    if spat is not None:
+        axis_scores["spatiotemporal"] = spat
+    ent = _score_entity(query, profile, expanded_entities)
+    if ent is not None:
+        axis_scores["entity"] = ent
+
+    total_weight = sum(_AXIS_WEIGHTS[axis] for axis in axis_scores)
+    if total_weight <= 0.0:
+        return None
+    score = sum(_AXIS_WEIGHTS[axis] * val for axis, val in axis_scores.items()) / total_weight
+    matched_axes = tuple(axis for axis in _AXIS_ORDER if axis_scores.get(axis, 0.0) > 0.0)
+    if score <= 0.0 or not matched_axes:
+        return None
+    refs = tuple(sorted(profile.evidence_refs)) if profile.evidence_refs else (profile.span_id,)
+    summary = (
+        span_text if span_text is not None else "; ".join(dict.fromkeys(profile.summary_parts))
+    )
+    return RecallHit(
+        span_id=profile.span_id,
+        score=score,
+        matched_axes=matched_axes,
+        evidence_refs=refs,
+        summary=summary,
+    )
+
+
+class ClaimGraph:
+    """Append-only bitemporal claim graph with deterministic local reduction and 4-axis recall."""
+
+    def __init__(self, store: ClaimGraphStore) -> None:
+        self._store = store
+        self._lock = threading.RLock()
+        self._identity_epoch: int = -1
+        self._identity_edges: dict[str, tuple[str, str]] = {}
+        self._atomic_identity_claims: dict[str, str] = {}
+        self._identity_node_claims: dict[str, set[str]] = {}
+        self._clusters_by_id: dict[str, _IdentityCluster] = {}
+        self._member_cluster_id: dict[str, str] = {}
+
+    def append_claims(
+        self,
+        plugin_id: str,
+        plugin_version: str,
+        drafts: Sequence[ClaimDraft],
+        *,
+        known_at_ns: int | None = None,
+    ) -> tuple[ClaimView, ...]:
+        """Validate evidence independence, append claims & edges, and locally reduce views."""
+        clean_plugin = nonempty_text(plugin_id, "plugin_id")
+        clean_version = nonempty_text(plugin_version, "plugin_version")
+        timestamp_ns = (
+            time.time_ns() if known_at_ns is None else non_negative_int(known_at_ns, "known_at_ns")
+        )
+        if not drafts:
+            return ()
+        with self._lock:
+            try:
+                with self._store.transaction() as conn:
+                    self._ensure_identity_index_conn(conn)
+                    epoch = self._store.next_epoch(conn)
+                    inserted, _stats = self._append_drafts_conn(
+                        conn,
+                        plugin_id=clean_plugin,
+                        plugin_version=clean_version,
+                        drafts=drafts,
+                        known_at_ns=timestamp_ns,
+                        epoch=epoch,
+                        reason="appended",
+                    )
+                    if inserted:
+                        self._identity_epoch = epoch
+                    return inserted
+            except BaseException:
+                self._invalidate_identity_cache()
+                raise
+
+    def revoke_plugin(
+        self,
+        plugin_id: str,
+        *,
+        plugin_version: str | None = None,
+        reason: str = "plugin_unloaded",
+    ) -> RevocationReport:
+        """Revoke plugin claims, run local BFS over `claim_edges`, and re-reduce locally."""
+        clean_plugin = nonempty_text(plugin_id, "plugin_id")
+        clean_version = optional_text(plugin_version, "plugin_version")
+        clean_reason = nonempty_text(reason, "reason")
+        with self._lock:
+            try:
+                with self._store.transaction() as conn:
+                    self._ensure_identity_index_conn(conn)
+                    matching = self._store.fetch_claims_by_plugin(
+                        clean_plugin,
+                        plugin_version=clean_version,
+                        exclude_statuses=("plugin_revoked",),
+                        connection=conn,
+                    )
+                    if not matching:
+                        current = self._store.current_epoch(connection=conn)
+                        return RevocationReport(
+                            revoked_claim_ids=(),
+                            contested_claim_ids=(),
+                            retracted_claim_ids=(),
+                            reduce_stats=ReduceStats(
+                                keys_reduced=0,
+                                clusters_reduced=0,
+                                claims_read=0,
+                                epoch=current,
+                            ),
+                        )
+                    epoch = self._store.next_epoch(conn)
+                    root_updates: dict[str, ClaimStatus] = {
+                        claim.claim_id: "plugin_revoked" for claim in matching
+                    }
+                    changed_roots = self._store.update_statuses(
+                        root_updates, reason=clean_reason, epoch=epoch, connection=conn
+                    )
+                    revoked_ids = tuple(cid for cid, _ in changed_roots)
+                    contested_ids, retracted_ids = self._bfs_propagate_conn(
+                        conn, revoked_ids, epoch=epoch, reason=f"dependent:{clean_reason}"
+                    )
+                    affected_claims = self._collect_affected_claims_conn(
+                        conn, matching, contested_ids, retracted_ids
+                    )
+                    stats = self._re_reduce_after_invalidation_conn(
+                        conn, affected_claims, epoch=epoch
+                    )
+                    self._identity_epoch = epoch
+                    return RevocationReport(
+                        revoked_claim_ids=revoked_ids,
+                        contested_claim_ids=contested_ids,
+                        retracted_claim_ids=retracted_ids,
+                        reduce_stats=stats,
+                    )
+            except BaseException:
+                self._invalidate_identity_cache()
+                raise
+
+    def inject_counter_evidence(
+        self,
+        source_id: str,
+        target_claim_ids: Sequence[str],
+        replacement_drafts: Sequence[ClaimDraft] = (),
+        *,
+        plugin_version: str = "1.0.0",
+        reason: str = "counter_evidence",
+        known_at_ns: int | None = None,
+    ) -> RevocationReport:
+        """Contest or retract targeted claims, propagate BFS, append replacements, and reduce."""
+        clean_source = nonempty_text(source_id, "source_id")
+        clean_version = nonempty_text(plugin_version, "plugin_version")
+        clean_reason = nonempty_text(reason, "reason")
+        timestamp_ns = (
+            time.time_ns() if known_at_ns is None else non_negative_int(known_at_ns, "known_at_ns")
+        )
+        with self._lock:
+            try:
+                with self._store.transaction() as conn:
+                    self._ensure_identity_index_conn(conn)
+                    targets = self._store.fetch_claims(target_claim_ids, connection=conn)
+                    if not targets and not replacement_drafts:
+                        current = self._store.current_epoch(connection=conn)
+                        return RevocationReport(
+                            revoked_claim_ids=(),
+                            contested_claim_ids=(),
+                            retracted_claim_ids=(),
+                            reduce_stats=ReduceStats(
+                                keys_reduced=0,
+                                clusters_reduced=0,
+                                claims_read=0,
+                                epoch=current,
+                            ),
+                        )
+                    epoch = self._store.next_epoch(conn)
+                    root_status: ClaimStatus = "retracted" if replacement_drafts else "contested"
+                    changed_roots = self._store.update_statuses(
+                        {claim.claim_id: root_status for claim in targets},
+                        reason=clean_reason,
+                        epoch=epoch,
+                        connection=conn,
+                    )
+                    changed_root_ids = tuple(cid for cid, _ in changed_roots)
+                    dep_contested, dep_retracted = self._bfs_propagate_conn(
+                        conn, changed_root_ids, epoch=epoch, reason=f"dependent:{clean_reason}"
+                    )
+                    affected_claims = self._collect_affected_claims_conn(
+                        conn, targets, dep_contested, dep_retracted
+                    )
+                    keys, handles = self._drop_invalidated_identity_edges(affected_claims)
+                    inserted: tuple[ClaimView, ...] = ()
+                    if replacement_drafts:
+                        inserted, rep_keys, rep_handles = self._insert_drafts_only_conn(
+                            conn,
+                            plugin_id=clean_source,
+                            plugin_version=clean_version,
+                            drafts=replacement_drafts,
+                            known_at_ns=timestamp_ns,
+                            epoch=epoch,
+                            reason=clean_reason,
+                        )
+                        keys.update(rep_keys)
+                        handles.update(rep_handles)
+                    stats = self._reduce_local_conn(conn, keys, handles, epoch=epoch)
+                    if changed_roots or dep_contested or dep_retracted or inserted:
+                        self._identity_epoch = epoch
+                    contested_all = tuple(
+                        sorted(
+                            set(dep_contested)
+                            | (set(changed_root_ids) if root_status == "contested" else set())
+                        )
+                    )
+                    retracted_all = tuple(
+                        sorted(
+                            set(dep_retracted)
+                            | (set(changed_root_ids) if root_status == "retracted" else set())
+                        )
+                    )
+                    return RevocationReport(
+                        revoked_claim_ids=(),
+                        contested_claim_ids=contested_all,
+                        retracted_claim_ids=retracted_all,
+                        reduce_stats=stats,
+                    )
+            except BaseException:
+                self._invalidate_identity_cache()
+                raise
+
+    def retire_claims(
+        self,
+        claim_ids: Sequence[str],
+        *,
+        reason: str = "deleted",
+    ) -> RevocationReport:
+        """Retract explicit claim_ids, propagate BFS dependency closure, and re-reduce locally."""
+        clean_reason = nonempty_text(reason, "reason")
+        clean_ids = tuple(dict.fromkeys(nonempty_text(cid, "claim_id") for cid in claim_ids))
+        with self._lock:
+            try:
+                with self._store.transaction() as conn:
+                    self._ensure_identity_index_conn(conn)
+                    targets = [
+                        claim
+                        for claim in self._store.fetch_claims(clean_ids, connection=conn)
+                        if claim.status != "retracted"
+                    ]
+                    if not targets:
+                        current = self._store.current_epoch(connection=conn)
+                        return RevocationReport(
+                            revoked_claim_ids=(),
+                            contested_claim_ids=(),
+                            retracted_claim_ids=(),
+                            reduce_stats=ReduceStats(
+                                keys_reduced=0,
+                                clusters_reduced=0,
+                                claims_read=0,
+                                epoch=current,
+                            ),
+                        )
+                    epoch = self._store.next_epoch(conn)
+                    changed_roots = self._store.update_statuses(
+                        {claim.claim_id: "retracted" for claim in targets},
+                        reason=clean_reason,
+                        epoch=epoch,
+                        connection=conn,
+                    )
+                    changed_root_ids = tuple(cid for cid, _ in changed_roots)
+                    dep_contested, dep_retracted = self._bfs_propagate_conn(
+                        conn, changed_root_ids, epoch=epoch, reason=f"dependent:{clean_reason}"
+                    )
+                    affected_claims = self._collect_affected_claims_conn(
+                        conn, targets, dep_contested, dep_retracted
+                    )
+                    stats = self._re_reduce_after_invalidation_conn(
+                        conn, affected_claims, epoch=epoch
+                    )
+                    self._identity_epoch = epoch
+                    retracted_all = tuple(sorted(set(changed_root_ids) | set(dep_retracted)))
+                    return RevocationReport(
+                        revoked_claim_ids=(),
+                        contested_claim_ids=dep_contested,
+                        retracted_claim_ids=retracted_all,
+                        reduce_stats=stats,
+                    )
+            except BaseException:
+                self._invalidate_identity_cache()
+                raise
+
+    def view(
+        self,
+        subject_id: str,
+        predicate: str,
+        *,
+        include_contested: bool = False,
+    ) -> object | None:
+        """Return the materialized value for `(subject_id, predicate)` if active."""
+        clean_subject = nonempty_text(subject_id, "subject_id")
+        clean_predicate = nonempty_text(predicate, "predicate")
+        stored = self._store.read_claim_view(clean_subject, clean_predicate)
+        if stored is None:
+            return None
+        if stored.status == "active":
+            return stored.value
+        if include_contested and stored.status == "contested":
+            return stored.value
+        return None
+
+    def entity_clusters(self) -> tuple[dict[str, object], ...]:
+        """Return all active identity connected-component clusters in deterministic order."""
+        with self._lock, self._store.read_transaction() as conn:
+            self._ensure_identity_index_conn(conn)
+            ordered = sorted(self._clusters_by_id.values(), key=lambda c: c.cluster_id)
+            return tuple(cluster.to_dict() for cluster in ordered)
+
+    def cluster_for(self, subject_id: str) -> dict[str, object] | None:
+        """Return the active identity cluster containing `subject_id`, or `None`."""
+        clean_subject = nonempty_text(subject_id, "subject_id")
+        with self._lock, self._store.read_transaction() as conn:
+            self._ensure_identity_index_conn(conn)
+            cluster_id = self._member_cluster_id.get(clean_subject)
+            if cluster_id is None:
+                return None
+            cluster = self._clusters_by_id.get(cluster_id)
+            return None if cluster is None else cluster.to_dict()
+
+    def query_claims(
+        self,
+        *,
+        kind: str | None = None,
+        subject_id: str | None = None,
+        plugin_id: str | None = None,
+        status: ClaimStatus | None = None,
+    ) -> tuple[ClaimView, ...]:
+        """Query claims with optional exact filters."""
+        return self._store.query_claims(
+            kind=optional_text(kind, "kind"),
+            subject_id=optional_text(subject_id, "subject_id"),
+            plugin_id=optional_text(plugin_id, "plugin_id"),
+            status=status,
+        )
+
+    def recall(
+        self,
+        query: AssociativeQuery,
+        *,
+        span_embeddings: Mapping[str, tuple[float, ...]] | None = None,
+        span_texts: Mapping[str, str] | None = None,
+    ) -> tuple[RecallHit, ...]:
+        """Run M4_no_spread four-axis associative recall over active claims without spreading."""
+        embeddings = {} if span_embeddings is None else span_embeddings
+        texts = {} if span_texts is None else span_texts
+        use_fts_only = (
+            bool(query.text.strip())
+            and not _has_non_text_cues(query)
+            and not embeddings
+            and not texts
+        )
+        active_claims, expanded_entities, fts_scores_by_span = self._load_recall_inputs(
+            query, use_fts_only=use_fts_only
+        )
+        max_fts_score = max(fts_scores_by_span.values(), default=0.0)
+        known_spans: set[str] = set(embeddings) | set(texts) | set(fts_scores_by_span)
+        known_spans.update(
+            claim.subject_id for claim in active_claims if claim.kind == "context_primitive"
+        )
+
+        profiles: dict[str, _SpanProfile] = {
+            span_id: _SpanProfile(span_id=span_id) for span_id in known_spans
+        }
+        for span_id, text in texts.items():
+            profiles[span_id].tokens.update(_tokenize(text))
+        for claim in active_claims:
+            for span_id in _claim_span_ids(claim, known_spans):
+                profile = profiles.setdefault(span_id, _SpanProfile(span_id=span_id))
+                _accumulate_claim_into_profile(profile, claim)
+
+        query_tokens = _tokenize(query.text)
+        hits: list[RecallHit] = []
+        for span_id, profile in profiles.items():
+            hit = _score_span_profile(
+                query,
+                query_tokens,
+                profile,
+                span_embedding=embeddings.get(span_id),
+                span_text=texts.get(span_id),
+                expanded_entities=expanded_entities,
+                fts_score=fts_scores_by_span.get(span_id, 0.0),
+                max_fts_score=max_fts_score,
+            )
+            if hit is not None:
+                hits.append(hit)
+        hits.sort(key=lambda item: (-item.score, -len(item.matched_axes), item.span_id))
+        return tuple(hits[: query.limit])
+
+    def _load_recall_inputs(
+        self,
+        query: AssociativeQuery,
+        *,
+        use_fts_only: bool,
+    ) -> tuple[tuple[ClaimView, ...], dict[str, frozenset[str]], dict[str, float]]:
+        query_text_present = bool(query.text.strip())
+        with self._lock, self._store.read_transaction() as conn:
+            self._ensure_identity_index_conn(conn)
+            expanded_entities = self._expand_query_entities(query)
+            fts_hits = (
+                self._store.search_fts(
+                    query.text,
+                    limit=max(query.limit * 20, 200),
+                    connection=conn,
+                )
+                if query_text_present
+                else []
+            )
+            if use_fts_only:
+                matched_ids = [cid for cid, _sid, _score in fts_hits]
+                active_claims = tuple(
+                    claim
+                    for claim in self._store.fetch_claims(matched_ids, connection=conn)
+                    if claim.status == "active"
+                )
+            else:
+                active_claims = self._store.list_active_claims(connection=conn)
+        fts_scores_by_span: dict[str, float] = {}
+        for _cid, fts_span_id, fts_score in fts_hits:
+            if fts_score > fts_scores_by_span.get(fts_span_id, 0.0):
+                fts_scores_by_span[fts_span_id] = fts_score
+        return active_claims, expanded_entities, fts_scores_by_span
+
+    # ---- internal write & local reduction helpers ----
+
+    def _invalidate_identity_cache(self) -> None:
+        with self._lock:
+            self._identity_epoch = -1
+            self._identity_edges.clear()
+            self._atomic_identity_claims.clear()
+            self._identity_node_claims.clear()
+            self._clusters_by_id.clear()
+            self._member_cluster_id.clear()
+
+    def _ensure_identity_index_conn(self, conn: sqlite3.Connection) -> None:
+        db_epoch = self._store.current_epoch(connection=conn)
+        if self._identity_epoch == db_epoch:
+            return
+        self._identity_edges.clear()
+        self._atomic_identity_claims.clear()
+        self._identity_node_claims.clear()
+        self._clusters_by_id.clear()
+        self._member_cluster_id.clear()
+        identity_claims = self._store.list_active_identity_claims(connection=conn)
+        all_nodes: set[str] = set()
+        for claim in identity_claims:
+            if _is_atomic_identity_claim(claim.kind, claim.predicate):
+                self._register_atomic_identity_claim(claim.claim_id, claim.subject_id)
+                all_nodes.add(claim.subject_id)
+                continue
+            if not _is_identity_claim(claim.kind, claim.predicate):
+                continue
+            target = _extract_identity_target(claim.object_value)
+            if target is None or target == claim.subject_id:
+                continue
+            self._register_identity_edge(claim.claim_id, claim.subject_id, target)
+            all_nodes.add(claim.subject_id)
+            all_nodes.add(target)
+        if all_nodes:
+            self._reduce_identity_components_conn(conn, all_nodes)
+        self._identity_epoch = db_epoch
+
+    def _register_identity_edge(self, claim_id: str, left: str, right: str) -> None:
+        self._identity_edges[claim_id] = (left, right)
+        self._identity_node_claims.setdefault(left, set()).add(claim_id)
+        self._identity_node_claims.setdefault(right, set()).add(claim_id)
+
+    def _register_atomic_identity_claim(self, claim_id: str, subject_id: str) -> None:
+        self._atomic_identity_claims[claim_id] = subject_id
+        self._identity_node_claims.setdefault(subject_id, set()).add(claim_id)
+
+    def _unregister_identity_claim(self, claim_id: str) -> tuple[str, ...] | None:
+        pair = self._identity_edges.pop(claim_id, None)
+        if pair is not None:
+            for node in pair:
+                claim_set = self._identity_node_claims.get(node)
+                if claim_set is not None:
+                    claim_set.discard(claim_id)
+                    if not claim_set:
+                        self._identity_node_claims.pop(node, None)
+            return pair
+        subject_id = self._atomic_identity_claims.pop(claim_id, None)
+        if subject_id is not None:
+            claim_set = self._identity_node_claims.get(subject_id)
+            if claim_set is not None:
+                claim_set.discard(claim_id)
+                if not claim_set:
+                    self._identity_node_claims.pop(subject_id, None)
+            return (subject_id,)
+        return None
+
+    def _append_drafts_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        plugin_id: str,
+        plugin_version: str,
+        drafts: Sequence[ClaimDraft],
+        known_at_ns: int,
+        epoch: int,
+        reason: str,
+    ) -> tuple[tuple[ClaimView, ...], ReduceStats]:
+        inserted, keys, handles = self._insert_drafts_only_conn(
+            conn,
+            plugin_id=plugin_id,
+            plugin_version=plugin_version,
+            drafts=drafts,
+            known_at_ns=known_at_ns,
+            epoch=epoch,
+            reason=reason,
+        )
+        if not inserted:
+            return (), ReduceStats(keys_reduced=0, clusters_reduced=0, claims_read=0, epoch=epoch)
+        stats = self._reduce_local_conn(conn, keys, handles, epoch=epoch)
+        return inserted, stats
+
+    def _insert_drafts_only_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        plugin_id: str,
+        plugin_version: str,
+        drafts: Sequence[ClaimDraft],
+        known_at_ns: int,
+        epoch: int,
+        reason: str,
+    ) -> tuple[tuple[ClaimView, ...], set[tuple[str, str]], set[str]]:
+        keys = {(draft.subject_id, draft.predicate) for draft in drafts}
+        existing_refs_by_key_val = self._active_refs_by_key_value_conn(conn, keys)
+        pending: list[PendingClaim] = []
+        edges: list[tuple[str, str]] = []
+        batch_ids: list[str] = []
+        external_deps: set[str] = set()
+
+        for index, draft in enumerate(drafts):
+            key_val = (draft.subject_id, draft.predicate, _canonical_object_key(draft.object_value))
+            incoming_refs = frozenset(draft.evidence_refs)
+            existing_refs = existing_refs_by_key_val.get(key_val)
+            if existing_refs is not None and incoming_refs <= existing_refs:
+                continue
+            claim_id = _make_claim_id(
+                epoch=epoch,
+                index=index,
+                plugin_id=plugin_id,
+                plugin_version=plugin_version,
+                draft=draft,
+                known_at_ns=known_at_ns,
+            )
+            batch_ids.append(claim_id)
+            existing_refs_by_key_val.setdefault(key_val, set()).update(incoming_refs)
+            pending.append(
+                PendingClaim(
+                    claim_id=claim_id,
+                    kind=draft.kind,
+                    subject_id=draft.subject_id,
+                    predicate=draft.predicate,
+                    object_value=draft.object_value,
+                    plugin_id=plugin_id,
+                    plugin_version=plugin_version,
+                    confidence=draft.confidence,
+                    evidence_refs=draft.evidence_refs,
+                    valid_from_ns=draft.valid_from_ns,
+                    valid_until_ns=draft.valid_until_ns,
+                    known_at_ns=known_at_ns,
+                )
+            )
+            for dep in draft.depends_on:
+                edges.append((dep, claim_id))
+                external_deps.add(dep)
+
+        if not pending:
+            return (), set(), set()
+
+        self._validate_dependencies_conn(conn, external_deps, set(batch_ids))
+        inserted = self._store.insert_claims(
+            pending, edges=edges, reason=reason, epoch=epoch, connection=conn
+        )
+        affected_keys: set[tuple[str, str]] = set()
+        affected_handles: set[str] = set()
+        for claim in inserted:
+            affected_keys.add((claim.subject_id, claim.predicate))
+            if _is_atomic_identity_claim(claim.kind, claim.predicate):
+                self._register_atomic_identity_claim(claim.claim_id, claim.subject_id)
+                affected_handles.add(claim.subject_id)
+            elif _is_identity_claim(claim.kind, claim.predicate):
+                target = _extract_identity_target(claim.object_value)
+                if target is not None and target != claim.subject_id:
+                    self._register_identity_edge(claim.claim_id, claim.subject_id, target)
+                    affected_handles.add(claim.subject_id)
+                    affected_handles.add(target)
+            elif _is_label_claim(claim.kind, claim.predicate):
+                affected_handles.add(claim.subject_id)
+        return inserted, affected_keys, affected_handles
+
+    def _active_refs_by_key_value_conn(
+        self,
+        conn: sqlite3.Connection,
+        keys: set[tuple[str, str]],
+    ) -> dict[tuple[str, str, str], set[str]]:
+        existing = self._store.fetch_claims_for_keys(sorted(keys), connection=conn)
+        refs_map: dict[tuple[str, str, str], set[str]] = {}
+        for claim in existing:
+            if claim.status != "active":
+                continue
+            key_val = (claim.subject_id, claim.predicate, _canonical_object_key(claim.object_value))
+            refs_map.setdefault(key_val, set()).update(claim.evidence_refs)
+        return refs_map
+
+    def _validate_dependencies_conn(
+        self,
+        conn: sqlite3.Connection,
+        dep_ids: set[str],
+        batch_ids: set[str],
+    ) -> None:
+        external = sorted(dep_ids - batch_ids)
+        if not external:
+            return
+        found = self._store.fetch_claims(external, connection=conn)
+        found_by_id = {claim.claim_id: claim for claim in found}
+        missing = [dep for dep in external if dep not in found_by_id]
+        if missing:
+            raise ValidationError(f"claim depends_on unknown claim_ids: {missing}")
+        inactive = [dep for dep in external if found_by_id[dep].status != "active"]
+        if inactive:
+            raise ValidationError(f"claim depends_on non-active claim_ids: {inactive}")
+
+    def _bfs_propagate_conn(
+        self,
+        conn: sqlite3.Connection,
+        root_ids: Sequence[str],
+        *,
+        epoch: int,
+        reason: str,
+    ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        """Lattice-monotone BFS over `claim_edges` that terminates cleanly even on cycles."""
+        if not root_ids:
+            return (), ()
+        visited_rank: dict[str, int] = dict.fromkeys(root_ids, STATUS_RANK["plugin_revoked"])
+        final_status: dict[str, ClaimStatus] = {}
+        frontier: list[str] = list(root_ids)
+
+        while frontier:
+            children_map = self._store.fetch_children_edges(frontier, connection=conn)
+            candidates = sorted({cid for children in children_map.values() for cid in children})
+            if not candidates:
+                break
+            parent_statuses = self._store.fetch_parent_statuses(candidates, connection=conn)
+            updates: dict[str, ClaimStatus] = {}
+            for child_id in candidates:
+                parents = parent_statuses.get(child_id, {})
+                if not parents:
+                    continue
+                has_active_parent = any(st == "active" for st in parents.values())
+                target: ClaimStatus = "contested" if has_active_parent else "retracted"
+                prev_rank = visited_rank.get(child_id, -1)
+                if STATUS_RANK[target] > prev_rank:
+                    updates[child_id] = target
+            if not updates:
+                break
+            changed = self._store.update_statuses(
+                updates, reason=reason, epoch=epoch, connection=conn
+            )
+            if not changed:
+                break
+            next_frontier: list[str] = []
+            for cid, new_status in changed:
+                visited_rank[cid] = STATUS_RANK[new_status]
+                final_status[cid] = new_status
+                next_frontier.append(cid)
+            frontier = next_frontier
+
+        contested = tuple(sorted(cid for cid, st in final_status.items() if st == "contested"))
+        retracted = tuple(sorted(cid for cid, st in final_status.items() if st == "retracted"))
+        return contested, retracted
+
+    def _collect_affected_claims_conn(
+        self,
+        conn: sqlite3.Connection,
+        root_claims: Sequence[ClaimView],
+        contested_ids: Sequence[str],
+        retracted_ids: Sequence[str],
+    ) -> list[ClaimView]:
+        by_id: dict[str, ClaimView] = {claim.claim_id: claim for claim in root_claims}
+        missing_ids = sorted((set(contested_ids) | set(retracted_ids)) - set(by_id))
+        if missing_ids:
+            for claim in self._store.fetch_claims(missing_ids, connection=conn):
+                by_id[claim.claim_id] = claim
+        return list(by_id.values())
+
+    def _drop_invalidated_identity_edges(
+        self,
+        affected_claims: Sequence[ClaimView],
+    ) -> tuple[set[tuple[str, str]], set[str]]:
+        keys: set[tuple[str, str]] = set()
+        handles: set[str] = set()
+        for claim in affected_claims:
+            keys.add((claim.subject_id, claim.predicate))
+            nodes = self._unregister_identity_claim(claim.claim_id)
+            if nodes is not None:
+                handles.update(nodes)
+            elif _is_atomic_identity_claim(claim.kind, claim.predicate):
+                handles.add(claim.subject_id)
+            elif _is_identity_claim(claim.kind, claim.predicate):
+                target = _extract_identity_target(claim.object_value)
+                if target is not None and target != claim.subject_id:
+                    handles.add(claim.subject_id)
+                    handles.add(target)
+            elif _is_label_claim(claim.kind, claim.predicate):
+                handles.add(claim.subject_id)
+        return keys, handles
+
+    def _re_reduce_after_invalidation_conn(
+        self,
+        conn: sqlite3.Connection,
+        affected_claims: Sequence[ClaimView],
+        *,
+        epoch: int,
+    ) -> ReduceStats:
+        keys, handles = self._drop_invalidated_identity_edges(affected_claims)
+        return self._reduce_local_conn(conn, keys, handles, epoch=epoch)
+
+    def _reduce_local_conn(
+        self,
+        conn: sqlite3.Connection,
+        keys: set[tuple[str, str]],
+        handles: set[str],
+        *,
+        epoch: int,
+    ) -> ReduceStats:
+        keys_reduced, key_claims_read = self._reduce_keys_conn(conn, keys, epoch=epoch)
+        clusters_reduced, id_claims_read = self._reduce_identity_components_conn(conn, handles)
+        return ReduceStats(
+            keys_reduced=keys_reduced,
+            clusters_reduced=clusters_reduced,
+            claims_read=key_claims_read + id_claims_read,
+            epoch=epoch,
+        )
+
+    def _reduce_keys_conn(
+        self,
+        conn: sqlite3.Connection,
+        keys: set[tuple[str, str]],
+        *,
+        epoch: int,
+    ) -> tuple[int, int]:
+        if not keys:
+            return 0, 0
+        fetched = self._store.fetch_claims_for_keys(sorted(keys), connection=conn)
+        grouped: dict[tuple[str, str], list[ClaimView]] = {}
+        for claim in fetched:
+            grouped.setdefault((claim.subject_id, claim.predicate), []).append(claim)
+        views: list[StoredClaimView] = []
+        for key in sorted(grouped):
+            ordered = sorted(grouped[key], key=_reduction_sort_key)
+            winner = ordered[0]
+            status = winner.status
+            if (
+                key[1] in _LABEL_PREDICATES or winner.kind == "entity_label"
+            ) and status == "active":
+                active_values = {
+                    _canonical_object_key(claim.object_value)
+                    for claim in ordered
+                    if claim.status == "active"
+                }
+                if len(active_values) > 1:
+                    status = "contested"
+            views.append(
+                StoredClaimView(
+                    subject_id=key[0],
+                    predicate=key[1],
+                    kind=winner.kind,
+                    value=winner.object_value,
+                    winning_claim_id=winner.claim_id,
+                    status=status,
+                    epoch=epoch,
+                )
+            )
+        self._store.upsert_claim_views(views, connection=conn)
+        return len(views), len(fetched)
+
+    def _collect_touched_identity_scope(
+        self,
+        seed_handles: set[str],
+    ) -> tuple[set[str], set[str], set[str]]:
+        """Expand seed handles across both old clusters and active identity edges locally."""
+        visited_nodes: set[str] = set()
+        touched_clusters: set[str] = set()
+        touched_claim_ids: set[str] = set()
+        queue: deque[str] = deque(sorted(seed_handles))
+        while queue:
+            node = queue.popleft()
+            if node in visited_nodes:
+                continue
+            visited_nodes.add(node)
+            self._enqueue_old_cluster_members(node, visited_nodes, touched_clusters, queue)
+            for claim_id in self._identity_node_claims.get(node, ()):
+                touched_claim_ids.add(claim_id)
+                edge = self._identity_edges.get(claim_id)
+                if edge is not None:
+                    for neighbor in edge:
+                        if neighbor not in visited_nodes:
+                            queue.append(neighbor)
+        return visited_nodes, touched_clusters, touched_claim_ids
+
+    def _enqueue_old_cluster_members(
+        self,
+        node: str,
+        visited_nodes: set[str],
+        touched_clusters: set[str],
+        queue: deque[str],
+    ) -> None:
+        old_cluster_id = self._member_cluster_id.get(node)
+        if old_cluster_id is None or old_cluster_id in touched_clusters:
+            return
+        touched_clusters.add(old_cluster_id)
+        old_cluster = self._clusters_by_id.get(old_cluster_id)
+        if old_cluster is None:
+            return
+        for member in old_cluster.members:
+            if member not in visited_nodes:
+                queue.append(member)
+
+    def _evict_clusters(self, cluster_ids: set[str]) -> None:
+        for cluster_id in cluster_ids:
+            removed = self._clusters_by_id.pop(cluster_id, None)
+            if removed is None:
+                continue
+            for member in removed.members:
+                self._member_cluster_id.pop(member, None)
+
+    def _reduce_identity_components_conn(
+        self,
+        conn: sqlite3.Connection,
+        seed_handles: set[str],
+    ) -> tuple[int, int]:
+        if not seed_handles:
+            return 0, 0
+        nodes, old_clusters, claim_ids = self._collect_touched_identity_scope(seed_handles)
+        self._evict_clusters(old_clusters)
+
+        active_edges = [
+            self._identity_edges[cid] for cid in sorted(claim_ids) if cid in self._identity_edges
+        ]
+        components = _union_find_components(nodes, active_edges)
+        subject_claims = self._store.fetch_claims_for_subjects(
+            sorted(nodes), status="active", connection=conn
+        )
+        labels_by_subject: dict[str, list[ClaimView]] = {}
+        for claim in subject_claims:
+            if _is_label_claim(claim.kind, claim.predicate):
+                labels_by_subject.setdefault(claim.subject_id, []).append(claim)
+
+        clusters_written = 0
+        for members in components:
+            member_set = set(members)
+            comp_claim_ids = [cid for cid in claim_ids if self._claim_in_component(cid, member_set)]
+            comp_labels = [
+                claim for member in members for claim in labels_by_subject.get(member, ())
+            ]
+            if not comp_claim_ids and not comp_labels:
+                continue
+            cluster = _build_cluster(members, comp_claim_ids, comp_labels)
+            self._clusters_by_id[cluster.cluster_id] = cluster
+            for member in cluster.members:
+                self._member_cluster_id[member] = cluster.cluster_id
+            clusters_written += 1
+        return clusters_written, len(subject_claims)
+
+    def _claim_in_component(self, claim_id: str, member_set: set[str]) -> bool:
+        edge = self._identity_edges.get(claim_id)
+        if edge is not None:
+            return edge[0] in member_set or edge[1] in member_set
+        subj = self._atomic_identity_claims.get(claim_id)
+        return subj is not None and subj in member_set
+
+    def _expand_query_entities(self, query: AssociativeQuery) -> dict[str, frozenset[str]]:
+        requested = set(query.entity_ids) | set(query.co_present_entities)
+        if not requested:
+            return {}
+        by_folded_member: dict[str, frozenset[str]] = {}
+        for cluster in self._clusters_by_id.values():
+            folded = frozenset(recall_fold(member) for member in cluster.members)
+            for item in folded:
+                by_folded_member[item] = folded
+        return {
+            entity: by_folded_member.get(recall_fold(entity), frozenset({recall_fold(entity)}))
+            for entity in requested
+        }

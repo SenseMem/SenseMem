@@ -1189,10 +1189,12 @@ class OpenAICompletion(OpenAIClient):
             request = self._requests.json_request(
                 prompts.MEDIA_DIAGNOSTIC_PROMPT, text, schema="media_selection"
             )
-            request[output_limit_parameter(self._generation_model)] = min(
-                self._generation_max_tokens or self._generation_media_max_tokens,
-                self._generation_media_max_tokens,
-            )
+            # An unset generation_max_tokens means the provider owns the output limit; some
+            # OpenAI-compatible endpoints reject either limit field outright.
+            if self._generation_max_tokens is not None:
+                request[output_limit_parameter(self._generation_model)] = min(
+                    self._generation_max_tokens, self._generation_media_max_tokens
+                )
             create = self._client("generation").chat.completions.create
             response = None
             span.set_attribute("sensemem.grounding.media_diagnosis.truncated", False)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncGenerator, Awaitable, Generator
-from concurrent.futures import Executor, Future, ThreadPoolExecutor
+from concurrent.futures import Executor, Future
 from contextlib import suppress
 from contextvars import Context, copy_context
 from typing import TYPE_CHECKING, Protocol, TypeVar, runtime_checkable
@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Protocol, TypeVar, runtime_checkable
 from opentelemetry import trace
 from opentelemetry.trace import StatusCode
 
+from sensemem._executors import borrow_process_stream_worker
 from sensemem.api.errors import exception_response
 from sensemem.api.responses import AnswerResponse
 from sensemem.records import AnswerChunk, AnswerResult
@@ -53,9 +54,7 @@ async def stream_answer_response(
 ) -> StreamingResponse:
     """Borrow one pinned worker, prefetch the first chunk, and return the SSE response."""
     worker: Executor = (
-        stream_workers.borrow()
-        if stream_workers is not None
-        else ThreadPoolExecutor(max_workers=1, thread_name_prefix="sensemem-stream")
+        stream_workers.borrow() if stream_workers is not None else borrow_process_stream_worker()
     )
     context = copy_context()
     try:
@@ -212,12 +211,17 @@ async def _close_answer_stream(
 
 
 def _answer_event(chunk: AnswerChunk) -> bytes:
-    if chunk.result is None:
-        payload: dict[str, object] = {"text": chunk.text}
-        event = "delta"
-    else:
-        payload = AnswerResponse.model_validate(chunk.result).model_dump(mode="json")
+    if chunk.result is not None:
+        payload: dict[str, object] = AnswerResponse.model_validate(chunk.result).model_dump(
+            mode="json"
+        )
         event = "result"
+    elif chunk.status is not None:
+        payload = {"status": chunk.status}
+        event = "status"
+    else:
+        payload = {"text": chunk.text}
+        event = "delta"
     return _sse_event(event, payload)
 
 

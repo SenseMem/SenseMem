@@ -53,7 +53,7 @@ DEFAULT_FULL_CONTEXT_CHARS = 24_000
 DEFAULT_INGEST_MODE = "add"
 
 
-INGEST_MODES = (DEFAULT_INGEST_MODE, "capture")
+INGEST_MODES = (DEFAULT_INGEST_MODE, "capture", "stream")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -217,7 +217,7 @@ def build_parser(prog: str | None) -> argparse.ArgumentParser:
         help=(
             "comma-separated evaluation arms: sensemem (the product), blind (no evidence), "
             "full-context (corpus stuffed into the prompt), random (shuffled candidates, "
-            "retrieval metrics only), progressive (browse_timeline + search_events + zoom_in). "
+            "retrieval metrics only), progressive (list + search_context + search + zoom_evidence_span). "
             "Baseline arms share one ingest and are never official."
         ),
     )
@@ -240,9 +240,9 @@ def build_parser(prog: str | None) -> argparse.ArgumentParser:
         choices=INGEST_MODES,
         default=None,
         help=(
-            "how memories reach the store: add (Memory.add_many/add, the strong default) or "
-            "capture (Memory.capture then Memory.settle, so capture acknowledgement and "
-            "time-to-searchable are measured against a real run)"
+            "how memories reach the store: add (Memory.add_many/add, the strong default), "
+            "capture (Memory.add per item then Memory.optimize), or stream "
+            "(Memory.add per item with ObservationContext then Memory.optimize)"
         ),
     )
     parser.add_argument(

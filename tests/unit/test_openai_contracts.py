@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import cast
 
 import httpx2 as httpx
+import openai
 import pytest
 from fixtures.openai import make_asset as _asset
 from fixtures.openai import sdk_client as _sdk_client
@@ -21,7 +22,6 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-import sensemem.recipes as recipes
 from sensemem import (
     EventObservation,
     EventSegment,
@@ -621,10 +621,10 @@ def test_json_stream_close_failure_preserves_usage_and_primary_refusal(
     provider.shutdown()
 
 
-def test_declarative_strict_protocol_reaches_real_planner(
+def test_declarative_strict_protocol_reaches_real_generation(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    schemas = []
+    schemas: list[str] = []
 
     def respond(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/embeddings"):
@@ -636,11 +636,26 @@ def test_declarative_strict_protocol_reaches_real_planner(
                 },
             )
         body = json.loads(request.content)
-        if not body.get("stream"):
-            schemas.append(body["response_format"]["json_schema"]["name"])
-            return _reply('{"shape":"point","steps":[{"op":"similar","query":"toolbox","k":1}]}')
+        schemas.append(body["response_format"]["json_schema"]["name"])
         chunks = [
-            {"choices": [{"index": 0, "delta": {"content": "blue"}, "finish_reason": "stop"}]},
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {
+                            "content": json.dumps(
+                                {
+                                    "draft": {
+                                        "kind": "source_ids",
+                                        "evidence_labels": ["E1"],
+                                    }
+                                }
+                            )
+                        },
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
             {
                 "choices": [],
                 "usage": {"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7},
@@ -653,18 +668,22 @@ def test_declarative_strict_protocol_reaches_real_planner(
         )
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as transport:
-        monkeypatch.setattr(recipes, "_openai_client", lambda **_kwargs: _sdk_client(transport))
+        monkeypatch.setattr(openai, "OpenAI", lambda **_kwargs: _sdk_client(transport))
         with Memory.from_config(
             {
                 "data_dir": tmp_path,
                 "embedding": {"provider": "openai", "dimension": 2},
-                "generation": {"provider": "openai", "response_format": "json_schema"},
-                "settings": {"recall_planning": True},
+                "generation": {
+                    "provider": "openai",
+                    "response_format": "json_schema",
+                    "answer_format": "structured",
+                    "source_metadata_key": "document_id",
+                },
             }
         ) as memory:
-            memory.add("The toolbox is blue.")
-            assert memory.ask("What color is the toolbox?").answer == "blue"
-    assert schemas == ["recall_plan"]
+            memory.add("The toolbox is blue.", metadata={"document_id": "blue-doc"})
+            assert "blue-doc" in memory.ask("What color is the toolbox?").answer
+    assert len(schemas) == 1
 
 
 def test_strict_protocol_is_not_downgraded_after_provider_rejection() -> None:

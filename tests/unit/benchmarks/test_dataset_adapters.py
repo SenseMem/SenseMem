@@ -34,7 +34,6 @@ from sensemem.benchmarks.supermemory_vqa import (
     load_supermemory_vqa,
 )
 from sensemem.benchmarks.task_catalog import TASKS, expand
-from sensemem.kernel.temporal import query_temporal_range
 from sensemem.kernel.validation import MAX_TEXT_CHARACTERS
 
 
@@ -716,11 +715,6 @@ def test_question_clock_precedes_corpus_fallback(
     )
     anchored = _with_corpus_reference(unit).questions[0]
     assert anchored.reference_at == datetime(*expected, tzinfo=timezone.utc)
-    if expected == (2024, 5, 2):
-        assert query_temporal_range("last week", anchored.reference_at) == (
-            datetime(2024, 4, 22, tzinfo=timezone.utc),
-            datetime(2024, 4, 29, tzinfo=timezone.utc),
-        )
     # Re-anchoring cannot replace an already resolved question clock.
     assert _with_corpus_reference(_with_corpus_reference(unit)) == _with_corpus_reference(unit)
 

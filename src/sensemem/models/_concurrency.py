@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Iterator, Sequence
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from contextlib import contextmanager, nullcontext
-from contextvars import copy_context
+from concurrent.futures import FIRST_COMPLETED, Future, wait
+from contextlib import contextmanager
 from typing import TypeVar
 
+from sensemem._executors import submit_model_work
 from sensemem.exceptions import ModelError
 
 _T = TypeVar("_T")
@@ -18,35 +18,28 @@ def ordered_calls(
     calls: Sequence[Callable[[], _T]],
     *,
     concurrency: int = 4,
-    executor: ThreadPoolExecutor | None = None,
 ) -> tuple[_T, ...]:
     """Run ``calls`` with bounded concurrency, preserving input order and draining on failure."""
-    if not calls or (len(calls) < 2 and executor is None):
+    if len(calls) < 2:
         return tuple(call() for call in calls)
-    pool_ctx = (
-        nullcontext(executor)
-        if executor is not None
-        else ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="sensemem-model")
-    )
-    with pool_ctx as pool:
-        futures: list[Future[_T]] = []
-        pending: set[Future[_T]] = set()
-        try:
-            for call in calls:
-                if len(pending) == concurrency:
-                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
-                    for completed in done:
-                        completed.result()
-                future = pool.submit(copy_context().run, call)
-                futures.append(future)
-                pending.add(future)
-            return tuple(future.result() for future in futures)
-        finally:
-            # Ensure every started worker finishes before the caller releases shared inputs.
-            for future in pending:
-                future.cancel()
-            if pending:
-                wait(pending)
+    futures: list[Future[_T]] = []
+    pending: set[Future[_T]] = set()
+    try:
+        for call in calls:
+            if len(pending) == concurrency:
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for completed in done:
+                    completed.result()
+            future = submit_model_work(call)
+            futures.append(future)
+            pending.add(future)
+        return tuple(future.result() for future in futures)
+    finally:
+        # Ensure every started worker finishes before the caller releases shared inputs.
+        for future in pending:
+            future.cancel()
+        if pending:
+            wait(pending)
 
 
 class LifecycleGate:

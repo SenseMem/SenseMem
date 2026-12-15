@@ -13,10 +13,8 @@ SenseMem's built-in model instructions and text composers live in [`src/sensemem
 | `agent.py` | The bundled agent's default system instructions. |
 | `embedding.py` | Checkpoint-defined query and document prefixes. |
 | `reranking.py` | The checkpoint classification template and media-query fallback text. |
-| `tools.py` | Descriptions of the SDK's bundled progressive-recall and read/write tools. |
+| `tools.py` | Descriptions of agent memory and read/write tools. |
 | `mcp.py` | MCP server instructions, tool descriptions, parameter guidance, and resource descriptions. |
-
-The local audio/video demo keeps its own prompts outside the package in `examples/live/models.py`.
 
 Prompt components are pure: they do not open storage, call a model, or import the kernel, provider adapters, API transports, or benchmark package. The kernel decides retrieval scope, budgets, evidence membership, and authority; components render those decisions and adapters encode them in the provider's request format.
 

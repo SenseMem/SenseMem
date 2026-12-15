@@ -1,13 +1,8 @@
 """The SenseMem product command line: one process, one operation, one JSON document.
 
-Every command dispatches to the Memory operation of the same name, or to the /v1 route a
-running owner already serves. This module owns argument decoding, output encoding, and process
-lifecycle. It owns no routing, retrieval, persistence, provider selection, or defaults of its own,
-and no error policy beyond mapping the shared error codes onto stable exit statuses.
-
-Composition is never implicit: exactly one of --app, --embedder, or --url must be
-given. There is no default and no environment fallback, which is this surface's analogue of
-Memory requiring embedder as a keyword with no default.
+Every command dispatches to the converged Memory operation of the same name, or to the /v1 route
+a running owner already serves. Composition is never implicit: exactly one of --app, --config,
+or --url must be given.
 """
 
 from __future__ import annotations
@@ -17,37 +12,45 @@ import inspect
 import json
 import math
 import sys
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import Field, asdict
 from datetime import datetime
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import ClassVar, Protocol, TextIO, TypeAlias, TypeVar, cast
+from typing import ClassVar, Protocol, TextIO, TypeAlias, cast
 from urllib.parse import quote, urlencode
 
 from pydantic import BaseModel
 from pydantic import ValidationError as PydanticValidationError
 
-import sensemem.recipes as recipes
-from sensemem._resources import Closable, close_quietly
 from sensemem.api.client import JsonDocument as _Document
 from sensemem.api.client import RemoteFailure, request_json
 from sensemem.api.content import StrictModel, decode_input_part
 from sensemem.api.errors import error_envelope
 from sensemem.api.responses import (
-    CompactionResponse,
-    EntityResponse,
-    LiveWindowSnapshotResponse,
+    BackfillReportResponse,
+    BreakerSnapshotResponse,
+    ChannelSliceResponse,
+    ClockReportResponse,
+    ContextAskResponse,
+    EventSpanResponse,
+    EvidenceRetentionResponse,
     MemoryResponse,
-    OperateResponse,
-    RetentionResponse,
+    RecallHitResponse,
+    RevocationReportResponse,
+    SalienceSnapshotResponse,
     SearchHitResponse,
     StatsResponse,
-    TimelineEntryResponse,
-    zoom_response,
+    channel_slice_response,
+    claim_view_response,
+    evidence_flush_response,
+    plugin_execution_response,
+    plugin_manifest_response,
 )
+from sensemem.api.schemas import ClaimDraftInput, StreamFrameRequest
+from sensemem.configuration import MemorySpec, build_memory_composition
 from sensemem.content import ContentAtom, ContentInput
 from sensemem.exceptions import (
     RETRYABLE_REASONS,
@@ -62,19 +65,11 @@ from sensemem.exceptions import (
 from sensemem.infrastructure.local._lock import DataDirectoryInUseError, DataDirectoryLock
 from sensemem.kernel.contracts import declared_capabilities
 from sensemem.memory import Memory
-from sensemem.models.base import (
-    EmbeddingBackend,
-    GenerationBackend,
-    RerankingBackend,
-    SpeechBackend,
-    TranscriptionBackend,
-    VisionDescriptionBackend,
-)
-from sensemem.records import EntityState, MemoryRecord, RetentionPolicy, SearchHit
+from sensemem.plugin_abi import AssociativeQuery, ClaimStatus, TriggerTier, json_ready_value
+from sensemem.records import MemoryRecord, SearchHit
 from sensemem.settings import MemorySettings
 from sensemem.spatial import ObservationContext, RetrievalScope
-from sensemem.stream_values import StreamChunk, StreamInput
-from sensemem.types import EventLevel, MemoryCategory, ZoomResolution
+from sensemem.types import MemoryCategory
 
 
 class _DataclassInstance(Protocol):
@@ -105,30 +100,26 @@ DATA_DIR_IN_USE_EXIT_CODE = 9
 DOCTOR = "doctor"
 _QUERY_METAVAR: Mapping[str, str] = {
     "add": "TEXT",
-    "capture": "TEXT",
     "search": "QUERY",
-    "search-events": "QUERY",
     "ask": "QUESTION",
 }
 _DEFAULT_REMOTE_TIMEOUT_SECONDS = 30.0
-_SLOTS: tuple[str, ...] = (
-    "embedder",
-    "answerer",
-    "transcriber",
-    "vision",
-)
-_OPTIONAL_SLOTS: tuple[str, ...] = _SLOTS[1:]
-_MEMORY_KEYWORDS: Mapping[str, str] = {"vision": "vision_describer"}
 _TUNING: tuple[str, ...] = (
-    "index_speech",
     "minimum_relevance",
     "ambiguity_margin",
     "decay_half_life_days",
 )
 _STDIN = "-"
+_TRIGGER_TIERS: tuple[TriggerTier, ...] = (
+    "hot_path",
+    "boundary",
+    "seal_time",
+    "idle_backfill",
+    "lazy_read_time",
+)
+_CLAIM_STATUSES: tuple[ClaimStatus, ...] = ("active", "contested", "retracted", "plugin_revoked")
 
 _Atom: TypeAlias = tuple[str, str]
-_BackendT = TypeVar("_BackendT", bound=Closable)
 
 
 class _Stdin:
@@ -230,12 +221,12 @@ def _describe_composition(arguments: argparse.Namespace) -> _Document:
             reason="option_not_applicable",
             subject="--timeout",
         )
-    if arguments.embedder is None:
-        _reject_embedder_only_options(arguments)
-    if arguments.app is None and arguments.embedder is None and arguments.url is None:
+    if arguments.config is None:
+        _reject_config_only_options(arguments)
+    if arguments.app is None and arguments.config is None and arguments.url is None:
         raise _CompositionError(
-            "no composition was given; pass exactly one of --app MODULE:ATTR, --embedder NAME "
-            f"({_recipes()}), or --url URL. There is no default and no environment fallback.",
+            "no composition was given; pass exactly one of --app MODULE:ATTR, "
+            "--config JSON_OR_PATH, or --url URL. There is no default and no environment fallback.",
             reason="composition_missing",
         )
     if arguments.url is not None:
@@ -251,72 +242,58 @@ def _describe_composition(arguments: argparse.Namespace) -> _Document:
             "data_dir": None,
             "app": {"module": module_name, "attribute": attribute},
         }
-    document: _Document = {
-        "source": f"--embedder {arguments.embedder}",
-        "data_dir": str(_data_dir(arguments)),
+    spec = _resolved_memory_spec(arguments)
+    return {
+        "source": "--config",
+        "data_dir": str(spec.data_dir.expanduser().resolve()),
+        "config": spec.model_dump(mode="json"),
     }
-    with _composing():
-        for slot in _SLOTS:
-            name = getattr(arguments, slot)
-            if name is None:
-                document[slot] = None
-                continue
-            recipes.require_slot(name, slot)
-            document[slot] = recipes.describe(name)
-    return document
 
 
-def _reject_embedder_only_options(arguments: argparse.Namespace) -> None:
-    """--app and --url compose elsewhere, so a knob meant for a recipe must not be ignored."""
+def _reject_config_only_options(arguments: argparse.Namespace) -> None:
     given = [
         f"--{name.replace('_', '-')}"
-        for name in ("data_dir", *_OPTIONAL_SLOTS, *_TUNING)
+        for name in ("data_dir", *_TUNING)
         if getattr(arguments, name) != _MEMORY_DEFAULTS[name]
     ]
     if given:
         owner = "the application" if arguments.app is not None else "the running owner"
         raise _CompositionError(
-            f"{', '.join(given)} apply to --embedder compositions; {owner} owns them here",
+            f"{', '.join(given)} apply to --config compositions; {owner} owns them here",
             reason="option_not_applicable",
             subject=given[0],
         )
 
 
+def _resolved_memory_spec(arguments: argparse.Namespace) -> MemorySpec:
+    with _composing("--config"):
+        raw = _json_source(arguments.config, _stdin(arguments))
+        if not isinstance(raw, dict):
+            raise ValidationError("--config must decode to a JSON object")
+        spec_dict: dict[str, object] = dict(raw)
+        if arguments.data_dir != _MEMORY_DEFAULTS["data_dir"]:
+            spec_dict["data_dir"] = arguments.data_dir
+        raw_settings = spec_dict.get("settings")
+        settings_dict: dict[str, object] = (
+            dict(raw_settings) if isinstance(raw_settings, Mapping) else {}
+        )
+        for name in _TUNING:
+            val = getattr(arguments, name)
+            if val != _MEMORY_DEFAULTS[name]:
+                settings_dict[name] = val
+        if settings_dict:
+            spec_dict["settings"] = settings_dict
+        try:
+            return MemorySpec.model_validate(spec_dict)
+        except PydanticValidationError as error:
+            raise ValidationError(error.errors()[0]["msg"]) from None
+
+
 def _open_memory(arguments: argparse.Namespace) -> Memory:
     if arguments.app is not None:
         return _application_memory(arguments.app)
-    created: list[Closable] = []
-
-    def build(factory: Callable[[str], _BackendT], name: str | None) -> _BackendT | None:
-        if name is None:
-            return None
-        backend = factory(name)
-        created.append(backend)
-        return backend
-
-    try:
-        with _composing():
-            embedder = recipes.embedder(arguments.embedder)
-            created.append(embedder)
-            answerer = build(recipes.answerer, arguments.answerer)
-            transcriber = build(recipes.transcriber, arguments.transcriber)
-            vision_describer = build(recipes.vision, arguments.vision)
-        return Memory(
-            _data_dir(arguments),
-            embedder=embedder,
-            answerer=answerer,
-            transcriber=transcriber,
-            vision_describer=vision_describer,
-            settings=MemorySettings(
-                index_speech=arguments.index_speech,
-                minimum_relevance=arguments.minimum_relevance,
-                ambiguity_margin=arguments.ambiguity_margin,
-                decay_half_life_days=arguments.decay_half_life_days,
-            ),
-        )
-    except BaseException:
-        close_quietly(*created)
-        raise
+    spec = _resolved_memory_spec(arguments)
+    return Memory.from_config(spec)
 
 
 @contextmanager
@@ -384,8 +361,8 @@ def _composing(subject: str | None = None) -> Iterator[None]:
         raise _CompositionError(message, reason="composition_failed", subject=subject) from error
 
 
-def _data_dir(arguments: argparse.Namespace) -> Path:
-    return Path(arguments.data_dir).expanduser().resolve()
+def _data_dir(spec: MemorySpec) -> Path:
+    return spec.data_dir.expanduser().resolve()
 
 
 # doctor
@@ -395,22 +372,21 @@ def _doctor(arguments: argparse.Namespace, composition: _Document) -> _Document:
     report: _Document = {"source": composition["source"]}
     data_dir: Path | None = None
     state = "owned by the application"
-    loaded: dict[str, Closable] = {}
     capabilities: _Document | None = None
     if arguments.app is not None:
         report["app"] = composition["app"]
         report["probe"] = "resolved, not called"
         _application_target_exists(arguments.app)
     else:
-        data_dir = _data_dir(arguments)
+        spec = _resolved_memory_spec(arguments)
+        data_dir = _data_dir(spec)
         state = _data_dir_state(data_dir)
+        report["config"] = spec.model_dump(mode="json")
+        built = build_memory_composition(spec)
         try:
-            for slot in _SLOTS:
-                name = getattr(arguments, slot)
-                report[slot] = None if name is None else _probe(name, slot, loaded)
-            capabilities = _doctor_capabilities(loaded)
+            capabilities = _doctor_capabilities(built.plugins)
         finally:
-            close_quietly(*loaded.values())
+            built.close()
     return {
         "version": _installed_version(),
         "python": ".".join(str(part) for part in sys.version_info[:3]),
@@ -421,26 +397,20 @@ def _doctor(arguments: argparse.Namespace, composition: _Document) -> _Document:
     }
 
 
-def _doctor_capabilities(loaded: Mapping[str, object]) -> _Document | None:
-    """Declare what the probed backends can do, without opening the store Memory would."""
-    embedder = loaded.get("embedder")
-    if not isinstance(embedder, EmbeddingBackend):
+def _doctor_capabilities(plugins: object) -> _Document | None:
+    """Declare what the built backends can do, without opening the store Memory would."""
+    from sensemem.plugins import MemoryPlugins
+
+    if not isinstance(plugins, MemoryPlugins):
         return None
-    answerer = loaded.get("answerer")
-    transcriber = loaded.get("transcriber")
-    vision = loaded.get("vision")
-    reranker = loaded.get("reranker")
     try:
         capabilities = declared_capabilities(
-            embedder=embedder,
-            answerer=answerer if isinstance(answerer, GenerationBackend) else None,
-            transcriber=(
-                transcriber
-                if isinstance(transcriber, (SpeechBackend, TranscriptionBackend))
-                else None
-            ),
-            vision_describer=vision if isinstance(vision, VisionDescriptionBackend) else None,
-            reranker=reranker if isinstance(reranker, RerankingBackend) else None,
+            embedder=plugins.embedder,
+            answerer=plugins.answerer,
+            transcriber=plugins.transcriber,
+            vision_describer=plugins.vision_describer,
+            face_analyzer=plugins.face_analyzer,
+            reranker=plugins.reranker,
         )
     except SenseMemError:
         return None
@@ -451,61 +421,6 @@ def _application_target_exists(spec: str) -> None:
     module_name, attribute = _application_target(spec)
     with _composing(spec), _cwd_import_path():
         getattr(import_module(module_name), attribute)
-
-
-def _load_recipe(slot: str, name: str) -> Closable:
-    if slot == "embedder":
-        return recipes.embedder(name, load=True)
-    if slot == "answerer":
-        return recipes.answerer(name, load=True)
-    if slot == "transcriber":
-        return recipes.transcriber(name, load=True)
-    if slot == "vision":
-        return recipes.vision(name, load=True)
-    raise ValidationError(f"unknown slot: {slot}")
-
-
-def _probe(name: str, slot: str, loaded: dict[str, Closable]) -> _Document:
-    """Construct one recipe with its loader exercised, keeping it for the capability summary."""
-    document: _Document = dict(recipes.describe(name))
-    document["probe"] = recipes.probe(name)
-    try:
-        backend = _load_recipe(slot, name)
-    except ImportError as error:
-        document.update(loader="failed", reason="missing_dependency", detail=error.name)
-        return document
-    except Exception as error:
-        reason = error.reason if isinstance(error, SenseMemError) else "load_failed"
-        document.update(
-            loader="failed",
-            reason=reason,
-            detail=" ".join(str(error).split()) or type(error).__name__,
-        )
-        return document
-    loaded[slot] = backend
-    document["loader"] = "ok"
-    _append_backend_probe_fields(document, backend)
-    return document
-
-
-def _append_backend_probe_fields(document: _Document, backend: Closable) -> None:
-    if isinstance(backend, EmbeddingBackend):
-        document["embedding_model"] = backend.embedding_model
-        document["embedding_space"] = backend.embedding_space
-        document["embedding_dimension"] = backend.embedding_dimension
-        document["embedding_modalities"] = sorted(
-            modality.value for modality in backend.embedding_capabilities
-        )
-    if isinstance(backend, GenerationBackend):
-        document["generation_modalities"] = sorted(
-            modality.value for modality in backend.generation_capabilities
-        )
-    if isinstance(backend, (SpeechBackend, TranscriptionBackend)):
-        document["transcription_model"] = backend.transcription_model
-        document["transcription_space"] = backend.transcription_space
-        document["transcription_modalities"] = sorted(
-            modality.value for modality in backend.transcription_capabilities
-        )
 
 
 def _data_dir_state(data_dir: Path) -> str:
@@ -539,20 +454,7 @@ def _add(memory: Memory, arguments: argparse.Namespace) -> _Document:
             metadata=_metadata_value(_json_source(arguments.metadata, stdin)),
             memory_type=MemoryCategory(arguments.memory_type),
             context=_observation_context(_json_source(arguments.context, stdin)),
-        )
-    )
-
-
-def _capture(memory: Memory, arguments: argparse.Namespace) -> _Document:
-    stdin = _stdin(arguments)
-    return _memory_document(
-        memory.capture(
-            _content_input(arguments),
-            occurred_at=_optional_time(arguments.occurred_at, "occurred_at"),
-            occurred_end=_optional_time(arguments.occurred_end, "occurred_end"),
-            metadata=_metadata_value(_json_source(arguments.metadata, stdin)),
-            memory_type=MemoryCategory(arguments.memory_type),
-            context=_observation_context(_json_source(arguments.context, stdin)),
+            defer=arguments.defer,
         )
     )
 
@@ -573,28 +475,8 @@ def _add_many(memory: Memory, arguments: argparse.Namespace) -> _Document:
                 metadata=[_metadata_value(item.get("metadata")) for item in items],
                 memory_type=MemoryCategory(arguments.memory_type),
                 context=[_observation_context(item.get("context")) for item in items],
+                defer=arguments.defer,
             )
-        ]
-    }
-
-
-def _add_stream(memory: Memory, arguments: argparse.Namespace) -> _Document:
-    memory_type = MemoryCategory(arguments.memory_type)
-    inputs = (
-        StreamInput(
-            _parts_input(item["content"]),
-            occurred_at=_optional_time(item.get("occurred_at"), "occurred_at"),
-            occurred_end=_optional_time(item.get("occurred_end"), "occurred_end"),
-            metadata=_metadata_value(item.get("metadata")),
-            memory_type=memory_type,
-            context=_observation_context(item.get("context")),
-        )
-        for item in _jsonl_stream(arguments.source, _stdin(arguments))
-    )
-    return {
-        "memories": [
-            _memory_document(record)
-            for record in memory.add_stream(inputs, capture=arguments.capture)
         ]
     }
 
@@ -623,6 +505,9 @@ def _ask(memory: Memory, arguments: argparse.Namespace) -> _Document:
         memory_type=_optional_memory_type(arguments),
         reference_at=_optional_time(arguments.reference_at, "reference_at"),
         scope=_retrieval_scope(_json_source(arguments.scope, _stdin(arguments))),
+        answer_policy=arguments.answer_policy,
+        writeback=getattr(arguments, "writeback", None),
+        progressive_zoom=getattr(arguments, "progressive_zoom", None),
     )
     return {
         "answer": result.answer,
@@ -636,34 +521,6 @@ def _ask(memory: Memory, arguments: argparse.Namespace) -> _Document:
 
 def _get(memory: Memory, arguments: argparse.Namespace) -> _Document:
     return _memory_document(memory.get(arguments.memory_id))
-
-
-def _settle(memory: Memory, arguments: argparse.Namespace) -> _Document:
-    return {
-        "settled": memory.settle(
-            limit=arguments.limit,
-            max_attempts=arguments.max_attempts,
-            memory_ids=tuple(arguments.memory_ids) or None,
-        )
-    }
-
-
-def _pending_captures(memory: Memory, arguments: argparse.Namespace) -> _Document:
-    return {
-        "pending": [
-            {
-                "memory_id": pending.memory_id,
-                "enqueued_at": _encode_time(pending.enqueued_at),
-                "attempts": pending.attempts,
-                "last_error": pending.last_error,
-                "awaiting": pending.awaiting,
-            }
-            for pending in memory.pending_captures(
-                limit=arguments.limit,
-                memory_ids=tuple(arguments.memory_ids) or None,
-            )
-        ]
-    }
 
 
 def _list(memory: Memory, arguments: argparse.Namespace) -> _Document:
@@ -688,159 +545,224 @@ def _reindex(memory: Memory, _arguments: argparse.Namespace) -> _Document:
 
 def _optimize(memory: Memory, _arguments: argparse.Namespace) -> _Document:
     memory.optimize()
-    return {}
+    return {"ok": True}
 
 
-def _timeline(memory: Memory, arguments: argparse.Namespace) -> _Document:
-    entries = memory.browse_timeline(
-        start=_optional_time(arguments.start, "start"),
-        end=_optional_time(arguments.end, "end"),
-        level=None if arguments.level is None else EventLevel(arguments.level),
-        stream_id=arguments.stream_id,
-        include_live=arguments.include_live,
-        limit=arguments.limit,
+def _ingest_frame(memory: Memory, arguments: argparse.Namespace) -> _Document:
+    payload = _stream_frame_payload(arguments)
+    try:
+        request = StreamFrameRequest.model_validate(payload)
+    except PydanticValidationError as error:
+        raise ValidationError(error.errors()[0]["msg"]) from None
+    memory.ingest_frame(request.to_frame())
+    return {"ok": True}
+
+
+def _flush_evidence(memory: Memory, arguments: argparse.Namespace) -> _Document:
+    report = memory.flush_evidence(
+        arguments.stream_id,
+        before_mono_ns=arguments.before_mono_ns,
     )
+    return _dump_model(evidence_flush_response(report))
+
+
+def _clocks(memory: Memory, _arguments: argparse.Namespace) -> _Document:
+    reports = memory.evidence_clock_report()
     return {
-        "entries": [_dump_model(TimelineEntryResponse.model_validate(entry)) for entry in entries]
-    }
-
-
-def _search_events(memory: Memory, arguments: argparse.Namespace) -> _Document:
-    result = memory.search_events(
-        _content_input(arguments),
-        limit=arguments.limit,
-        level=None if arguments.level is None else EventLevel(arguments.level),
-        occurred_from=_optional_time(arguments.occurred_from, "occurred_from"),
-        occurred_until=_optional_time(arguments.occurred_until, "occurred_until"),
-        stream_id=arguments.stream_id,
-        include_live=arguments.include_live,
-    )
-    return {
-        "hits": [_memory_document(hit) for hit in result.hits],
-        "trace": None if result.trace is None else asdict(result.trace),
-    }
-
-
-def _live_window(memory: Memory, arguments: argparse.Namespace) -> _Document:
-    snapshots = memory.live_window(stream_id=arguments.stream_id)
-    return {
-        "snapshots": [
-            _dump_model(LiveWindowSnapshotResponse.model_validate(snap)) for snap in snapshots
-        ]
-    }
-
-
-def _zoom(memory: Memory, arguments: argparse.Namespace) -> _Document:
-    result = memory.zoom_in(
-        arguments.event_id,
-        start_ms=arguments.start_ms,
-        end_ms=arguments.end_ms,
-        resolution=ZoomResolution(arguments.resolution),
-        fps=arguments.fps,
-        max_frames=arguments.max_frames,
-    )
-    return _dump_model(zoom_response(result))
-
-
-def _operate(memory: Memory, arguments: argparse.Namespace) -> _Document:
-    payload = _read_source(arguments.operation, _stdin(arguments))
-    outcome = memory.operate(
-        payload,
-        evidence_ids=tuple(arguments.evidence_ids) if arguments.evidence_ids else None,
-        query=arguments.query,
-    )
-    return _dump_model(OperateResponse.model_validate(outcome))
-
-
-def _compact(memory: Memory, arguments: argparse.Namespace) -> _Document:
-    report = memory.compact_events(
-        stream_id=arguments.stream_id,
-        episode_gap_seconds=arguments.episode_gap_seconds,
-        min_atomic_per_episode=arguments.min_atomic_per_episode,
-    )
-    return _dump_model(CompactionResponse.model_validate(report))
-
-
-def _retention(memory: Memory, arguments: argparse.Namespace) -> _Document:
-    policy = _retention_policy(arguments)
-    now = _optional_time(arguments.now, "now")
-    return _dump_model(RetentionResponse.model_validate(memory.apply_retention(policy, now=now)))
-
-
-def _retention_policy(arguments: argparse.Namespace) -> RetentionPolicy | None:
-    fields = (
-        arguments.max_hot_bytes,
-        arguments.max_warm_bytes,
-        arguments.hot_ttl_seconds,
-        arguments.warm_ttl_seconds,
-    )
-    if all(value is None for value in fields):
-        return None
-    return RetentionPolicy(
-        max_hot_bytes=arguments.max_hot_bytes,
-        max_warm_bytes=arguments.max_warm_bytes,
-        hot_ttl_seconds=arguments.hot_ttl_seconds,
-        warm_ttl_seconds=arguments.warm_ttl_seconds,
-    )
-
-
-def _entities(memory: Memory, arguments: argparse.Namespace) -> _Document:
-    action = arguments.entity_action
-    if action == "list":
-        return {
-            "entities": [
-                _entity_document(item) for item in memory.list_entities(limit=arguments.limit)
-            ]
+        "clocks": {
+            stream_id: _dump_model(ClockReportResponse.model_validate(report))
+            for stream_id, report in reports.items()
         }
-    if action == "get":
-        entity = memory.get_entity(arguments.entity_id)
-        return {"entity": None if entity is None else _entity_document(entity)}
-    if action == "upsert":
-        state = _metadata_value(_json_source(arguments.state, _stdin(arguments)))
-        entity = memory.upsert_entity(
-            arguments.entity_id,
-            label=arguments.label,
-            state=state,
-        )
-        return _entity_document(entity)
-    if action == "delete":
-        return {"deleted": memory.delete_entity(arguments.entity_id)}
-    raise ValidationError(f"unknown entities action: {action}")
-
-
-def _ingest_chunk(memory: Memory, arguments: argparse.Namespace) -> _Document:
-    stdin = _stdin(arguments)
-    occurred_at = _required_time(arguments.occurred_at, "occurred_at")
-    occurred_end = _required_time(arguments.occurred_end, "occurred_end")
-    media = tuple(Path(path) for path in arguments.media)
-    metadata = _metadata_value(_json_source(arguments.metadata, stdin)) or {}
-    chunk = StreamChunk(
-        stream_id=arguments.stream_id,
-        occurred_at=occurred_at,
-        occurred_end=occurred_end,
-        text=arguments.text,
-        media=media,
-        metadata=metadata,
-    )
-    snapshot, sealed = memory.ingest_chunk(chunk)
-    return {
-        "snapshot": _dump_model(LiveWindowSnapshotResponse.model_validate(snapshot)),
-        "sealed": None if sealed is None else _memory_document(sealed),
     }
 
 
-def _flush_stream(memory: Memory, arguments: argparse.Namespace) -> _Document:
-    sealed = memory.flush_stream(arguments.stream_id)
-    return {"sealed": None if sealed is None else _memory_document(sealed)}
+def _seal_span(memory: Memory, arguments: argparse.Namespace) -> _Document:
+    span = memory.seal_evidence_span(
+        arguments.stream_id,
+        arguments.mono_start_ns,
+        arguments.mono_end_ns,
+        span_id=arguments.span_id,
+        initial_surprise=arguments.initial_surprise,
+        run_plugins=arguments.run_plugins,
+    )
+    return _dump_model(EventSpanResponse.model_validate(span))
+
+
+def _load_window(memory: Memory, arguments: argparse.Namespace) -> _Document:
+    slices = memory.load_evidence_window(
+        arguments.stream_id,
+        arguments.mono_start_ns,
+        arguments.mono_end_ns,
+        channels=tuple(arguments.channels) if arguments.channels else None,
+    )
+    return {
+        "slices": {
+            cid: _dump_model(ChannelSliceResponse.model_validate(channel_slice_response(sl)))
+            for cid, sl in slices.items()
+        }
+    }
+
+
+def _zoom_span(memory: Memory, arguments: argparse.Namespace) -> _Document:
+    results = memory.zoom_evidence_span(
+        arguments.span_id,
+        plugin_ids=tuple(arguments.plugin_ids) if arguments.plugin_ids else None,
+    )
+    return {"results": [_dump_model(plugin_execution_response(res)) for res in results]}
+
+
+def _boost_salience(memory: Memory, arguments: argparse.Namespace) -> _Document:
+    snapshot = memory.boost_span_salience(
+        arguments.span_id,
+        arguments.delta,
+        related_span_ids=tuple(arguments.related_span_ids),
+        decay=arguments.decay,
+    )
+    return _dump_model(SalienceSnapshotResponse.model_validate(snapshot))
+
+
+def _apply_retention(memory: Memory, arguments: argparse.Namespace) -> _Document:
+    raw_sizes = _json_source(arguments.span_sizes, _stdin(arguments))
+    span_sizes: dict[str, int] | None = None
+    if raw_sizes is not None:
+        if not isinstance(raw_sizes, dict) or any(
+            not isinstance(k, str) or isinstance(v, bool) or not isinstance(v, int)
+            for k, v in raw_sizes.items()
+        ):
+            raise ValidationError("--span-sizes must be a JSON object mapping span_id to int bytes")
+        span_sizes = dict(raw_sizes)
+    outcome = memory.apply_evidence_retention(arguments.budget_bytes, span_sizes=span_sizes)
+    return _dump_model(EvidenceRetentionResponse.model_validate(outcome))
+
+
+def _step_backfill(memory: Memory, arguments: argparse.Namespace) -> _Document:
+    report = memory.step_backfill(
+        max_steps=arguments.max_steps,
+        respect_budget=arguments.respect_budget,
+    )
+    return _dump_model(BackfillReportResponse.model_validate(report))
+
+
+def _claims(memory: Memory, arguments: argparse.Namespace) -> _Document:
+    claims = memory.query_claims(
+        kind=arguments.kind,
+        subject_id=arguments.subject_id,
+        plugin_id=arguments.plugin_id,
+        status=arguments.status,
+    )
+    return {"claims": [_dump_model(claim_view_response(c)) for c in claims]}
+
+
+def _claim_view(memory: Memory, arguments: argparse.Namespace) -> _Document:
+    value = memory.claim_view(arguments.subject_id, arguments.predicate)
+    return {
+        "subject_id": arguments.subject_id,
+        "predicate": arguments.predicate,
+        "value": json_ready_value(value),
+    }
+
+
+def _counter_evidence(memory: Memory, arguments: argparse.Namespace) -> _Document:
+    raw_drafts = _json_source(arguments.replacement_drafts, _stdin(arguments))
+    drafts = []
+    if raw_drafts is not None:
+        if not isinstance(raw_drafts, list):
+            raise ValidationError("--replacement-drafts must be a JSON array")
+        for item in raw_drafts:
+            try:
+                drafts.append(ClaimDraftInput.model_validate(item).to_draft())
+            except PydanticValidationError as error:
+                raise ValidationError(error.errors()[0]["msg"]) from None
+    report = memory.inject_counter_evidence(
+        arguments.source_id,
+        tuple(arguments.target_claim_ids),
+        tuple(drafts),
+        reason=arguments.reason,
+    )
+    return _dump_model(RevocationReportResponse.model_validate(report))
+
+
+def _clusters(memory: Memory, _arguments: argparse.Namespace) -> _Document:
+    clusters = memory.entity_clusters()
+    return {"clusters": [json_ready_value(cluster) for cluster in clusters]}
+
+
+def _associative_recall(memory: Memory, arguments: argparse.Namespace) -> _Document:
+    hits = memory.associative_recall(_associative_query_from_args(arguments))
+    return {"hits": [_dump_model(RecallHitResponse.model_validate(hit)) for hit in hits]}
+
+
+def _search_context(memory: Memory, arguments: argparse.Namespace) -> _Document:
+    hits = memory.search_context(
+        _associative_query_from_args(arguments),
+        read_policy_id=arguments.read_policy_id,
+    )
+    return {"hits": [_dump_model(RecallHitResponse.model_validate(hit)) for hit in hits]}
+
+
+def _ask_context(memory: Memory, arguments: argparse.Namespace) -> _Document:
+    has_cues = any(
+        value is not None and value != ()
+        for value in (
+            arguments.mono_from_ns,
+            arguments.mono_until_ns,
+            arguments.place,
+            arguments.trajectory_from,
+            arguments.activity,
+            arguments.co_present_entities,
+            arguments.entity_ids,
+        )
+    )
+    query = (
+        _associative_query_from_args(arguments, text_override=arguments.question)
+        if has_cues or arguments.limit != 5
+        else None
+    )
+    result = memory.ask_context(
+        arguments.question,
+        query=query,
+        read_policy_id=arguments.read_policy_id,
+    )
+    return _dump_model(ContextAskResponse.model_validate(result))
+
+
+def _plugins(memory: Memory, _arguments: argparse.Namespace) -> _Document:
+    return {
+        "plugins": [_dump_model(plugin_manifest_response(m)) for m in memory.list_plugins()],
+    }
+
+
+def _plugin_breaker(memory: Memory, arguments: argparse.Namespace) -> _Document:
+    snap = memory.plugin_breaker(arguments.plugin_id)
+    return {
+        "breaker": None
+        if snap is None
+        else _dump_model(BreakerSnapshotResponse.model_validate(snap))
+    }
+
+
+def _run_plugin_span(memory: Memory, arguments: argparse.Namespace) -> _Document:
+    result = memory.run_plugin_on_span(
+        arguments.plugin_id,
+        arguments.span_id,
+        tier=arguments.tier,
+        env_bucket=arguments.env_bucket,
+    )
+    return _dump_model(plugin_execution_response(result))
+
+
+def _revoke_plugin(memory: Memory, arguments: argparse.Namespace) -> _Document:
+    report = memory.revoke_plugin_claims(
+        arguments.plugin_id,
+        plugin_version=arguments.plugin_version,
+        reason=arguments.reason,
+    )
+    return _dump_model(RevocationReportResponse.model_validate(report))
 
 
 _LOCAL: Mapping[str, _LocalCommand] = {
     "add": _add,
     "add-many": _add_many,
-    "add-stream": _add_stream,
-    "capture": _capture,
-    "settle": _settle,
-    "pending-captures": _pending_captures,
     "search": _search,
     "ask": _ask,
     "get": _get,
@@ -849,22 +771,76 @@ _LOCAL: Mapping[str, _LocalCommand] = {
     "stats": _stats,
     "reindex": _reindex,
     "optimize": _optimize,
-    "timeline": _timeline,
-    "search-events": _search_events,
-    "live-window": _live_window,
-    "zoom": _zoom,
-    "operate": _operate,
-    "compact": _compact,
-    "retention": _retention,
-    "entities": _entities,
-    "ingest-chunk": _ingest_chunk,
-    "flush-stream": _flush_stream,
+    "ingest-frame": _ingest_frame,
+    "flush-evidence": _flush_evidence,
+    "clocks": _clocks,
+    "seal-span": _seal_span,
+    "load-window": _load_window,
+    "zoom-span": _zoom_span,
+    "boost-salience": _boost_salience,
+    "apply-retention": _apply_retention,
+    "step-backfill": _step_backfill,
+    "claims": _claims,
+    "claim-view": _claim_view,
+    "counter-evidence": _counter_evidence,
+    "clusters": _clusters,
+    "associative-recall": _associative_recall,
+    "search-context": _search_context,
+    "ask-context": _ask_context,
+    "plugins": _plugins,
+    "plugin-breaker": _plugin_breaker,
+    "run-plugin-span": _run_plugin_span,
+    "revoke-plugin": _revoke_plugin,
 }
 
 
 def _optional_memory_type(arguments: argparse.Namespace) -> MemoryCategory | None:
     value = arguments.memory_type
     return None if value is None else MemoryCategory(value)
+
+
+def _associative_query_from_args(
+    arguments: argparse.Namespace, *, text_override: str | None = None
+) -> AssociativeQuery:
+    trajectory = _trajectory_pair(arguments.trajectory_from, arguments.trajectory_to)
+    return AssociativeQuery(
+        text=arguments.text if text_override is None else text_override,
+        mono_from_ns=arguments.mono_from_ns,
+        mono_until_ns=arguments.mono_until_ns,
+        place=arguments.place,
+        trajectory=trajectory,
+        activity=arguments.activity,
+        co_present_entities=frozenset(arguments.co_present_entities),
+        entity_ids=frozenset(arguments.entity_ids),
+        limit=arguments.limit,
+    )
+
+
+def _trajectory_pair(from_place: str | None, to_place: str | None) -> tuple[str, str] | None:
+    if from_place is None and to_place is None:
+        return None
+    if from_place is None or to_place is None:
+        raise ValidationError("--trajectory-from and --trajectory-to must be passed together")
+    return (from_place, to_place)
+
+
+def _stream_frame_payload(arguments: argparse.Namespace) -> _Document:
+    stdin = _stdin(arguments)
+    body: _Document = {
+        "stream_id": arguments.stream_id,
+        "channel_id": arguments.channel_id,
+        "mono_ns": arguments.mono_ns,
+        "wall_utc_ns": arguments.wall_utc_ns,
+        "media_type": arguments.media_type,
+        "sample_count": arguments.sample_count,
+        "axis_count": arguments.axis_count,
+        "metadata": _metadata_value(_json_source(arguments.metadata, stdin)) or {},
+    }
+    _put(body, "payload_base64", arguments.payload_base64)
+    _put(body, "samples", _json_source(arguments.samples_json, stdin))
+    _put(body, "mono_end_ns", arguments.mono_end_ns)
+    _put(body, "sample_rate_hz", arguments.sample_rate_hz)
+    return body
 
 
 # Remote execution against a running owner
@@ -876,8 +852,7 @@ def _run_remote(arguments: argparse.Namespace) -> _Document:
         return _remote_doctor(arguments)
     if command not in _REMOTE:
         raise _CompositionError(
-            f"{command} has no /v1 route, so it cannot run against --url; the Python SDK and a "
-            "local --app or --embedder composition support it",
+            f"{command} has no /v1 route, so it cannot run against --url",
             reason="unsupported_in_remote_mode",
             subject=command,
         )
@@ -899,13 +874,28 @@ def _remote_add(arguments: argparse.Namespace) -> tuple[str, str, _Document | No
         "context",
         _optional_document(_observation_context(_json_source(arguments.context, stdin))),
     )
-    return "POST", "/v1/memories", body
+    return "POST", "/v1/memories/capture" if arguments.defer else "/v1/memories", body
 
 
-def _remote_settle(arguments: argparse.Namespace) -> tuple[str, str, _Document | None]:
-    body: _Document = {"limit": arguments.limit, "max_attempts": arguments.max_attempts}
-    _put(body, "memory_ids", list(arguments.memory_ids) or None)
-    return "POST", "/v1/memories/settle", body
+def _remote_add_many(arguments: argparse.Namespace) -> tuple[str, str, _Document | None]:
+    items = _jsonl(arguments.source, _stdin(arguments))
+    payload_items: list[_Document] = []
+    for item in items:
+        entry: _Document = {"content": _remote_content(item["content"])}
+        _put(entry, "occurred_at", _remote_time(item.get("occurred_at"), "occurred_at"))
+        _put(entry, "occurred_end", _remote_time(item.get("occurred_end"), "occurred_end"))
+        _put(entry, "metadata", _metadata_value(item.get("metadata")))
+        _put(entry, "context", _optional_document(_observation_context(item.get("context"))))
+        payload_items.append(entry)
+    return (
+        "POST",
+        "/v1/memories/batch",
+        {
+            "items": payload_items,
+            "memory_type": arguments.memory_type,
+            "defer": arguments.defer,
+        },
+    )
 
 
 def _segment(value: str) -> str:
@@ -928,147 +918,200 @@ def _remote_query(field: str, arguments: argparse.Namespace) -> _Document:
     return body
 
 
+def _remote_ask(arguments: argparse.Namespace) -> tuple[str, str, _Document | None]:
+    body = _remote_query("question", arguments)
+    _put(body, "answer_policy", arguments.answer_policy)
+    _put(body, "writeback", arguments.writeback)
+    _put(body, "progressive_zoom", arguments.progressive_zoom)
+    return "POST", "/v1/ask", body
+
+
 def _remote_list(arguments: argparse.Namespace) -> tuple[str, str, _Document | None]:
-    query = {"limit": arguments.limit}
+    query: dict[str, object] = {"limit": arguments.limit}
     if arguments.cursor is not None:
         query["cursor"] = arguments.cursor
     return "GET", f"/v1/memories?{urlencode(query)}", None
 
 
-def _remote_timeline(arguments: argparse.Namespace) -> tuple[str, str, _Document | None]:
-    params: list[tuple[str, object]] = [
-        ("include_live", "true" if arguments.include_live else "false"),
-        ("limit", arguments.limit),
-    ]
-    if arguments.start is not None:
-        params.append(("start", _remote_time(arguments.start, "start")))
-    if arguments.end is not None:
-        params.append(("end", _remote_time(arguments.end, "end")))
-    if arguments.level is not None:
-        params.append(("level", arguments.level))
-    if arguments.stream_id is not None:
-        params.append(("stream_id", arguments.stream_id))
-    return "GET", f"/v1/timeline?{urlencode(params)}", None
-
-
-def _remote_search_events(arguments: argparse.Namespace) -> tuple[str, str, _Document | None]:
+def _remote_associative_body(
+    arguments: argparse.Namespace, *, text_override: str | None = None
+) -> _Document:
     body: _Document = {
-        "query": _content_value(arguments),
+        "text": arguments.text if text_override is None else text_override,
         "limit": arguments.limit,
-        "include_live": arguments.include_live,
     }
-    _put(body, "level", arguments.level)
-    _put(body, "occurred_from", _remote_time(arguments.occurred_from, "occurred_from"))
-    _put(body, "occurred_until", _remote_time(arguments.occurred_until, "occurred_until"))
-    _put(body, "stream_id", arguments.stream_id)
-    return "POST", "/v1/events/search", body
+    _put(body, "mono_from_ns", arguments.mono_from_ns)
+    _put(body, "mono_until_ns", arguments.mono_until_ns)
+    _put(body, "place", arguments.place)
+    trajectory = _trajectory_pair(arguments.trajectory_from, arguments.trajectory_to)
+    if trajectory is not None:
+        body["trajectory"] = list(trajectory)
+    _put(body, "activity", arguments.activity)
+    if arguments.co_present_entities:
+        body["co_present_entities"] = list(arguments.co_present_entities)
+    if arguments.entity_ids:
+        body["entity_ids"] = list(arguments.entity_ids)
+    return body
 
 
-def _remote_live_window(arguments: argparse.Namespace) -> tuple[str, str, _Document | None]:
-    if arguments.stream_id is None:
-        return "GET", "/v1/live-window", None
-    return "GET", f"/v1/live-window?{urlencode({'stream_id': arguments.stream_id})}", None
+def _remote_claims(arguments: argparse.Namespace) -> tuple[str, str, _Document | None]:
+    params: list[tuple[str, object]] = []
+    for key in ("kind", "subject_id", "plugin_id", "status"):
+        val = getattr(arguments, key)
+        if val is not None:
+            params.append((key, val))
+    suffix = f"?{urlencode(params)}" if params else ""
+    return "GET", f"/v1/claims{suffix}", None
 
 
-def _remote_zoom(arguments: argparse.Namespace) -> tuple[str, str, _Document | None]:
-    body: _Document = {
-        "resolution": arguments.resolution,
-        "fps": arguments.fps,
-        "max_frames": arguments.max_frames,
-    }
-    _put(body, "start_ms", arguments.start_ms)
-    _put(body, "end_ms", arguments.end_ms)
-    return "POST", f"/v1/events/{_segment(arguments.event_id)}/zoom", body
+def _remote_claim_view(arguments: argparse.Namespace) -> tuple[str, str, _Document | None]:
+    query = urlencode({"subject_id": arguments.subject_id, "predicate": arguments.predicate})
+    return "GET", f"/v1/claims/view?{query}", None
 
 
-def _remote_operate(arguments: argparse.Namespace) -> tuple[str, str, _Document | None]:
-    body: _Document = {
-        "operation": _read_source(arguments.operation, _stdin(arguments)),
-        "query": arguments.query,
-    }
-    if arguments.evidence_ids:
-        body["evidence_ids"] = list(arguments.evidence_ids)
-    return "POST", "/v1/operate", body
+def _remote_counter_evidence(arguments: argparse.Namespace) -> tuple[str, str, _Document | None]:
+    drafts = _json_source(arguments.replacement_drafts, _stdin(arguments)) or []
+    return (
+        "POST",
+        "/v1/claims/counter-evidence",
+        {
+            "source_id": arguments.source_id,
+            "target_claim_ids": list(arguments.target_claim_ids),
+            "replacement_drafts": drafts,
+            "reason": arguments.reason,
+        },
+    )
 
 
-def _remote_compact(arguments: argparse.Namespace) -> tuple[str, str, _Document | None]:
-    body: _Document = {
-        "episode_gap_seconds": arguments.episode_gap_seconds,
-        "min_atomic_per_episode": arguments.min_atomic_per_episode,
-    }
-    _put(body, "stream_id", arguments.stream_id)
-    return "POST", "/v1/events/compact", body
+def _remote_ask_context(arguments: argparse.Namespace) -> tuple[str, str, _Document | None]:
+    body: _Document = {"question": arguments.question}
+    _put(body, "read_policy_id", arguments.read_policy_id)
+    has_cues = any(
+        value is not None and value != []
+        for value in (
+            arguments.mono_from_ns,
+            arguments.mono_until_ns,
+            arguments.place,
+            arguments.trajectory_from,
+            arguments.activity,
+            arguments.co_present_entities,
+            arguments.entity_ids,
+        )
+    )
+    if has_cues or arguments.limit != 5:
+        body["query"] = _remote_associative_body(arguments, text_override=arguments.question)
+    return "POST", "/v1/context/ask", body
 
 
 def _remote_retention(arguments: argparse.Namespace) -> tuple[str, str, _Document | None]:
-    body: _Document = {}
-    _put(body, "max_hot_bytes", arguments.max_hot_bytes)
-    _put(body, "max_warm_bytes", arguments.max_warm_bytes)
-    _put(body, "hot_ttl_seconds", arguments.hot_ttl_seconds)
-    _put(body, "warm_ttl_seconds", arguments.warm_ttl_seconds)
-    _put(body, "now", _remote_time(arguments.now, "now"))
+    body: _Document = {"budget_bytes": arguments.budget_bytes}
+    _put(body, "span_sizes", _json_source(arguments.span_sizes, _stdin(arguments)))
     return "POST", "/v1/retention/apply", body
 
 
-def _remote_entities(arguments: argparse.Namespace) -> tuple[str, str, _Document | None]:
-    action = arguments.entity_action
-    if action == "list":
-        return "GET", f"/v1/entities?{urlencode({'limit': arguments.limit})}", None
-    if action == "get":
-        return "GET", f"/v1/entities/{_segment(arguments.entity_id)}", None
-    if action == "upsert":
-        body: _Document = {}
-        _put(body, "label", arguments.label)
-        _put(body, "state", _metadata_value(_json_source(arguments.state, _stdin(arguments))))
-        return "PUT", f"/v1/entities/{_segment(arguments.entity_id)}", body
-    if action == "delete":
-        return "DELETE", f"/v1/entities/{_segment(arguments.entity_id)}", None
-    raise ValidationError(f"unknown entities action: {action}")
-
-
-def _remote_ingest_chunk(arguments: argparse.Namespace) -> tuple[str, str, _Document | None]:
-    if arguments.media:
-        raise _CompositionError(
-            "local file media paths cannot be sent to a remote owner via ingest-chunk",
-            reason="unsupported_in_remote_mode",
-            subject="--media",
-        )
-    occurred_at = _encode_time(_required_time(arguments.occurred_at, "occurred_at"))
-    occurred_end = _encode_time(_required_time(arguments.occurred_end, "occurred_end"))
-    body: _Document = {
-        "stream_id": arguments.stream_id,
-        "occurred_at": occurred_at,
-        "occurred_end": occurred_end,
-        "text": arguments.text,
-        "metadata": _metadata_value(_json_source(arguments.metadata, _stdin(arguments))) or {},
-    }
-    return "POST", "/v1/streams/chunk", body
+def _remote_zoom_span(arguments: argparse.Namespace) -> tuple[str, str, _Document | None]:
+    body: _Document = {}
+    if arguments.plugin_ids:
+        body["plugin_ids"] = list(arguments.plugin_ids)
+    return "POST", f"/v1/spans/{_segment(arguments.span_id)}/zoom", body
 
 
 _REMOTE: Mapping[str, _RemoteCommand] = {
     "add": _remote_add,
-    "capture": lambda a: ("POST", "/v1/memories/capture", _remote_add(a)[2]),
-    "settle": _remote_settle,
-    "search": lambda a: (
-        "POST",
-        "/v1/search",
-        {**_remote_query("query", a), "explain": a.explain},
-    ),
-    "ask": lambda a: ("POST", "/v1/ask", _remote_query("question", a)),
+    "add-many": _remote_add_many,
+    "search": lambda a: ("POST", "/v1/search", {**_remote_query("query", a), "explain": a.explain}),
+    "ask": _remote_ask,
     "get": lambda a: ("GET", f"/v1/memories/{_segment(a.memory_id)}", None),
     "list": _remote_list,
     "delete": lambda a: ("DELETE", f"/v1/memories/{_segment(a.memory_id)}", None),
     "stats": lambda _a: ("GET", "/v1/stats", None),
-    "timeline": _remote_timeline,
-    "search-events": _remote_search_events,
-    "live-window": _remote_live_window,
-    "zoom": _remote_zoom,
-    "operate": _remote_operate,
-    "compact": _remote_compact,
-    "retention": _remote_retention,
-    "entities": _remote_entities,
-    "ingest-chunk": _remote_ingest_chunk,
-    "flush-stream": lambda a: ("POST", f"/v1/streams/{_segment(a.stream_id)}/flush", None),
+    "reindex": lambda _a: ("POST", "/v1/reindex", None),
+    "optimize": lambda _a: ("POST", "/v1/optimize", None),
+    "ingest-frame": lambda a: ("POST", "/v1/streams/frames", _stream_frame_payload(a)),
+    "flush-evidence": lambda a: (
+        "POST",
+        "/v1/streams/flush",
+        {
+            k: v
+            for k, v in (("stream_id", a.stream_id), ("before_mono_ns", a.before_mono_ns))
+            if v is not None
+        },
+    ),
+    "clocks": lambda _a: ("GET", "/v1/streams/clocks", None),
+    "seal-span": lambda a: (
+        "POST",
+        "/v1/spans/seal",
+        {
+            k: v
+            for k, v in (
+                ("stream_id", a.stream_id),
+                ("mono_start_ns", a.mono_start_ns),
+                ("mono_end_ns", a.mono_end_ns),
+                ("span_id", a.span_id),
+                ("initial_surprise", a.initial_surprise),
+                ("run_plugins", a.run_plugins),
+            )
+            if v is not None
+        },
+    ),
+    "load-window": lambda a: (
+        "POST",
+        f"/v1/streams/{_segment(a.stream_id)}/window",
+        {
+            "mono_start_ns": a.mono_start_ns,
+            "mono_end_ns": a.mono_end_ns,
+            **({"channels": list(a.channels)} if a.channels else {}),
+        },
+    ),
+    "zoom-span": _remote_zoom_span,
+    "boost-salience": lambda a: (
+        "POST",
+        f"/v1/spans/{_segment(a.span_id)}/salience",
+        {
+            "delta": a.delta,
+            "related_span_ids": list(a.related_span_ids),
+            "decay": a.decay,
+        },
+    ),
+    "apply-retention": _remote_retention,
+    "step-backfill": lambda a: (
+        "POST",
+        "/v1/backfill/step",
+        {"max_steps": a.max_steps, "respect_budget": a.respect_budget},
+    ),
+    "claims": _remote_claims,
+    "claim-view": _remote_claim_view,
+    "counter-evidence": _remote_counter_evidence,
+    "clusters": lambda _a: ("GET", "/v1/entities/clusters", None),
+    "associative-recall": lambda a: (
+        "POST",
+        "/v1/recall/associative",
+        _remote_associative_body(a),
+    ),
+    "search-context": lambda a: (
+        "POST",
+        "/v1/context/search",
+        {
+            "query": _remote_associative_body(a),
+            **({"read_policy_id": a.read_policy_id} if a.read_policy_id else {}),
+        },
+    ),
+    "ask-context": _remote_ask_context,
+    "plugins": lambda _a: ("GET", "/v1/plugins", None),
+    "plugin-breaker": lambda a: ("GET", f"/v1/plugins/{_segment(a.plugin_id)}/breaker", None),
+    "run-plugin-span": lambda a: (
+        "POST",
+        f"/v1/plugins/{_segment(a.plugin_id)}/spans/{_segment(a.span_id)}/run",
+        {"tier": a.tier, "env_bucket": a.env_bucket},
+    ),
+    "revoke-plugin": lambda a: (
+        "POST",
+        f"/v1/plugins/{_segment(a.plugin_id)}/revoke",
+        {
+            "plugin_version": a.plugin_version,
+            "reason": a.reason,
+        },
+    ),
 }
 
 
@@ -1309,10 +1352,6 @@ def _dump_model(model: BaseModel) -> _Document:
     return cast("_Document", model.model_dump(mode="json"))
 
 
-def _entity_document(entity: EntityState) -> _Document:
-    return _dump_model(EntityResponse.model_validate(entity))
-
-
 def _memory_document(record: MemoryRecord | SearchHit) -> _Document:
     schema = SearchHitResponse if isinstance(record, SearchHit) else MemoryResponse
     return _dump_model(schema.model_validate(record))
@@ -1384,12 +1423,8 @@ def _default(operation: str, parameter: str) -> object:
 
 
 _MEMORY_DEFAULTS: Mapping[str, object] = {
-    name: (
-        getattr(MemorySettings(), _MEMORY_KEYWORDS.get(name, name))
-        if name in _TUNING
-        else _default("__init__", _MEMORY_KEYWORDS.get(name, name))
-    )
-    for name in ("data_dir", *_OPTIONAL_SLOTS, *_TUNING)
+    name: (getattr(MemorySettings(), name) if name in _TUNING else _default("__init__", name))
+    for name in ("data_dir", *_TUNING)
 }
 
 
@@ -1404,28 +1439,21 @@ def _parser() -> argparse.ArgumentParser:
         "--data-dir",
         default=_MEMORY_DEFAULTS["data_dir"],
         metavar="PATH",
-        help="local memory directory (default: %(default)s)",
+        help="local memory directory override for --config (default: %(default)s)",
     )
     composition = parser.add_mutually_exclusive_group()
     composition.add_argument("--app", metavar="MODULE:ATTR", help="an application-composed Memory")
-    composition.add_argument("--embedder", metavar="NAME", help=f"one of: {_recipes()}")
+    composition.add_argument(
+        "--config",
+        metavar="JSON",
+        help="MemorySpec JSON object, @PATH, or -",
+    )
     composition.add_argument("--url", metavar="URL", help="address a running owner over /v1")
     parser.add_argument(
         "--timeout",
         type=_positive_seconds,
         metavar="SECONDS",
         help=f"remote request timeout (default: {_DEFAULT_REMOTE_TIMEOUT_SECONDS:g})",
-    )
-    parser.add_argument("--answerer", metavar="NAME", help="generation recipe, with --embedder")
-    parser.add_argument("--transcriber", metavar="NAME", help="speech recipe, with --embedder")
-    parser.add_argument(
-        "--vision", metavar="NAME", help="visual description recipe, with --embedder"
-    )
-    parser.add_argument(
-        "--index-speech",
-        action=argparse.BooleanOptionalAction,
-        default=_MEMORY_DEFAULTS["index_speech"],
-        help="index transcripts on add (default: %(default)s)",
     )
     parser.add_argument(
         "--minimum-relevance",
@@ -1471,146 +1499,196 @@ def _positive_seconds(value: str) -> float:
 
 def _commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     _core_commands(commands)
-    _progressive_commands(commands)
-    _lifecycle_and_entity_commands(commands)
+    _evidence_commands(commands)
+    _claim_and_recall_commands(commands)
+    _plugin_commands(commands)
 
 
 def _core_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    for name, help_text in (
-        ("add", "store one memory"),
-        ("capture", "store one memory without model work; settle makes it searchable"),
-    ):
-        observation = _content_command(commands, name, help_text)
-        observation.add_argument("--occurred-at", metavar="TIME", help="ISO 8601 event start")
-        observation.add_argument("--occurred-end", metavar="TIME", help="ISO 8601 event end")
-        observation.add_argument(
-            "--metadata", metavar="JSON", help="application metadata object, @PATH, or -"
-        )
-        observation.add_argument(
-            "--context", metavar="JSON", help="typed observation context, @PATH, or -"
-        )
-        _memory_type_option(observation, name)
+    observation = _content_command(commands, "add", "store one memory")
+    observation.add_argument("--occurred-at", metavar="TIME", help="ISO 8601 event start")
+    observation.add_argument("--occurred-end", metavar="TIME", help="ISO 8601 event end")
+    observation.add_argument(
+        "--metadata", metavar="JSON", help="application metadata object, @PATH, or -"
+    )
+    observation.add_argument(
+        "--context", metavar="JSON", help="typed observation context, @PATH, or -"
+    )
+    observation.add_argument(
+        "--defer",
+        action="store_true",
+        default=False,
+        help="store raw evidence and claims without model inference",
+    )
+    _memory_type_option(observation, "add")
+
     batch = commands.add_parser("add-many", help="store a JSONL batch in one transaction")
     batch.add_argument("source", nargs="?", default=_STDIN, metavar="JSONL", help="@PATH or -")
+    batch.add_argument("--defer", action="store_true", default=False)
     _memory_type_option(batch, "add_many")
-    stream = commands.add_parser("add-stream", help="store completed JSONL items incrementally")
-    stream.add_argument("source", nargs="?", default=_STDIN, metavar="JSONL", help="@PATH or -")
-    stream.add_argument("--capture", action="store_true")
-    _memory_type_option(stream, "add")
-    for operation in ("search", "ask"):
-        name = operation.replace("_", "-")
-        command = _content_command(commands, name, f"{name} memories")
-        command.add_argument("--limit", type=int, default=_default(operation, "limit"))
-        _memory_type_option(command, operation)
-        command.add_argument("--reference-at", metavar="TIME")
-        command.add_argument("--scope", metavar="JSON")
-        if operation != "ask":
-            command.add_argument("--explain", action="store_true")
-            command.add_argument("--occurred-from", metavar="TIME")
-            command.add_argument("--occurred-until", metavar="TIME")
-    for name, help_text in (("get", "read one memory"), ("delete", "delete one memory")):
+
+    search = _content_command(commands, "search", "search memories")
+    search.add_argument("--limit", type=int, default=_default("search", "limit"))
+    _memory_type_option(search, "search")
+    search.add_argument("--reference-at", metavar="TIME")
+    search.add_argument("--scope", metavar="JSON")
+    search.add_argument("--explain", action="store_true")
+    search.add_argument("--occurred-from", metavar="TIME")
+    search.add_argument("--occurred-until", metavar="TIME")
+
+    ask = _content_command(commands, "ask", "ask memories")
+    ask.add_argument("--limit", type=int, default=_default("ask", "limit"))
+    _memory_type_option(ask, "ask")
+    ask.add_argument("--reference-at", metavar="TIME")
+    ask.add_argument("--scope", metavar="JSON")
+    ask.add_argument(
+        "--answer-policy",
+        choices=("strict", "best_effort"),
+        default=_default("ask", "answer_policy"),
+    )
+    ask.add_argument("--writeback", action=argparse.BooleanOptionalAction, default=None)
+    ask.add_argument("--progressive-zoom", choices=("reactive", "plan"), default=None)
+
+    for name, help_text in (
+        ("get", "read one memory"),
+        ("delete", "delete one memory"),
+    ):
         commands.add_parser(name, help=help_text).add_argument("memory_id", metavar="MEMORY_ID")
+
     listing = commands.add_parser("list", help="list newest memories")
     listing.add_argument("--limit", type=int, default=_default("list", "limit"))
     listing.add_argument("--cursor")
-    settle = commands.add_parser("settle", help="enrich and index captured memories")
-    settle.add_argument("--limit", type=int, default=_default("settle", "limit"))
-    settle.add_argument("--max-attempts", type=int, default=_default("settle", "max_attempts"))
-    settle.add_argument("memory_ids", nargs="*", metavar="MEMORY_ID")
-    pending = commands.add_parser("pending-captures", help="list unsettled captured memories")
-    pending.add_argument("--limit", type=int, default=_default("pending_captures", "limit"))
-    pending.add_argument("memory_ids", nargs="*", metavar="MEMORY_ID")
+
     for name, help_text in (
-        ("stats", "inspect store counts, tier totals, and live streams"),
+        ("stats", "inspect microkernel counts across EvidenceAxis, ClaimGraph, and Zvec"),
         ("reindex", "rebuild the search index from SQLite"),
-        ("optimize", "merge staged index vectors"),
-        (DOCTOR, "resolve the composition and exercise each loader"),
+        ("optimize", "optimize Zvec and SQLite WAL"),
+        (DOCTOR, "resolve the composition and exercise capability probes"),
     ):
         commands.add_parser(name, help=help_text)
 
 
-def _progressive_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    timeline = commands.add_parser("timeline", help="browse coarse timeline event summaries")
-    timeline.add_argument("--start", metavar="TIME")
-    timeline.add_argument("--end", metavar="TIME")
-    timeline.add_argument("--level", choices=[item.value for item in EventLevel])
-    timeline.add_argument("--stream-id")
-    timeline.add_argument("--include-live", action=argparse.BooleanOptionalAction, default=True)
-    timeline.add_argument("--limit", type=int, default=_default("browse_timeline", "limit"))
+def _evidence_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    ingest = commands.add_parser("ingest-frame", help="ingest one dual-clock StreamFrame")
+    ingest.add_argument("--stream-id", required=True)
+    ingest.add_argument("--channel-id", required=True)
+    ingest.add_argument("--mono-ns", type=int, required=True)
+    ingest.add_argument("--wall-utc-ns", type=int, required=True)
+    ingest.add_argument("--media-type", required=True)
+    ingest.add_argument("--payload-base64")
+    ingest.add_argument("--samples-json", metavar="JSON")
+    ingest.add_argument("--mono-end-ns", type=int)
+    ingest.add_argument("--sample-count", type=int, default=0)
+    ingest.add_argument("--axis-count", type=int, default=0)
+    ingest.add_argument("--sample-rate-hz", type=float)
+    ingest.add_argument("--metadata", metavar="JSON")
 
-    events = _content_command(commands, "search-events", "search persisted and live events")
-    events.add_argument("--limit", type=int, default=_default("search_events", "limit"))
-    events.add_argument("--level", choices=[item.value for item in EventLevel])
-    events.add_argument("--occurred-from", metavar="TIME")
-    events.add_argument("--occurred-until", metavar="TIME")
-    events.add_argument("--stream-id")
-    events.add_argument("--include-live", action=argparse.BooleanOptionalAction, default=True)
+    flush = commands.add_parser("flush-evidence", help="flush EvidenceAxis frames to SQLite WAL")
+    flush.add_argument("--stream-id")
+    flush.add_argument("--before-mono-ns", type=int)
 
-    live = commands.add_parser("live-window", help="inspect open events in the live ring buffer")
-    live.add_argument("--stream-id")
+    commands.add_parser("clocks", help="inspect per-stream dual-clock telemetry")
 
-    zoom = commands.add_parser("zoom", help="extract high-resolution media slices for an event")
-    zoom.add_argument("event_id", metavar="EVENT_ID")
-    zoom.add_argument("--start-ms", type=int)
-    zoom.add_argument("--end-ms", type=int)
-    zoom.add_argument(
-        "--resolution",
-        choices=[item.value for item in ZoomResolution],
-        default=ZoomResolution.CLIP.value,
+    seal = commands.add_parser("seal-span", help="seal an EventSpan over a monotonic window")
+    seal.add_argument("--stream-id", required=True)
+    seal.add_argument("--mono-start-ns", type=int, required=True)
+    seal.add_argument("--mono-end-ns", type=int, required=True)
+    seal.add_argument("--span-id")
+    seal.add_argument("--initial-surprise", type=float, default=0.0)
+    seal.add_argument("--run-plugins", action="store_true", default=False)
+
+    window = commands.add_parser("load-window", help="load aligned channel slices for a window")
+    window.add_argument("stream_id", metavar="STREAM_ID")
+    window.add_argument("--mono-start-ns", type=int, required=True)
+    window.add_argument("--mono-end-ns", type=int, required=True)
+    window.add_argument("--channel", dest="channels", action="append", default=[])
+
+    zoom = commands.add_parser("zoom-span", help="run lazy_read_time plugins on an EventSpan")
+    zoom.add_argument("span_id", metavar="SPAN_ID")
+    zoom.add_argument("--plugin-id", dest="plugin_ids", action="append", default=[])
+
+    boost = commands.add_parser("boost-salience", help="boost salience on a span")
+    boost.add_argument("span_id", metavar="SPAN_ID")
+    boost.add_argument("--delta", type=float, required=True)
+    boost.add_argument("--related-span-id", dest="related_span_ids", action="append", default=[])
+    boost.add_argument("--decay", type=float, default=0.5)
+
+    retention = commands.add_parser("apply-retention", help="apply salience-aware HOT retention")
+    retention.add_argument("--budget-bytes", type=int, required=True)
+    retention.add_argument("--span-sizes", metavar="JSON")
+
+    backfill = commands.add_parser("step-backfill", help="run bounded idle backfill steps")
+    backfill.add_argument("--max-steps", type=int, default=_default("step_backfill", "max_steps"))
+    backfill.add_argument("--respect-budget", action=argparse.BooleanOptionalAction, default=True)
+
+
+def _add_associative_args(parser: argparse.ArgumentParser, *, default_limit: int) -> None:
+    parser.add_argument("--text", default="")
+    parser.add_argument("--mono-from-ns", type=int)
+    parser.add_argument("--mono-until-ns", type=int)
+    parser.add_argument("--place")
+    parser.add_argument("--trajectory-from")
+    parser.add_argument("--trajectory-to")
+    parser.add_argument("--activity")
+    parser.add_argument(
+        "--co-present-entity", dest="co_present_entities", action="append", default=[]
     )
-    zoom.add_argument("--fps", type=float, default=_default("zoom_in", "fps"))
-    zoom.add_argument("--max-frames", type=int, default=_default("zoom_in", "max_frames"))
-
-    operate = commands.add_parser("operate", help="execute a deterministic evidence operation")
-    operate.add_argument("--operation", required=True, metavar="JSON")
-    operate.add_argument("--evidence-id", dest="evidence_ids", action="append", metavar="ID")
-    operate.add_argument("--query", default="")
+    parser.add_argument("--entity-id", dest="entity_ids", action="append", default=[])
+    parser.add_argument("--limit", type=int, default=default_limit)
 
 
-def _lifecycle_and_entity_commands(
+def _claim_and_recall_commands(
     commands: argparse._SubParsersAction[argparse.ArgumentParser],
 ) -> None:
-    compact = commands.add_parser("compact", help="compact atomic events into episodes and days")
-    compact.add_argument("--stream-id")
-    compact.add_argument(
-        "--episode-gap-seconds",
-        type=float,
-        default=_default("compact_events", "episode_gap_seconds"),
+    claims = commands.add_parser("claims", help="query provenanced ClaimGraph claims")
+    claims.add_argument("--kind")
+    claims.add_argument("--subject-id")
+    claims.add_argument("--plugin-id")
+    claims.add_argument("--status", choices=_CLAIM_STATUSES)
+
+    view = commands.add_parser("claim-view", help="read active ClaimView for subject and predicate")
+    view.add_argument("subject_id", metavar="SUBJECT_ID")
+    view.add_argument("predicate", metavar="PREDICATE")
+
+    counter = commands.add_parser("counter-evidence", help="contest claims with counter-evidence")
+    counter.add_argument("--source-id", required=True)
+    counter.add_argument(
+        "--target-claim-id", dest="target_claim_ids", action="append", required=True
     )
-    compact.add_argument(
-        "--min-atomic-per-episode",
-        type=int,
-        default=_default("compact_events", "min_atomic_per_episode"),
-    )
+    counter.add_argument("--replacement-drafts", metavar="JSON")
+    counter.add_argument("--reason", default="counter_evidence")
 
-    retention = commands.add_parser("retention", help="apply hot/warm/cold tiered retention")
-    retention.add_argument("--max-hot-bytes", type=int)
-    retention.add_argument("--max-warm-bytes", type=int)
-    retention.add_argument("--hot-ttl-seconds", type=float)
-    retention.add_argument("--warm-ttl-seconds", type=float)
-    retention.add_argument("--now", metavar="TIME")
+    commands.add_parser("clusters", help="list resolved identity clusters from ClaimGraph")
 
-    entities = commands.add_parser("entities", help="manage lightweight entity clusters")
-    sub = entities.add_subparsers(dest="entity_action", required=True, metavar="ACTION")
-    e_list = sub.add_parser("list", help="list entities")
-    e_list.add_argument("--limit", type=int, default=_default("list_entities", "limit"))
-    sub.add_parser("get", help="read one entity").add_argument("entity_id", metavar="ENTITY_ID")
-    e_upsert = sub.add_parser("upsert", help="create or update an entity")
-    e_upsert.add_argument("entity_id", metavar="ENTITY_ID")
-    e_upsert.add_argument("--label")
-    e_upsert.add_argument("--state", metavar="JSON")
-    sub.add_parser("delete", help="delete an entity").add_argument("entity_id", metavar="ENTITY_ID")
+    assoc = commands.add_parser("associative-recall", help="execute 4-axis ClaimGraph recall")
+    _add_associative_args(assoc, default_limit=10)
 
-    chunk = commands.add_parser("ingest-chunk", help="append a streaming chunk to live window")
-    chunk.add_argument("--stream-id", default="default")
-    chunk.add_argument("--occurred-at", required=True, metavar="TIME")
-    chunk.add_argument("--occurred-end", required=True, metavar="TIME")
-    chunk.add_argument("--text", default="")
-    chunk.add_argument("--media", action="append", default=[], metavar="PATH")
-    chunk.add_argument("--metadata", metavar="JSON")
+    sctx = commands.add_parser("search-context", help="run UnifiedRecall search")
+    _add_associative_args(sctx, default_limit=10)
+    sctx.add_argument("--read-policy-id")
 
-    flush = commands.add_parser("flush-stream", help="force-seal an open stream in live window")
-    flush.add_argument("stream_id", metavar="STREAM_ID")
+    actx = commands.add_parser("ask-context", help="answer strictly from active UnifiedRecall")
+    actx.add_argument("question", metavar="QUESTION")
+    _add_associative_args(actx, default_limit=5)
+    actx.add_argument("--read-policy-id")
+
+
+def _plugin_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    commands.add_parser("plugins", help="list registered OmniPlugins and ReadPolicyPlugins")
+
+    breaker = commands.add_parser("plugin-breaker", help="inspect CircuitBreaker for a plugin")
+    breaker.add_argument("plugin_id", metavar="PLUGIN_ID")
+
+    run_span = commands.add_parser("run-plugin-span", help="run one plugin on a sealed EventSpan")
+    run_span.add_argument("plugin_id", metavar="PLUGIN_ID")
+    run_span.add_argument("span_id", metavar="SPAN_ID")
+    run_span.add_argument("--tier", choices=_TRIGGER_TIERS, default="seal_time")
+    run_span.add_argument("--env-bucket", default="default")
+
+    revoke = commands.add_parser("revoke-plugin", help="revoke claims emitted by a plugin")
+    revoke.add_argument("plugin_id", metavar="PLUGIN_ID")
+    revoke.add_argument("--plugin-version")
+    revoke.add_argument("--reason", default="plugin_unloaded")
 
 
 def _content_command(
@@ -1636,10 +1714,6 @@ def _memory_type_option(command: argparse.ArgumentParser, operation: str) -> Non
         choices=[item.value for item in MemoryCategory],
         default=None if default is None else MemoryCategory(default).value,
     )
-
-
-def _recipes() -> str:
-    return ", ".join(recipes.names())
 
 
 def _version() -> str:

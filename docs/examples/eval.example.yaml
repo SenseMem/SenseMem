@@ -44,7 +44,6 @@ generation:
   # generation.temperature and generation.seed are not accepted in evaluation files.
 
 settings:
-  index_speech: true
   # Admission uses gate_relevance, not the final SearchHit.score.
   minimum_relevance: 0.10
   ambiguity_margin: 0.01
@@ -90,7 +89,7 @@ benchmark:
     # sensemem, blind, full-context, random, progressive; baseline scores are non-official.
     arms: sensemem
     full_context_chars: 128000
-    # add returns searchable; capture measures capture followed by explicit settlement.
+    # add uses add_many/add; capture and stream use per-item Memory.add followed by optimize.
     ingest: add
     # all (or -1), a fraction between 0 and 1, or an absolute unit count.
     limit: all

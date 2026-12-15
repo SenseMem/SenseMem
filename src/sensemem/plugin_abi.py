@@ -1,0 +1,825 @@
+"""Minimal, unified plugin and streaming-evidence ABI for the SenseMem microkernel."""
+
+from __future__ import annotations
+
+import math
+import re
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Generic, Literal, Protocol, TypeAlias, TypeVar, runtime_checkable
+
+import numpy as np
+from numpy.typing import NDArray
+
+from sensemem._validation import (
+    non_negative_int,
+    nonempty_text,
+    open_media_type,
+    optional_text,
+    positive_finite,
+    positive_int,
+    strict_bool,
+    unit_interval,
+)
+from sensemem.exceptions import ValidationError
+from sensemem.types import RetentionTier
+
+TriggerTier: TypeAlias = Literal[
+    "hot_path",
+    "boundary",
+    "seal_time",
+    "idle_backfill",
+    "lazy_read_time",
+]
+IsolationMode: TypeAlias = Literal["inline", "thread", "process"]
+PluginRole: TypeAlias = Literal["stream", "read_policy"]
+DeviceProfile: TypeAlias = Literal["glasses", "mobile", "edge_host"]
+BreakerStatus: TypeAlias = Literal["closed", "open", "half_open"]
+ClaimStatus: TypeAlias = Literal["active", "contested", "retracted", "plugin_revoked"]
+
+_TRIGGER_TIERS = frozenset({"hot_path", "boundary", "seal_time", "idle_backfill", "lazy_read_time"})
+_ISOLATION_MODES = frozenset({"inline", "thread", "process"})
+_PLUGIN_ROLES = frozenset({"stream", "read_policy"})
+_DEVICE_PROFILES = frozenset({"glasses", "mobile", "edge_host"})
+_MIME_PATTERN_RE = re.compile(r"(?:\*/\*|[!#$&^_.+0-9A-Za-z-]+/(?:\*|[!#$&^_.+0-9A-Za-z-]+))\Z")
+
+
+def _validate_mime_pattern(value: object) -> str:
+    if not isinstance(value, str):
+        raise ValidationError("accepted_media_types entries must be MIME patterns")
+    normalized = value.strip().lower()
+    if _MIME_PATTERN_RE.fullmatch(normalized) is None:
+        raise ValidationError(f"invalid media type pattern: {value!r}")
+    return normalized
+
+
+def _mime_matches(pattern: str, media_type: str) -> bool:
+    if pattern == "*/*":
+        return True
+    if pattern.endswith("/*"):
+        return media_type.split("/", 1)[0] == pattern.split("/", 1)[0]
+    return pattern == media_type
+
+
+_V = TypeVar("_V")
+
+
+class _FrozenMapping(Mapping[str, _V], Generic[_V]):
+    """Immutable, picklable string-keyed mapping for ABI boundaries and process IPC."""
+
+    __slots__ = ("_data",)
+
+    def __init__(self, data: Mapping[str, _V]) -> None:
+        self._data: dict[str, _V] = dict(data)
+
+    def __getitem__(self, key: str) -> _V:
+        return self._data[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __repr__(self) -> str:
+        return f"_FrozenMapping({self._data!r})"
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, Mapping):
+            return self._data == dict(other)
+        return NotImplemented
+
+    def __reduce__(self) -> tuple[type[_FrozenMapping[_V]], tuple[dict[str, _V]]]:
+        return (_FrozenMapping, (dict(self._data),))
+
+
+def _freeze_json_value(value: object, *, label: str) -> object:
+    if value is None or isinstance(value, str | bool | int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValidationError(f"{label} must contain finite JSON values")
+        return value
+    if isinstance(value, Mapping):
+        return _FrozenMapping(
+            {
+                nonempty_text(key, f"{label} key"): _freeze_json_value(item, label=label)
+                for key, item in value.items()
+            }
+        )
+    if isinstance(value, list | tuple):
+        return tuple(_freeze_json_value(item, label=label) for item in value)
+    raise ValidationError(f"{label} must contain JSON-compatible values")
+
+
+def _freeze_json_mapping(value: Mapping[str, object], *, label: str) -> Mapping[str, object]:
+    if not isinstance(value, Mapping):
+        raise ValidationError(f"{label} must be a mapping")
+    return _FrozenMapping(
+        {
+            nonempty_text(key, f"{label} key"): _freeze_json_value(item, label=label)
+            for key, item in value.items()
+        }
+    )
+
+
+def json_ready_value(value: object) -> object:
+    """Convert frozen mapping/tuple structures into plain JSON-serializable Python values."""
+    if isinstance(value, Mapping):
+        return {str(key): json_ready_value(item) for key, item in value.items()}
+    if isinstance(value, tuple | list):
+        return [json_ready_value(item) for item in value]
+    return value
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class DeviceProfileConfig:
+    """Runtime placement, batching, and standby policy for one target hardware envelope."""
+
+    profile: DeviceProfile
+    default_isolation: IsolationMode
+    max_standby: int
+    batch_window_ns: int
+    backfill_rate_ms_per_s: float
+    backfill_capacity_ms: float
+
+    def __post_init__(self) -> None:
+        if self.profile not in _DEVICE_PROFILES:
+            raise ValidationError("device profile must be glasses, mobile, or edge_host")
+        if self.default_isolation not in _ISOLATION_MODES:
+            raise ValidationError("default_isolation must be inline, thread, or process")
+        non_negative_int(self.max_standby, "max_standby")
+        positive_int(self.batch_window_ns, "batch_window_ns")
+        non_negative_int(int(self.backfill_rate_ms_per_s), "backfill_rate_ms_per_s")
+        non_negative_int(int(self.backfill_capacity_ms), "backfill_capacity_ms")
+
+    @classmethod
+    def for_profile(cls, profile: DeviceProfile) -> DeviceProfileConfig:
+        """Return the locked V1 configuration preset for glasses, mobile, or edge_host."""
+        if profile == "glasses":
+            return cls(
+                profile="glasses",
+                default_isolation="thread",
+                max_standby=0,
+                batch_window_ns=1_000_000_000,
+                backfill_rate_ms_per_s=0.0,
+                backfill_capacity_ms=0.0,
+            )
+        if profile == "mobile":
+            return cls(
+                profile="mobile",
+                default_isolation="thread",
+                max_standby=0,
+                batch_window_ns=1_000_000_000,
+                backfill_rate_ms_per_s=150.0,
+                backfill_capacity_ms=1_000.0,
+            )
+        if profile == "edge_host":
+            return cls(
+                profile="edge_host",
+                default_isolation="thread",
+                max_standby=1,
+                batch_window_ns=1_000_000_000,
+                backfill_rate_ms_per_s=200.0,
+                backfill_capacity_ms=2_000.0,
+            )
+        raise ValidationError("device profile must be glasses, mobile, or edge_host")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PluginManifest:
+    """Declarative capability, trigger, media, and fault-isolation contract for one plugin."""
+
+    plugin_id: str
+    version: str
+    capabilities: frozenset[str]
+    accepted_media_types: frozenset[str]
+    trigger_tiers: frozenset[TriggerTier]
+    isolation: IsolationMode = "thread"
+    timeout_ms: int = 500
+    max_concurrency: int = 2
+    cost_units: float = 1.0
+    embedding_space_id: str | None = None
+    max_standby: int = 0
+    role: PluginRole = "stream"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "plugin_id", nonempty_text(self.plugin_id, "plugin_id"))
+        object.__setattr__(self, "version", nonempty_text(self.version, "plugin version"))
+        caps = frozenset(nonempty_text(cap, "capability") for cap in self.capabilities)
+        if not caps:
+            raise ValidationError("plugin manifest requires at least one capability")
+        object.__setattr__(self, "capabilities", caps)
+        patterns = frozenset(_validate_mime_pattern(item) for item in self.accepted_media_types)
+        if not patterns:
+            raise ValidationError("plugin manifest requires at least one accepted media type")
+        object.__setattr__(self, "accepted_media_types", patterns)
+        tiers = frozenset(self.trigger_tiers)
+        if not tiers or any(tier not in _TRIGGER_TIERS for tier in tiers):
+            raise ValidationError("plugin trigger_tiers must be non-empty valid TriggerTier values")
+        object.__setattr__(self, "trigger_tiers", tiers)
+        if self.isolation not in _ISOLATION_MODES:
+            raise ValidationError("plugin isolation must be inline, thread, or process")
+        positive_int(self.timeout_ms, "plugin timeout_ms")
+        positive_int(self.max_concurrency, "plugin max_concurrency")
+        object.__setattr__(
+            self, "cost_units", positive_finite(self.cost_units, "plugin cost_units")
+        )
+        object.__setattr__(
+            self,
+            "embedding_space_id",
+            optional_text(self.embedding_space_id, "embedding_space_id"),
+        )
+        non_negative_int(self.max_standby, "plugin max_standby")
+        if self.role not in _PLUGIN_ROLES:
+            raise ValidationError("plugin role must be stream or read_policy")
+
+    def accepts_media_type(self, media_type: str) -> bool:
+        """Whether this plugin accepts the normalized concrete MIME type."""
+        normalized = open_media_type(media_type)
+        return any(_mime_matches(pattern, normalized) for pattern in self.accepted_media_types)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class StreamFrame:
+    """One dual-clock raw frame for EvidenceAxis (supports point events and packed sensors)."""
+
+    stream_id: str
+    channel_id: str
+    mono_ns: int
+    wall_utc_ns: int
+    media_type: str
+    payload: bytes
+    mono_end_ns: int | None = None
+    sample_count: int = 0
+    axis_count: int = 0
+    sample_rate_hz: float | None = None
+    metadata: Mapping[str, object] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "stream_id", nonempty_text(self.stream_id, "stream_id"))
+        object.__setattr__(self, "channel_id", nonempty_text(self.channel_id, "channel_id"))
+        non_negative_int(self.mono_ns, "mono_ns")
+        non_negative_int(self.wall_utc_ns, "wall_utc_ns")
+        end_ns = self.mono_ns if self.mono_end_ns is None else self.mono_end_ns
+        non_negative_int(end_ns, "mono_end_ns")
+        if end_ns < self.mono_ns:
+            raise ValidationError("mono_end_ns must be >= mono_ns")
+        object.__setattr__(self, "mono_end_ns", end_ns)
+        object.__setattr__(self, "media_type", open_media_type(self.media_type))
+        if not isinstance(self.payload, bytes) or not self.payload:
+            raise ValidationError("StreamFrame payload must be non-empty bytes")
+        non_negative_int(self.sample_count, "sample_count")
+        non_negative_int(self.axis_count, "axis_count")
+        if self.sample_rate_hz is not None:
+            object.__setattr__(
+                self,
+                "sample_rate_hz",
+                positive_finite(self.sample_rate_hz, "sample_rate_hz"),
+            )
+        if self.sample_count > 0:
+            positive_int(self.axis_count, "axis_count")
+            if len(self.payload) != self.sample_count * self.axis_count * 4:
+                raise ValidationError("packed float32 sensor payload byte size mismatch")
+        object.__setattr__(
+            self,
+            "metadata",
+            _freeze_json_mapping(self.metadata, label="StreamFrame metadata"),
+        )
+
+    @classmethod
+    def from_samples(
+        cls,
+        *,
+        stream_id: str,
+        channel_id: str,
+        mono_ns: int,
+        wall_utc_ns: int,
+        media_type: str,
+        samples: NDArray[np.float32] | NDArray[np.float64] | Sequence[Sequence[float]],
+        sample_rate_hz: float,
+        metadata: Mapping[str, object] | None = None,
+    ) -> StreamFrame:
+        """Pack a 1D/2D numeric sample matrix into a little-endian float32 StreamFrame."""
+        rate = positive_finite(sample_rate_hz, "sample_rate_hz")
+        arr = np.asarray(samples, dtype=np.float32)
+        if arr.ndim == 1:
+            arr = arr.reshape(-1, 1)
+        if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
+            raise ValidationError("samples must be a non-empty 1D or 2D numeric array")
+        if not np.all(np.isfinite(arr)):
+            raise ValidationError("samples must contain only finite numbers")
+        n_samples, n_axes = int(arr.shape[0]), int(arr.shape[1])
+        packed = np.ascontiguousarray(arr, dtype="<f4").tobytes()
+        step_ns = round((n_samples - 1) * 1_000_000_000 / rate)
+        return cls(
+            stream_id=stream_id,
+            channel_id=channel_id,
+            mono_ns=mono_ns,
+            wall_utc_ns=wall_utc_ns,
+            media_type=media_type,
+            payload=packed,
+            mono_end_ns=mono_ns + step_ns,
+            sample_count=n_samples,
+            axis_count=n_axes,
+            sample_rate_hz=rate,
+            metadata={} if metadata is None else metadata,
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ChannelSlice:
+    """Read-only aligned channel slice returned by EvidenceAxis and passed to plugins."""
+
+    channel_id: str
+    media_type: str
+    mono_start_ns: int
+    mono_end_ns: int
+    wall_start_ns: int
+    wall_end_ns: int
+    blob_ids: tuple[str, ...] = ()
+    sample_count: int = 0
+    axis_count: int = 0
+    samples_bytes: bytes = b""
+    wall_ns_bytes: bytes = b""
+    rollup: Mapping[str, object] | None = None
+
+    def samples_array(self) -> NDArray[np.float32]:
+        """Return a read-only `(sample_count, axis_count)` float32 view of packed samples."""
+        if self.sample_count == 0 or self.axis_count == 0 or not self.samples_bytes:
+            return np.empty((0, self.axis_count), dtype=np.float32)
+        return np.frombuffer(self.samples_bytes, dtype="<f4").reshape(
+            self.sample_count, self.axis_count
+        )
+
+    def wall_ns_array(self) -> NDArray[np.int64]:
+        """Return a read-only 1D int64 view of monotonically corrected wall timestamps."""
+        if self.sample_count == 0 or not self.wall_ns_bytes:
+            return np.empty((0,), dtype=np.int64)
+        return np.frombuffer(self.wall_ns_bytes, dtype="<i8")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class EventSpan:
+    """Immutable sealed raw window metadata on the EvidenceAxis."""
+
+    span_id: str
+    stream_id: str
+    mono_start_ns: int
+    mono_end_ns: int
+    wall_start_ns: int
+    wall_end_ns: int
+    retention_tier: RetentionTier = RetentionTier.HOT
+    consolidated: bool = False
+    created_at_ns: int = 0
+    blob_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ClaimView:
+    """Immutable read-only claim snapshot exposed in PluginInput.existing_claims."""
+
+    claim_id: str
+    kind: str
+    subject_id: str
+    predicate: str
+    object_value: object
+    plugin_id: str
+    plugin_version: str
+    confidence: float
+    evidence_refs: tuple[str, ...]
+    valid_from_ns: int
+    valid_until_ns: int | None
+    known_at_ns: int
+    status: ClaimStatus
+    epoch: int
+
+
+Claim: TypeAlias = ClaimView
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ClaimDraft:
+    """Untrusted claim proposal returned by a plugin before boundary validation."""
+
+    kind: str
+    subject_id: str
+    predicate: str
+    object_value: object
+    confidence: float
+    evidence_refs: tuple[str, ...]
+    valid_from_ns: int
+    valid_until_ns: int | None = None
+    depends_on: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "kind", nonempty_text(self.kind, "claim kind"))
+        object.__setattr__(self, "subject_id", nonempty_text(self.subject_id, "claim subject_id"))
+        object.__setattr__(self, "predicate", nonempty_text(self.predicate, "claim predicate"))
+        object.__setattr__(
+            self,
+            "object_value",
+            _freeze_json_value(self.object_value, label="claim object_value"),
+        )
+        object.__setattr__(self, "confidence", unit_interval(self.confidence, "claim confidence"))
+        refs = tuple(nonempty_text(ref, "evidence_ref") for ref in self.evidence_refs)
+        if not refs:
+            raise ValidationError("claim draft requires at least one evidence_ref")
+        object.__setattr__(self, "evidence_refs", refs)
+        non_negative_int(self.valid_from_ns, "claim valid_from_ns")
+        if self.valid_until_ns is not None:
+            non_negative_int(self.valid_until_ns, "claim valid_until_ns")
+            if self.valid_until_ns < self.valid_from_ns:
+                raise ValidationError("claim valid_until_ns must be >= valid_from_ns")
+        deps = tuple(nonempty_text(dep, "depends_on") for dep in self.depends_on)
+        object.__setattr__(self, "depends_on", deps)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PluginDerivedView:
+    """Rebuildable plugin-emitted retrieval view tied to one span and evidence refs."""
+
+    kind: str
+    text: str
+    evidence_refs: tuple[str, ...] = ()
+    metadata: Mapping[str, object] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "kind", nonempty_text(self.kind, "derived view kind"))
+        object.__setattr__(self, "text", nonempty_text(self.text, "derived view text"))
+        refs = tuple(nonempty_text(ref, "derived view evidence_ref") for ref in self.evidence_refs)
+        object.__setattr__(self, "evidence_refs", refs)
+        object.__setattr__(
+            self,
+            "metadata",
+            _freeze_json_mapping(self.metadata, label="PluginDerivedView metadata"),
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PluginInput:
+    """Read-only context slice supplied by the microkernel to an OmniPlugin."""
+
+    span_id: str
+    mono_window_ns: tuple[int, int]
+    wall_window_ns: tuple[int, int]
+    channel_slices: Mapping[str, ChannelSlice]
+    env_bucket: str = "default"
+    existing_claims: tuple[ClaimView, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "span_id", nonempty_text(self.span_id, "span_id"))
+        object.__setattr__(self, "env_bucket", nonempty_text(self.env_bucket, "env_bucket"))
+        if len(self.mono_window_ns) != 2 or self.mono_window_ns[1] < self.mono_window_ns[0]:
+            raise ValidationError("mono_window_ns must be an ordered (start, end) pair")
+        if len(self.wall_window_ns) != 2:
+            raise ValidationError("wall_window_ns must be a (start, end) pair")
+        object.__setattr__(self, "channel_slices", _FrozenMapping(dict(self.channel_slices)))
+        object.__setattr__(self, "existing_claims", tuple(self.existing_claims))
+
+    def allowed_evidence_refs(self) -> frozenset[str]:
+        """Return every span, channel, blob, and claim ID eligible as evidence_refs."""
+        refs: set[str] = {self.span_id}
+        for channel_id, sl in self.channel_slices.items():
+            refs.add(channel_id)
+            refs.add(f"{self.span_id}:{channel_id}")
+            refs.update(sl.blob_ids)
+        for claim in self.existing_claims:
+            refs.add(claim.claim_id)
+        return frozenset(refs)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PluginOutput:
+    """Typed output produced by one plugin invocation before kernel boundary validation."""
+
+    claims: tuple[ClaimDraft, ...] = ()
+    surprise_signal: float | None = None
+    derived_views: tuple[PluginDerivedView, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "claims", tuple(self.claims))
+        object.__setattr__(self, "derived_views", tuple(self.derived_views))
+        if self.surprise_signal is not None:
+            if (
+                isinstance(self.surprise_signal, bool)
+                or not isinstance(self.surprise_signal, int | float)
+                or not math.isfinite(self.surprise_signal)
+            ):
+                raise ValidationError("surprise_signal must be a finite number")
+            object.__setattr__(self, "surprise_signal", float(self.surprise_signal))
+
+    @property
+    def is_empty(self) -> bool:
+        """Whether the plugin emitted no claims, no surprise signal, and no derived views."""
+        return not self.claims and self.surprise_signal is None and not self.derived_views
+
+
+def validate_plugin_output(output: object, plugin_input: PluginInput) -> PluginOutput:
+    """Validate untrusted plugin output against input evidence and active dependencies."""
+    if not isinstance(output, PluginOutput):
+        raise ValidationError("plugin must return a PluginOutput instance")
+    allowed = plugin_input.allowed_evidence_refs()
+    active_claims = {
+        claim.claim_id for claim in plugin_input.existing_claims if claim.status == "active"
+    }
+    for draft in output.claims:
+        if not isinstance(draft, ClaimDraft):
+            raise ValidationError("plugin claims must be ClaimDraft instances")
+        missing_refs = [ref for ref in draft.evidence_refs if ref not in allowed]
+        if missing_refs:
+            raise ValidationError(f"claim references unknown evidence_refs: {missing_refs}")
+        bad_deps = [dep for dep in draft.depends_on if dep not in active_claims]
+        if bad_deps:
+            raise ValidationError(f"claim depends_on non-active or unknown claims: {bad_deps}")
+    for view in output.derived_views:
+        if not isinstance(view, PluginDerivedView):
+            raise ValidationError("plugin derived_views must be PluginDerivedView instances")
+        missing_refs = [ref for ref in view.evidence_refs if ref not in allowed]
+        if missing_refs:
+            raise ValidationError(f"derived view references unknown evidence_refs: {missing_refs}")
+    return output
+
+
+@runtime_checkable
+class OmniPlugin(Protocol):
+    """Unified interface implemented by built-in and external SenseMem plugins."""
+
+    @property
+    def manifest(self) -> PluginManifest: ...
+
+    def process(self, tier: TriggerTier, plugin_input: PluginInput) -> PluginOutput: ...
+
+    def close(self) -> None: ...
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ReadCandidate:
+    """Typed read candidate snapshot passed directly to ReadPolicyPlugin."""
+
+    span_id: str
+    dense_score: float = 0.0
+    lexical_score: float = 0.0
+    salience: float = 0.0
+    matched_axes: tuple[str, ...] = ()
+    summary: str = ""
+    evidence_refs: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "span_id", nonempty_text(self.span_id, "candidate span_id"))
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ReadContext:
+    """Read-only typed context passed to ReadPolicyPlugin.rank()."""
+
+    query_text: str
+    candidates: tuple[ReadCandidate, ...]
+    limit: int = 10
+    metadata: Mapping[str, object] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        positive_int(self.limit, "read context limit")
+        object.__setattr__(self, "candidates", tuple(self.candidates))
+        object.__setattr__(
+            self,
+            "metadata",
+            _freeze_json_mapping(self.metadata, label="ReadContext metadata"),
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ReadProposal:
+    """Typed ranking proposal returned by ReadPolicyPlugin.rank()."""
+
+    ranked_scores: tuple[tuple[str, float], ...]
+    expanded_query: str | None = None
+
+    def __post_init__(self) -> None:
+        normalized: list[tuple[str, float]] = []
+        for span_id, score in self.ranked_scores:
+            sid = nonempty_text(span_id, "ranked span_id")
+            if (
+                isinstance(score, bool)
+                or not isinstance(score, int | float)
+                or not math.isfinite(score)
+            ):
+                raise ValidationError("ranked score must be a finite number")
+            normalized.append((sid, float(score)))
+        object.__setattr__(self, "ranked_scores", tuple(normalized))
+        object.__setattr__(
+            self,
+            "expanded_query",
+            optional_text(self.expanded_query, "expanded_query"),
+        )
+
+
+@runtime_checkable
+class ReadPolicyPlugin(Protocol):
+    """Typed read-side query/ranking plugin hosted by the same PluginRuntime."""
+
+    @property
+    def manifest(self) -> PluginManifest: ...
+
+    def rank(self, context: ReadContext) -> ReadProposal: ...
+
+    def close(self) -> None: ...
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class BreakerSnapshot:
+    """Persistent fault-isolation state for one registered plugin."""
+
+    plugin_id: str
+    state: BreakerStatus
+    consecutive_failures: int
+    opened_at_ns: int | None
+    total_calls: int
+    total_timeouts: int
+    latency_ewma_ms: float
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PluginExecutionResult:
+    """Outcome of running one plugin through PluginRuntime (never leaks raw exceptions)."""
+
+    plugin_id: str
+    version: str
+    tier: TriggerTier
+    ok: bool
+    output: PluginOutput | None
+    error_code: str | None = None
+    error_detail: str | None = None
+    elapsed_ms: float = 0.0
+    breaker_state: BreakerStatus = "closed"
+    killed_on_timeout: bool = False
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ClockReport:
+    """Per-stream dual-clock telemetry reported by EvidenceAxis."""
+
+    stream_id: str
+    max_mono_ns: int
+    watermark_ns: int
+    clock_jumps: int
+    late_frames: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class EvidenceFlushReport:
+    """Exact durable commit watermarks returned by EvidenceAxis.flush()."""
+
+    sensor_chunks_committed: int
+    blobs_committed: int
+    durable_watermarks_ns: Mapping[str, int]
+
+    def __post_init__(self) -> None:
+        strict_bool(self.sensor_chunks_committed >= 0, "sensor_chunks_committed")
+        object.__setattr__(
+            self,
+            "durable_watermarks_ns",
+            _FrozenMapping(dict(self.durable_watermarks_ns)),
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ReduceStats:
+    """Bounded local reduction telemetry from ClaimGraph."""
+
+    keys_reduced: int
+    clusters_reduced: int
+    claims_read: int
+    epoch: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RevocationReport:
+    """Result of local BFS plugin revocation or counter-evidence rollback."""
+
+    revoked_claim_ids: tuple[str, ...]
+    contested_claim_ids: tuple[str, ...]
+    retracted_claim_ids: tuple[str, ...]
+    reduce_stats: ReduceStats
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AssociativeQuery:
+    """Four-axis (semantic x temporal x spatiotemporal context x entity) recall query.
+
+    Allows zero-keyword queries whenever at least one spatiotemporal, entity, or temporal cue
+    is supplied.
+    """
+
+    text: str = ""
+    embedding: tuple[float, ...] | None = None
+    mono_from_ns: int | None = None
+    mono_until_ns: int | None = None
+    place: str | None = None
+    trajectory: tuple[str, str] | None = None
+    activity: str | None = None
+    co_present_entities: frozenset[str] = frozenset()
+    entity_ids: frozenset[str] = frozenset()
+    limit: int = 10
+
+    def __post_init__(self) -> None:
+        positive_int(self.limit, "query limit")
+        if self.mono_from_ns is not None:
+            non_negative_int(self.mono_from_ns, "mono_from_ns")
+        if self.mono_until_ns is not None:
+            non_negative_int(self.mono_until_ns, "mono_until_ns")
+        if (
+            self.mono_from_ns is not None
+            and self.mono_until_ns is not None
+            and self.mono_until_ns < self.mono_from_ns
+        ):
+            raise ValidationError("mono_until_ns must be >= mono_from_ns")
+        if self.embedding is not None:
+            vec = tuple(float(v) for v in self.embedding)
+            if not vec or any(not math.isfinite(v) for v in vec):
+                raise ValidationError("query embedding must contain finite floats")
+            object.__setattr__(self, "embedding", vec)
+        object.__setattr__(self, "place", optional_text(self.place, "query place"))
+        object.__setattr__(self, "activity", optional_text(self.activity, "query activity"))
+        if self.trajectory is not None:
+            if len(self.trajectory) != 2:
+                raise ValidationError("query trajectory must be a (from_place, to_place) pair")
+            object.__setattr__(
+                self,
+                "trajectory",
+                (
+                    nonempty_text(self.trajectory[0], "trajectory start"),
+                    nonempty_text(self.trajectory[1], "trajectory end"),
+                ),
+            )
+        object.__setattr__(
+            self,
+            "co_present_entities",
+            frozenset(
+                nonempty_text(item, "co_present_entity") for item in self.co_present_entities
+            ),
+        )
+        object.__setattr__(
+            self,
+            "entity_ids",
+            frozenset(nonempty_text(item, "entity_id") for item in self.entity_ids),
+        )
+        has_cue = bool(
+            self.text.strip()
+            or self.embedding is not None
+            or self.mono_from_ns is not None
+            or self.mono_until_ns is not None
+            or self.place is not None
+            or self.trajectory is not None
+            or self.activity is not None
+            or self.co_present_entities
+            or self.entity_ids
+        )
+        if not has_cue:
+            raise ValidationError("AssociativeQuery requires at least one retrieval cue")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RecallHit:
+    """One ranked span result from four-axis ClaimGraph associative recall."""
+
+    span_id: str
+    score: float
+    matched_axes: tuple[str, ...]
+    evidence_refs: tuple[str, ...] = ()
+    summary: str = ""
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SalienceSnapshot:
+    """Unified span salience state read by retention, backfill, and recall."""
+
+    span_id: str
+    initial_surprise: float
+    boost_score: float
+    access_count: int
+    salience: float
+    pinned: bool
+    updated_at_ns: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class BackfillReport:
+    """Outcome of bounded idle backfill execution."""
+
+    executed: int
+    succeeded: int
+    failed: int
+    preempted: int
+    remaining: int
+    budget_exhausted: bool
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RetentionOutcome:
+    """Result of salience-aware retention evaluation under a byte budget."""
+
+    kept_hot: tuple[str, ...]
+    demoted_warm: tuple[str, ...]
+    deferred_unconsolidated: tuple[str, ...]
+    hot_bytes_after: int

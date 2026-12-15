@@ -8,7 +8,6 @@ import pytest
 from pydantic import ValidationError as SchemaError
 
 import sensemem.configuration as configuration
-import sensemem.recipes as recipes
 from sensemem import MemorySpec, ValidationError
 from sensemem.configuration import OpenAIGenerationConfig
 from sensemem.models.base import GenerationBackend, StreamingGenerationBackend
@@ -24,7 +23,7 @@ def constructed_controls(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, obje
         observed.append(controls.copy())
         return cast(Callable[..., OpenAICompletion], OpenAICompletion)(**controls)
 
-    monkeypatch.setattr(recipes, "_owned_openai", build)
+    monkeypatch.setattr(configuration, "_owned_openai", build)
     return observed
 
 

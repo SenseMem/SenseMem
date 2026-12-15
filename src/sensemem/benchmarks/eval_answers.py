@@ -17,12 +17,15 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from io import BytesIO
+from itertools import chain
 from pathlib import Path
 from typing import cast
 
+import numpy as np
 from opentelemetry.trace import Span, StatusCode, Tracer
 
 from sensemem import (
@@ -30,11 +33,15 @@ from sensemem import (
     AnswerPolicy,
     AnswerResult,
     AssetRef,
+    AssociativeQuery,
     AsyncMemory,
     Blob,
+    MemoryRecord,
     Modality,
+    RecallHit,
     RetentionTier,
     SearchHit,
+    SenseMemError,
     TimelineEntry,
     ZoomResolution,
     ZoomResult,
@@ -401,6 +408,7 @@ def _render_progressive_context(
     timeline: Sequence[TimelineEntry],
     hits: Sequence[SearchHit],
     zoom_notes: Sequence[tuple[str, str]],
+    context_notes: Sequence[str] = (),
 ) -> str:
     sections: list[str] = []
     if timeline:
@@ -416,7 +424,85 @@ def _render_progressive_context(
     if zoom_notes:
         details = "\n".join(f"- [{event_id}] {transcript}" for event_id, transcript in zoom_notes)
         sections.append(f"## Zoom Details\n{details}")
+    if context_notes:
+        notes = "\n".join(f"- {note}" for note in context_notes)
+        sections.append(f"## Context Notes\n{notes}")
     return "\n\n".join(sections)
+
+
+def _build_timeline_entries(
+    records: Sequence[MemoryRecord],
+    context_hits: Sequence[RecallHit],
+    *,
+    reference_at: datetime | None,
+    limit: int,
+) -> tuple[TimelineEntry, ...]:
+    entries: list[TimelineEntry] = []
+    seen_ids: set[str] = set()
+    ordered = sorted(records, key=lambda rec: (rec.occurred_at or rec.created_at, rec.id))
+    for rec in ordered:
+        anchor_at = rec.occurred_at or rec.created_at
+        if reference_at is not None and anchor_at > reference_at:
+            continue
+        seen_ids.add(rec.id)
+        entries.append(
+            TimelineEntry(
+                id=rec.id,
+                level=rec.event_level,
+                stream_id=rec.stream_id,
+                occurred_at=anchor_at,
+                occurred_end=rec.occurred_end,
+                summary=rec.content.strip(),
+                retention_tier=rec.retention_tier,
+                source_event_ids=rec.source_event_ids,
+                is_live=False,
+            )
+        )
+        if len(entries) >= limit:
+            return tuple(entries)
+    fallback_time = reference_at or datetime.now(timezone.utc)
+    for rhit in context_hits:
+        if rhit.span_id in seen_ids or not rhit.summary.strip():
+            continue
+        seen_ids.add(rhit.span_id)
+        entries.append(
+            TimelineEntry(
+                id=rhit.span_id,
+                level=ordered[0].event_level
+                if ordered
+                else MemoryRecord(
+                    id=rhit.span_id,
+                    content=rhit.summary.strip(),
+                    created_at=fallback_time,
+                ).event_level,
+                stream_id=None,
+                occurred_at=fallback_time,
+                summary=rhit.summary.strip(),
+            )
+        )
+        if len(entries) >= limit:
+            break
+    return tuple(entries)
+
+
+async def _progressive_context_notes(
+    memory: AsyncMemory,
+    ranked: Sequence[SearchHit],
+    question_text: str,
+) -> tuple[str, ...]:
+    cleaned = question_text.strip()
+    if not cleaned:
+        return ()
+    limit = min(max(len(ranked), 1), 10)
+    with suppress(SenseMemError, ValueError):
+        outcome = await memory.ask_context(
+            cleaned,
+            query=AssociativeQuery(text=cleaned, limit=limit),
+        )
+        answer = outcome.get("answer")
+        if not outcome.get("abstained") and isinstance(answer, str) and answer.strip():
+            return (answer.strip(),)
+    return ()
 
 
 def _require_arm_generator(arm: Arm, task_name: str, surface: str) -> BaselineGenerator:
@@ -525,6 +611,163 @@ def _hit_modalities(hit: SearchHit) -> tuple[bool, bool, bool]:
     return has_video, has_image, has_audio
 
 
+def _sample_video_frames(path: Path, *, max_frames: int) -> tuple[tuple[Blob, ...], list[int]]:
+    import av
+    from numpy.typing import NDArray
+    from PIL import Image
+
+    decoded: list[tuple[int, NDArray[np.uint8]]] = []
+    try:
+        with av.open(str(path), "r") as container:
+            if not container.streams.video:
+                return (), []
+            stream = container.streams.video[0]
+            time_base = float(stream.time_base) if stream.time_base is not None else 0.0
+            for frame in container.decode(video=0):
+                ts_ms = (
+                    max(0, round(float(frame.pts) * time_base * 1_000.0))
+                    if frame.pts is not None and time_base > 0.0
+                    else len(decoded) * 500
+                )
+                rgb = np.asarray(frame.to_ndarray(format="rgb24"), dtype=np.uint8)
+                decoded.append((ts_ms, rgb))
+    except (av.FFmpegError, OSError, ValueError):
+        return (), []
+    if not decoded:
+        return (), []
+    if len(decoded) > max_frames:
+        indices = [
+            round(idx * (len(decoded) - 1) / (max_frames - 1)) if max_frames > 1 else 0
+            for idx in range(max_frames)
+        ]
+        decoded = [decoded[idx] for idx in indices]
+    blobs: list[Blob] = []
+    timestamps_ms: list[int] = []
+    for idx, (ts_ms, rgb) in enumerate(decoded):
+        buf = BytesIO()
+        Image.fromarray(rgb, mode="RGB").save(buf, format="JPEG", quality=85)
+        blobs.append(
+            Blob(
+                data=buf.getvalue(),
+                media_type="image/jpeg",
+                name=f"{path.stem}_t{ts_ms}ms_f{idx}.jpg",
+            )
+        )
+        timestamps_ms.append(ts_ms)
+    return tuple(blobs), timestamps_ms
+
+
+def _extract_audio_wav(path: Path) -> Blob | None:
+    import av
+
+    try:
+        with av.open(str(path), "r") as container:
+            if not container.streams.audio:
+                return None
+            resampler = av.AudioResampler(format="s16", layout="mono", rate=16_000)
+            chunks = [
+                resampled.to_ndarray().reshape(-1).astype(np.int16, copy=False)
+                for frame in chain(container.decode(container.streams.audio[0]), (None,))
+                for resampled in resampler.resample(frame)
+            ]
+        chunks = [chunk for chunk in chunks if chunk.size]
+        if not chunks:
+            return None
+        pcm = np.concatenate(chunks).astype(np.int16, copy=False)
+        encoded = BytesIO()
+        with av.open(encoded, "w", format="wav") as target:
+            out_stream = target.add_stream("pcm_s16le", rate=16_000, layout="mono")
+            out_frame = av.AudioFrame.from_ndarray(pcm.reshape(1, -1), format="s16", layout="mono")
+            out_frame.sample_rate = 16_000
+            out_frame.pts = 0
+            for packet in out_stream.encode(out_frame):
+                target.mux(packet)
+            for packet in out_stream.encode(None):
+                target.mux(packet)
+    except (av.FFmpegError, OSError, ValueError):
+        return None
+    return Blob(data=encoded.getvalue(), media_type="audio/wav", name=f"{path.stem}.wav")
+
+
+async def _resolve_asset_path(
+    memory: AsyncMemory,
+    memory_id: str,
+    asset: AssetRef,
+    scratch: Path,
+) -> Path | None:
+    if asset.path is not None and asset.path.is_file():
+        return asset.path
+    with suppress(SenseMemError):
+        blob = await memory.read_asset(memory_id, asset.id)
+        suffix = _BLOB_SUFFIX.get(blob.media_type, ".bin")
+        target = scratch / f"{asset.id}{suffix}"
+        target.write_bytes(blob.data)
+        return target
+    return None
+
+
+async def _collect_video_frames(
+    memory: AsyncMemory,
+    memory_id: str,
+    assets: Sequence[AssetRef],
+    *,
+    budget: int,
+) -> tuple[tuple[Blob, ...], list[int]]:
+    frames: list[Blob] = []
+    timestamps: list[int] = []
+    with tempfile.TemporaryDirectory(prefix="sensemem-zoom-") as tmp_dir:
+        scratch = Path(tmp_dir)
+        for asset in assets:
+            if asset.modality is not Modality.VIDEO or len(frames) >= budget:
+                continue
+            path = await _resolve_asset_path(memory, memory_id, asset, scratch)
+            if path is None:
+                continue
+            sampled, ts_ms = _sample_video_frames(path, max_frames=budget - len(frames))
+            frames.extend(sampled)
+            timestamps.extend(ts_ms)
+    return tuple(frames), timestamps
+
+
+async def _collect_audio_blobs(
+    memory: AsyncMemory,
+    memory_id: str,
+    assets: Sequence[AssetRef],
+) -> tuple[Blob, ...]:
+    audio_blobs: list[Blob] = []
+    with tempfile.TemporaryDirectory(prefix="sensemem-zoom-audio-") as tmp_dir:
+        scratch = Path(tmp_dir)
+        for asset in assets:
+            if asset.modality is Modality.AUDIO:
+                with suppress(SenseMemError):
+                    audio_blobs.append(await memory.read_asset(memory_id, asset.id))
+                continue
+            if asset.modality is Modality.VIDEO:
+                path = await _resolve_asset_path(memory, memory_id, asset, scratch)
+                if path is not None and (wav := _extract_audio_wav(path)) is not None:
+                    audio_blobs.append(wav)
+    return tuple(audio_blobs)
+
+
+async def _collect_image_items(
+    memory: AsyncMemory,
+    memory_id: str,
+    assets: Sequence[AssetRef],
+    *,
+    budget: int,
+) -> tuple[AssetRef | Blob, ...]:
+    selected: list[AssetRef | Blob] = []
+    for asset in assets:
+        if asset.modality is not Modality.IMAGE or len(selected) >= budget:
+            continue
+        if asset.path is not None and asset.path.is_file():
+            selected.append(asset)
+        else:
+            with suppress(SenseMemError):
+                selected.append(await memory.read_asset(memory_id, asset.id))
+    return tuple(selected)
+
+
 async def _zoom_one_hit(
     memory: AsyncMemory,
     hit: SearchHit,
@@ -536,47 +779,82 @@ async def _zoom_one_hit(
     has_video, has_image, has_audio = _hit_modalities(hit)
     if not (has_video or has_image or has_audio):
         return None
+    with suppress(SenseMemError):
+        await memory.zoom_evidence_span(hit.id)
+    record: MemoryRecord | None = None
+    with suppress(SenseMemError):
+        record = await memory.get(hit.id)
+    assets = record.assets if record is not None and record.assets else hit.assets
+    derived_views = record.derived_views if record is not None else hit.derived_views
+    transcript_note = "\n".join(view.text.strip() for view in derived_views if view.text.strip())
     if (has_video or (hit.retention_tier is RetentionTier.WARM and has_image)) and (
         Modality.IMAGE in capabilities
     ):
         if remaining_frames > 0:
             budget = min(max_frames_per_hit, remaining_frames)
-            zoomed = await memory.zoom_in(
-                hit.id, resolution=ZoomResolution.HIGH_FPS_FRAMES, max_frames=budget
+            if has_video:
+                frames, frame_ts = await _collect_video_frames(
+                    memory, hit.id, assets, budget=budget
+                )
+                zoomed = ZoomResult(
+                    event_id=hit.id,
+                    resolution=ZoomResolution.HIGH_FPS_FRAMES,
+                    retention_tier=hit.retention_tier,
+                    assets=frames,
+                    transcript=transcript_note,
+                    metadata={"frame_timestamps_ms": frame_ts} if frame_ts else {},
+                )
+                return zoomed, frames, len(frames)
+            selected = await _collect_image_items(memory, hit.id, assets, budget=budget)
+            zoomed = ZoomResult(
+                event_id=hit.id,
+                resolution=ZoomResolution.HIGH_FPS_FRAMES,
+                retention_tier=hit.retention_tier,
+                assets=selected,
+                transcript=transcript_note,
             )
-            selected = tuple(
-                item for item in zoomed.assets if _zoom_item_modality(item) is Modality.IMAGE
-            )[:budget]
             return zoomed, selected, len(selected)
         if has_audio and Modality.AUDIO in capabilities:
-            zoomed = await memory.zoom_in(hit.id, resolution=ZoomResolution.AUDIO, max_frames=1)
-            selected = tuple(
-                item for item in zoomed.assets if _zoom_item_modality(item) is Modality.AUDIO
+            audio_blobs = await _collect_audio_blobs(memory, hit.id, assets)
+            zoomed = ZoomResult(
+                event_id=hit.id,
+                resolution=ZoomResolution.AUDIO,
+                retention_tier=hit.retention_tier,
+                assets=audio_blobs,
+                transcript=transcript_note,
             )
-            return zoomed, selected, 0
+            return zoomed, audio_blobs, 0
         return None
     if has_image and Modality.IMAGE in capabilities:
         if remaining_frames <= 0:
             return None
         budget = min(max_frames_per_hit, remaining_frames)
-        if hit.is_live:
-            zoomed = await memory.zoom_in(
-                hit.id, resolution=ZoomResolution.HIGH_FPS_FRAMES, max_frames=budget
+        selected = await _collect_image_items(memory, hit.id, assets, budget=budget)
+        zoomed_opt = (
+            ZoomResult(
+                event_id=hit.id,
+                resolution=ZoomResolution.HIGH_FPS_FRAMES,
+                retention_tier=hit.retention_tier,
+                assets=selected,
+                transcript=transcript_note,
             )
-            selected = tuple(
-                item for item in zoomed.assets if _zoom_item_modality(item) is Modality.IMAGE
-            )[:budget]
-            return zoomed, selected, len(selected)
-        selected = tuple(asset for asset in hit.assets if asset.modality is Modality.IMAGE)[:budget]
-        return None, selected, len(selected)
-    if has_audio:
-        zoomed = await memory.zoom_in(hit.id, resolution=ZoomResolution.AUDIO, max_frames=1)
-        selected = (
-            tuple(item for item in zoomed.assets if _zoom_item_modality(item) is Modality.AUDIO)
-            if Modality.AUDIO in capabilities
-            else ()
+            if transcript_note
+            else None
         )
-        return zoomed, selected, 0
+        return zoomed_opt, selected, len(selected)
+    if has_audio:
+        audio_blobs = await _collect_audio_blobs(memory, hit.id, assets)
+        zoomed = ZoomResult(
+            event_id=hit.id,
+            resolution=ZoomResolution.AUDIO,
+            retention_tier=hit.retention_tier,
+            assets=audio_blobs,
+            transcript=transcript_note,
+        )
+        selected_audio: tuple[AssetRef | Blob, ...] = (
+            audio_blobs if Modality.AUDIO in capabilities else ()
+        )
+        return zoomed, selected_audio, 0
     return None
 
 
@@ -778,23 +1056,64 @@ async def _arm_answer(  # noqa: C901 - baseline and streamed product paths share
                 ranked_source_ids_complete=True,
             )
         if arm.name == "progressive":
-            prog_generator = _require_arm_generator(arm, task_name, "progressive recall")
-            timeline = await attempt(
-                lambda: memory.browse_timeline(
-                    end=question.reference_at,
-                    limit=min(options.recall_limit, 20),
-                )
+            timeline_limit = min(options.recall_limit, 20)
+            q_text = _question_text(question).strip()
+            page = await attempt(lambda: memory.list(limit=timeline_limit))
+            context_hits: tuple[RecallHit, ...] = ()
+            if q_text:
+                with suppress(SenseMemError):
+                    context_hits = await attempt(
+                        lambda: memory.search_context(
+                            AssociativeQuery(text=q_text, limit=timeline_limit)
+                        )
+                    )
+            timeline = _build_timeline_entries(
+                page.items,
+                context_hits,
+                reference_at=question.reference_at,
+                limit=timeline_limit,
             )
             ranked = (
                 await attempt(
-                    lambda: memory.search_events(
+                    lambda: memory.search(
                         content,
                         limit=options.recall_limit,
                         occurred_until=question.reference_at,
+                        reference_at=question.reference_at,
                     )
                 )
             ).hits
             ranked_complete = True
+            if arm.generator is None:
+                ask_res = await attempt(
+                    lambda: memory.ask(
+                        content,
+                        limit=options.recall_limit,
+                        reference_at=question.reference_at,
+                        answer_policy=requested_policy,
+                        writeback=True,
+                    ),
+                    reset_observed=False,
+                )
+                generation_evidence = tuple(evidence_from_hit(hit) for hit in ask_res.hits)
+                return AnswerOutcome(
+                    ask_res.answer,
+                    (time.perf_counter() - latency_started) * 1_000,
+                    max((hit.score for hit in ask_res.hits), default=0.0),
+                    tuple(hit.id for hit in ask_res.hits),
+                    generation_evidence,
+                    abstained=ask_res.abstained,
+                    abstention_reason=(
+                        None
+                        if ask_res.abstention_reason is None
+                        else ask_res.abstention_reason.value
+                    ),
+                    ranked_source_ids=_source_ids(ranked),
+                    ranked_source_ids_complete=ranked_complete,
+                    generation_evidence=generation_evidence,
+                )
+
+            prog_generator = _require_arm_generator(arm, task_name, "progressive recall")
             zoom_evidence = await attempt(
                 lambda: _zoom_media_hits(
                     memory,
@@ -803,7 +1122,10 @@ async def _arm_answer(  # noqa: C901 - baseline and streamed product paths share
                 ),
                 reset_observed=False,
             )
-            rendered = _render_progressive_context(timeline, ranked, zoom_evidence.notes)
+            context_notes = await _progressive_context_notes(memory, ranked, q_text)
+            rendered = _render_progressive_context(
+                timeline, ranked, zoom_evidence.notes, context_notes
+            )
             with _materialize_zoomed_hits(
                 ranked,
                 zoom_evidence.media_by_hit,

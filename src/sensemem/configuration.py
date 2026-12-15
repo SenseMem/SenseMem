@@ -5,8 +5,9 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
+from importlib import import_module
 from pathlib import Path
-from typing import Annotated, Literal, Protocol, Self, TypeVar, cast
+from typing import Annotated, Literal, Protocol, Self, TypeVar, cast, overload, runtime_checkable
 
 from pydantic import (
     BaseModel,
@@ -24,10 +25,8 @@ from pydantic import (
     ValidationError as PydanticValidationError,
 )
 
-import sensemem.recipes as recipes
 from sensemem._resources import Closable, close_quietly, present_resources, unique_resources
 from sensemem._validation import absolute_http_url, server_base_url
-from sensemem.candidate_sources import CandidateSource, DefaultCandidateSource
 from sensemem.exceptions import ValidationError
 from sensemem.infrastructure.local.gazetteer import (
     DEFAULT_GAZETTEER_BUDGET_CHARS,
@@ -58,18 +57,14 @@ from sensemem.models.openai_embedding import OpenAIEmbedder
 from sensemem.models.openai_speech import OpenAITranscriber
 from sensemem.models.opencv_face import OpenCVFaceAnalyzer
 from sensemem.models.qwen3_vl_reranking import Qwen3VLReranker
-from sensemem.models.routing import GenerationRouter
+from sensemem.models.routing import EmbeddingRouter, GenerationRouter
 from sensemem.models.sentence_transformers import (
     SentenceTransformersEmbedder,
     SentenceTransformersReranker,
 )
 from sensemem.models.vllm_reranking import VLLMReranker
 from sensemem.plugins import MemoryPlugins
-from sensemem.processing import IngestionStage
-from sensemem.query_policy import DefaultQueryPolicy, QueryPolicy
-from sensemem.ranking_policy import DefaultRankingPolicy, RankingPolicy
 from sensemem.settings import MemorySettings
-from sensemem.tools import RegisteredTool, ToolRegistry
 from sensemem.types import Modality
 
 MAX_IMAGE_PIXELS = 64_000_000
@@ -140,6 +135,7 @@ class OpenAIEmbeddingConfig(_OpenAIConfig):
     model: _Text = DEFAULT_EMBEDDING_MODEL
     dimension: _PositiveInt = DEFAULT_EMBEDDING_DIMENSION
     space: _Text | None = None
+    routes: tuple[EmbeddingProviderConfig, ...] = ()
     # An OpenAI-compatible server may host a multimodal embedding model. Declaring which
     # modalities it accepts is what lets routing send image, video, and audio memories to it
     # instead of failing the write; messages is the request shape those servers read media
@@ -161,6 +157,7 @@ class SentenceTransformersEmbeddingConfig(_ConfigModel):
     batch_size: _PositiveInt = 32
     dtype: Literal["auto", "float32", "bfloat16"] = "auto"
     modalities: Annotated[frozenset[Modality], Field(min_length=1)] | None = None
+    routes: tuple[EmbeddingProviderConfig, ...] = ()
 
 
 class SentenceTransformersRerankingConfig(_ConfigModel):
@@ -250,6 +247,7 @@ class OpenAIGenerationConfig(_OpenAICompletionConfig):
     # that builds its models from a file -- the benchmark harness included -- unable to set the
     # floor its endpoint needs. Answer-only, like video_limit.
     min_video_seconds: _PositiveFloat | None = None
+    audio_data_url: Annotated[bool, Field(strict=True)] = False
     media_policy: Literal["all", "on_demand"] = "all"
     media_max_items: Annotated[int, Field(strict=True, ge=1, le=8)] = 2
     media_max_tokens: _PositiveInt = DEFAULT_MEDIA_MAX_TOKENS
@@ -321,6 +319,8 @@ EmbeddingProviderConfig = Annotated[
     OpenAIEmbeddingConfig | SentenceTransformersEmbeddingConfig,
     Field(discriminator="provider"),
 ]
+OpenAIEmbeddingConfig.model_rebuild()
+SentenceTransformersEmbeddingConfig.model_rebuild()
 RerankingProviderConfig = Annotated[
     SentenceTransformersRerankingConfig | Qwen3VLRerankingConfig | VLLMRerankingConfig,
     Field(discriminator="provider"),
@@ -354,17 +354,13 @@ class MemorySpec(_ConfigModel):
     """One declarative shape for bundled providers and host-registered factories."""
 
     data_dir: Path = Path(".sensemem")
-    embedding: ProviderOrFactory[EmbeddingProviderConfig]
+    embedding: ProviderOrFactory[EmbeddingProviderConfig] | None = None
+    embedding_routes: tuple[ProviderOrFactory[EmbeddingProviderConfig], ...] = ()
     generation: ProviderOrFactory[OpenAIGenerationConfig] | None = None
     reranking: ProviderOrFactory[RerankingProviderConfig] | None = None
     vision: ProviderOrFactory[OpenAIVisionConfig] | None = None
     speech: ProviderOrFactory[SpeechProviderConfig] | None = None
     face: ProviderOrFactory[OpenCVFaceConfig] | None = None
-    query_policy: PluginConfig | None = None
-    candidate_source: PluginConfig | None = None
-    ranking_policy: PluginConfig | None = None
-    ingestion_stages: tuple[PluginConfig, ...] = ()
-    tools: tuple[PluginConfig, ...] = ()
     settings: MemorySettings = Field(default_factory=MemorySettings)
 
 
@@ -411,14 +407,31 @@ def build_memory_composition(
     resources: list[Closable] = []
     with ExitStack() as cleanup:
         cleanup.callback(lambda: close_quietly(*resources))
-        embedder = (
-            cast(
-                EmbeddingBackend,
-                _registered_plugin(config.embedding, catalog, (EmbeddingBackend,), resources),
+        embedder: EmbeddingBackend | None = None
+        if config.embedding is not None:
+            embedder = (
+                cast(
+                    EmbeddingBackend,
+                    _registered_plugin(config.embedding, catalog, (EmbeddingBackend,), resources),
+                )
+                if isinstance(config.embedding, PluginConfig)
+                else _track(_build_embedding(config.embedding), resources)
             )
-            if isinstance(config.embedding, PluginConfig)
-            else _track(_build_embedding(config.embedding), resources)
-        )
+            if config.embedding_routes:
+                route_embedders = [embedder]
+                for route_spec in config.embedding_routes:
+                    route_backend = (
+                        cast(
+                            EmbeddingBackend,
+                            _registered_plugin(route_spec, catalog, (EmbeddingBackend,), resources),
+                        )
+                        if isinstance(route_spec, PluginConfig)
+                        else _track(_build_embedding(route_spec), resources)
+                    )
+                    route_embedders.append(route_backend)
+                embedder = EmbeddingRouter(route_embedders)
+        elif config.embedding_routes:
+            raise ValidationError("embedding_routes requires an embedding configuration")
         answerer = _resolve_slot(
             _build_generation, config.generation, catalog, (GenerationBackend,), resources
         )
@@ -448,11 +461,6 @@ def build_memory_composition(
             if isinstance(config.reranking, PluginConfig)
             else _track(_build_reranking(config.reranking), resources)
         )
-        stages = tuple(
-            cast(IngestionStage, _registered_plugin(stage, catalog, (IngestionStage,), resources))
-            for stage in config.ingestion_stages
-        )
-        tools = _build_tools(config.tools, catalog, resources)
         plugins = MemoryPlugins(
             embedder=embedder,
             answerer=answerer,
@@ -460,20 +468,6 @@ def build_memory_composition(
             vision_describer=vision,
             face_analyzer=face,
             reranker=reranker,
-            query_policy=cast(
-                QueryPolicy | None,
-                _resolve_factory(config.query_policy, catalog, (QueryPolicy,), resources),
-            ),
-            candidate_source=cast(
-                CandidateSource | None,
-                _resolve_factory(config.candidate_source, catalog, (CandidateSource,), resources),
-            ),
-            ranking_policy=cast(
-                RankingPolicy | None,
-                _resolve_factory(config.ranking_policy, catalog, (RankingPolicy,), resources),
-            ),
-            ingestion_stages=stages,
-            tools=tools,
         )
         cleanup.pop_all()
     return MemoryComposition(config.data_dir, plugins, config.settings)
@@ -498,17 +492,6 @@ def _resolve_slot(
     return _track(build(declared), resources)
 
 
-def _resolve_factory(
-    declared: PluginConfig | None,
-    catalog: Mapping[str, PluginFactory],
-    expected: tuple[type[object], ...],
-    resources: list[Closable],
-) -> Closable | None:
-    if declared is None:
-        return None
-    return _registered_plugin(declared, catalog, expected, resources)
-
-
 def _registered_plugin(
     config: PluginConfig,
     factories: Mapping[str, PluginFactory],
@@ -525,21 +508,6 @@ def _registered_plugin(
             f"plugin factory {config.factory} returned an incompatible capability"
         )
     return plugin
-
-
-def _build_tools(
-    configs: tuple[PluginConfig, ...],
-    factories: Mapping[str, PluginFactory],
-    resources: list[Closable],
-) -> ToolRegistry:
-    registry = ToolRegistry()
-    resources.append(registry)
-    for config in configs:
-        tool = cast(
-            RegisteredTool, _registered_plugin(config, factories, (RegisteredTool,), resources)
-        )
-        registry.register(tool)
-    return registry
 
 
 def _builtin_factories() -> dict[str, PluginFactory]:
@@ -579,10 +547,51 @@ def _builtin_factories() -> dict[str, PluginFactory]:
             Qwen3VLRerankingConfig, _build_reranking, "qwen3-vl"
         ),
         "sensemem.reranking.vllm": configured(VLLMRerankingConfig, _build_reranking, "vllm"),
-        "sensemem.ranking.default": configured(_ConfigModel, lambda _: DefaultRankingPolicy()),
-        "sensemem.query.default": configured(_ConfigModel, lambda _: DefaultQueryPolicy()),
-        "sensemem.candidates.default": configured(_ConfigModel, lambda _: DefaultCandidateSource()),
     }
+
+
+@runtime_checkable
+class _SdkClient(Protocol):
+    def close(self) -> None: ...
+
+
+_CONNECTION = ("base_url", "api_key", "timeout", "max_retries")
+
+
+@overload
+def _owned_openai(backend_type: type[OpenAIEmbedder], **controls: object) -> OpenAIEmbedder: ...
+
+
+@overload
+def _owned_openai(backend_type: type[OpenAICompletion], **controls: object) -> OpenAICompletion: ...
+
+
+@overload
+def _owned_openai(
+    backend_type: type[OpenAITranscriber], **controls: object
+) -> OpenAITranscriber: ...
+
+
+def _owned_openai(
+    backend_type: type[OpenAIEmbedder] | type[OpenAICompletion] | type[OpenAITranscriber],
+    **controls: object,
+) -> OpenAIEmbedder | OpenAICompletion | OpenAITranscriber:
+    """Build one request adapter and transfer the created client's lifetime to it."""
+    connection: dict[str, object] = {}
+    for name in _CONNECTION:
+        value = controls.pop(name, None)
+        if value is not None:
+            connection[name] = value
+    factory: Callable[..., OpenAIEmbedder | OpenAICompletion | OpenAITranscriber] = backend_type
+    client_cls: object = import_module("openai").OpenAI
+    assert callable(client_cls)
+    client = client_cls(**connection)
+    assert isinstance(client, _SdkClient)
+    try:
+        return factory(client, owns_client=True, **controls)
+    except BaseException:
+        client.close()
+        raise
 
 
 def _build_reranking(config: RerankingProviderConfig) -> RerankingBackend:
@@ -657,6 +666,22 @@ def _openai_values(config: _OpenAIConfig) -> dict[str, object]:
 
 
 def _build_embedding(config: EmbeddingProviderConfig) -> EmbeddingBackend:
+    if config.routes:
+        with ExitStack() as cleanup:
+            base = _build_native_embedding(config)
+            cleanup.callback(base.close)
+            backends = [base]
+            for route in config.routes:
+                backend = _build_embedding(route)
+                cleanup.callback(backend.close)
+                backends.append(backend)
+            router = EmbeddingRouter(backends)
+            cleanup.pop_all()
+            return router
+    return _build_native_embedding(config)
+
+
+def _build_native_embedding(config: EmbeddingProviderConfig) -> EmbeddingBackend:
     if isinstance(config, OpenAIEmbeddingConfig):
         values = _openai_values(config)
         values.update(
@@ -669,7 +694,7 @@ def _build_embedding(config: EmbeddingProviderConfig) -> EmbeddingBackend:
             values["embedding_space"] = config.space
         if config.image_max_pixels is not None:
             values["image_max_pixels"] = config.image_max_pixels
-        return recipes._owned_openai(OpenAIEmbedder, **values)
+        return _owned_openai(OpenAIEmbedder, **values)
     return SentenceTransformersEmbedder(
         model_id=config.model,
         revision=config.revision,
@@ -729,6 +754,7 @@ _GENERATION_CONTROLS: tuple[tuple[str, str], ...] = (
     ("image_max_pixels", "image_max_pixels"),
     ("generation_video_limit", "video_limit"),
     ("generation_min_video_seconds", "min_video_seconds"),
+    ("generation_audio_data_url", "audio_data_url"),
 )
 
 
@@ -747,7 +773,7 @@ def _non_default_controls(
 def _build_native_generation(config: OpenAIGenerationConfig) -> GenerationBackend:
     values = _completion_values(config)
     values.update(_non_default_controls(config, _GENERATION_CONTROLS))
-    backend = recipes._owned_openai(OpenAICompletion, **values)
+    backend = _owned_openai(OpenAICompletion, **values)
     if config.media_policy == "all" and config.offline_gazetteer is None:
         return backend
     with ExitStack() as cleanup:
@@ -776,7 +802,7 @@ def _build_vision(config: OpenAIVisionConfig) -> VisionDescriptionBackend:
             ),
         )
     )
-    return recipes._owned_openai(OpenAICompletion, **values)
+    return _owned_openai(OpenAICompletion, **values)
 
 
 def _build_speech(config: SpeechProviderConfig) -> SpeechBackend | TranscriptionBackend:
@@ -791,7 +817,7 @@ def _build_speech(config: SpeechProviderConfig) -> SpeechBackend | Transcription
     values["transcription_model"] = config.model
     if config.space is not None:
         values["transcription_space"] = config.space
-    return recipes._owned_openai(OpenAITranscriber, **values)
+    return _owned_openai(OpenAITranscriber, **values)
 
 
 def _build_face(config: OpenCVFaceConfig) -> FaceBackend:

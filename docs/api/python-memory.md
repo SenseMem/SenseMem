@@ -1,18 +1,19 @@
 # Python memory operations
 
-Write searchable records with `add()`, defer inference with `capture()`, stream live chunks with `ingest_chunk()`, recall progressively with `browse_timeline()` / `search_events()` / `live_window()` / `zoom_in()` / `operate()`, or generate grounded answers with `ask()`. This reference defines the arguments, results, and lifecycle of each `Memory` operation.
+Write searchable records with `add()` / `add_many()`, ingest dual-clock `StreamFrame` streams into `EvidenceAxis`, track provenanced claims and identity clusters in `ClaimGraph`, run isolated `OmniPlugin` / `ReadPolicyPlugin` extensions, or recall and answer across all axes with `search()`, `search_context()`, `associative_recall()`, `ask()`, `ask_context()`, and `ask_stream()`. This reference defines the arguments, results, and lifecycle of each `Memory` and `AsyncMemory` operation.
 
-See [construction and content](python-sdk.md) and [async streams](python-streams.md) for related APIs.
+See [construction and content](python-sdk.md) for related APIs.
 
 | Task | Methods |
 | --- | --- |
-| Write searchable records | [add](#add), [add_many](#add_many), [add_stream](#add_stream) |
-| Defer model work | [capture](#capture), [settle](#settle), [pending_captures](#pending_captures) |
-| Stream chunks and compact events | [ingest_chunk](#ingest_chunk), [flush_stream](#flush_stream), [compact_events](#compact_events) |
-| Progressive agentic recall | [browse_timeline](#browse_timeline), [search_events](#search_events), [live_window](#live_window), [zoom_in](#zoom_in), [operate](#operate) |
+| Write records | [add](#add), [add_many](#add_many) |
 | Search and answer | [search](#search), [ask](#ask), [ask_stream](#ask_stream) |
-| Retention and entities | [apply_retention](#apply_retention), [upsert_entity](#upsert_entity), [get_entity](#get_entity), [list_entities](#list_entities), [delete_entity](#delete_entity) |
-| Read, stats, or maintain | [get](#get), [read_asset](#read_asset), [list](#list), [stats](#stats), [delete](#delete), [reindex](#reindex), [optimize](#optimize) |
+| Unified 4-axis context recall | [search_context](#search_context), [ask_context](#ask_context), [associative_recall](#associative_recall) |
+| EvidenceAxis streaming & windows | [ingest_frame](#ingest_frame), [flush_evidence](#flush_evidence), [seal_evidence_span](#seal_evidence_span), [load_evidence_window](#load_evidence_window), [evidence_clock_report](#evidence_clock_report) |
+| ClaimGraph beliefs & identity | [query_claims](#query_claims), [claim_view](#claim_view), [entity_clusters](#entity_clusters), [inject_counter_evidence](#inject_counter_evidence), [revoke_plugin_claims](#revoke_plugin_claims) |
+| PluginRuntime & read policies | [register_plugin](#register_plugin), [register_read_policy](#register_read_policy), [unregister_plugin](#unregister_plugin), [list_plugins](#list_plugins), [plugin_breaker](#plugin_breaker), [run_plugin](#run_plugin), [run_plugin_on_span](#run_plugin_on_span) |
+| Salience & retention scheduling | [step_backfill](#step_backfill), [zoom_evidence_span](#zoom_evidence_span), [boost_span_salience](#boost_span_salience), [apply_evidence_retention](#apply_evidence_retention) |
+| Read, stats, or maintain | [get](#get), [read_asset](#read_asset), [list](#list), [stats](#stats), [delete](#delete), [reindex](#reindex), [optimize](#optimize), [close](#close) |
 
 ## add
 
@@ -25,14 +26,15 @@ add(
     metadata: Mapping[str, object] | None = None,
     memory_type: MemoryCategory = MemoryCategory.SEMANTIC,
     context: ObservationContext | None = None,
+    defer: bool = False,
 ) -> MemoryRecord
 ```
 
-Adds one content-addressed record, searchable on return. Repeating completed canonical input
-is idempotent; pending capture enrichment can still run on retry. Original media remains stored.
-Observation identity includes original ordered text/media parts, metadata, event time, memory type,
-and observation context. Model-derived transcripts and descriptions do not create a new original
-source. Use `ObservationContext.source_id` when the host knows several records share one origin.
+Adds one content-addressed record backed by an immutable `EventSpan` on `EvidenceAxis` and a provenanced record claim in `ClaimGraph`. With `defer=False` (the default), `MemoryBridge` computes embeddings, writes `ZvecIndex`, and runs matching `seal_time` plugins so the record is searchable on return. Repeating completed canonical input is idempotent; re-adding a previously deferred record with `defer=False` computes and indexes its missing embeddings without duplicating the span or claim. Original media remains stored in `evidence_blobs/` CAS.
+
+With `defer=True`, `add()` commits raw `EvidenceAxis` frames, the sealed `EventSpan`, and `ClaimGraph` claims without calling any model or embedder. Deferred records are readable via `get`/`list` and `ClaimGraph` queries (including `claims_fts` lexical recall) without dense vector embeddings.
+
+`MemoryRecord.parts` preserves the original text/media sequence. Machine-derived plugin outputs (`DerivedView` entries) are stored as `derived_view` claims in `ClaimGraph` and attached to `MemoryRecord.derived_views` without mutating raw caller `content`.
 
 ## add_many
 
@@ -45,255 +47,11 @@ add_many(
     metadata: Sequence[Mapping[str, object] | None] | None = None,
     memory_type: MemoryCategory = MemoryCategory.SEMANTIC,
     context: Sequence[ObservationContext | None] | None = None,
+    defer: bool = False,
 ) -> tuple[MemoryRecord, ...]
 ```
 
-Uses one model batch and SQLite transaction. Per-item optional sequences must match content count.
-Empty input returns `()`. At most 1,024 inputs are accepted before model/storage work.
-Use streams for larger sets.
-
-## add_stream
-
-```text
-add_stream(
-    contents: Iterable[ContentInput | StreamInput],
-    *,
-    capture: bool = False,
-) -> Iterator[MemoryRecord]
-```
-
-Requests one item at a time and yields each durable/searchable record before pulling another.
-A later failure preserves earlier writes and identifies `contents[N]` in error subject.
-With `capture=True`, new records are durable/readable but await settlement; existing readiness stays.
-
-## capture
-
-```text
-capture(
-    content: ContentInput,
-    *,
-    occurred_at: datetime | None = None,
-    occurred_end: datetime | None = None,
-    metadata: Mapping[str, object] | None = None,
-    memory_type: MemoryCategory = MemoryCategory.SEMANTIC,
-    context: ObservationContext | None = None,
-) -> MemoryRecord
-```
-
-Returns after SQLite commit and before model work. New records are available to `get`/`list` and
-invisible to `search`/`ask` until settled. Existing searchable records retain vectors/readiness.
-IDs match `add` for the same input. The same embedder-capability boundary rejects unusable input.
-
-`MemoryRecord.parts` preserves the original text/media sequence through capture, settlement,
-reopening, and search. Asset parts refer to `record.assets` by ID; derived transcript
-and description parts remain distinguishable from caller text.
-
-## settle
-
-```text
-settle(
-    *,
-    limit: int = 100,
-    max_attempts: int = 3,
-    memory_ids: Sequence[str] | None = None,
-) -> int
-```
-
-Attempts deferred speech/transcription, vision descriptions, embedding, and index apply in enqueue order.
-It appends derived text without replacing caller text. Successful rows leave the queue; failures
-retain stage/reason/attempts while other rows can finish. The first failure is raised after the
-batch, with its memory ID as subject.
-
-Rows reaching `max_attempts` are skipped. Explicit `memory_ids` ignore that ceiling, skip unqueued IDs,
-and let the host retry or prioritize records. Concurrent callers claim each record once;
-disjoint work uses bounded workers. Plain text can embed in a batch. Index failures retain queue
-and outbox; retry applies committed vectors without re-embedding.
-
-`add`/`add_many` recover a queued record regardless of attempts. Opening, searching, answering,
-and closing never settle implicitly; the host owns scheduling.
-
-## pending_captures
-
-```text
-pending_captures(
-    *,
-    limit: int = 100,
-    memory_ids: Sequence[str] | None = None,
-    cursor: str | None = None,
-) -> tuple[PendingCapture, ...]
-```
-
-Returns up to limit oldest pending rows. `PendingCapture` includes `memory_id`, `enqueued_at`,
-`attempts`, `last_error`, and `awaiting`.
-
-Use `memory_ids` to inspect specific rows. Absence means settled or never stored; `get` distinguishes
-the two. See [the backlog runbook](../operations.md#capture-backlog-before-a-snapshot).
-Pass the last item's `cursor` to continue in enqueue order, including when that row has since
-settled or been deleted.
-
-## Streaming, events, and retention
-
-### ingest_chunk
-
-```text
-ingest_chunk(chunk: StreamChunk) -> tuple[LiveWindowSnapshot, MemoryRecord | None]
-```
-
-Appends one `StreamChunk` into the non-blocking `LiveWindow` ring buffer without blocking on an
-LLM. When stage-1 `FastBoundaryDetector` triggers, seals buffered chunks into a durable `ATOMIC`
-`MemoryRecord` and returns `(snapshot, sealed)`.
-
-### flush_stream
-
-```text
-flush_stream(stream_id: str) -> MemoryRecord | None
-```
-
-Force-seals any open chunks currently buffered for `stream_id` in `LiveWindow`, returning the
-sealed `MemoryRecord` or `None` if the stream buffer is empty.
-
-### compact_events
-
-```text
-compact_events(
-    *,
-    stream_id: str | None = None,
-    episode_gap_seconds: float = 300.0,
-    min_atomic_per_episode: int = 2,
-) -> CompactionReport
-```
-
-Idempotently compacts uncompacted `ATOMIC` events into `EPISODE` records and `EPISODE` records
-into `DAY` summaries, preserving `source_event_ids` lineage. Uses the configured `answerer` when
-available, or deterministic summary composition otherwise.
-
-### apply_retention
-
-```text
-apply_retention(
-    policy: RetentionPolicy | None = None,
-    *,
-    now: datetime | None = None,
-) -> RetentionReport
-```
-
-Applies `HOT` -> `WARM` -> `COLD` tiered media retention using `policy` or `MemorySettings.retention`.
-Returns `RetentionReport(demoted_to_warm, demoted_to_cold, bytes_reclaimed, hot_bytes, warm_bytes)`.
-
-### upsert_entity
-
-```text
-upsert_entity(
-    entity_id: str,
-    *,
-    label: str | None = None,
-    state: Mapping[str, object] | None = None,
-) -> EntityState
-```
-
-Creates or updates a lightweight entity cluster with optional `label` and JSON-compatible `state`.
-
-### get_entity
-
-```text
-get_entity(entity_id: str) -> EntityState | None
-```
-
-Returns the `EntityState` for `entity_id`, or `None` if absent.
-
-### list_entities
-
-```text
-list_entities(*, limit: int = 100) -> tuple[EntityState, ...]
-```
-
-Lists lightweight entity clusters ordered by most recently updated (`limit` up to `1,000`).
-
-### delete_entity
-
-```text
-delete_entity(entity_id: str) -> bool
-```
-
-Deletes one entity cluster and returns whether it existed.
-
-## Progressive recall
-
-### browse_timeline
-
-```text
-browse_timeline(
-    *,
-    start: datetime | None = None,
-    end: datetime | None = None,
-    level: EventLevel | None = None,
-    stream_id: str | None = None,
-    include_live: bool = True,
-    limit: int = 50,
-) -> tuple[TimelineEntry, ...]
-```
-
-Lists coarse `TimelineEntry` anchors across persisted events and optional active `LiveWindow`
-snapshots (`limit` 1–1,000). Filter by timezone-aware `[start, end]`, `EventLevel`, or `stream_id`.
-
-### search_events
-
-```text
-search_events(
-    query: ContentInput,
-    *,
-    limit: int = 10,
-    level: EventLevel | None = None,
-    occurred_from: datetime | None = None,
-    occurred_until: datetime | None = None,
-    stream_id: str | None = None,
-    include_live: bool = True,
-) -> SearchResult
-```
-
-Searches closed storage and the `LiveWindow` ring buffer together, deduplicating and ranking by
-score. Live-window hits carry `is_live=True`.
-
-### live_window
-
-```text
-live_window(stream_id: str | None = None) -> tuple[LiveWindowSnapshot, ...]
-```
-
-Inspects active open-event snapshots in the non-blocking `LiveWindow` ring buffer, optionally
-filtered to one `stream_id`.
-
-### zoom_in
-
-```text
-zoom_in(
-    event_id: str,
-    *,
-    start_ms: int | None = None,
-    end_ms: int | None = None,
-    resolution: ZoomResolution = ZoomResolution.CLIP,
-    fps: float = 2.0,
-    max_frames: int = 16,
-) -> ZoomResult
-```
-
-Extracts high-resolution media slices (`CLIP`, `AUDIO` mono 16 kHz WAV, or `HIGH_FPS_FRAMES` JPEG
-stills) for `event_id` via embedded PyAV, or returns tier-degraded fallbacks (`degraded=True`) when
-the event has aged into `WARM` or `COLD` storage.
-
-### operate
-
-```text
-operate(
-    operation: str | Mapping[str, object],
-    *,
-    evidence_ids: Sequence[str] | None = None,
-    query: str = "",
-) -> EvidenceOperationOutcome
-```
-
-Hydrates `evidence_ids` or searches by `query` and executes one deterministic witnessed
-`EvidenceOperation` (`select_sources`, `count`, `scalar`, `sum`, `difference`, `duration_delta`).
+Ingests a sequence of up to 1,024 inputs, batching model embeddings and index writes when `defer=False`. Per-item optional sequences (`occurred_at`, `occurred_end`, `metadata`, `context`) must match `contents` length when supplied. Empty input returns `()`. Loop over `add()` or use `ingest_frame()` for larger streams.
 
 ## search
 
@@ -311,23 +69,13 @@ search(
 ) -> SearchResult
 ```
 
-Returns `SearchResult` with ranked hits and optional trace. Explain preserves hits and reports
-IDs, score components, ranks, and rejections, excluding query/content/metadata/media/vectors/paths.
+Returns `SearchResult` with ranked `SearchHit` items and optional `RetrievalTrace` (`explain=True`). Explain preserves hits and reports IDs, score components, ranks, and rejections (`stale_index`, `occurrence_range`, `missing_memory`, `memory_type`, `minimum_relevance`, `ambiguity`, `limit`), excluding query/content/metadata/media/vectors/paths.
 
-`reference_at` is timezone-aware; omission uses the resolved query clock or current UTC. Explicit
-occurrence bounds are half-open event-overlap filters, exclude missing event times, and require
-an increasing interval. Natural-language dates are a soft preference; coarse clock phrases need
-not resolve a window.
+`reference_at` is timezone-aware; omission uses the resolved query clock or current UTC. Explicit occurrence bounds are half-open event-overlap filters, exclude missing event times, and require an increasing interval. Natural-language dates are a soft preference; coarse clock phrases need not resolve a window.
 
-Scope supplies `valid_at`/`known_at`, symbolic `place_id`, `identity_id`, or matching-frame metric
-distance (`near` and non-negative `radius_m` must be paired). SQLite reapplies authoritative
-filters. See [time and scope](../memory-types-time-and-decay.md).
+`scope` supplies `valid_at`/`known_at`, symbolic `place_id`, `identity_id`, or matching-frame metric distance (`near` and non-negative `radius_m` must be paired). Authoritative SQLite/ClaimGraph state filters candidates after index lookup.
 
-Lexical-only candidates can receive exact persisted-vector scoring. Quantized modes rescore all
-visible candidates from FP32 parts/query keys before relevance gating and ranking, using a wider
-candidate pool. This cannot make ANN discovery exhaustive. Trace `index_ids` identify candidates
-that admitted a parent, not every rescored part or route. Exact-score ties preserve an existing
-match when possible.
+Lexical-only candidates can receive exact persisted-vector scoring. Quantized modes rescore visible candidates from FP32 vectors before relevance gating and ranking, using a wider candidate pool. This cannot make ANN discovery exhaustive.
 
 ## ask
 
@@ -340,35 +88,20 @@ ask(
     reference_at: datetime | None = None,
     scope: RetrievalScope | None = None,
     answer_policy: AnswerPolicy = "strict",
+    writeback: bool | None = None,
+    progressive_zoom: ProgressiveZoomMode | None = None,
 ) -> AnswerResult
 ```
 
-Requires an answerer. The resolved question clock is appended after routing whenever text reaches
-the answerer, including transcribed speech. Returned hits describe delivered/declared evidence,
-not the original retrieval ranking.
+Requires a configured `answerer`. Retrieves grounded evidence via `MemoryBridge` and generates an answer constrained strictly to that evidence. `writeback` and `progressive_zoom` default to `MemorySettings.writeback` and `MemorySettings.progressive_zoom`. Returned `hits` describe the delivered/declared evidence rather than raw retrieval ranking.
 
 ### Answer policy
 
-Strict abstains on insufficient evidence with a readable fallback and reason. Best-effort requests
-the most likely supported answer or offered choice, marking low confidence. Its terminal result
-can therefore contain a useful answer and `abstained=True` together. With no hits, best-effort still
-calls the model and reports `no_evidence`. Recognized marker text is removed from the terminal answer.
+`strict` (the default) abstains on insufficient evidence with a readable fallback sentence and `abstention_reason`. `best_effort` requests the most likely supported answer or offered choice while marking `abstained=True` when evidence is thin. With no hits, `best_effort` still calls the model and reports `no_evidence`. Recognized abstention marker text is removed from the terminal answer.
 
 ### Answer grounding
 
-The ranked limit window is protected, with its best-hit modality floor. A modality absent from
-the first limit hits can contribute its best hit in the last slot. `evidence_budget_chars` widens
-this window with ranked records, pricing image/audio/video at 2000/4000/12000 characters.
-`None` disables that tail, while optional planning/linked expansion can still add.
-
-Media selection, transport limits, or fallback withholding media updates the delivered evidence view
-deterministically. Assets stay leased through completion/failure, including concurrent deletion.
-
-Default text answers report the fitted grounding pool; structured answers report only declared
-support, intersected with grounded hits and retaining kernel order. Labels do not establish semantic
-support. Use `search` to evaluate ranking.
-
-Planning and packing controls live in [runtime settings](../configuration/settings.md).
+The ranked `limit` window is protected, with a best-hit modality floor. `evidence_budget_chars` widens this window with ranked records, pricing image/audio/video assets at 2000/4000/12000 characters (`None` disables ranked-tail expansion). Media selection, transport byte limits, or fallback withholding media updates the delivered evidence view deterministically. Default text answers report the fitted grounding pool; structured answers report only declared support intersected with grounded hits.
 
 ## ask_stream
 
@@ -381,35 +114,296 @@ ask_stream(
     reference_at: datetime | None = None,
     scope: RetrievalScope | None = None,
     answer_policy: AnswerPolicy = "strict",
+    writeback: bool | None = None,
+    progressive_zoom: ProgressiveZoomMode | None = None,
 ) -> Generator[AnswerChunk, None, AnswerResult]
 ```
 
-Runs the same retrieval/grounding path and yields `AnswerChunk` text deltas followed
-by one terminal result chunk. Chunks carry text or result, never both. With text output, provider
-deltas can include the abstention marker; the terminal result carries the cleaned answer.
+Runs the same retrieval/grounding path as `ask()` and yields `AnswerChunk` deltas followed by one terminal result chunk carrying `result`. Each chunk carries one of `text`, `status`, or `result`.
 
 ```python
 answer = None
 for chunk in memory.ask_stream("Where is the red toolbox?"):
-    if chunk.result is None:
-        print(chunk.text, end="", flush=True)
-    else:
+    if chunk.result is not None:
         answer = chunk.result
+    elif chunk.status is None:
+        print(chunk.text, end="", flush=True)
 ```
 
-Validation happens at call time. Non-streaming backends produce one complete delta. Consume to
-the terminal chunk or close an abandoned generator. A caller's pause between chunks remains inside
-the model span; reasoning before visible text still contributes first-token latency.
+`AsyncMemory.ask_stream` returns an async generator backed by one pinned worker from the 8-per-directory stream worker pool (`32` per process). Overflow raises retryable `capacity_exceeded` on first pull. Consume to the terminal chunk or call `close()` / `aclose()` on an abandoned stream.
 
-Only one answer is delivered. Replaceable planned rounds buffer until selected; structured drafts
-buffer until validation/rendering. Both policies can replan within `recall_rounds` after a usable
-plan produces an abstention.
+## Microkernel and plugin operations
 
-`AsyncMemory.ask_stream` returns an async generator. One reusable worker executes its entire stream;
-eight are available per `Memory` across wrappers/REST. Overflow raises retryable `capacity_exceeded`
-on first pull. Terminal consumption returns capacity; `aclose` cleans up an abandoned stream.
+### search_context
 
-## get
+```text
+search_context(
+    query: AssociativeQuery,
+    *,
+    query_embedding: Sequence[float] | None = None,
+    read_policy_id: str | None = None,
+) -> tuple[RecallHit, ...]
+```
+
+Runs `UnifiedRecall` across 4-axis `ClaimGraph` associative recall, Unicode/CJK `claims_fts` lexical matching, dense `ZvecIndex` ANN vectors (embedding `query.text` automatically when `query_embedding` is omitted and a text embedder is configured), span salience, and optional `ReadPolicyPlugin` reranking (`read_policy_id`).
+
+### ask_context
+
+```text
+ask_context(
+    question: str,
+    *,
+    query: AssociativeQuery | None = None,
+    query_embedding: Sequence[float] | None = None,
+    read_policy_id: str | None = None,
+) -> dict[str, object]
+```
+
+Answers `question` strictly from active `UnifiedRecall` hits and `ClaimView` evidence, returning `{"abstained": bool, "answer": str, "hits": tuple[RecallHit, ...]}`.
+
+### associative_recall
+
+```text
+associative_recall(
+    query: AssociativeQuery,
+    *,
+    span_embeddings: Mapping[str, tuple[float, ...]] | None = None,
+    span_texts: Mapping[str, str] | None = None,
+) -> tuple[RecallHit, ...]
+```
+
+Executes 4-axis (semantic, temporal, spatiotemporal context, entity) recall directly on `ClaimGraph` (using native `claims_fts` and optional caller-supplied `span_embeddings` / `span_texts`). Allows zero-keyword queries whenever at least one temporal, spatial (`place`, `trajectory`, `activity`), or entity cue is supplied.
+
+### ingest_frame
+
+```text
+ingest_frame(frame: StreamFrame) -> None
+```
+
+Appends one dual-clock open-MIME or packed numeric `StreamFrame` into `EvidenceAxis` without blocking on model inference.
+
+### flush_evidence
+
+```text
+flush_evidence(
+    stream_id: str | None = None,
+    *,
+    before_mono_ns: int | None = None,
+) -> EvidenceFlushReport
+```
+
+Flushes buffered `EvidenceAxis` frames up to `before_mono_ns` (or all buffered frames) to durable SQLite WAL and returns committed counts and durable per-stream monotonic watermarks.
+
+### seal_evidence_span
+
+```text
+seal_evidence_span(
+    stream_id: str,
+    mono_start_ns: int,
+    mono_end_ns: int,
+    *,
+    span_id: str | None = None,
+    initial_surprise: float = 0.0,
+    run_plugins: bool = False,
+) -> EventSpan
+```
+
+Seals an immutable `EventSpan` over `[mono_start_ns, mono_end_ns]` with per-channel numeric rollups (`channel_rollups`) and `span_blobs`, records initial span salience, and optionally invokes registered `seal_time` plugins.
+
+### load_evidence_window
+
+```text
+load_evidence_window(
+    stream_id: str,
+    mono_start_ns: int,
+    mono_end_ns: int,
+    *,
+    channels: Sequence[str] | None = None,
+) -> dict[str, ChannelSlice]
+```
+
+Loads aligned multi-rate `ChannelSlice` projections (monotonic and slewed wall timestamps, packed samples, blob IDs, and channel rollups) over `[mono_start_ns, mono_end_ns]`.
+
+### evidence_clock_report
+
+```text
+evidence_clock_report() -> dict[str, ClockReport]
+```
+
+Returns per-stream dual-clock telemetry (`max_mono_ns`, `watermark_ns`, `clock_jumps`, `late_frames`).
+
+### query_claims
+
+```text
+query_claims(
+    *,
+    kind: str | None = None,
+    subject_id: str | None = None,
+    plugin_id: str | None = None,
+    status: ClaimStatus | None = None,
+) -> tuple[ClaimView, ...]
+```
+
+Queries provenanced claims in `ClaimGraph` filtered by `kind`, `subject_id`, `plugin_id`, or `status` (`"active"`, `"contested"`, `"retracted"`, or `"plugin_revoked"`).
+
+### claim_view
+
+```text
+claim_view(subject_id: str, predicate: str) -> object | None
+```
+
+Returns the active materialized `ClaimGraph` value for `(subject_id, predicate)`, or `None` if absent or non-active.
+
+### entity_clusters
+
+```text
+entity_clusters() -> tuple[dict[str, object], ...]
+```
+
+Returns resolved identity connected-component clusters computed from active identity claims in `ClaimGraph` (never merging on `candidate_link` / `candidate_same_as` claims).
+
+### inject_counter_evidence
+
+```text
+inject_counter_evidence(
+    source_id: str,
+    target_claim_ids: Sequence[str],
+    replacement_drafts: Sequence[ClaimDraft] = (),
+    *,
+    reason: str = "counter_evidence",
+) -> RevocationReport
+```
+
+Contests `target_claim_ids`, propagates local BFS dependency closure across `claim_edges`, optionally commits `replacement_drafts`, updates `claim_views` and `claims_fts`, and returns a `RevocationReport`.
+
+### revoke_plugin_claims
+
+```text
+revoke_plugin_claims(
+    plugin_id: str,
+    *,
+    plugin_version: str | None = None,
+    reason: str = "plugin_unloaded",
+) -> RevocationReport
+```
+
+Locally revokes claims emitted by `plugin_id` (optionally scoped to `plugin_version`) and propagates BFS closure across dependent claims without touching raw `EvidenceAxis` bytes.
+
+### register_plugin
+
+```text
+register_plugin(plugin: OmniPlugin, *, enqueue_backfill: bool = True) -> PluginManifest
+```
+
+Validates and registers an `OmniPlugin` under `PluginRuntime`; when `enqueue_backfill=True` and the manifest includes `seal_time` or `idle_backfill`, enqueues historical sealed spans in `backfill_queue`.
+
+### register_read_policy
+
+```text
+register_read_policy(plugin: ReadPolicyPlugin) -> PluginManifest
+```
+
+Validates and registers a `ReadPolicyPlugin` (`role="read_policy"`) under `PluginRuntime` timeout and circuit-breaker isolation.
+
+### unregister_plugin
+
+```text
+unregister_plugin(plugin_id: str, *, revoke_claims: bool = False) -> bool
+```
+
+Unregisters `plugin_id`, drops pending backfill tasks for it, and optionally revokes its claims in `ClaimGraph`.
+
+### list_plugins
+
+```text
+list_plugins() -> tuple[PluginManifest, ...]
+```
+
+Lists manifests of all `OmniPlugin` and `ReadPolicyPlugin` instances currently registered on this owner.
+
+### plugin_breaker
+
+```text
+plugin_breaker(plugin_id: str) -> BreakerSnapshot | None
+```
+
+Returns persisted `CircuitBreaker` telemetry (`state`, `consecutive_failures`, `opened_at_ns`, `total_calls`, `total_timeouts`, `latency_ewma_ms`) for `plugin_id`.
+
+### run_plugin
+
+```text
+run_plugin(
+    plugin_id: str,
+    tier: TriggerTier,
+    plugin_input: PluginInput,
+) -> PluginExecutionResult
+```
+
+Invokes a registered `OmniPlugin` directly against `plugin_input` under boundary validation (`validate_plugin_output`) and fault/timeout isolation.
+
+### run_plugin_on_span
+
+```text
+run_plugin_on_span(
+    plugin_id: str,
+    span_id: str,
+    *,
+    tier: TriggerTier = "seal_time",
+    env_bucket: str = "default",
+) -> PluginExecutionResult
+```
+
+Loads `span_id`'s aligned `ChannelSlice` window and scoped active claims from `EvidenceAxis` and `ClaimGraph`, executes `plugin_id`, updates `span_salience` if `surprise_signal` is emitted, and commits validated claims and derived views to `ClaimGraph`.
+
+### step_backfill
+
+```text
+step_backfill(*, max_steps: int = 10, respect_budget: bool = True) -> BackfillReport
+```
+
+Executes up to `max_steps` priority backfill tasks from `SalienceBudgetScheduler` under foreground preemption and optional CPU-ms token-bucket limits.
+
+### zoom_evidence_span
+
+```text
+zoom_evidence_span(
+    span_id: str,
+    *,
+    plugin_ids: Sequence[str] | None = None,
+) -> tuple[PluginExecutionResult, ...]
+```
+
+Runs `lazy_read_time` plugins (all registered `lazy_read_time` plugins or the explicit `plugin_ids` subset) on `span_id` and records span access salience.
+
+### boost_span_salience
+
+```text
+boost_span_salience(
+    span_id: str,
+    delta: float,
+    *,
+    related_span_ids: Sequence[str] = (),
+    decay: float = 0.5,
+) -> SalienceSnapshot
+```
+
+Retroactively boosts salience on `span_id` by `delta` and applies `delta * decay` to `related_span_ids`.
+
+### apply_evidence_retention
+
+```text
+apply_evidence_retention(
+    budget_bytes: int,
+    *,
+    span_sizes: Mapping[str, int] | None = None,
+) -> RetentionOutcome
+```
+
+Evaluates salience-aware `HOT` -> `WARM` retention on consolidated spans under `budget_bytes` without erasing raw `EvidenceAxis` bytes (`deferred_unconsolidated` protects unconsolidated spans).
+
+## Read, stats, and maintenance
+
+### get
 
 ```text
 get(memory_id: str) -> MemoryRecord
@@ -417,18 +411,15 @@ get(memory_id: str) -> MemoryRecord
 
 Returns the canonical record. Unknown IDs raise `MemoryNotFoundError`.
 
-## read_asset
+### read_asset
 
 ```text
 read_asset(memory_id: str, asset_id: str) -> Blob
 ```
 
-Returns the original media bytes and MIME type after checking membership and SHA-256 integrity.
-The asset stays leased during the read. Unknown memories raise `MemoryNotFoundError`; an asset
-outside the named record raises `ValidationError`. This lets remote hosts deliver source media
-without exposing local filesystem paths.
+Returns the original media bytes and MIME type after checking span membership and SHA-256 integrity. Unknown memories raise `MemoryNotFoundError`; an asset outside the named record raises `ValidationError`.
 
-## list
+### list
 
 ```text
 list(*, limit: int = 100, cursor: str | None = None) -> Page
@@ -436,40 +427,42 @@ list(*, limit: int = 100, cursor: str | None = None) -> Page
 
 Returns a `Page` of records using an opaque keyset cursor. Read `next_cursor` to continue.
 
-## stats
+### stats
 
 ```text
 stats() -> dict[str, object]
 ```
 
-Returns authoritative record counts, `earliest`/`latest` timestamps, `modalities`, `entities`,
-`named_entities`, media tier totals (`hot_bytes`, `warm_bytes`, `cold_bytes`), and `LiveWindow`
-counts (`live_streams`, `live_chunks`).
+Returns authoritative counts across `MemoryBridge`, `EvidenceAxis`, `ClaimGraph`, `PluginRuntime`, SQLite `embeddings`, and `ZvecIndex`: `records`, `earliest`, `latest`, `modalities`, `entities`, `named_entities`, `hot_bytes`, `warm_bytes`, `cold_bytes`, `live_streams`, `live_chunks`, `spans`, `claims`, `active_claims`, `plugins`, `embeddings`, and `zvec_docs`.
 
-## delete
+### delete
 
 ```text
 delete(memory_id: str) -> bool
 ```
 
-Physically removes a record from `get`/`list`/retrieval and returns whether it existed.
-Repeated deletion returns `False`. It removes dependent embeddings, record/asset links, and
-orphaned media assets no remaining record references. Physical deletion is irreversible.
+Deletes one memory's active claims and embeddings (`ZvecIndex` + SQLite `embeddings`) and returns whether an active record existed. Repeated deletion returns `False`.
 
-## reindex
+### reindex
 
 ```text
 reindex() -> int
 ```
 
-Rebuilds Zvec from authoritative SQLite embeddings without calling the embedder. Returns the
-number of memories rebuilt. See [index maintenance](../operations.md#index-maintenance-and-repair).
+Rebuilds `ZvecIndex` from authoritative SQLite `embeddings` without calling the embedder. Returns the number of indexed memories. See [index maintenance](../operations.md#index-maintenance-and-repair).
 
-## optimize
+### optimize
 
 ```text
 optimize() -> None
 ```
 
-Merges and flushes staged derived-index vectors. It does not repair media or convert an embedding
-space. Use the [maintenance runbook](../operations.md#index-maintenance-and-repair).
+Flushes and optimizes `ZvecIndex` and checkpoints the SQLite WAL. Use the [maintenance runbook](../operations.md#index-maintenance-and-repair).
+
+### close
+
+```text
+close(*, timeout_seconds: float = 30.0) -> None
+```
+
+Drains active operations, closes `EvidenceAxis`, `PluginRuntime`, owned backends, `ZvecIndex`, and `LocalStore`, and releases `.sensemem.lock`.

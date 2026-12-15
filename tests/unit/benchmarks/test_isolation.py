@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import multiprocessing
 from contextlib import suppress
-from datetime import datetime, timezone
 from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
 from pathlib import Path
@@ -12,33 +11,21 @@ from pathlib import Path
 import pytest
 
 from sensemem.benchmarks.isolation import BenchmarkRun
-from sensemem.infrastructure.local import (
-    DataDirectoryInUseError,
-    LocalStore,
-    StoredMemory,
-)
+from sensemem.infrastructure.local import DataDirectoryInUseError, LocalStore
 
 _MEMORY_ID = "memory-shared"
 _CONTENT = "The wrench is in drawer two"
-_NOW = datetime(2026, 8, 27, tzinfo=timezone.utc)
 
 
 def _write_unit(data_dir: str, unit: int, control: Connection) -> None:
     try:
         with LocalStore(data_dir) as store:
-            store.records.write_memory(
-                StoredMemory(
-                    memory_id=_MEMORY_ID,
-                    content=_CONTENT,
-                    metadata_json=f'{{"unit":{unit}}}',
-                    created_at=_NOW,
-                    updated_at=_NOW,
-                )
-            )
-            stored = store.records.read_memory(_MEMORY_ID)
+            metadata = f'{{"unit":{unit}}}'
+            store.update_metadata({"unit_id": _MEMORY_ID, "content": _CONTENT, "meta": metadata})
+            stored = store.get_metadata("meta")
             if stored is None:
                 raise RuntimeError("child could not read its memory")
-            control.send(stored.metadata_json)
+            control.send(stored)
             control.recv()
     finally:
         control.close()
@@ -137,7 +124,6 @@ def test_parallel_units_have_independent_local_stores(tmp_path: Path) -> None:
     assert all(process.exitcode == 0 for process in processes)
     for index, data_dir in enumerate(unit_dirs):
         with LocalStore(data_dir) as store:
-            stored = store.records.read_memory(_MEMORY_ID)
-            assert stored is not None
-            assert stored.content == _CONTENT
-            assert stored.metadata_json == f'{{"unit":{index}}}'
+            assert store.get_metadata("unit_id") == _MEMORY_ID
+            assert store.get_metadata("content") == _CONTENT
+            assert store.get_metadata("meta") == f'{{"unit":{index}}}'

@@ -65,13 +65,13 @@ def test_media_diagnosis_rejects_invalid_budgets(limit: int) -> None:
 
 @pytest.mark.parametrize(
     "global_limit,media_limit,expected",
-    [(None, 8192, 8192), (None, 12000, 12000), (2000, 8192, 2000)],
+    [(None, 8192, None), (None, 12000, None), (2000, 8192, 2000), (12000, 8192, 8192)],
 )
-def test_reasoning_media_diagnosis_has_an_independent_honored_budget(
-    global_limit: int | None, media_limit: int, expected: int
+def test_reasoning_media_diagnosis_caps_only_a_configured_output_limit(
+    global_limit: int | None, media_limit: int, expected: int | None
 ) -> None:
     def respond(request: httpx.Request) -> httpx.Response:
-        assert json.loads(request.content)["max_completion_tokens"] == expected
+        assert json.loads(request.content).get("max_completion_tokens") == expected
         return httpx.Response(
             200,
             json={

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -10,16 +11,28 @@ from datetime import datetime
 from functools import lru_cache
 from typing import Literal, NoReturn, Self
 
-from sensemem.content import ContentPart
+from sensemem.content import ContentPart, DerivedView
 from sensemem.perception import SpeakerSegment, SpeechAnalysis
 
 MEMORY_MODALITIES = frozenset({"text", "image", "video", "audio", "omni"})
 MEMORY_TYPES = frozenset({"semantic", "episodic", "procedural"})
 EVENT_LEVELS = frozenset({"raw", "atomic", "episode", "day", "state"})
 RETENTION_TIERS = frozenset({"hot", "warm", "cold"})
+WAL_STATUSES = frozenset({"open", "sealing", "sealed"})
 _ASSET_MODALITIES = frozenset({"image", "video", "audio"})
 _SHA256_HEX_LENGTH = 64
 _MEDIA_TYPE = re.compile(r"[!#$&^_.+0-9A-Za-z-]+/[!#$&^_.+0-9A-Za-z-]+\Z")
+
+
+def searchable_document(content: str, derived_views: Sequence[DerivedView]) -> str:
+    """Join original content and derived view texts into the one document retrieval reads.
+
+    No labels, markers, or asset identifiers: every word in this text is a lexical term and a
+    piece of the embedded key, so only what was written or derived from the media belongs here.
+    """
+    return "\n\n".join(
+        value for value in (content, *(view.text for view in derived_views)) if value.strip()
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +144,20 @@ class StoredMemory:
     forgotten_at: datetime | None = None
     place_id: str | None = None
     parts: tuple[ContentPart, ...] = ()
+    valid_from: datetime | None = None
+    valid_until: datetime | None = None
+    superseded_by: str | None = None
+    superseded_at: datetime | None = None
+    source_known_at: tuple[tuple[str, datetime], ...] = ()
+    confidence: float = 1.0
+    access_count: int = 0
+    last_accessed_at: datetime | None = None
+    spatial_json: str | None = None
+    derived_views: tuple[DerivedView, ...] = ()
+
+    @property
+    def searchable_text(self) -> str:
+        return searchable_document(self.content, self.derived_views)
 
     def __post_init__(self) -> None:
         require_identifier(self.memory_id, "memory_id")
@@ -161,6 +188,38 @@ class StoredMemory:
         _require_interval(self.occurred_at, self.occurred_end)
         if self.updated_at < self.created_at:
             raise ValueError("updated_at must not precede created_at")
+        _validate_stored_memory_extensions(self)
+
+
+def _validate_stored_memory_extensions(memory: StoredMemory) -> None:
+    if memory.forgotten_at is not None:
+        require_aware(memory.forgotten_at, "forgotten_at")
+    if memory.valid_from is not None:
+        require_aware(memory.valid_from, "valid_from")
+    if memory.valid_until is not None:
+        require_aware(memory.valid_until, "valid_until")
+    if (
+        memory.valid_from is not None
+        and memory.valid_until is not None
+        and memory.valid_until <= memory.valid_from
+    ):
+        raise ValueError("valid_until must be later than valid_from")
+    require_optional_identifier(memory.superseded_by, "superseded_by")
+    if memory.superseded_at is not None:
+        require_aware(memory.superseded_at, "superseded_at")
+    for source_id, known_at in memory.source_known_at:
+        require_identifier(source_id, "source_known_at")
+        require_aware(known_at, "source_known_at")
+    object.__setattr__(memory, "confidence", _require_unit_float(memory.confidence, "confidence"))
+    _require_non_negative_int(memory.access_count, "access_count")
+    if memory.last_accessed_at is not None:
+        require_aware(memory.last_accessed_at, "last_accessed_at")
+    if memory.spatial_json is not None:
+        object.__setattr__(
+            memory,
+            "spatial_json",
+            canonical_object_json(memory.spatial_json, field_name="spatial_json"),
+        )
 
 
 def _validate_memory_content_and_assets(
@@ -300,6 +359,151 @@ class SpeechPlan:
     minimum_margin: float
 
 
+@dataclass(frozen=True, slots=True)
+class StoredWalChunk:
+    """One durable streaming WAL entry awaiting or undergoing event sealing."""
+
+    seq: int
+    stream_id: str
+    open_event_id: str
+    occurred_at: datetime
+    occurred_end: datetime
+    text: str
+    metadata_json: str
+    created_at: datetime
+    asset_ids_json: str = "[]"
+    embedding_blob: bytes | None = None
+    status: str = "open"
+
+    def __post_init__(self) -> None:
+        _require_non_negative_int(self.seq, "seq")
+        require_identifier(self.stream_id, "stream_id")
+        require_identifier(self.open_event_id, "open_event_id")
+        require_aware(self.occurred_at, "occurred_at")
+        require_aware(self.occurred_end, "occurred_end")
+        if self.occurred_end <= self.occurred_at:
+            raise ValueError("occurred_end must be later than occurred_at")
+        if not isinstance(self.text, str):
+            raise ValueError("text must be a string")
+        object.__setattr__(self, "metadata_json", canonical_object_json(self.metadata_json))
+        object.__setattr__(
+            self,
+            "asset_ids_json",
+            canonical_string_array_json(self.asset_ids_json, field_name="asset_ids_json"),
+        )
+        if self.embedding_blob is not None and not isinstance(self.embedding_blob, bytes):
+            raise ValueError("embedding_blob must be bytes or None")
+        if self.status not in WAL_STATUSES:
+            raise ValueError("status must be open, sealing, or sealed")
+        require_aware(self.created_at, "created_at")
+
+
+@dataclass(frozen=True, slots=True)
+class StoredProceduralSkill:
+    """One persisted agentic procedural skill entry."""
+
+    skill_id: str
+    capability_kind: str
+    trigger_modalities_json: str
+    tool_name: str
+    created_at: datetime
+    updated_at: datetime
+    argument_template_json: str = "{}"
+    success_count: int = 0
+    failure_count: int = 0
+    crystallized: bool = False
+
+    def __post_init__(self) -> None:
+        require_identifier(self.skill_id, "skill_id")
+        require_identifier(self.capability_kind, "capability_kind")
+        object.__setattr__(
+            self,
+            "trigger_modalities_json",
+            canonical_string_array_json(
+                self.trigger_modalities_json, field_name="trigger_modalities_json"
+            ),
+        )
+        require_identifier(self.tool_name, "tool_name")
+        object.__setattr__(
+            self,
+            "argument_template_json",
+            canonical_object_json(self.argument_template_json, field_name="argument_template_json"),
+        )
+        _require_non_negative_int(self.success_count, "success_count")
+        _require_non_negative_int(self.failure_count, "failure_count")
+        if not isinstance(self.crystallized, bool):
+            raise ValueError("crystallized must be a boolean")
+        require_aware(self.created_at, "created_at")
+        require_aware(self.updated_at, "updated_at")
+        if self.updated_at < self.created_at:
+            raise ValueError("updated_at must not precede created_at")
+
+
+@dataclass(frozen=True, slots=True)
+class StoredEntityLink:
+    """One factor-graph edge connecting two entity clusters."""
+
+    left_entity_id: str
+    right_entity_id: str
+    factor_type: str
+    weight: float
+    updated_at: datetime
+    evidence_memory_id: str | None = None
+
+    def __post_init__(self) -> None:
+        require_identifier(self.left_entity_id, "left_entity_id")
+        require_identifier(self.right_entity_id, "right_entity_id")
+        require_identifier(self.factor_type, "factor_type")
+        if (
+            isinstance(self.weight, bool)
+            or not isinstance(self.weight, int | float)
+            or not math.isfinite(self.weight)
+        ):
+            raise ValueError("weight must be a finite number")
+        object.__setattr__(self, "weight", float(self.weight))
+        require_optional_identifier(self.evidence_memory_id, "evidence_memory_id")
+        require_aware(self.updated_at, "updated_at")
+
+
+@dataclass(frozen=True, slots=True)
+class StoredEntityMerge:
+    """One reversible entity merge audit log entry."""
+
+    merge_id: str
+    target_entity_id: str
+    source_entity_id: str
+    source_snapshot_json: str
+    created_at: datetime
+
+    def __post_init__(self) -> None:
+        require_identifier(self.merge_id, "merge_id")
+        require_identifier(self.target_entity_id, "target_entity_id")
+        require_identifier(self.source_entity_id, "source_entity_id")
+        object.__setattr__(
+            self,
+            "source_snapshot_json",
+            canonical_object_json(self.source_snapshot_json, field_name="source_snapshot_json"),
+        )
+        require_aware(self.created_at, "created_at")
+
+
+def _require_non_negative_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+    return value
+
+
+def _require_unit_float(value: object, name: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int | float)
+        or not math.isfinite(value)
+        or not 0.0 <= value <= 1.0
+    ):
+        raise ValueError(f"{name} must be between 0.0 and 1.0")
+    return float(value)
+
+
 def require_aware(value: datetime, name: str) -> None:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(f"{name} must be timezone-aware")
@@ -372,27 +576,37 @@ def validate_asset_name(value: str) -> str:
 _CANONICAL_JSON_CACHE_CHARS = 4_096
 
 
-def canonical_object_json(value: str) -> str:
-    if len(value) > _CANONICAL_JSON_CACHE_CHARS:
-        return _canonical_object_json_uncached(value)
-    return _canonical_object_json_cached(value)
+def canonical_object_json(value: str, *, field_name: str = "metadata_json") -> str:
+    if field_name == "metadata_json" and len(value) <= _CANONICAL_JSON_CACHE_CHARS:
+        return _canonical_object_json_cached(value)
+    return _canonical_object_json_uncached(value, field_name=field_name)
 
 
 @lru_cache(maxsize=1024)
 def _canonical_object_json_cached(value: str) -> str:
-    return _canonical_object_json_uncached(value)
+    return _canonical_object_json_uncached(value, field_name="metadata_json")
 
 
-def _canonical_object_json_uncached(value: str) -> str:
+def _canonical_object_json_uncached(value: str, *, field_name: str = "metadata_json") -> str:
     try:
         decoded: object = json.loads(value, parse_constant=_reject_json_constant)
     except ValueError as error:
-        raise ValueError("metadata_json must be valid JSON") from error
+        raise ValueError(f"{field_name} must be valid JSON") from error
     if not isinstance(decoded, dict):
-        raise ValueError("metadata_json must encode an object")
+        raise ValueError(f"{field_name} must encode an object")
     return json.dumps(
         decoded, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
     )
+
+
+def canonical_string_array_json(value: str, *, field_name: str) -> str:
+    try:
+        decoded: object = json.loads(value, parse_constant=_reject_json_constant)
+    except ValueError as error:
+        raise ValueError(f"{field_name} must be valid JSON") from error
+    if not isinstance(decoded, list) or any(not isinstance(item, str) for item in decoded):
+        raise ValueError(f"{field_name} must encode an array of strings")
+    return json.dumps(decoded, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 
 def _reject_json_constant(value: str) -> NoReturn:

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Literal, cast
 
 import httpx2 as httpx
+import openai
 import pytest
 from fixtures.openai import NOW
 from fixtures.openai import make_asset as _asset
@@ -17,7 +18,6 @@ from PIL import Image
 import sensemem.configuration as configuration
 import sensemem.models._openai_media as openai_media
 import sensemem.models._openai_requests as openai_requests
-import sensemem.recipes as recipes
 from sensemem import AssetRef, Modality, ModelInput
 from sensemem.models.openai_completion import OpenAICompletion
 from sensemem.prompts import generation as prompts
@@ -131,7 +131,7 @@ def test_configured_final_view_preserves_other_sources_metadata_and_original_hit
         return _reply(request, answer)
 
     with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        monkeypatch.setattr(recipes, "_openai_client", lambda **_controls: _sdk_client(client))
+        monkeypatch.setattr(openai, "OpenAI", lambda **_controls: _sdk_client(client))
         model = configuration._build_generation(
             configuration.OpenAIGenerationConfig(
                 provider="openai",

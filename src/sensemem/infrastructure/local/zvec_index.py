@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import errno
+import hashlib
+import json
 import math
 import re
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from shutil import rmtree
 from tempfile import TemporaryDirectory
-from threading import Condition, get_ident
+from threading import Condition, RLock, get_ident
 from types import ModuleType
 from typing import NoReturn
 
@@ -66,6 +68,7 @@ _SCALAR_FIELDS = frozenset(
     }
 )
 _MISSING_OCCURRED_AT = -(2**63)
+_SPACES_DIR = "spaces"
 _HNSW_M = 50
 _HNSW_EF_CONSTRUCTION = 500
 _RABITQ_TOTAL_BITS = 7
@@ -263,8 +266,15 @@ class IndexHit:
             object.__setattr__(self, "confidence", self.relevance)
 
 
+def _space_slug(space_id: str) -> str:
+    """Return a collision-free, filesystem-safe directory slug for ``space_id``."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", space_id).strip("._-") or "space"
+    digest = hashlib.sha256(space_id.encode("utf-8")).hexdigest()[:12]
+    return f"{cleaned[:48]}-{digest}"
+
+
 class ZvecIndex:
-    """Own one cosine/FTS collection derived from authoritative FP32 vectors."""
+    """Own one primary cosine/FTS collection plus optional heterogeneous per-space collections."""
 
     def __init__(
         self,
@@ -273,6 +283,9 @@ class ZvecIndex:
         *,
         ef_search: int = _DEFAULT_EF_SEARCH,
         quantization: IndexQuantization = IndexQuantization.NONE,
+        primary_space_id: str | None = None,
+        spaces: Mapping[str, int] | None = None,
+        _is_child: bool = False,
     ) -> None:
         validate_index_configuration(dimension, quantization)
         if isinstance(ef_search, bool) or not 1 <= ef_search <= _MAX_EF_SEARCH:
@@ -282,6 +295,11 @@ class ZvecIndex:
         self.dimension = dimension
         self.ef_search = ef_search
         self.quantization = quantization
+        self._is_child = _is_child
+        self._primary_space_id = primary_space_id
+        self._spaces: dict[str, ZvecIndex] = {}
+        self._entity_spaces: dict[str, ZvecIndex] = {}
+        self._spaces_lock = RLock()
         self._gate = _CollectionGate()
         self._zvec: ModuleType = zvec
         self._schema = self._build_schema()
@@ -311,9 +329,24 @@ class ZvecIndex:
             persisted_segments = _persisted_segment_count(self.path)
             self._flushes_since_optimization = persisted_segments
             self._flushes_since_compaction = persisted_segments
+            if not self._is_child:
+                self._initialize_spaces(spaces)
         except BaseException:
             self.close()
             raise
+
+    def _initialize_spaces(self, spaces: Mapping[str, int] | None) -> None:
+        self._open_existing_spaces()
+        if not spaces:
+            return
+        if self._primary_space_id is None:
+            self._primary_space_id = next(
+                (sp for sp, dim in spaces.items() if dim == self.dimension),
+                next(iter(spaces)),
+            )
+        for space_id, space_dim in spaces.items():
+            if space_id != self._primary_space_id:
+                self.ensure_space(space_id, space_dim)
 
     def __enter__(self) -> ZvecIndex:
         self._require_collection()
@@ -322,15 +355,190 @@ class ZvecIndex:
     def __exit__(self, *_error: object) -> None:
         self.close()
 
+    def _child_spaces(self) -> dict[str, ZvecIndex]:
+        return getattr(self, "_spaces", {})
+
+    def _entity_child_spaces(self) -> dict[str, ZvecIndex]:
+        return getattr(self, "_entity_spaces", {})
+
+    def _all_child_spaces(self) -> tuple[ZvecIndex, ...]:
+        return (*self._child_spaces().values(), *self._entity_child_spaces().values())
+
+    def _open_existing_spaces(self) -> None:
+        spaces_root = self.path / _SPACES_DIR
+        if not spaces_root.is_dir():
+            return
+        for marker in sorted(spaces_root.glob("*.json")):
+            payload = json.loads(marker.read_text(encoding="utf-8"))
+            space_id = str(payload["space_id"])
+            space_dim = int(payload["dimension"])
+            if payload.get("kind") == "entity" or space_id.startswith(("face:", "voice:")):
+                self._ensure_entity_space(space_id, space_dim)
+            else:
+                self.ensure_space(space_id, space_dim)
+
+    def _ensure_entity_space(self, space_id: str, dimension: int) -> ZvecIndex:
+        """Return or create the dedicated ANN collection for entity exemplar ``space_id``."""
+        if getattr(self, "_is_child", False):
+            raise RuntimeError("child space collection cannot own entity spaces")
+        if not space_id or space_id != space_id.strip():
+            raise ValueError("entity space_id must be non-empty and trimmed")
+        if isinstance(dimension, bool) or dimension <= 0:
+            raise ValueError("entity exemplar dimension must be a positive integer")
+        primary = getattr(self, "_primary_space_id", None)
+        if primary is not None and space_id == primary:
+            raise ValueError(f"entity space {space_id!r} collides with primary memory space")
+        lock = getattr(self, "_spaces_lock", None)
+        if lock is None:
+            lock = RLock()
+            self._spaces_lock = lock
+        with lock:
+            if space_id in self._child_spaces():
+                raise ValueError(f"entity space {space_id!r} collides with memory space")
+            existing = self._entity_child_spaces().get(space_id)
+            if existing is not None:
+                if existing.dimension != dimension:
+                    raise ValueError(
+                        f"entity space {space_id!r} expects dimension {existing.dimension}, "
+                        f"got {dimension}"
+                    )
+                return existing
+            spaces_root = self.path / _SPACES_DIR
+            spaces_root.mkdir(parents=True, exist_ok=True)
+            slug = _space_slug(space_id)
+            child = ZvecIndex(
+                spaces_root / slug,
+                dimension=dimension,
+                ef_search=self.ef_search,
+                quantization=self.quantization,
+                primary_space_id=space_id,
+                _is_child=True,
+            )
+            marker = spaces_root / f"{slug}.json"
+            if not marker.exists():
+                marker.write_text(
+                    json.dumps(
+                        {"space_id": space_id, "dimension": dimension, "kind": "entity"},
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ),
+                    encoding="utf-8",
+                )
+            self._entity_spaces[space_id] = child
+            return child
+
+    def ensure_space(self, space_id: str, dimension: int) -> ZvecIndex:
+        """Return or create the dedicated collection for ``space_id`` with ``dimension``."""
+        if getattr(self, "_is_child", False):
+            raise RuntimeError("child space collection cannot own nested spaces")
+        primary = getattr(self, "_primary_space_id", None)
+        if primary is not None and space_id == primary:
+            if dimension != self.dimension:
+                raise ValueError(
+                    f"primary space {space_id!r} expects dimension {self.dimension}, got {dimension}"
+                )
+            return self
+        lock = getattr(self, "_spaces_lock", None)
+        if lock is None:
+            lock = RLock()
+            self._spaces_lock = lock
+        with lock:
+            existing = self._spaces.get(space_id)
+            if existing is not None:
+                if existing.dimension != dimension:
+                    raise ValueError(
+                        f"space {space_id!r} expects dimension {existing.dimension}, got {dimension}"
+                    )
+                return existing
+            spaces_root = self.path / _SPACES_DIR
+            spaces_root.mkdir(parents=True, exist_ok=True)
+            slug = _space_slug(space_id)
+            child = ZvecIndex(
+                spaces_root / slug,
+                dimension=dimension,
+                ef_search=self.ef_search,
+                quantization=self.quantization,
+                primary_space_id=space_id,
+                _is_child=True,
+            )
+            marker = spaces_root / f"{slug}.json"
+            if not marker.exists():
+                marker.write_text(
+                    json.dumps(
+                        {"space_id": space_id, "dimension": dimension},
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ),
+                    encoding="utf-8",
+                )
+            self._spaces[space_id] = child
+            return child
+
+    def register_spaces(self, spaces: Sequence[tuple[str, int]]) -> None:
+        """Register primary and secondary ``(space_id, dimension)`` collections on open."""
+        if getattr(self, "_is_child", False) or not spaces:
+            return
+        primary_space, primary_dim = spaces[0]
+        if primary_dim != self.dimension:
+            raise ValueError(
+                f"primary space {primary_space!r} expects dimension {self.dimension}, got {primary_dim}"
+            )
+        if getattr(self, "_primary_space_id", None) is None:
+            self._primary_space_id = primary_space
+        for space_id, space_dim in spaces[1:]:
+            self.ensure_space(space_id, space_dim)
+
+    @property
+    def space_ids(self) -> tuple[str, ...]:
+        """Return registered non-primary spaces (or primary + secondary when declared)."""
+        primary = getattr(self, "_primary_space_id", None)
+        children = tuple(self._child_spaces().keys())
+        return (primary, *children) if primary is not None else children
+
     @property
     def doc_count(self) -> int:
-        """Return the number of documents currently visible to Zvec."""
+        """Return the number of documents currently visible across all spaces in Zvec."""
         with self._gate.read():
             collection = self._require_collection()
-            return int(collection.stats.doc_count)
+            total = int(collection.stats.doc_count)
+        for child in tuple(self._child_spaces().values()):
+            total += child.doc_count
+        return total
 
     def upsert(self, documents: Sequence[IndexDocument]) -> None:
-        """Idempotently apply a batch, checking every per-document status."""
+        """Idempotently apply a batch, routing each vector into its space collection."""
+        if not documents:
+            return
+        if getattr(self, "_is_child", False):
+            self._upsert_local(documents)
+            return
+        spaces = self._child_spaces()
+        primary = getattr(self, "_primary_space_id", None)
+        if (
+            not spaces
+            and primary is None
+            and all(len(doc.embedding.values) == self.dimension for doc in documents)
+        ):
+            self._upsert_local(documents)
+            return
+        root_docs: list[IndexDocument] = []
+        by_space: dict[str, list[IndexDocument]] = {}
+        for document in documents:
+            space_id = document.embedding.space_id
+            dim = len(document.embedding.values)
+            if space_id in spaces:
+                by_space.setdefault(space_id, []).append(document)
+            elif dim != self.dimension or (primary is not None and space_id != primary):
+                self.ensure_space(space_id, dim)
+                by_space.setdefault(space_id, []).append(document)
+            else:
+                root_docs.append(document)
+        if root_docs:
+            self._upsert_local(root_docs)
+        for space_id, child_docs in by_space.items():
+            self._spaces[space_id]._upsert_local(child_docs)
+
+    def _upsert_local(self, documents: Sequence[IndexDocument]) -> None:
         if not documents:
             return
         docs = []
@@ -390,7 +598,100 @@ class ZvecIndex:
             self._check_statuses("upsert", batch_ids, statuses)
 
     def delete(self, ids: Sequence[str]) -> None:
-        """Idempotently delete IDs, accepting Zvec's NOT_FOUND status."""
+        """Idempotently delete IDs across all spaces, accepting Zvec's NOT_FOUND status."""
+        if not ids:
+            return
+        self._delete_local(ids)
+        for child in tuple(self._child_spaces().values()):
+            child._delete_local(ids)
+
+    def has_entity_space(self, space_id: str) -> bool:
+        """Return True iff ``space_id`` exists in entity spaces with a non-empty collection."""
+        if not space_id or space_id != space_id.strip():
+            raise ValueError("entity space_id must be non-empty and trimmed")
+        child = self._entity_child_spaces().get(space_id)
+        if child is None:
+            return False
+        with child._gate.read():
+            collection = child._require_collection()
+            return int(collection.stats.doc_count) > 0
+
+    def upsert_exemplar(self, space_id: str, exemplar_id: str, vector: Sequence[float]) -> None:
+        """Upsert one entity biometric exemplar vector into its dedicated ANN collection."""
+        if not exemplar_id or exemplar_id != exemplar_id.strip():
+            raise ValueError("exemplar_id must be non-empty and trimmed")
+        if not vector or not all(map(math.isfinite, vector)):
+            raise ValueError("exemplar vector must be non-empty and finite")
+        child = self._ensure_entity_space(space_id, len(vector))
+        child._validate_vector(vector)
+        doc = child._zvec.Doc(
+            id=exemplar_id,
+            fields={
+                _CONTENT_FIELD: "",
+                _CONTENT_NGRAM_FIELD: "",
+                _MEMORY_ID_FIELD: exemplar_id,
+                _MEMORY_TYPE_FIELD: "entity_exemplar",
+                _OCCURRED_AT_FIELD: _MISSING_OCCURRED_AT,
+                _OCCURRED_END_FIELD: _MISSING_OCCURRED_AT,
+                _SPACE_FIELD: space_id,
+                _TASK_FIELD: "entity.exemplar",
+                _PLACE_FIELD: _MISSING_PLACE,
+                _IDENTITY_FIELD: [],
+            },
+            vectors={_VECTOR_FIELD: list(vector)},
+        )
+        with _INDEX_MAINTENANCE_LOCK, child._gate.read():
+            _require_file_descriptor_headroom()
+            collection = child._require_collection()
+            raw_statuses = collection.upsert([doc])
+        statuses = [raw_statuses] if isinstance(raw_statuses, Status) else raw_statuses
+        child._check_statuses("upsert_exemplar", [exemplar_id], statuses)
+
+    def delete_exemplars(self, space_id: str, exemplar_ids: Sequence[str]) -> None:
+        """Idempotently remove entity exemplar vectors from ``space_id``."""
+        if not space_id or space_id != space_id.strip():
+            raise ValueError("entity space_id must be non-empty and trimmed")
+        if not exemplar_ids:
+            return
+        child = self._entity_child_spaces().get(space_id)
+        if child is None:
+            return
+        child._delete_local(exemplar_ids)
+
+    def search_exemplars(
+        self, space_id: str, vector: Sequence[float], *, limit: int
+    ) -> tuple[tuple[str, float], ...]:
+        """Return nearest ``(exemplar_id, cosine_similarity)`` pairs in ``space_id``."""
+        if not space_id or space_id != space_id.strip():
+            raise ValueError("entity space_id must be non-empty and trimmed")
+        _require_positive(limit, "limit")
+        if not vector or not all(map(math.isfinite, vector)):
+            raise ValueError("exemplar query vector must be non-empty and finite")
+        child = self._entity_child_spaces().get(space_id)
+        if child is None:
+            return ()
+        child._validate_vector(vector)
+        with child._gate.read():
+            collection = child._require_collection()
+            ef = min(_MAX_EF_SEARCH, max(child.ef_search, limit))
+            query = child._zvec.Query(
+                field_name=_VECTOR_FIELD,
+                vector=list(vector),
+                param=child._query_param(ef=ef, exact=False),
+            )
+            docs = collection.query(
+                queries=query,
+                topk=limit,
+                include_vector=False,
+                output_fields=[],
+            )
+        scored = [
+            (_required_id(doc), max(-1.0, min(1.0, 1.0 - _required_score(doc)))) for doc in docs
+        ]
+        scored.sort(key=lambda item: (-item[1], item[0]))
+        return tuple(scored[:limit])
+
+    def _delete_local(self, ids: Sequence[str]) -> None:
         if not ids:
             return
         for document_id in ids:
@@ -425,6 +726,20 @@ class ZvecIndex:
         exact: bool = False,
     ) -> tuple[IndexHit, ...]:
         """Return nonnegative cosine relevance and separately rescaled confidence."""
+        if space_id is not None and (child := self._child_spaces().get(space_id)) is not None:
+            return child.search(
+                values,
+                limit=limit,
+                space_id=space_id,
+                task=task,
+                memory_type=memory_type,
+                occurred_from=occurred_from,
+                occurred_until=occurred_until,
+                place_id=place_id,
+                identity_id=identity_id,
+                ef=ef,
+                exact=exact,
+            )
         with self._gate.read():
             docs = self._dense_query(
                 values,
@@ -448,6 +763,108 @@ class ZvecIndex:
             )
             for document_id, distance in hits
         )
+
+    def search_dense(
+        self,
+        values: Sequence[float],
+        *,
+        limit: int = 10,
+        space_id: str | None = None,
+        task: str | None = None,
+        memory_type: str | None = None,
+        occurred_from: datetime | None = None,
+        occurred_until: datetime | None = None,
+        place_id: str | None = None,
+        identity_id: str | None = None,
+        ef: int | None = None,
+        exact: bool = False,
+    ) -> tuple[IndexHit, ...]:
+        """Single-space dense cosine search alias preserving ``search`` behavior."""
+        return self.search(
+            values,
+            limit=limit,
+            space_id=space_id,
+            task=task,
+            memory_type=memory_type,
+            occurred_from=occurred_from,
+            occurred_until=occurred_until,
+            place_id=place_id,
+            identity_id=identity_id,
+            ef=ef,
+            exact=exact,
+        )
+
+    def search_dense_spaces(
+        self,
+        queries_by_space: Mapping[str, Sequence[float]],
+        *,
+        limit: int = 10,
+        task: str | None = None,
+        memory_type: str | None = None,
+        occurred_from: datetime | None = None,
+        occurred_until: datetime | None = None,
+        place_id: str | None = None,
+        identity_id: str | None = None,
+        ef: int | None = None,
+        exact: bool = False,
+    ) -> tuple[tuple[str, float], ...]:
+        """Search matching embedding spaces and fuse hits via calibrated RRF.
+
+        Returns ``(embedding_id, fused_score)`` pairs (top ``embedding_id`` per fused
+        ``memory_id``) sorted by descending fused score.
+        """
+        _require_positive(limit, "limit")
+        if not queries_by_space:
+            return ()
+        children = self._child_spaces()
+        primary = getattr(self, "_primary_space_id", None)
+        space_limit = max(limit * 3, 50)
+        space_results: list[list[tuple[str, str, float]]] = []
+        for space_id, vector in queries_by_space.items():
+            target = children.get(space_id)
+            if target is None:
+                if len(vector) != self.dimension or (primary is not None and space_id != primary):
+                    continue
+                target = self
+            with target._gate.read():
+                ranked = target._dense_query_by_memory(
+                    vector,
+                    limit=space_limit,
+                    space_id=space_id,
+                    task=task,
+                    memory_type=memory_type,
+                    occurred_from=occurred_from,
+                    occurred_until=occurred_until,
+                    place_id=place_id,
+                    identity_id=identity_id,
+                    ef=ef,
+                    exact=exact,
+                )
+            if ranked:
+                space_results.append(ranked)
+        if not space_results:
+            return ()
+        active_spaces = len(space_results)
+        fused_scores: dict[str, float] = {}
+        best_embedding: dict[str, tuple[float, str]] = {}
+        for ranked in space_results:
+            for rank, (memory_id, embedding_id, relevance) in enumerate(ranked, start=1):
+                contribution = (
+                    (_LEXICAL_RANK_CONSTANT + 1.0) / (_LEXICAL_RANK_CONSTANT + rank)
+                ) * relevance
+                fused_scores[memory_id] = fused_scores.get(memory_id, 0.0) + contribution
+                prev = best_embedding.get(memory_id)
+                if prev is None or contribution > prev[0]:
+                    best_embedding[memory_id] = (contribution, embedding_id)
+        normalized = (
+            (
+                best_embedding[memory_id][1],
+                min(1.0, max(0.0, total / active_spaces)),
+            )
+            for memory_id, total in fused_scores.items()
+        )
+        ordered = sorted(normalized, key=lambda item: (-item[1], item[0]))
+        return tuple(ordered[:limit])
 
     def lexical_search(
         self,
@@ -517,6 +934,8 @@ class ZvecIndex:
                 self._flushes_since_optimization += 1
                 self._flushes_since_compaction += 1
             self._maintain_under_pressure()
+        for child in self._all_child_spaces():
+            child.flush()
 
     def optimize(self, *, concurrency: int = 0) -> None:
         """Merge pending vectors in place; Zvec 0.8 preserves deleted-row mappings."""
@@ -525,8 +944,10 @@ class ZvecIndex:
         with _INDEX_MAINTENANCE_LOCK, self._gate.write():
             collection = self._require_collection()
             collection.optimize(self._zvec.OptimizeOption(concurrency=concurrency))
-            self._optimization_watermark = self.doc_count
+            self._optimization_watermark = int(collection.stats.doc_count)
             self._flushes_since_optimization = 0
+        for child in self._all_child_spaces():
+            child.optimize(concurrency=concurrency)
 
     def optimize_if_needed(
         self,
@@ -537,39 +958,39 @@ class ZvecIndex:
         """Run maintenance after a meaningful flat-buffer or durable-segment buildup."""
         _require_positive(minimum_unindexed, "minimum_unindexed")
         _require_positive(minimum_flushes, "minimum_flushes")
+        local_ran = False
         # Every collection shares one process FD table. Serializing maintenance prevents several
         # otherwise-isolated stores from all opening replacement segments at the same pressure
         # boundary. Reads of other collections remain independent.
         with _INDEX_MAINTENANCE_LOCK:
             # Zvec optimize compacts search segments but leaves one idmap SST per durable flush.
             if self._flushes_since_compaction >= _AUTO_COMPACT_FLUSHES:
-                with self._gate.write():
-                    self._compact()
-                return True
-
-            # A fixed flush threshold cannot protect concurrent collections: four collections can
-            # exhaust a 1024-FD process after roughly 32 flushes each, before any one reaches the
-            # old 64-flush optimization boundary. Use the shared resource itself as the early
-            # signal. Mature collections optimize first because merging a clean collection
-            # reclaims most segment descriptors without copying it; young collections replace
-            # directly because opening their full optimized index would increase pressure. A
-            # collection carrying updated or deleted rows can also merge in place on 0.8.
-            if self._maintain_under_pressure():
-                return True
-
-            with self._gate.read():
-                collection = self._require_collection()
-                stats = collection.stats
-                document_count = int(stats.doc_count)
-                self._optimization_watermark = min(self._optimization_watermark, document_count)
-                indexed = _indexed_document_count(stats)
-            if (
-                self._flushes_since_optimization < minimum_flushes
-                and document_count - max(indexed, self._optimization_watermark) < minimum_unindexed
+                self._compact()
+                local_ran = True
+            elif self._maintain_under_pressure():
+                local_ran = True
+            else:
+                with self._gate.read():
+                    collection = self._require_collection()
+                    stats = collection.stats
+                    document_count = int(stats.doc_count)
+                    self._optimization_watermark = min(self._optimization_watermark, document_count)
+                    indexed = _indexed_document_count(stats)
+                if (
+                    self._flushes_since_optimization >= minimum_flushes
+                    or document_count - max(indexed, self._optimization_watermark)
+                    >= minimum_unindexed
+                ):
+                    self.optimize()
+                    local_ran = True
+        child_ran = False
+        for child in self._all_child_spaces():
+            if child.optimize_if_needed(
+                minimum_unindexed=minimum_unindexed,
+                minimum_flushes=minimum_flushes,
             ):
-                return False
-            self.optimize()
-            return True
+                child_ran = True
+        return local_ran or child_ran
 
     def _maintain_under_pressure(self) -> bool:
         """Reclaim process FD capacity while the caller owns the maintenance lock."""
@@ -580,14 +1001,14 @@ class ZvecIndex:
         # Optimizing a new one-segment collection opens its complete HNSW and scalar-index set and
         # can consume more descriptors than it releases. Only use it once there are enough staged
         # segments to merge; replacement is the bounded recovery for a younger collection.
-        with self._gate.write():
-            if self._flushes_since_optimization >= _PRESSURE_OPTIMIZE_FLUSHES:
+        if self._flushes_since_optimization >= _PRESSURE_OPTIMIZE_FLUSHES:
+            with self._gate.write():
                 self.optimize()
-                maintained = True
-                under_pressure = _file_descriptor_pressure()
-            if under_pressure and self._flushes_since_compaction >= _PRESSURE_COMPACT_FLUSHES:
-                self._compact()
-                return True
+            maintained = True
+            under_pressure = _file_descriptor_pressure()
+        if under_pressure and self._flushes_since_compaction >= _PRESSURE_COMPACT_FLUSHES:
+            self._compact()
+            return True
         return maintained
 
     def _compact(self, *, concurrency: int = 0) -> None:
@@ -648,11 +1069,18 @@ class ZvecIndex:
         with self._gate.write():
             source.close()
             self._collection = None
+            spaces_dir = self.path / _SPACES_DIR
+            moved_spaces = not getattr(self, "_is_child", False) and spaces_dir.exists()
+            staged_spaces = temporary / _SPACES_DIR
+            if moved_spaces:
+                spaces_dir.replace(staged_spaces)
             # If the process stops between renames, the missing canonical path makes the
             # authoritative SQLite store rebuild this disposable index on the next open.
             try:
                 self.path.replace(backup)
             except BaseException:
+                if moved_spaces and staged_spaces.exists():
+                    staged_spaces.replace(spaces_dir)
                 self._collection = self._zvec.open(
                     str(self.path),
                     option=self._zvec.CollectionOption(read_only=False, enable_mmap=True),
@@ -662,6 +1090,8 @@ class ZvecIndex:
                 temporary.replace(self.path)
             except BaseException:
                 backup.replace(self.path)
+                if moved_spaces and staged_spaces.exists():
+                    staged_spaces.replace(spaces_dir)
                 self._collection = self._zvec.open(
                     str(self.path),
                     option=self._zvec.CollectionOption(read_only=False, enable_mmap=True),
@@ -680,6 +1110,8 @@ class ZvecIndex:
                         replacement.close()
                 self.path.replace(temporary)
                 backup.replace(self.path)
+                if moved_spaces and staged_spaces.exists():
+                    staged_spaces.replace(spaces_dir)
                 self._collection = self._zvec.open(
                     str(self.path),
                     option=self._zvec.CollectionOption(read_only=False, enable_mmap=True),
@@ -714,24 +1146,13 @@ class ZvecIndex:
         batch_size: int = _DEFAULT_REBUILD_BATCH_SIZE,
         optimize_concurrency: int = 0,
     ) -> int:
-        """Replace this disposable collection from authoritative SQLite documents."""
+        """Replace this disposable collection (and any child spaces) from authoritative SQLite."""
         _require_positive(batch_size, "batch_size")
         if optimize_concurrency < 0:
             raise ValueError("optimize_concurrency must be a non-negative integer")
 
         with _INDEX_MAINTENANCE_LOCK, self._gate.write():
-            collection = self._require_collection()
-            collection.destroy()
-            self._collection = None
-            self._collection = self._zvec.create_and_open(
-                str(self.path),
-                schema=self._schema,
-                option=self._zvec.CollectionOption(read_only=False, enable_mmap=True),
-            )
-            self._optimization_watermark = 0
-            self._flushes_since_optimization = 0
-            self._flushes_since_compaction = 0
-
+            self._reset_for_rebuild()
             count = 0
             batch: list[IndexDocument] = []
             for document in documents:
@@ -748,14 +1169,159 @@ class ZvecIndex:
             self.flush()
             return count
 
+    def _stage_entity_spaces(self, stage_path: Path) -> dict[str, int]:
+        entity_spaces = {sp: child.dimension for sp, child in self._entity_child_spaces().items()}
+        spaces_dir = self.path / _SPACES_DIR
+        for sp in entity_spaces:
+            slug = _space_slug(sp)
+            for name in (slug, f"{slug}.json"):
+                src = spaces_dir / name
+                if src.exists():
+                    src.replace(stage_path / name)
+        return entity_spaces
+
+    def _restore_entity_spaces(self, entity_spaces: Mapping[str, int], stage_path: Path) -> None:
+        if not entity_spaces:
+            return
+        spaces_dir = self.path / _SPACES_DIR
+        spaces_dir.mkdir(parents=True, exist_ok=True)
+        for sp, dim in entity_spaces.items():
+            slug = _space_slug(sp)
+            for name in (slug, f"{slug}.json"):
+                staged = stage_path / name
+                if staged.exists():
+                    staged.replace(spaces_dir / name)
+            self._ensure_entity_space(sp, dim)
+
+    def _reset_for_rebuild(self) -> None:
+        declared_spaces: dict[str, int] = {}
+        entity_spaces: dict[str, int] = {}
+        spaces_dir = self.path / _SPACES_DIR
+        with TemporaryDirectory(
+            prefix=f".{self.path.name}.rebuild-entities-",
+            dir=self.path.parent,
+            ignore_cleanup_errors=True,
+        ) as entity_stage:
+            stage_path = Path(entity_stage)
+            if not getattr(self, "_is_child", False):
+                children = self._child_spaces()
+                declared_spaces = {sp: child.dimension for sp, child in children.items()}
+                for child in self._all_child_spaces():
+                    child.close()
+                if hasattr(self, "_spaces"):
+                    self._spaces.clear()
+                entity_spaces = self._stage_entity_spaces(stage_path)
+                if hasattr(self, "_entity_spaces"):
+                    self._entity_spaces.clear()
+                if spaces_dir.exists():
+                    rmtree(spaces_dir)
+            collection = self._require_collection()
+            collection.destroy()
+            self._collection = None
+            self._collection = self._zvec.create_and_open(
+                str(self.path),
+                schema=self._schema,
+                option=self._zvec.CollectionOption(read_only=False, enable_mmap=True),
+            )
+            self._optimization_watermark = 0
+            self._flushes_since_optimization = 0
+            self._flushes_since_compaction = 0
+            self._restore_entity_spaces(entity_spaces, stage_path)
+            for space_id, dim in declared_spaces.items():
+                self.ensure_space(space_id, dim)
+
     def close(self) -> None:
-        """Close and release Zvec's native file lock; repeated calls are safe."""
+        """Close and release Zvec's native file lock across all spaces; repeated calls are safe."""
+        for child in self._all_child_spaces():
+            child.close()
         with _INDEX_MAINTENANCE_LOCK, self._gate.write():
             if self._collection is None:
                 return
             collection = self._collection
             self._collection = None
             collection.close()
+
+    def _dense_query_by_memory(
+        self,
+        values: Sequence[float],
+        *,
+        limit: int,
+        space_id: str | None,
+        task: str | None,
+        memory_type: str | None,
+        occurred_from: datetime | None,
+        occurred_until: datetime | None,
+        place_id: str | None,
+        identity_id: str | None,
+        ef: int | None,
+        exact: bool,
+    ) -> list[tuple[str, str, float]]:
+        self._validate_vector(values)
+        _require_positive(limit, "limit")
+        selected_ef = self.ef_search if ef is None else ef
+        _require_positive(selected_ef, "ef")
+        collection = self._require_collection()
+        query = self._zvec.Query(
+            field_name=_VECTOR_FIELD,
+            vector=list(values),
+            param=self._query_param(ef=min(_MAX_EF_SEARCH, max(selected_ef, limit)), exact=exact),
+        )
+        filter_expression = _filter_expression(
+            space_id=space_id,
+            task=task,
+            memory_type=memory_type,
+            occurred_from=occurred_from,
+            occurred_until=occurred_until,
+            place_id=place_id,
+            identity_id=identity_id,
+        )
+        groups = collection.group_by_query(
+            query=query,
+            group_by_field_name=_MEMORY_ID_FIELD,
+            group_count=(
+                limit * _GROUP_OVERSAMPLE if self.quantization is IndexQuantization.NONE else limit
+            ),
+            topk_per_group=1,
+            filter=filter_expression,
+            include_vector=False,
+            output_fields=[],
+        )
+        by_memory: dict[str, tuple[str, Doc]] = {
+            str(group.group_by_value): (str(group.group_by_value), group.docs[0])
+            for group in groups
+            if group.docs
+        }
+        if len(by_memory) < limit:
+            topk = max(_GROUP_FALLBACK_MINIMUM, limit * 4)
+            ceiling = max(topk, limit * _MAX_EMBEDDINGS_PER_MEMORY)
+            while len(by_memory) < limit:
+                docs = collection.query(
+                    queries=query,
+                    topk=topk,
+                    filter=filter_expression,
+                    include_vector=False,
+                    output_fields=[_MEMORY_ID_FIELD],
+                )
+                for doc in docs:
+                    memory_id = _required_field(doc, _MEMORY_ID_FIELD)
+                    current = by_memory.get(memory_id)
+                    if current is None or _required_score(doc) < _required_score(current[1]):
+                        by_memory[memory_id] = (memory_id, doc)
+                if len(docs) < topk or topk >= ceiling:
+                    break
+                topk = min(topk * 2, ceiling)
+        ordered = sorted(
+            by_memory.values(),
+            key=lambda entry: (_required_score(entry[1]), _required_id(entry[1])),
+        )[:limit]
+        return [
+            (
+                memory_id,
+                _required_id(doc),
+                max(0.0, min(1.0, 1.0 - _required_score(doc))),
+            )
+            for memory_id, doc in ordered
+        ]
 
     def _dense_query(
         self,
@@ -1168,7 +1734,7 @@ def _persisted_index_file_count(path: Path) -> int:
     return sum(
         file.suffix in {".ipc", ".proxima", ".sst", ".wal"}
         for file in path.rglob("*")
-        if file.is_file()
+        if file.is_file() and _SPACES_DIR not in file.relative_to(path).parts
     )
 
 
@@ -1176,8 +1742,10 @@ def _persisted_segment_count(path: Path) -> int:
     if not path.exists():
         return 0
     return max(
-        sum(1 for _file in path.rglob("*.ipc")),
-        sum(1 for _file in path.rglob("*.proxima")),
+        sum(1 for file in path.rglob("*.ipc") if _SPACES_DIR not in file.relative_to(path).parts),
+        sum(
+            1 for file in path.rglob("*.proxima") if _SPACES_DIR not in file.relative_to(path).parts
+        ),
         sum(1 for _file in (path / "idmap.0").glob("*.sst")),
     )
 

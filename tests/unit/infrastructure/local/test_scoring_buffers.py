@@ -5,12 +5,9 @@ from __future__ import annotations
 import math
 import random
 import struct
-from datetime import datetime, timezone
-from pathlib import Path
 
 import pytest
 
-from sensemem.infrastructure.local import LocalStore, StoredEmbedding, StoredMemory
 from sensemem.infrastructure.local.scoring import max_cosine_part_scores
 
 
@@ -74,39 +71,3 @@ def test_fp32_buffers_preserve_preferred_ties_across_batches(query_count: int) -
     assert max_cosine_part_scores(
         (axis,) * query_count, parts, preferred_embeddings={"parent": "preferred"}
     ) == {"parent": ("preferred", 1.0, 1.0)}
-
-
-def test_embedding_part_stream_retains_exact_fp32_bytes_and_decoded_vector_reads(
-    tmp_path: Path,
-) -> None:
-    now = datetime(2026, 10, 27, tzinfo=timezone.utc)
-    memory = StoredMemory(
-        memory_id="parent",
-        content="source",
-        metadata_json="{}",
-        created_at=now,
-        updated_at=now,
-    )
-    embedding = StoredEmbedding(
-        embedding_id="part",
-        memory_id="parent",
-        values=(0.6, 0.8),
-        normalized=True,
-        model_id="buffer-fixture-v1",
-        space_id="buffer-fixture-v1:2",
-        task="retrieval.document",
-        created_at=now,
-    )
-    encoded = struct.pack("<2f", *embedding.values)
-    with LocalStore(tmp_path) as store:
-        store.records.write_memory(memory, (embedding,))
-        assert tuple(
-            store.index.iter_memory_embedding_parts(
-                (memory.memory_id,), space_id=embedding.space_id, task=embedding.task
-            )
-        ) == ((memory.memory_id, embedding.embedding_id, encoded),)
-        assert tuple(
-            store.index.iter_memory_embedding_vectors(
-                (memory.memory_id,), space_id=embedding.space_id, task=embedding.task
-            )
-        ) == ((memory.memory_id, struct.unpack("<2f", encoded)),)

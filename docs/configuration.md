@@ -1,6 +1,6 @@
 # Configuration
 
-Choose your models without changing the memory API. Configure an embedding backend to enable storage and retrieval, then add answering, perception, reranking, or retention independently. All construction paths validate the composition before opening the same embedded kernel.
+Choose your models without changing the memory API. Configure an embedding backend to enable vector storage and dense retrieval, then add answering, speech, vision, face, reranking, or `OmniPlugin` / `ReadPolicyPlugin` extensions independently. All construction paths validate the composition before opening the same embedded kernel.
 
 ## 1. Install only the surfaces you use
 
@@ -24,7 +24,7 @@ uv add "sensemem[local,openai]"
 
 ## 2. Declare a composition
 
-`embedding` is required; `data_dir` defaults to `.sensemem`. Other slots are optional. This configuration uses local embedding and an OpenAI-compatible answerer:
+`data_dir` defaults to `.sensemem`. Every backend slot is optional (`embedding` is required when storing dense vector embeddings or opening `ZvecIndex`). This configuration uses local embedding and an OpenAI-compatible answerer:
 
 ```python
 from sensemem import Memory
@@ -48,7 +48,7 @@ with Memory.from_config(config) as memory:
 
 Set `OPENAI_API_KEY` in the host environment. Each OpenAI slot can instead declare its own endpoint, credentials, timeout, and retries; see [provider fields](configuration/providers.md). Unknown fields/providers and out-of-range values are rejected. Declarative composition owns its adapters. `AsyncMemory.from_config()` accepts the same shape; use `MemorySpec.model_validate()` to validate without opening storage.
 
-For third-party implementations, use [application plugin factories](configuration/plugins.md). `MemorySpec` accepts either a bundled `provider` or a registered `factory` in each backend field, and a separate `tools` list. The host selects which tools a fixed pipeline or an [optional agent](api/python-agents.md) invokes.
+`MemorySpec` accepts either a bundled `provider` or a registered `factory` in each backend field (`embedding`, `embedding_routes`, `generation`, `reranking`, `vision`, `speech`, `face`), plus `data_dir` and `settings`.
 
 ### Loading a configuration file
 
@@ -78,8 +78,7 @@ Each slot enables its own capability. Setting `generation` does not enable `visi
 | Transcribe and identify speech | `speech` | [FunASR](configuration/models.md#local-speech-with-funasr) |
 | Index visual captions/OCR | `vision` | [Visual descriptions](configuration/models.md#visual-descriptions) |
 | Analyze faces | `face` | [Provider fields](configuration/providers.md#local-provider-fields) |
-| Change retrieval, grounding, streaming, or threshold policies | `settings` | [Runtime settings](configuration/settings.md) |
-| Declare tiered media retention and streaming bounds | `settings.retention` | [Streaming and retention](configuration/lifecycle.md) |
+| Change retrieval, grounding, or threshold policies | `settings` | [Runtime settings](configuration/settings.md) |
 
 For native media, declare the modalities the deployed endpoint accepts. Add matching speech or vision backends for caption/transcript routes. `memory.capabilities` describes the resolved composition; use the [quality gate](model-quality.md) to qualify it for your tasks.
 
@@ -114,10 +113,10 @@ with OpenAI(timeout=30.0, max_retries=3) as client:
 
 `Memory` closes each distinct adapter once. `OpenAICompletion` leaves caller-supplied clients open; the outer context owns that client. One completion adapter may fill both `answerer` and `vision_describer`. Pass policy through `settings=MemorySettings(...)` and tracing through the separate `tracer=` argument.
 
-`build_memory_composition()` returns a `MemoryComposition` for hosts needing to assemble before opening storage. Close it unless its plugins are transferred to a `Memory`. Exact constructors and custom inference protocols are in the [SDK](api/python-sdk.md) and [backend reference](api/python-backends.md).
+`build_memory_composition()` returns a `MemoryComposition` for hosts needing to assemble before opening storage. Close it unless its plugins are transferred to a `Memory`. Exact constructors and plugin architecture details live in the [SDK](api/python-sdk.md) and [Architecture](architecture.md).
 
 ## Before reopening a store
 
-One physical directory has one live owner. Embedding space/dimension and persisted transcription/face recipes must match the store. Deliberate representation changes need a fresh directory; query-time policies such as reranking and `retrieval_mode` can change on reopen.
+One physical directory has one live owner. Embedding space/dimension and index configuration must stay compatible when reopening a store. Deliberate representation changes need a fresh directory; query-time policies such as reranking and `retrieval_mode` can change on reopen.
 
 Use immutable model revisions for reproducible deployments and validate model/prompt changes through the [quality gate](model-quality.md). See [representation changes](operations.md#changing-the-runtime-or-stored-representations) for the required action per change, and the [annotated evaluation template](examples/eval.example.yaml) for a complete YAML layout.

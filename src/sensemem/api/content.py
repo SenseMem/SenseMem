@@ -23,6 +23,7 @@ from pydantic import (
 )
 from pydantic import ValidationError as PydanticValidationError
 
+from sensemem._validation import media_type as validate_av_media_type
 from sensemem.content import AssetRef, Blob, ContentInput
 from sensemem.exceptions import ValidationError
 from sensemem.types import Modality
@@ -86,7 +87,8 @@ class _DecodedMedia:
 
     @cached_property
     def blob(self) -> Blob:
-        return Blob(data=self.data, media_type=self.media_type, name=self.name)
+        validated = validate_av_media_type(self.media_type)
+        return Blob(data=self.data, media_type=validated, name=self.name)
 
 
 class InputImage(StrictModel):

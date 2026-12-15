@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib
-import sqlite3
 from collections.abc import Sequence
-from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -85,51 +82,3 @@ def test_descriptor_source_spans_reconstruct_keys_for_unicode_strip_crlf_and_rep
             )
             assert all(pieces)
             assert descriptor.key == "\n\n".join(pieces)
-
-
-def test_new_raw_parts_store_digest_bound_selectors_without_source_text(tmp_path: Path) -> None:
-    source = _long_source()
-    with _memory(tmp_path) as memory:
-        record = memory.add(source, occurred_at=REFERENCE)
-
-        with closing(sqlite3.connect(tmp_path / "state.sqlite3")) as connection, connection:
-            selector_columns = {
-                str(row[1])
-                for row in connection.execute("PRAGMA table_info(embedding_text_selectors)")
-            }
-            piece_columns = {
-                str(row[1])
-                for row in connection.execute("PRAGMA table_info(embedding_text_span_pieces)")
-            }
-            selectors = connection.execute(
-                """
-                SELECT parent_content_sha256, embedding_input_sha256, recipe_version
-                FROM embedding_text_selectors
-                """
-            ).fetchall()
-            pieces = connection.execute(
-                """
-                SELECT role, start_codepoint, end_codepoint, piece_sha256
-                FROM embedding_text_span_pieces
-                ORDER BY embedding_id, selector_position, piece_position
-                """
-            ).fetchall()
-
-        assert selectors
-        assert pieces
-        assert "source_text" not in selector_columns | piece_columns
-        assert {str(row[0]) for row in selectors} == {
-            hashlib.sha256(record.content.encode("utf-8")).hexdigest()
-        }
-        assert all(source[int(row[1]) : int(row[2])] for row in pieces)
-
-        assert memory.delete(record.id) is True
-        with closing(sqlite3.connect(tmp_path / "state.sqlite3")) as connection, connection:
-            assert (
-                connection.execute("SELECT COUNT(*) FROM embedding_text_selectors").fetchone()[0]
-                == 0
-            )
-            assert (
-                connection.execute("SELECT COUNT(*) FROM embedding_text_span_pieces").fetchone()[0]
-                == 0
-            )

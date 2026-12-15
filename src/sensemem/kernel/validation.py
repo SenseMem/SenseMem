@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unicodedata
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Protocol, get_args
 
 from sensemem._validation import decode_page_cursor, encode_page_cursor
@@ -109,3 +109,66 @@ def encode_cursor(memory: _CursorRecord) -> str:
 
 def decode_cursor(cursor: object) -> tuple[datetime, str]:
     return decode_page_cursor(cursor)
+
+
+def validated_occurred_at(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+        raise ValidationError("occurred_at must include a timezone")
+    return value.astimezone(timezone.utc)
+
+
+def validated_occurred_end(start: datetime | None, value: datetime | None) -> datetime | None:
+    end = validated_occurred_at(value)
+    if end is not None and (start is None or end <= start):
+        raise ValidationError("occurred_end must be later than occurred_at")
+    return end
+
+
+def resolved_reference_at(value: datetime | None) -> datetime | None:
+    if value is None:
+        return None
+    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+        raise ValidationError("reference_at must include a timezone")
+    return value
+
+
+def search_occurrence_range(
+    occurred_from: datetime | None,
+    occurred_until: datetime | None,
+) -> tuple[datetime | None, datetime | None]:
+    bounds: list[datetime | None] = []
+    for value, name in (
+        (occurred_from, "occurred_from"),
+        (occurred_until, "occurred_until"),
+    ):
+        if value is not None and (
+            not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None
+        ):
+            raise ValidationError(f"{name} must include a timezone")
+        bounds.append(None if value is None else value.astimezone(timezone.utc))
+    start, end = bounds
+    if start is not None and end is not None and end <= start:
+        raise ValidationError("occurred_until must be later than occurred_from")
+    return start, end
+
+
+def occurrence_overlaps(
+    occurred_at: datetime | None,
+    occurred_end: datetime | None,
+    occurred_from: datetime | None,
+    occurred_until: datetime | None,
+) -> bool:
+    if occurred_from is None and occurred_until is None:
+        return True
+    if occurred_at is None:
+        return False
+    return (
+        occurred_from is None
+        or (
+            occurred_end > occurred_from
+            if occurred_end is not None
+            else occurred_at >= occurred_from
+        )
+    ) and (occurred_until is None or occurred_at < occurred_until)

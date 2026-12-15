@@ -3,37 +3,50 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 from sensemem._capacity import Capacity
-from sensemem.content import AssetRef, Blob, ContentInput
-from sensemem.events import CompactionReport
-from sensemem.evidence_ops import EvidenceOperationOutcome
+from sensemem.content import AssetRef, ContentInput
+from sensemem.plugin_abi import (
+    AssociativeQuery,
+    BackfillReport,
+    BreakerSnapshot,
+    ChannelSlice,
+    ClaimDraft,
+    ClaimStatus,
+    ClaimView,
+    ClockReport,
+    EventSpan,
+    EvidenceFlushReport,
+    PluginExecutionResult,
+    PluginManifest,
+    PluginOutput,
+    RecallHit,
+    ReduceStats,
+    RetentionOutcome,
+    RevocationReport,
+    SalienceSnapshot,
+    StreamFrame,
+    TriggerTier,
+)
 from sensemem.records import (
     AnswerResult,
-    EntityState,
-    LiveWindowSnapshot,
     MemoryRecord,
-    RetentionPolicy,
-    RetentionReport,
     RetrievalCandidateTrace,
     RetrievalRejection,
     RetrievalTrace,
     SearchHit,
     SearchResult,
-    TimelineEntry,
-    ZoomResult,
 )
+from sensemem.settings import ProgressiveZoomMode
 from sensemem.spatial import RetrievalScope
-from sensemem.stream_values import StreamChunk
 from sensemem.types import (
     AnswerPolicy,
     EventLevel,
     MemoryCategory,
     Modality,
     RetentionTier,
-    ZoomResolution,
 )
 
 NOW = datetime(2026, 8, 27, 12, 0, tzinfo=timezone.utc)
@@ -104,155 +117,296 @@ class MemoryStub:
         reference_at: datetime | None = None,
         scope: RetrievalScope | None = None,
         answer_policy: AnswerPolicy = "strict",
+        writeback: bool | None = None,
+        progressive_zoom: ProgressiveZoomMode | None = None,
     ) -> AnswerResult:
-        del scope
+        del scope, writeback, progressive_zoom
         self._fail()
         self.calls.append(("ask", question, limit, memory_type, reference_at, answer_policy))
         return AnswerResult(answer="The toolbox is blue.", hits=(_hit(),))
 
-    def browse_timeline(
-        self,
-        *,
-        start: datetime | None = None,
-        end: datetime | None = None,
-        level: EventLevel | None = None,
-        stream_id: str | None = None,
-        include_live: bool = True,
-        limit: int = 50,
-    ) -> tuple[TimelineEntry, ...]:
+    def ingest_frame(self, frame: StreamFrame) -> None:
         self._fail()
-        self.calls.append(("browse_timeline", start, end, level, stream_id, include_live, limit))
-        return (_timeline_entry(),)
+        self.calls.append(("ingest_frame", frame.stream_id, frame.channel_id, frame.mono_ns))
 
-    def search_events(
+    def flush_evidence(
         self,
-        query: ContentInput,
-        *,
-        limit: int = 10,
-        level: EventLevel | None = None,
-        occurred_from: datetime | None = None,
-        occurred_until: datetime | None = None,
         stream_id: str | None = None,
-        include_live: bool = True,
-    ) -> SearchResult:
+        *,
+        before_mono_ns: int | None = None,
+    ) -> EvidenceFlushReport:
+        self._fail()
+        self.calls.append(("flush_evidence", stream_id, before_mono_ns))
+        return EvidenceFlushReport(
+            sensor_chunks_committed=2,
+            blobs_committed=1,
+            durable_watermarks_ns={stream_id or "cam-1": 1_000_000},
+        )
+
+    def evidence_clock_report(self) -> dict[str, ClockReport]:
+        self._fail()
+        self.calls.append(("evidence_clock_report",))
+        return {
+            "cam-1": ClockReport(
+                stream_id="cam-1",
+                max_mono_ns=2_000_000,
+                watermark_ns=1_000_000,
+                clock_jumps=0,
+                late_frames=0,
+            )
+        }
+
+    def load_evidence_window(
+        self,
+        stream_id: str,
+        mono_start_ns: int,
+        mono_end_ns: int,
+        *,
+        channels: Sequence[str] | None = None,
+    ) -> dict[str, ChannelSlice]:
         self._fail()
         self.calls.append(
             (
-                "search_events",
-                query,
-                limit,
-                level,
-                occurred_from,
-                occurred_until,
+                "load_evidence_window",
                 stream_id,
-                include_live,
+                mono_start_ns,
+                mono_end_ns,
+                None if channels is None else tuple(channels),
             )
         )
-        return SearchResult(hits=(_hit(),))
+        return {
+            "imu": ChannelSlice(
+                channel_id="imu",
+                media_type="application/octet-stream",
+                mono_start_ns=mono_start_ns,
+                mono_end_ns=mono_end_ns,
+                wall_start_ns=1_000,
+                wall_end_ns=2_000,
+                sample_count=1,
+                axis_count=3,
+                samples_bytes=b"\x00" * 12,
+                wall_ns_bytes=b"\x00" * 8,
+            )
+        }
 
-    def live_window(self, stream_id: str | None = None) -> tuple[LiveWindowSnapshot, ...]:
-        self._fail()
-        self.calls.append(("live_window", stream_id))
-        return (_live_snapshot(),)
-
-    def zoom_in(
+    def seal_evidence_span(
         self,
-        event_id: str,
+        stream_id: str,
+        mono_start_ns: int,
+        mono_end_ns: int,
         *,
-        start_ms: int | None = None,
-        end_ms: int | None = None,
-        resolution: ZoomResolution = ZoomResolution.CLIP,
-        fps: float = 2.0,
-        max_frames: int = 16,
-    ) -> ZoomResult:
-        self._fail()
-        self.calls.append(("zoom_in", event_id, start_ms, end_ms, resolution, fps, max_frames))
-        return _zoom_result(event_id, resolution=resolution, start_ms=start_ms, end_ms=end_ms)
-
-    def operate(
-        self,
-        operation: str | Mapping[str, object],
-        *,
-        evidence_ids: Sequence[str] | None = None,
-        query: str = "",
-    ) -> EvidenceOperationOutcome:
-        self._fail()
-        self.calls.append(("operate", operation, tuple(evidence_ids or ()), query))
-        return _operate_outcome()
-
-    def ingest_chunk(self, chunk: StreamChunk) -> tuple[LiveWindowSnapshot, MemoryRecord | None]:
-        self._fail()
-        self.calls.append(("ingest_chunk", chunk))
-        return _live_snapshot(stream_id=chunk.stream_id), None
-
-    def flush_stream(self, stream_id: str) -> MemoryRecord | None:
-        self._fail()
-        self.calls.append(("flush_stream", stream_id))
-        return _record(
-            memory_id="event_1",
-            event_level=EventLevel.ATOMIC,
-            stream_id=stream_id,
-        )
-
-    def compact_events(
-        self,
-        *,
-        stream_id: str | None = None,
-        episode_gap_seconds: float = 300.0,
-        min_atomic_per_episode: int = 2,
-    ) -> CompactionReport:
+        span_id: str | None = None,
+        initial_surprise: float = 0.0,
+        run_plugins: bool = False,
+    ) -> EventSpan:
         self._fail()
         self.calls.append(
-            ("compact_events", stream_id, episode_gap_seconds, min_atomic_per_episode)
+            (
+                "seal_evidence_span",
+                stream_id,
+                mono_start_ns,
+                mono_end_ns,
+                span_id,
+                initial_surprise,
+                run_plugins,
+            )
         )
-        return CompactionReport(
-            episodes_created=1,
-            days_created=1,
-            atomic_compacted=2,
-            episodes_compacted=1,
-        )
+        return _span(span_id or "span_1", stream_id=stream_id)
 
-    def apply_retention(
+    def zoom_evidence_span(
         self,
-        policy: RetentionPolicy | None = None,
+        span_id: str,
         *,
-        now: datetime | None = None,
-    ) -> RetentionReport:
+        plugin_ids: Sequence[str] | None = None,
+    ) -> tuple[PluginExecutionResult, ...]:
         self._fail()
-        self.calls.append(("apply_retention", policy, now))
-        return RetentionReport(
-            demoted_to_warm=1,
-            demoted_to_cold=0,
-            bytes_reclaimed=1024,
-            hot_bytes=0,
-            warm_bytes=256,
+        self.calls.append(
+            (
+                "zoom_evidence_span",
+                span_id,
+                None if plugin_ids is None else tuple(plugin_ids),
+            )
+        )
+        return (_plugin_execution_result(),)
+
+    def boost_span_salience(
+        self,
+        span_id: str,
+        delta: float,
+        *,
+        related_span_ids: Sequence[str] = (),
+        decay: float = 0.5,
+    ) -> SalienceSnapshot:
+        self._fail()
+        self.calls.append(("boost_span_salience", span_id, delta, tuple(related_span_ids), decay))
+        return SalienceSnapshot(
+            span_id=span_id,
+            initial_surprise=0.2,
+            boost_score=delta,
+            access_count=1,
+            salience=0.2 + delta,
+            pinned=False,
+            updated_at_ns=1_000,
         )
 
-    def upsert_entity(
+    def apply_evidence_retention(
         self,
-        entity_id: str,
+        budget_bytes: int,
         *,
-        label: str | None = None,
-        state: Mapping[str, object] | None = None,
-    ) -> EntityState:
+        span_sizes: Mapping[str, int] | None = None,
+    ) -> RetentionOutcome:
         self._fail()
-        self.calls.append(("upsert_entity", entity_id, label, dict(state or {})))
-        return _entity_state(entity_id, label=label, state=state)
+        self.calls.append(("apply_evidence_retention", budget_bytes, span_sizes))
+        return RetentionOutcome(
+            kept_hot=("span_1",),
+            demoted_warm=("span_0",),
+            deferred_unconsolidated=(),
+            hot_bytes_after=512,
+        )
 
-    def get_entity(self, entity_id: str) -> EntityState | None:
+    def step_backfill(self, *, max_steps: int = 10, respect_budget: bool = True) -> BackfillReport:
         self._fail()
-        self.calls.append(("get_entity", entity_id))
-        return _entity_state(entity_id)
+        self.calls.append(("step_backfill", max_steps, respect_budget))
+        return BackfillReport(
+            executed=1,
+            succeeded=1,
+            failed=0,
+            preempted=0,
+            remaining=0,
+            budget_exhausted=False,
+        )
 
-    def list_entities(self, *, limit: int = 100) -> tuple[EntityState, ...]:
+    def query_claims(
+        self,
+        *,
+        kind: str | None = None,
+        subject_id: str | None = None,
+        plugin_id: str | None = None,
+        status: ClaimStatus | None = None,
+    ) -> tuple[ClaimView, ...]:
         self._fail()
-        self.calls.append(("list_entities", limit))
-        return (_entity_state("entity_1"),)
+        self.calls.append(("query_claims", kind, subject_id, plugin_id, status))
+        return (_claim_view(subject_id=subject_id or "entity_1"),)
 
-    def delete_entity(self, entity_id: str) -> bool:
+    def claim_view(self, subject_id: str, predicate: str) -> object | None:
         self._fail()
-        self.calls.append(("delete_entity", entity_id))
-        return True
+        self.calls.append(("claim_view", subject_id, predicate))
+        return {"role": "engineer"}
+
+    def inject_counter_evidence(
+        self,
+        source_id: str,
+        target_claim_ids: Sequence[str],
+        replacement_drafts: Sequence[ClaimDraft] = (),
+        *,
+        reason: str = "counter_evidence",
+    ) -> RevocationReport:
+        self._fail()
+        self.calls.append(
+            (
+                "inject_counter_evidence",
+                source_id,
+                tuple(target_claim_ids),
+                len(replacement_drafts),
+                reason,
+            )
+        )
+        return _revocation_report()
+
+    def revoke_plugin_claims(
+        self,
+        plugin_id: str,
+        *,
+        plugin_version: str | None = None,
+        reason: str = "plugin_unloaded",
+    ) -> RevocationReport:
+        self._fail()
+        self.calls.append(("revoke_plugin_claims", plugin_id, plugin_version, reason))
+        return _revocation_report()
+
+    def entity_clusters(self) -> tuple[dict[str, object], ...]:
+        self._fail()
+        self.calls.append(("entity_clusters",))
+        return ({"cluster_id": "cluster_1", "members": ["entity_1"], "label": "Alice"},)
+
+    def associative_recall(
+        self,
+        query: AssociativeQuery,
+        *,
+        span_embeddings: Mapping[str, tuple[float, ...]] | None = None,
+        span_texts: Mapping[str, str] | None = None,
+    ) -> tuple[RecallHit, ...]:
+        del span_embeddings, span_texts
+        self._fail()
+        self.calls.append(("associative_recall", query))
+        return (_recall_hit(),)
+
+    def search_context(
+        self,
+        query: AssociativeQuery,
+        *,
+        query_embedding: Sequence[float] | None = None,
+        read_policy_id: str | None = None,
+    ) -> tuple[RecallHit, ...]:
+        self._fail()
+        self.calls.append(("search_context", query, query_embedding, read_policy_id))
+        return (_recall_hit(),)
+
+    def ask_context(
+        self,
+        question: str,
+        *,
+        query: AssociativeQuery | None = None,
+        query_embedding: Sequence[float] | None = None,
+        read_policy_id: str | None = None,
+    ) -> dict[str, object]:
+        self._fail()
+        self.calls.append(("ask_context", question, query, query_embedding, read_policy_id))
+        return {
+            "answer": "The toolbox is blue.",
+            "abstained": False,
+            "citations": ["span_1"],
+            "hits": [_recall_hit()],
+        }
+
+    def list_plugins(self) -> tuple[PluginManifest, ...]:
+        self._fail()
+        self.calls.append(("list_plugins",))
+        return (_plugin_manifest(),)
+
+    def plugin_breaker(self, plugin_id: str) -> BreakerSnapshot | None:
+        self._fail()
+        self.calls.append(("plugin_breaker", plugin_id))
+        return BreakerSnapshot(
+            plugin_id=plugin_id,
+            state="closed",
+            consecutive_failures=0,
+            opened_at_ns=None,
+            total_calls=3,
+            total_timeouts=0,
+            latency_ewma_ms=4.5,
+        )
+
+    def run_plugin_on_span(
+        self,
+        plugin_id: str,
+        span_id: str,
+        *,
+        tier: TriggerTier = "seal_time",
+        env_bucket: str = "default",
+    ) -> PluginExecutionResult:
+        self._fail()
+        self.calls.append(("run_plugin_on_span", plugin_id, span_id, tier, env_bucket))
+        return _plugin_execution_result(plugin_id=plugin_id)
+
+    def reindex(self) -> int:
+        self._fail()
+        self.calls.append(("reindex",))
+        return 1
+
+    def optimize(self) -> None:
+        self._fail()
+        self.calls.append(("optimize",))
 
     def stats(self) -> dict[str, object]:
         self._fail()
@@ -267,8 +421,14 @@ class MemoryStub:
             "hot_bytes": 128,
             "warm_bytes": 0,
             "cold_bytes": 0,
-            "live_streams": 1,
-            "live_chunks": 2,
+            "live_streams": 0,
+            "live_chunks": 0,
+            "spans": 1,
+            "claims": 1,
+            "active_claims": 1,
+            "plugins": 1,
+            "embeddings": 1,
+            "zvec_docs": 1,
         }
 
     def close(self) -> None:
@@ -317,78 +477,79 @@ def _record(
     )
 
 
-def _timeline_entry(event_id: str = "event_1") -> TimelineEntry:
-    return TimelineEntry(
-        id=event_id,
-        level=EventLevel.ATOMIC,
-        stream_id="cam-1",
-        occurred_at=NOW,
-        occurred_end=NOW + timedelta(seconds=2),
-        summary="The toolbox is blue.",
-        thumbnail_asset_id=None,
-        retention_tier=RetentionTier.HOT,
-        source_event_ids=(),
-        is_live=False,
-    )
-
-
-def _live_snapshot(stream_id: str = "cam-1") -> LiveWindowSnapshot:
-    return LiveWindowSnapshot(
+def _span(span_id: str = "span_1", *, stream_id: str = "cam-1") -> EventSpan:
+    return EventSpan(
+        span_id=span_id,
         stream_id=stream_id,
-        open_event_id=f"live-{stream_id}-1",
-        started_at=NOW,
-        updated_at=NOW,
-        chunk_count=1,
-        summary="The toolbox is blue.",
-        recent_text="The toolbox is blue.",
-        asset_ids=(),
-        duration_ms=1000,
-    )
-
-
-def _zoom_result(
-    event_id: str = "event_1",
-    *,
-    resolution: ZoomResolution = ZoomResolution.CLIP,
-    start_ms: int | None = None,
-    end_ms: int | None = None,
-) -> ZoomResult:
-    return ZoomResult(
-        event_id=event_id,
-        resolution=resolution,
-        start_ms=start_ms,
-        end_ms=end_ms,
+        mono_start_ns=1_000,
+        mono_end_ns=2_000,
+        wall_start_ns=10_000,
+        wall_end_ns=20_000,
         retention_tier=RetentionTier.HOT,
-        degraded=False,
-        assets=(Blob(b"clip", "video/mp4", "clip.mp4"),),
-        transcript="The toolbox is blue.",
-        metadata={"stream_id": "cam-1"},
+        consolidated=False,
+        created_at_ns=30_000,
+        blob_ids=(),
     )
 
 
-def _operate_outcome() -> EvidenceOperationOutcome:
-    return EvidenceOperationOutcome(
-        status="executed",
-        answer="1",
-        hits=(_hit(),),
-        reason=None,
-        missing=(),
-        scope_assurance="model_assessed",
+def _claim_view(subject_id: str = "entity_1") -> ClaimView:
+    return ClaimView(
+        claim_id="claim_1",
+        kind="observation",
+        subject_id=subject_id,
+        predicate="role",
+        object_value="engineer",
+        plugin_id="sensemem.builtin.asr",
+        plugin_version="1.0.0",
+        confidence=0.95,
+        evidence_refs=("span_1",),
+        valid_from_ns=1_000,
+        valid_until_ns=None,
+        known_at_ns=1_000,
+        status="active",
+        epoch=1,
     )
 
 
-def _entity_state(
-    entity_id: str = "entity_1",
-    *,
-    label: str | None = "Ann",
-    state: Mapping[str, object] | None = None,
-) -> EntityState:
-    return EntityState(
-        entity_id=entity_id,
-        label=label,
-        state={"role": "visitor"} if state is None else dict(state),
-        created_at=NOW,
-        updated_at=NOW,
+def _recall_hit(span_id: str = "span_1") -> RecallHit:
+    return RecallHit(
+        span_id=span_id,
+        score=0.9,
+        matched_axes=("fts5",),
+        evidence_refs=("span_1",),
+        summary="The toolbox is blue.",
+    )
+
+
+def _plugin_manifest(plugin_id: str = "sensemem.builtin.ocr") -> PluginManifest:
+    return PluginManifest(
+        plugin_id=plugin_id,
+        version="1.0.0",
+        capabilities=frozenset({"ocr"}),
+        accepted_media_types=frozenset({"image/*"}),
+        trigger_tiers=frozenset({"seal_time", "lazy_read_time"}),
+    )
+
+
+def _plugin_execution_result(
+    plugin_id: str = "sensemem.builtin.ocr",
+) -> PluginExecutionResult:
+    return PluginExecutionResult(
+        plugin_id=plugin_id,
+        version="1.0.0",
+        tier="lazy_read_time",
+        ok=True,
+        elapsed_ms=2.5,
+        output=PluginOutput(),
+    )
+
+
+def _revocation_report() -> RevocationReport:
+    return RevocationReport(
+        revoked_claim_ids=("claim_1",),
+        contested_claim_ids=(),
+        retracted_claim_ids=(),
+        reduce_stats=ReduceStats(keys_reduced=1, clusters_reduced=1, claims_read=1, epoch=2),
     )
 
 

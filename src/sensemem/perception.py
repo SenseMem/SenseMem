@@ -137,6 +137,8 @@ class FaceEmbedding:
     values: tuple[float, ...]
     bounding_box: tuple[float, float, float, float]
     observed_at_ms: int | None = None
+    track_id: str | None = None
+    mouth_activity: float | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -148,6 +150,11 @@ class FaceEmbedding:
         box = normalized_bounding_box(self.bounding_box)
         if self.observed_at_ms is not None:
             non_negative_int(self.observed_at_ms, "face observed_at_ms")
+        object.__setattr__(self, "track_id", optional_text(self.track_id, "face track_id"))
+        if self.mouth_activity is not None:
+            object.__setattr__(
+                self, "mouth_activity", unit_interval(self.mouth_activity, "face mouth_activity")
+            )
         object.__setattr__(self, "values", values)
         object.__setattr__(self, "bounding_box", box)
 
@@ -162,9 +169,9 @@ class FaceAnalysis:
         faces = tuple(self.faces)
         if any(not isinstance(face, FaceEmbedding) for face in faces):
             raise ValidationError("face analysis contains invalid values")
-        labels = {face.face_label for face in faces}
-        if len(labels) != len(faces):
-            raise ValidationError("face analysis labels must be unique")
+        frame_labels = {(face.face_label, face.observed_at_ms) for face in faces}
+        if len(frame_labels) != len(faces):
+            raise ValidationError("face analysis labels must be unique within each frame")
         object.__setattr__(self, "faces", faces)
 
 
@@ -204,6 +211,8 @@ class FaceObservation:
     identity_name: str | None = None
     identity_score: float | None = None
     observed_at_ms: int | None = None
+    track_id: str | None = None
+    mouth_activity: float | None = None
 
     def __post_init__(self) -> None:
         if SHA256_PATTERN.fullmatch(self.asset_id) is None:
@@ -218,3 +227,8 @@ class FaceObservation:
             unit_interval(self.identity_score, "identity_score")
         if self.observed_at_ms is not None:
             non_negative_int(self.observed_at_ms, "observed_at_ms")
+        object.__setattr__(self, "track_id", optional_text(self.track_id, "face track_id"))
+        if self.mouth_activity is not None:
+            object.__setattr__(
+                self, "mouth_activity", unit_interval(self.mouth_activity, "face mouth_activity")
+            )

@@ -13,7 +13,7 @@ except SenseMemError as error:
 
 `code` is the stable family, `reason` narrows the cause, `stage` locates the failed pipeline step, `subject` identifies the affected item when available, and `retryable` states whether the identical request can succeed later. CLI, REST, and MCP envelopes return the same classification fields and add a `trace_id`; preserve it with request metadata. See the [REST error contract](api/rest.md#codes-and-reasons).
 
-For composition failures, run the same selection with `sensemem ... doctor`. Bundled recipes exercise their loaders, `--app` verifies the import without calling a factory that could open the store, and `--url` checks `/healthz`.
+For composition failures, run the same selection with `sensemem ... doctor`. `--config` validates `MemorySpec` and builds `MemoryComposition` without opening storage, `--app` verifies the import without calling a factory that could open the store, and `--url` checks `/healthz`.
 
 ## Error triage
 
@@ -23,7 +23,7 @@ For composition failures, run the same selection with `sensemem ... doctor`. Bun
 | `model_error` | A configured model stage failed | Check the slot, endpoint, credentials, timeout, and capability declaration. |
 | `model_output_truncated` | Generation reached its output limit | Increase output capacity or reduce selected evidence. |
 | `index_unavailable` | Search projection work failed | Inspect Zvec, disk, and file descriptors; check SQLite for the committed record. |
-| `storage_error` | Local state or ownership failed validation or I/O | Check the directory owner, filesystem, assets, SQLite, schema, and model identities. |
+| `storage_error` | Local state or ownership failed validation or I/O | Check the directory owner, filesystem, `evidence_blobs/`, SQLite, schema, and embedding spaces. |
 | `memory_not_found`, REST 404 | The authoritative record is absent | Verify the ID and directory with `get()` or `list()`. |
 
 Retry only when `retryable` is true. The retryable reasons are `connection_failed`, `capacity_exceeded`, `data_dir_in_use`, `flush_failed`, `index_missing`, `provider_unavailable`, `rate_limited`, and `timeout`. REST returns `Retry-After: 1` only for retryable 503 responses.
@@ -42,33 +42,33 @@ The error is retryable because the current owner may exit. Python, CLI, and MCP 
 
 ### The schema is unsupported
 
-`reason="schema_unsupported"` means this SenseMem version cannot open the SQLite schema or required tables. Reopen with the matching runtime and replay sources into a fresh directory. Do not edit `state.sqlite3` or `PRAGMA user_version` by hand.
+`reason="schema_unsupported"` means this SenseMem version cannot open the SQLite schema or required tables (`SCHEMA_VERSION = 31`, 17 required tables). Reopen with the matching runtime and replay sources into a fresh directory. Do not edit `state.sqlite3` or `PRAGMA user_version` by hand.
 
 ### Store metadata mismatch
 
-The store records embedding space and dimension, transcription space, configured face spaces, ingestion-stage recipe, and index recipe. Reopen with matching configuration or replay sources into a fresh directory. `reindex()` rebuilds Zvec from stored FP32 vectors without converting embedding spaces.
+The store records embedding spaces and dimensions in `store_metadata`. Reopen with matching configuration or ingest sources into a fresh directory. `reindex()` rebuilds Zvec from stored FP32 vectors without converting embedding spaces.
 
 ### Zvec is missing or damaged
 
-A missing `zvec/` directory rebuilds automatically on next open without re-embedding stored content. If Zvec is damaged, follow the [index repair runbook](operations.md#index-maintenance-and-repair): stop the owner, retain a backup, move only `zvec/` aside, and reopen. Never move `state.sqlite3` or `assets/`.
+A missing `zvec/` directory rebuilds from SQLite `embeddings` via `memory.reindex()`. If Zvec is damaged, follow the [index repair runbook](operations.md#index-maintenance-and-repair): stop the owner, retain a backup, move only `zvec/` aside, reopen, and run `memory.reindex()`. Never move `state.sqlite3` or `evidence_blobs/`.
 
 ## A write returned an index error
 
-SenseMem commits SQLite before applying Zvec changes and flushes Zvec in batches. An `index_unavailable` error can therefore mean the record or deletion is already durable in SQLite, with outbox rows pending until the next drain succeeds:
+SenseMem commits SQLite `embeddings` before applying `ZvecIndex` changes. An `index_unavailable` error can therefore mean the `EventSpan`, `ClaimGraph` claims, and SQLite `embeddings` row are already durable while `zvec/` missed the update:
 
 1. Preserve the error envelope and `trace_id`.
 2. Check authoritative state with `get()` or `list()` if the ID is known.
 3. Correct the Zvec, disk-space, or file-descriptor failure.
-4. Reopen the owner or run `reindex()` / `optimize()`.
+4. Reopen the owner and run `reindex()` / `optimize()`.
 5. Retry an add only with the exact same canonical input (its content-derived ID makes it idempotent).
 
-Do not delete SQLite rows or clear `search_index_queue` manually.
+Do not delete SQLite rows manually.
 
 ## Search returns no hits
 
 A `SearchResult` with `hits=()` is a valid result. Candidates below `minimum_relevance` are rejected, and an unresolved top-two tie may be withheld when `limit=1`. `minimum_relevance` compares against `gate_relevance`, not the final `SearchHit.score`; use `search(..., explain=True)` to inspect both.
 
-Before changing thresholds, check whether a captured record is still unsettled via `pending_captures()`. An unsettled row has no vectors yet; call `settle()` (or `settle(memory_ids=...)` past the retry ceiling) and search again.
+Before changing thresholds, check whether a record was added with `defer=True` (deferred records commit `EvidenceAxis` and `ClaimGraph` claims without embeddings). Re-add the same canonical input with `defer=False` to embed and index it, or use `search_context()` / `associative_recall()` for 4-axis and `claims_fts` recall.
 
 Then:
 
@@ -76,19 +76,19 @@ Then:
 2. Confirm query and stored modalities are supported by the embedder.
 3. Remove unintended memory-type, event-time, bitemporal, or spatial filters.
 4. Run `search(..., explain=True)` and inspect `rejected_by` (`stale_index`, `occurrence_range`, `missing_memory`, `memory_type`, `minimum_relevance`, `ambiguity`, `limit`).
-5. If authoritative records exist but the projection is suspect, run [index repair](operations.md#index-maintenance-and-repair).
+5. If authoritative records exist in SQLite `embeddings` without index entries, run [index repair](operations.md#index-maintenance-and-repair).
 
 Check `retrieval_mode` as well: `lexical` skips query embedding and dense candidates, so an uncaptioned image without text has no lexical match. See [runtime settings](configuration/settings.md).
 
 ## A stored media record fails to load
 
-SQLite cannot recreate original media bytes. If `get()`, search hydration, or model work reports a storage failure for a known media record, verify that the digest-named regular file exists under `assets/` and restore it from a tested backup. Do not create an empty placeholder or edit the SQLite descriptor.
+SQLite cannot recreate original media bytes. If `get()`, `read_asset()`, or search hydration reports a storage failure for a known media record, verify that the digest-named regular file exists under `evidence_blobs/` and restore it from a tested backup. Do not create an empty placeholder or edit the SQLite descriptor.
 
 ## A model operation fails
 
 ### Backend is not configured
 
-Every `Memory` needs an embedder, and `ask()` needs an answerer. See [configuration](configuration.md) and [memory operations](api/python-memory.md).
+`add(..., defer=False)` with embeddings and `search()` in dense/hybrid mode require an embedder; `ask()` requires an answerer. See [configuration](configuration.md) and [memory operations](api/python-memory.md).
 
 ### Optional dependency is missing
 
@@ -104,7 +104,7 @@ Inspect `reason` and `stage`, then check credentials, base URL, proxy, timeout, 
 
 - **`context_length_exceeded`**: the provider rejected the request against its context window. Reduce selected evidence (`limit`, `evidence_budget_chars=None`) or choose a larger-context model; answers are not retried by silently dropping evidence.
 - **`model_output_truncated`**: generation hit its output-token ceiling. Raise the adapter's `max_tokens` or reduce `ask()` evidence.
-- **`payload_too_large`**: request exceeded SenseMem's byte ceilings or an upstream HTTP 413 limit. Reduce request size or increase serving limits. See [Python adapters](api/python-adapters.md) and [REST input limits](api/rest.md#input-limits).
+- **`payload_too_large`**: request exceeded SenseMem's byte ceilings or an upstream HTTP 413 limit. Reduce request size or increase serving limits. See [REST input limits](api/rest.md#input-limits).
 
 ## Content is rejected or not fetched
 
@@ -117,5 +117,3 @@ Separate Python, REST, and MCP processes cannot open the same `data_dir`. Wrap o
 ## Latency or telemetry looks wrong
 
 `/healthz` reports liveness, not model or retrieval readiness. Compare operation, stage, and model spans in [observability](observability.md) to separate model latency from SQLite, index sync, and ranking. Check `sensemem.token_usage.complete` when token totals appear lower than expected; SenseMem never estimates missing provider usage.
-
-Calibrate speaker and face matching thresholds per [entity matching thresholds](configuration/settings.md#entity-matching-thresholds).

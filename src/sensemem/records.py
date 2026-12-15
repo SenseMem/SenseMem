@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -13,6 +13,8 @@ from sensemem._validation import (
     encode_page_cursor,
     non_negative_int,
     nonempty_text,
+    normalized_bounding_box,
+    optional_text,
     positive_int,
     require_aware,
     require_interval,
@@ -21,16 +23,25 @@ from sensemem._validation import (
     trimmed_text,
     unit_interval,
 )
-from sensemem.content import AssetRef, Blob, ContentPart, _assets
+from sensemem.content import AssetRef, Blob, ContentPart, DerivedView, _assets
 from sensemem.exceptions import ValidationError
+from sensemem.spatial import SpatialContext
 from sensemem.types import (
     AbstentionReason,
+    CapabilityKind,
     EventLevel,
     MemoryCategory,
     Modality,
     RetentionTier,
     ZoomResolution,
 )
+
+
+def _validated_derived_views(views: Sequence[DerivedView]) -> tuple[DerivedView, ...]:
+    normalized = tuple(views)
+    if any(not isinstance(view, DerivedView) for view in normalized):
+        raise ValidationError("derived_views must contain DerivedView values")
+    return normalized
 
 
 def _validate_memory_fields(record: MemoryRecord | SearchHit) -> None:
@@ -57,6 +68,7 @@ def _validate_memory_fields(record: MemoryRecord | SearchHit) -> None:
     object.__setattr__(record, "assets", assets)
     if any(not isinstance(part, ContentPart) for part in record.parts):
         raise ValidationError("parts must contain ContentPart values")
+    object.__setattr__(record, "derived_views", _validated_derived_views(record.derived_views))
     source_ids = tuple(record.source_event_ids)
     for source_id in source_ids:
         nonempty_text(source_id, "source_event_id")
@@ -83,9 +95,30 @@ class MemoryRecord:
     place_id: str | None = None
     forgotten_at: datetime | None = None
     parts: tuple[ContentPart, ...] = ()
+    derived_views: tuple[DerivedView, ...] = ()
+    valid_from: datetime | None = None
+    valid_until: datetime | None = None
+    superseded_by: str | None = None
+    confidence: float = 1.0
+    access_count: int = 0
+    spatial: SpatialContext | None = None
 
     def __post_init__(self) -> None:
         _validate_memory_fields(self)
+        require_aware(self.valid_from, "valid_from")
+        require_aware(self.valid_until, "valid_until")
+        if (
+            self.valid_from is not None
+            and self.valid_until is not None
+            and self.valid_until <= self.valid_from
+        ):
+            raise ValidationError("valid_until must be later than valid_from")
+        if self.superseded_by is not None:
+            trimmed_text(self.superseded_by, "superseded_by")
+        object.__setattr__(self, "confidence", unit_interval(self.confidence, "confidence"))
+        non_negative_int(self.access_count, "access_count")
+        if self.spatial is not None and not isinstance(self.spatial, SpatialContext):
+            raise ValidationError("memory spatial context is invalid")
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +167,7 @@ class SearchHit:
     place_id: str | None = None
     forgotten_at: datetime | None = None
     parts: tuple[ContentPart, ...] = ()
+    derived_views: tuple[DerivedView, ...] = ()
     is_live: bool = False
 
     def __post_init__(self) -> None:
@@ -317,24 +351,28 @@ class AnswerResult:
 
 @dataclass(frozen=True, slots=True)
 class AnswerChunk:
-    """One streamed answer delta, or the terminal chunk carrying the grounded result.
+    """One streamed answer delta, a progress status, or the terminal grounded result.
 
-    Exactly one field is populated. A delta carries text and no result; the single terminal
-    chunk carries result and no text. "".join(chunk.text for chunk in stream) therefore
-    reconstructs the answer, and a caller that only wants the grounded outcome can wait for the
-    chunk whose result is set.
+    Exactly one field is populated. A delta carries text; a status chunk names the step the
+    answer is waiting on, such as "zooming", "calling_tool", or "replanning", and carries no
+    answer text; the single terminal chunk carries result. "".join(chunk.text for chunk in
+    stream) therefore reconstructs the final answer, and a caller that only wants the grounded
+    outcome can wait for the chunk whose result is set.
     """
 
     text: str = ""
     result: AnswerResult | None = None
+    status: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.text, str):
             raise ValidationError("answer chunk text must be a string")
         if self.result is not None and not isinstance(self.result, AnswerResult):
             raise ValidationError("answer chunk result is invalid")
-        if bool(self.text) == (self.result is not None):
-            raise ValidationError("an answer chunk carries either text or a result")
+        if self.status is not None:
+            nonempty_text(self.status, "answer chunk status")
+        if sum((bool(self.text), self.status is not None, self.result is not None)) != 1:
+            raise ValidationError("an answer chunk carries exactly one of text, status, or result")
 
 
 @dataclass(frozen=True, slots=True)
@@ -366,6 +404,90 @@ class EntityState:
         object.__setattr__(self, "state", dict(self.state))
         require_aware(self.created_at, "created_at")
         require_aware(self.updated_at, "updated_at")
+
+
+@dataclass(frozen=True, slots=True)
+class EntityMergeRecord:
+    """One reversible entity merge audit log entry."""
+
+    merge_id: str
+    target_entity_id: str
+    source_entity_id: str
+    created_at: datetime
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "merge_id", nonempty_text(self.merge_id, "merge_id"))
+        object.__setattr__(
+            self, "target_entity_id", nonempty_text(self.target_entity_id, "target_entity_id")
+        )
+        object.__setattr__(
+            self, "source_entity_id", nonempty_text(self.source_entity_id, "source_entity_id")
+        )
+        require_aware(self.created_at, "created_at")
+
+
+@dataclass(frozen=True, slots=True)
+class EntityMergeResult:
+    """Result of merging one source entity cluster into a target entity cluster."""
+
+    merge_id: str
+    entity: EntityState
+    source_entity_id: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "merge_id", nonempty_text(self.merge_id, "merge_id"))
+        if not isinstance(self.entity, EntityState):
+            raise ValidationError("entity merge result requires an EntityState")
+        object.__setattr__(
+            self, "source_entity_id", nonempty_text(self.source_entity_id, "source_entity_id")
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class IdentityMatch:
+    """One read-only biometric identity observation from face or voice recognition."""
+
+    entity_id: str | None
+    modality: Literal["face", "voice"]
+    label: str | None = None
+    score: float | None = None
+    state: Mapping[str, object] = field(default_factory=dict, hash=False)
+    observed_at_ms: int | None = None
+    bounding_box: tuple[float, float, float, float] | None = None
+    start_ms: int | None = None
+    end_ms: int | None = None
+    transcript: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.modality not in {"face", "voice"}:
+            raise ValidationError("identity modality must be face or voice")
+        if self.entity_id is not None:
+            object.__setattr__(self, "entity_id", nonempty_text(self.entity_id, "entity_id"))
+        if self.label is not None:
+            object.__setattr__(self, "label", nonempty_text(self.label, "entity label"))
+        if self.score is not None:
+            object.__setattr__(self, "score", unit_interval(self.score, "identity score"))
+        object.__setattr__(self, "state", dict(self.state))
+        if self.bounding_box is not None:
+            object.__setattr__(self, "bounding_box", normalized_bounding_box(self.bounding_box))
+        if self.transcript is not None:
+            object.__setattr__(self, "transcript", nonempty_text(self.transcript, "transcript"))
+        _validate_identity_timings(self.observed_at_ms, self.start_ms, self.end_ms)
+
+
+def _validate_identity_timings(
+    observed_at_ms: int | None,
+    start_ms: int | None,
+    end_ms: int | None,
+) -> None:
+    if observed_at_ms is not None:
+        non_negative_int(observed_at_ms, "observed_at_ms")
+    if start_ms is not None:
+        non_negative_int(start_ms, "start_ms")
+    if end_ms is not None:
+        non_negative_int(end_ms, "end_ms")
+    if start_ms is not None and end_ms is not None and end_ms < start_ms:
+        raise ValidationError("end_ms must not precede start_ms")
 
 
 @dataclass(frozen=True, slots=True)
@@ -409,6 +531,7 @@ class LiveWindowSnapshot:
     recent_text: str = ""
     asset_ids: tuple[str, ...] = ()
     duration_ms: int = 0
+    live_identities: tuple[IdentityMatch, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "stream_id", nonempty_text(self.stream_id, "stream_id"))
@@ -420,6 +543,10 @@ class LiveWindowSnapshot:
         non_negative_int(self.chunk_count, "chunk_count")
         non_negative_int(self.duration_ms, "duration_ms")
         object.__setattr__(self, "asset_ids", tuple(self.asset_ids))
+        identities = tuple(self.live_identities)
+        if any(not isinstance(item, IdentityMatch) for item in identities):
+            raise ValidationError("live_identities must contain IdentityMatch values")
+        object.__setattr__(self, "live_identities", identities)
 
 
 @dataclass(frozen=True, slots=True)
@@ -459,16 +586,21 @@ class RetentionPolicy:
     max_warm_bytes: int | None = None
     hot_ttl_seconds: float | None = None
     warm_ttl_seconds: float | None = None
+    cold_ttl_seconds: float | None = None
+    max_cold_records: int | None = None
 
     def __post_init__(self) -> None:
-        for name in ("max_hot_bytes", "max_warm_bytes"):
+        for name in ("max_hot_bytes", "max_warm_bytes", "max_cold_records"):
             value = getattr(self, name)
             if value is not None:
                 non_negative_int(value, name)
-        for name in ("hot_ttl_seconds", "warm_ttl_seconds"):
+        for name in ("hot_ttl_seconds", "warm_ttl_seconds", "cold_ttl_seconds"):
             value = getattr(self, name)
             if value is not None and (
-                isinstance(value, bool) or not isinstance(value, int | float) or value < 0
+                isinstance(value, bool)
+                or not isinstance(value, int | float)
+                or not math.isfinite(value)
+                or value < 0
             ):
                 raise ValidationError(f"{name} must be a non-negative number")
 
@@ -482,6 +614,7 @@ class RetentionReport:
     bytes_reclaimed: int = 0
     hot_bytes: int = 0
     warm_bytes: int = 0
+    pruned_from_cold: int = 0
 
     def __post_init__(self) -> None:
         for name in (
@@ -490,5 +623,199 @@ class RetentionReport:
             "bytes_reclaimed",
             "hot_bytes",
             "warm_bytes",
+            "pruned_from_cold",
         ):
             non_negative_int(getattr(self, name), name)
+
+
+@dataclass(frozen=True, slots=True)
+class ProceduralSkill:
+    """Learned or crystallized tool-invocation skill for agentic perception and reasoning."""
+
+    skill_id: str
+    capability_kind: CapabilityKind
+    trigger_modalities: frozenset[Modality]
+    tool_name: str
+    argument_template: Mapping[str, object] = field(default_factory=dict, hash=False)
+    success_count: int = 0
+    failure_count: int = 0
+    crystallized: bool = False
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "skill_id", nonempty_text(self.skill_id, "skill_id"))
+        if not isinstance(self.capability_kind, CapabilityKind):
+            try:
+                object.__setattr__(self, "capability_kind", CapabilityKind(self.capability_kind))
+            except (TypeError, ValueError):
+                raise ValidationError("skill capability_kind is invalid") from None
+        if not isinstance(self.trigger_modalities, frozenset) or any(
+            not isinstance(modality, Modality) for modality in self.trigger_modalities
+        ):
+            raise ValidationError("trigger_modalities must be a frozenset of Modality values")
+        object.__setattr__(self, "tool_name", nonempty_text(self.tool_name, "tool_name"))
+        if not isinstance(self.argument_template, Mapping):
+            raise ValidationError("argument_template must be a mapping")
+        object.__setattr__(self, "argument_template", dict(self.argument_template))
+        non_negative_int(self.success_count, "success_count")
+        non_negative_int(self.failure_count, "failure_count")
+        strict_bool(self.crystallized, "crystallized")
+        require_aware(self.created_at, "created_at")
+        require_aware(self.updated_at, "updated_at")
+        if (
+            self.created_at is not None
+            and self.updated_at is not None
+            and self.updated_at < self.created_at
+        ):
+            raise ValidationError("updated_at must not precede created_at")
+
+
+@dataclass(frozen=True, slots=True)
+class BeliefRevision:
+    """Bi-temporal belief revision linking a superseded memory to its replacement."""
+
+    superseded_memory_id: str
+    replacement_memory_id: str
+    reason: str
+    revised_at: datetime
+    previous_confidence: float | None = None
+    new_confidence: float | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "superseded_memory_id",
+            nonempty_text(self.superseded_memory_id, "superseded_memory_id"),
+        )
+        object.__setattr__(
+            self,
+            "replacement_memory_id",
+            nonempty_text(self.replacement_memory_id, "replacement_memory_id"),
+        )
+        if self.superseded_memory_id == self.replacement_memory_id:
+            raise ValidationError("a memory cannot supersede itself")
+        object.__setattr__(self, "reason", nonempty_text(self.reason, "reason"))
+        if self.revised_at is None:
+            raise ValidationError("revised_at must include a timezone")
+        require_aware(self.revised_at, "revised_at")
+        if self.previous_confidence is not None:
+            object.__setattr__(
+                self,
+                "previous_confidence",
+                unit_interval(self.previous_confidence, "previous_confidence"),
+            )
+        if self.new_confidence is not None:
+            object.__setattr__(
+                self,
+                "new_confidence",
+                unit_interval(self.new_confidence, "new_confidence"),
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class EvolutionReport:
+    """Outcome summary from one background memory evolution and skill crystallization pass."""
+
+    revisions_applied: int = 0
+    memories_superseded: int = 0
+    skills_crystallized: int = 0
+    entity_links_updated: int = 0
+    decayed_count: int = 0
+
+    def __post_init__(self) -> None:
+        for name in (
+            "revisions_applied",
+            "memories_superseded",
+            "skills_crystallized",
+            "entity_links_updated",
+            "decayed_count",
+        ):
+            non_negative_int(getattr(self, name), name)
+
+
+@dataclass(frozen=True, slots=True)
+class SpeculativeRecallSnapshot:
+    """Low-latency speculative recall state produced over an open live stream."""
+
+    stream_id: str
+    query: str
+    hits: tuple[SearchHit, ...] = ()
+    open_event_id: str | None = None
+    generated_at: datetime | None = None
+    confidence: float = 0.0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "stream_id", nonempty_text(self.stream_id, "stream_id"))
+        object.__setattr__(self, "query", nonempty_text(self.query, "query"))
+        hits = tuple(self.hits)
+        if any(not isinstance(hit, SearchHit) for hit in hits):
+            raise ValidationError("speculative recall hits must contain SearchHit values")
+        object.__setattr__(self, "hits", hits)
+        object.__setattr__(
+            self, "open_event_id", optional_text(self.open_event_id, "open_event_id")
+        )
+        require_aware(self.generated_at, "generated_at")
+        object.__setattr__(self, "confidence", unit_interval(self.confidence, "confidence"))
+
+
+@dataclass(frozen=True, slots=True)
+class EntityRelation:
+    """Bi-temporal directed relation between two named or identified entities."""
+
+    relation_id: str
+    subject_name: str
+    predicate: str
+    object_name: str
+    valid_from: datetime
+    created_at: datetime
+    updated_at: datetime
+    subject_entity_id: str | None = None
+    object_entity_id: str | None = None
+    details: Mapping[str, object] = field(default_factory=dict, hash=False)
+    confidence: float = 1.0
+    valid_until: datetime | None = None
+    superseded_by: str | None = None
+    source_memory_id: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "relation_id", nonempty_text(self.relation_id, "relation_id"))
+        object.__setattr__(self, "subject_name", nonempty_text(self.subject_name, "subject_name"))
+        object.__setattr__(self, "predicate", nonempty_text(self.predicate, "predicate"))
+        object.__setattr__(self, "object_name", nonempty_text(self.object_name, "object_name"))
+        object.__setattr__(
+            self,
+            "subject_entity_id",
+            optional_text(self.subject_entity_id, "subject_entity_id"),
+        )
+        object.__setattr__(
+            self,
+            "object_entity_id",
+            optional_text(self.object_entity_id, "object_entity_id"),
+        )
+        if not isinstance(self.details, Mapping):
+            raise ValidationError("relation details must be a mapping")
+        object.__setattr__(self, "details", dict(self.details))
+        object.__setattr__(self, "confidence", unit_interval(self.confidence, "confidence"))
+        if self.valid_from is None:
+            raise ValidationError("valid_from must include a timezone")
+        require_aware(self.valid_from, "valid_from")
+        require_aware(self.valid_until, "valid_until")
+        if self.valid_until is not None and self.valid_until <= self.valid_from:
+            raise ValidationError("valid_until must be later than valid_from")
+        object.__setattr__(
+            self, "superseded_by", optional_text(self.superseded_by, "superseded_by")
+        )
+        object.__setattr__(
+            self,
+            "source_memory_id",
+            optional_text(self.source_memory_id, "source_memory_id"),
+        )
+        if self.created_at is None:
+            raise ValidationError("created_at must include a timezone")
+        if self.updated_at is None:
+            raise ValidationError("updated_at must include a timezone")
+        require_aware(self.created_at, "created_at")
+        require_aware(self.updated_at, "updated_at")
+        if self.updated_at < self.created_at:
+            raise ValidationError("updated_at must not precede created_at")

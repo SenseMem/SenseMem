@@ -7,14 +7,14 @@ from collections.abc import Sequence
 from contextlib import suppress
 from importlib.metadata import version
 from time import monotonic, perf_counter_ns
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, cast
 
 from opentelemetry import trace
 from opentelemetry.trace import SpanKind, StatusCode, Tracer
-from pydantic import AwareDatetime
+from pydantic import JsonValue
 
 from sensemem._capacity import Capacity
-from sensemem.api.content import Identifier, content_input
+from sensemem.api.content import content_input
 from sensemem.api.errors import (
     REASON_STATUS,
     error_response,
@@ -24,45 +24,64 @@ from sensemem.api.errors import (
 )
 from sensemem.api.responses import (
     AnswerResponse,
-    CompactionResponse,
+    BackfillReportResponse,
+    BreakerSnapshotResponse,
+    ChannelSliceMapResponse,
+    ClaimListResponse,
+    ClaimViewValueResponse,
+    ClockReportMapResponse,
+    ClockReportResponse,
+    ContextAskResponse,
     DeleteResponse,
-    EntityDeleteResponse,
-    EntityListResponse,
-    EntityResponse,
-    FlushStreamResponse,
+    EntityClusterListResponse,
+    EventSpanResponse,
+    EvidenceFlushResponse,
+    EvidenceRetentionResponse,
     HealthResponse,
-    LiveWindowResponse,
+    MemoryListResponse,
     MemoryResponse,
-    OperateResponse,
     PageResponse,
-    RetentionResponse,
+    PluginBreakerResponse,
+    PluginExecutionListResponse,
+    PluginExecutionResponse,
+    PluginManifestListResponse,
+    RecallHitListResponse,
+    ReindexResponse,
+    RevocationReportResponse,
+    SalienceSnapshotResponse,
     SearchResponse,
-    SettleResponse,
     StatsResponse,
-    StreamChunkResponse,
-    TimelineResponse,
-    ZoomResponse,
+    StatusResponse,
     _capabilities_response,
-    zoom_response,
+    channel_slice_response,
+    claim_view_response,
+    evidence_flush_response,
+    plugin_execution_response,
+    plugin_manifest_response,
 )
 from sensemem.api.schemas import (
     AnswerRequest,
-    CompactEventsRequest,
-    EntityUpsertRequest,
+    AssociativeQueryRequest,
+    BackfillStepRequest,
+    BoostSalienceRequest,
+    ContextAskRequest,
+    ContextSearchRequest,
+    CounterEvidenceRequest,
+    EvidenceRetentionRequest,
+    FlushEvidenceRequest,
+    LoadWindowRequest,
+    MemoryBatchCreate,
     MemoryCreate,
-    OperateRequest,
     QueryRequest,
-    RetentionApplyRequest,
-    SearchEventsRequest,
-    SettleRequest,
-    StreamChunkRequest,
-    ZoomRequest,
+    RevokePluginRequest,
+    RunPluginOnSpanRequest,
+    SealSpanRequest,
+    StreamFrameRequest,
+    ZoomSpanRequest,
 )
 from sensemem.exceptions import StorageError
 from sensemem.memory import Memory
-from sensemem.records import RetentionPolicy
-from sensemem.stream_values import StreamChunk
-from sensemem.types import EventLevel
+from sensemem.plugin_abi import ClaimStatus, json_ready_value
 
 if TYPE_CHECKING:
     from fastapi import APIRouter, FastAPI, Query, Request, Response
@@ -82,15 +101,13 @@ _HTTP_TOTAL = "sensemem.transport.server_total_ms"
 _ROUTED_OPERATIONS = frozenset(
     {
         "ask",
-        "transcribe",
-        "describe_vision",
-        "browse_timeline",
-        "search_events",
-        "live_window",
-        "zoom_in",
-        "operate",
-        "compact_events",
-        "apply_retention",
+        "search",
+        "search_context",
+        "ask_context",
+        "associative_recall",
+        "apply_evidence_retention",
+        "step_backfill",
+        "zoom_evidence_span",
     }
 )
 
@@ -273,7 +290,7 @@ def create_app(
     memory: Memory,
     tracer: Tracer | None = None,
 ) -> FastAPI:
-    """Create an unauthenticated SenseMem 2.0 REST API over one caller-owned Memory."""
+    """Create an unauthenticated SenseMem REST API over one caller-owned Memory."""
     from fastapi import FastAPI, status
 
     _bind_fastapi_types()
@@ -321,7 +338,7 @@ def _v1_router(
     )
     not_found_errors = error_responses(*standard_statuses, status.HTTP_404_NOT_FOUND)
 
-    _add_health_and_stats_routes(router, memory, standard_errors=standard_errors)
+    _add_stats_and_maintenance_routes(router, memory, standard_errors=standard_errors)
     _add_memory_routes(
         router,
         memory,
@@ -335,18 +352,28 @@ def _v1_router(
         model_errors=model_errors,
         stream_workers=stream_workers,
     )
-    _add_stream_and_event_routes(
+    _add_evidence_axis_routes(
         router,
         memory,
         standard_errors=standard_errors,
         model_errors=model_errors,
-        not_found_errors=not_found_errors,
     )
-    _add_retention_and_entity_routes(router, memory, standard_errors=standard_errors)
+    _add_claim_and_recall_routes(
+        router,
+        memory,
+        standard_errors=standard_errors,
+        model_errors=model_errors,
+    )
+    _add_plugin_routes(
+        router,
+        memory,
+        standard_errors=standard_errors,
+        model_errors=model_errors,
+    )
     return router
 
 
-def _add_health_and_stats_routes(
+def _add_stats_and_maintenance_routes(
     router: APIRouter,
     memory: Memory,
     *,
@@ -360,6 +387,25 @@ def _add_health_and_stats_routes(
     )
     def get_stats() -> StatsResponse:
         return StatsResponse.model_validate(memory.stats())
+
+    @router.post(
+        "/reindex",
+        response_model=ReindexResponse,
+        operation_id="reindexMemories",
+        responses=standard_errors,
+    )
+    def reindex_memories() -> ReindexResponse:
+        return ReindexResponse(memories=memory.reindex())
+
+    @router.post(
+        "/optimize",
+        response_model=StatusResponse,
+        operation_id="optimizeMemory",
+        responses=standard_errors,
+    )
+    def optimize_memory() -> StatusResponse:
+        memory.optimize()
+        return StatusResponse(ok=True)
 
 
 def _add_memory_routes(
@@ -387,8 +433,30 @@ def _add_memory_routes(
             metadata=request.metadata,
             memory_type=request.memory_type,
             context=request.context,
+            defer=request.defer,
         )
         return MemoryResponse.model_validate(record)
+
+    @router.post(
+        "/memories/batch",
+        response_model=MemoryListResponse,
+        status_code=status.HTTP_201_CREATED,
+        operation_id="createMemories",
+        responses=model_errors,
+    )
+    def create_memories(request: MemoryBatchCreate) -> MemoryListResponse:
+        records = memory.add_many(
+            tuple(content_input(item.content) for item in request.items),
+            occurred_at=[item.occurred_at for item in request.items],
+            occurred_end=[item.occurred_end for item in request.items],
+            metadata=[item.metadata for item in request.items],
+            memory_type=request.memory_type,
+            context=[item.context for item in request.items],
+            defer=request.defer,
+        )
+        return MemoryListResponse(
+            memories=tuple(MemoryResponse.model_validate(record) for record in records)
+        )
 
     @router.post(
         "/memories/capture",
@@ -398,30 +466,16 @@ def _add_memory_routes(
         responses=model_errors,
     )
     def capture_memory(request: MemoryCreate) -> MemoryResponse:
-        record = memory.capture(
+        record = memory.add(
             content_input(request.content),
             occurred_at=request.occurred_at,
             occurred_end=request.occurred_end,
             metadata=request.metadata,
             memory_type=request.memory_type,
             context=request.context,
+            defer=True,
         )
         return MemoryResponse.model_validate(record)
-
-    @router.post(
-        "/memories/settle",
-        response_model=SettleResponse,
-        operation_id="settleCaptures",
-        responses=model_errors,
-    )
-    def settle_captures(request: SettleRequest) -> SettleResponse:
-        return SettleResponse(
-            settled=memory.settle(
-                limit=request.limit,
-                max_attempts=request.max_attempts,
-                memory_ids=request.memory_ids,
-            )
-        )
 
     @router.get(
         "/memories",
@@ -521,6 +575,8 @@ def _add_search_and_ask_routes(
                 reference_at=request.reference_at,
                 scope=request.scope,
                 answer_policy=request.answer_policy,
+                writeback=request.writeback,
+                progressive_zoom=request.progressive_zoom,
             )
         )
 
@@ -538,6 +594,8 @@ def _add_search_and_ask_routes(
             reference_at=request.reference_at,
             scope=request.scope,
             answer_policy=request.answer_policy,
+            writeback=request.writeback,
+            progressive_zoom=request.progressive_zoom,
         )
         return await stream_answer_response(
             chunks,
@@ -546,221 +604,326 @@ def _add_search_and_ask_routes(
         )
 
 
-def _add_stream_and_event_routes(
+def _add_evidence_axis_routes(
     router: APIRouter,
     memory: Memory,
     *,
     standard_errors: dict[int | str, dict[str, object]],
     model_errors: dict[int | str, dict[str, object]],
-    not_found_errors: dict[int | str, dict[str, object]],
 ) -> None:
     @router.post(
-        "/streams/chunk",
-        response_model=StreamChunkResponse,
-        operation_id="ingestStreamChunk",
-        responses=model_errors,
-    )
-    def ingest_stream_chunk(request: StreamChunkRequest) -> StreamChunkResponse:
-        chunk = StreamChunk(
-            stream_id=request.stream_id,
-            occurred_at=request.occurred_at,
-            occurred_end=request.occurred_end,
-            text=request.text,
-            media=tuple(item.blob() for item in request.media),
-            metadata=request.metadata,
-            embedding=None if request.embedding is None else tuple(request.embedding),
-        )
-        snapshot, sealed = memory.ingest_chunk(chunk)
-        return StreamChunkResponse.model_validate({"snapshot": snapshot, "sealed": sealed})
-
-    @router.post(
-        "/streams/{stream_id}/flush",
-        response_model=FlushStreamResponse,
-        operation_id="flushStream",
-        responses=model_errors,
-    )
-    def flush_stream(stream_id: Annotated[str, PathParameter(min_length=1)]) -> FlushStreamResponse:
-        sealed = memory.flush_stream(stream_id)
-        return FlushStreamResponse.model_validate({"sealed": sealed})
-
-    @router.post(
-        "/events/compact",
-        response_model=CompactionResponse,
-        operation_id="compactEvents",
-        responses=model_errors,
-    )
-    def compact_events(request: CompactEventsRequest) -> CompactionResponse:
-        report = memory.compact_events(
-            stream_id=request.stream_id,
-            episode_gap_seconds=request.episode_gap_seconds,
-            min_atomic_per_episode=request.min_atomic_per_episode,
-        )
-        return CompactionResponse.model_validate(report)
-
-    @router.get(
-        "/timeline",
-        response_model=TimelineResponse,
-        operation_id="browseTimeline",
+        "/streams/frames",
+        response_model=StatusResponse,
+        operation_id="ingestStreamFrame",
         responses=standard_errors,
     )
-    def browse_timeline(
-        start: AwareDatetime | None = None,
-        end: AwareDatetime | None = None,
-        level: EventLevel | None = None,
-        stream_id: Annotated[Identifier | None, Query()] = None,
-        include_live: bool = True,
-        limit: Annotated[int, Query(ge=1, le=1000)] = 50,
-    ) -> TimelineResponse:
-        entries = memory.browse_timeline(
-            start=start,
-            end=end,
-            level=level,
-            stream_id=stream_id,
-            include_live=include_live,
-            limit=limit,
-        )
-        return TimelineResponse.model_validate({"entries": entries})
+    def ingest_stream_frame(request: StreamFrameRequest) -> StatusResponse:
+        memory.ingest_frame(request.to_frame())
+        return StatusResponse(ok=True)
 
     @router.post(
-        "/events/search",
-        response_model=SearchResponse,
-        operation_id="searchEvents",
-        responses=model_errors,
-    )
-    def search_events(request: SearchEventsRequest) -> SearchResponse:
-        result = memory.search_events(
-            content_input(request.query),
-            limit=request.limit,
-            level=request.level,
-            occurred_from=request.occurred_from,
-            occurred_until=request.occurred_until,
-            stream_id=request.stream_id,
-            include_live=request.include_live,
-        )
-        return SearchResponse.model_validate(result)
-
-    @router.get(
-        "/live-window",
-        response_model=LiveWindowResponse,
-        operation_id="liveWindow",
+        "/streams/flush",
+        response_model=EvidenceFlushResponse,
+        operation_id="flushEvidence",
         responses=standard_errors,
     )
-    def live_window(
-        stream_id: Annotated[Identifier | None, Query()] = None,
-    ) -> LiveWindowResponse:
-        snapshots = memory.live_window(stream_id=stream_id)
-        return LiveWindowResponse.model_validate({"snapshots": snapshots})
-
-    @router.post(
-        "/events/{event_id}/zoom",
-        response_model=ZoomResponse,
-        operation_id="zoomInEvent",
-        responses=not_found_errors,
-    )
-    def zoom_in(
-        event_id: Annotated[str, PathParameter(min_length=1)], request: ZoomRequest
-    ) -> ZoomResponse:
-        result = memory.zoom_in(
-            event_id,
-            start_ms=request.start_ms,
-            end_ms=request.end_ms,
-            resolution=request.resolution,
-            fps=request.fps,
-            max_frames=request.max_frames,
+    def flush_evidence(request: FlushEvidenceRequest) -> EvidenceFlushResponse:
+        return evidence_flush_response(
+            memory.flush_evidence(request.stream_id, before_mono_ns=request.before_mono_ns)
         )
-        return zoom_response(result)
+
+    @router.get(
+        "/streams/clocks",
+        response_model=ClockReportMapResponse,
+        operation_id="evidenceClockReport",
+        responses=standard_errors,
+    )
+    def evidence_clock_report() -> ClockReportMapResponse:
+        reports = memory.evidence_clock_report()
+        return ClockReportMapResponse(
+            clocks={
+                stream_id: ClockReportResponse.model_validate(report)
+                for stream_id, report in reports.items()
+            }
+        )
 
     @router.post(
-        "/operate",
-        response_model=OperateResponse,
-        operation_id="operate",
+        "/streams/{stream_id}/window",
+        response_model=ChannelSliceMapResponse,
+        operation_id="loadEvidenceWindow",
+        responses=standard_errors,
+    )
+    def load_evidence_window(
+        stream_id: Annotated[str, PathParameter(min_length=1)],
+        request: LoadWindowRequest,
+    ) -> ChannelSliceMapResponse:
+        slices = memory.load_evidence_window(
+            stream_id,
+            request.mono_start_ns,
+            request.mono_end_ns,
+            channels=request.channels,
+        )
+        return ChannelSliceMapResponse(
+            slices={cid: channel_slice_response(sl) for cid, sl in slices.items()}
+        )
+
+    @router.post(
+        "/spans/seal",
+        response_model=EventSpanResponse,
+        operation_id="sealEvidenceSpan",
         responses=model_errors,
     )
-    def operate(request: OperateRequest) -> OperateResponse:
-        outcome = memory.operate(
-            request.operation,
-            evidence_ids=request.evidence_ids,
-            query=request.query,
+    def seal_evidence_span(request: SealSpanRequest) -> EventSpanResponse:
+        span = memory.seal_evidence_span(
+            request.stream_id,
+            request.mono_start_ns,
+            request.mono_end_ns,
+            span_id=request.span_id,
+            initial_surprise=request.initial_surprise,
+            run_plugins=request.run_plugins,
         )
-        return OperateResponse.model_validate(outcome)
+        return EventSpanResponse.model_validate(span)
+
+    @router.post(
+        "/spans/{span_id}/zoom",
+        response_model=PluginExecutionListResponse,
+        operation_id="zoomEvidenceSpan",
+        responses=model_errors,
+    )
+    def zoom_evidence_span(
+        span_id: Annotated[str, PathParameter(min_length=1)],
+        request: ZoomSpanRequest,
+    ) -> PluginExecutionListResponse:
+        results = memory.zoom_evidence_span(span_id, plugin_ids=request.plugin_ids)
+        return PluginExecutionListResponse(
+            results=tuple(plugin_execution_response(res) for res in results)
+        )
+
+    @router.post(
+        "/spans/{span_id}/salience",
+        response_model=SalienceSnapshotResponse,
+        operation_id="boostSpanSalience",
+        responses=standard_errors,
+    )
+    def boost_span_salience(
+        span_id: Annotated[str, PathParameter(min_length=1)],
+        request: BoostSalienceRequest,
+    ) -> SalienceSnapshotResponse:
+        snapshot = memory.boost_span_salience(
+            span_id,
+            request.delta,
+            related_span_ids=request.related_span_ids,
+            decay=request.decay,
+        )
+        return SalienceSnapshotResponse.model_validate(snapshot)
+
+    @router.post(
+        "/retention/apply",
+        response_model=EvidenceRetentionResponse,
+        operation_id="applyEvidenceRetention",
+        responses=standard_errors,
+    )
+    def apply_evidence_retention(request: EvidenceRetentionRequest) -> EvidenceRetentionResponse:
+        outcome = memory.apply_evidence_retention(
+            request.budget_bytes,
+            span_sizes=request.span_sizes,
+        )
+        return EvidenceRetentionResponse.model_validate(outcome)
+
+    @router.post(
+        "/backfill/step",
+        response_model=BackfillReportResponse,
+        operation_id="stepBackfill",
+        responses=model_errors,
+    )
+    def step_backfill(request: BackfillStepRequest) -> BackfillReportResponse:
+        report = memory.step_backfill(
+            max_steps=request.max_steps,
+            respect_budget=request.respect_budget,
+        )
+        return BackfillReportResponse.model_validate(report)
 
 
-def _add_retention_and_entity_routes(
+def _add_claim_and_recall_routes(
     router: APIRouter,
     memory: Memory,
     *,
     standard_errors: dict[int | str, dict[str, object]],
+    model_errors: dict[int | str, dict[str, object]],
 ) -> None:
-    @router.post(
-        "/retention/apply",
-        response_model=RetentionResponse,
-        operation_id="applyRetention",
+    @router.get(
+        "/claims",
+        response_model=ClaimListResponse,
+        operation_id="queryClaims",
         responses=standard_errors,
     )
-    def apply_retention(request: RetentionApplyRequest) -> RetentionResponse:
-        policy = (
-            None
-            if all(
-                value is None
-                for value in (
-                    request.max_hot_bytes,
-                    request.max_warm_bytes,
-                    request.hot_ttl_seconds,
-                    request.warm_ttl_seconds,
-                )
-            )
-            else RetentionPolicy(
-                max_hot_bytes=request.max_hot_bytes,
-                max_warm_bytes=request.max_warm_bytes,
-                hot_ttl_seconds=request.hot_ttl_seconds,
-                warm_ttl_seconds=request.warm_ttl_seconds,
+    def query_claims(
+        kind: Annotated[str | None, Query(min_length=1)] = None,
+        subject_id: Annotated[str | None, Query(min_length=1)] = None,
+        plugin_id: Annotated[str | None, Query(min_length=1)] = None,
+        status: ClaimStatus | None = None,
+    ) -> ClaimListResponse:
+        claims = memory.query_claims(
+            kind=kind,
+            subject_id=subject_id,
+            plugin_id=plugin_id,
+            status=status,
+        )
+        return ClaimListResponse(claims=tuple(claim_view_response(c) for c in claims))
+
+    @router.get(
+        "/claims/view",
+        response_model=ClaimViewValueResponse,
+        operation_id="claimView",
+        responses=standard_errors,
+    )
+    def claim_view(
+        subject_id: Annotated[str, Query(min_length=1)],
+        predicate: Annotated[str, Query(min_length=1)],
+    ) -> ClaimViewValueResponse:
+        value = memory.claim_view(subject_id, predicate)
+        return ClaimViewValueResponse(
+            subject_id=subject_id,
+            predicate=predicate,
+            value=cast("JsonValue | None", json_ready_value(value)),
+        )
+
+    @router.post(
+        "/claims/counter-evidence",
+        response_model=RevocationReportResponse,
+        operation_id="injectCounterEvidence",
+        responses=standard_errors,
+    )
+    def inject_counter_evidence(request: CounterEvidenceRequest) -> RevocationReportResponse:
+        report = memory.inject_counter_evidence(
+            request.source_id,
+            request.target_claim_ids,
+            tuple(draft.to_draft() for draft in request.replacement_drafts),
+            reason=request.reason,
+        )
+        return RevocationReportResponse.model_validate(report)
+
+    @router.get(
+        "/entities/clusters",
+        response_model=EntityClusterListResponse,
+        operation_id="entityClusters",
+        responses=standard_errors,
+    )
+    def entity_clusters() -> EntityClusterListResponse:
+        clusters = memory.entity_clusters()
+        return EntityClusterListResponse(
+            clusters=tuple(
+                cast("dict[str, JsonValue]", json_ready_value(cluster)) for cluster in clusters
             )
         )
-        return RetentionResponse.model_validate(memory.apply_retention(policy, now=request.now))
 
-    @router.put(
-        "/entities/{entity_id}",
-        response_model=EntityResponse,
-        operation_id="upsertEntity",
+    @router.post(
+        "/recall/associative",
+        response_model=RecallHitListResponse,
+        operation_id="associativeRecall",
         responses=standard_errors,
     )
-    def upsert_entity(
-        entity_id: Annotated[str, PathParameter(min_length=1)], request: EntityUpsertRequest
-    ) -> EntityResponse:
-        entity = memory.upsert_entity(entity_id, label=request.label, state=request.state)
-        return EntityResponse.model_validate(entity)
+    def associative_recall(request: AssociativeQueryRequest) -> RecallHitListResponse:
+        hits = memory.associative_recall(request.to_query())
+        return RecallHitListResponse.model_validate({"hits": hits})
+
+    @router.post(
+        "/context/search",
+        response_model=RecallHitListResponse,
+        operation_id="searchContext",
+        responses=model_errors,
+    )
+    def search_context(request: ContextSearchRequest) -> RecallHitListResponse:
+        hits = memory.search_context(
+            request.query.to_query(),
+            query_embedding=request.query_embedding,
+            read_policy_id=request.read_policy_id,
+        )
+        return RecallHitListResponse.model_validate({"hits": hits})
+
+    @router.post(
+        "/context/ask",
+        response_model=ContextAskResponse,
+        operation_id="askContext",
+        responses=model_errors,
+    )
+    def ask_context(request: ContextAskRequest) -> ContextAskResponse:
+        result = memory.ask_context(
+            request.question,
+            query=None if request.query is None else request.query.to_query(),
+            query_embedding=request.query_embedding,
+            read_policy_id=request.read_policy_id,
+        )
+        return ContextAskResponse.model_validate(result)
+
+
+def _add_plugin_routes(
+    router: APIRouter,
+    memory: Memory,
+    *,
+    standard_errors: dict[int | str, dict[str, object]],
+    model_errors: dict[int | str, dict[str, object]],
+) -> None:
+    @router.get(
+        "/plugins",
+        response_model=PluginManifestListResponse,
+        operation_id="listPlugins",
+        responses=standard_errors,
+    )
+    def list_plugins() -> PluginManifestListResponse:
+        return PluginManifestListResponse(
+            plugins=tuple(plugin_manifest_response(m) for m in memory.list_plugins())
+        )
 
     @router.get(
-        "/entities",
-        response_model=EntityListResponse,
-        operation_id="listEntities",
+        "/plugins/{plugin_id}/breaker",
+        response_model=PluginBreakerResponse,
+        operation_id="pluginBreaker",
         responses=standard_errors,
     )
-    def list_entities(
-        limit: Annotated[int, Query(ge=1, le=1000)] = 100,
-    ) -> EntityListResponse:
-        return EntityListResponse.model_validate({"entities": memory.list_entities(limit=limit)})
+    def plugin_breaker(
+        plugin_id: Annotated[str, PathParameter(min_length=1)],
+    ) -> PluginBreakerResponse:
+        snap = memory.plugin_breaker(plugin_id)
+        return PluginBreakerResponse(
+            breaker=None if snap is None else BreakerSnapshotResponse.model_validate(snap)
+        )
 
-    @router.get(
-        "/entities/{entity_id}",
-        response_model=EntityResponse | None,
-        operation_id="getEntity",
-        responses=standard_errors,
+    @router.post(
+        "/plugins/{plugin_id}/spans/{span_id}/run",
+        response_model=PluginExecutionResponse,
+        operation_id="runPluginOnSpan",
+        responses=model_errors,
     )
-    def get_entity(entity_id: Annotated[str, PathParameter(min_length=1)]) -> EntityResponse | None:
-        entity = memory.get_entity(entity_id)
-        return None if entity is None else EntityResponse.model_validate(entity)
+    def run_plugin_on_span(
+        plugin_id: Annotated[str, PathParameter(min_length=1)],
+        span_id: Annotated[str, PathParameter(min_length=1)],
+        request: RunPluginOnSpanRequest,
+    ) -> PluginExecutionResponse:
+        result = memory.run_plugin_on_span(
+            plugin_id,
+            span_id,
+            tier=request.tier,
+            env_bucket=request.env_bucket,
+        )
+        return plugin_execution_response(result)
 
-    @router.delete(
-        "/entities/{entity_id}",
-        response_model=EntityDeleteResponse,
-        operation_id="deleteEntity",
+    @router.post(
+        "/plugins/{plugin_id}/revoke",
+        response_model=RevocationReportResponse,
+        operation_id="revokePluginClaims",
         responses=standard_errors,
     )
-    def delete_entity(
-        entity_id: Annotated[str, PathParameter(min_length=1)],
-    ) -> EntityDeleteResponse:
-        return EntityDeleteResponse(deleted=memory.delete_entity(entity_id))
+    def revoke_plugin_claims(
+        plugin_id: Annotated[str, PathParameter(min_length=1)],
+        request: RevokePluginRequest,
+    ) -> RevocationReportResponse:
+        report = memory.revoke_plugin_claims(
+            plugin_id,
+            plugin_version=request.plugin_version,
+            reason=request.reason,
+        )
+        return RevocationReportResponse.model_validate(report)
 
 
 def _content_length(headers: Sequence[tuple[bytes, bytes]]) -> int | None:

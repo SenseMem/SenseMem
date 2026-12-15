@@ -265,7 +265,10 @@ async def test_cancelled_model_work_keeps_its_slot_until_the_sdk_stops(
             with pytest.raises(asyncio.CancelledError):
                 await pending
         assert not budget.locked()
-        assert len((await memory.list()).items) == (0 if fail else 1)
+        records = (await memory.list()).items
+        assert len(records) == 1
+        embedded = memory._memory._store.embeddings.list_embedding_ids(records[0].id)
+        assert len(embedded) == (0 if fail else 1)
 
 
 @pytest.mark.asyncio
@@ -313,7 +316,9 @@ async def test_ingest_backoff_releases_model_capacity_and_can_be_cancelled(
             with pytest.raises(asyncio.CancelledError):
                 await pending
         assert calls == 1
-        assert (await memory.list()).items == ()
+        records = (await memory.list()).items
+        assert len(records) == 1
+        assert memory._memory._store.embeddings.list_embedding_ids(records[0].id) == ()
 
 
 @pytest.mark.asyncio

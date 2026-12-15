@@ -14,8 +14,10 @@ from typing import Generic, Literal, Protocol, TypeVar, runtime_checkable
 from pydantic import BaseModel
 
 from sensemem._resources import Closable, unique_resources
+from sensemem._validation import strict_bool
 from sensemem.content import AssetRef, Blob
 from sensemem.exceptions import ModelError, ValidationError
+from sensemem.types import CapabilityKind, Modality
 
 _Input = TypeVar("_Input", bound=BaseModel)
 _Output = TypeVar("_Output", bound=BaseModel)
@@ -109,6 +111,37 @@ def _json_object_document(value: Mapping[str, object]) -> dict[str, object]:
     return {key: _json_document_value(item) for key, item in value.items()}
 
 
+def _validate_capability_kind(value: CapabilityKind | None) -> CapabilityKind | None:
+    if value is None:
+        return None
+    if isinstance(value, CapabilityKind):
+        return value
+    if isinstance(value, str):
+        try:
+            return CapabilityKind(value)
+        except ValueError:
+            pass
+    raise ValidationError("tool capability_kind must be a CapabilityKind value")
+
+
+def _validate_input_modalities(value: object) -> frozenset[Modality]:
+    if not isinstance(value, frozenset):
+        raise ValidationError("tool input_modalities must be a frozenset of Modality values")
+    normalized: set[Modality] = set()
+    for item in value:
+        if isinstance(item, Modality):
+            normalized.add(item)
+        else:
+            raise ValidationError("tool input_modalities must contain Modality values")
+    return frozenset(normalized)
+
+
+def _validate_cost_tier(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValidationError("tool cost_tier must be nonempty text")
+    return value.strip()
+
+
 @dataclass(frozen=True, slots=True)
 class ToolDefinition:
     """One named capability and its immutable input and output JSON schemas."""
@@ -117,6 +150,10 @@ class ToolDefinition:
     description: str
     input_schema: Mapping[str, object]
     output_schema: Mapping[str, object]
+    capability_kind: CapabilityKind | None = None
+    input_modalities: frozenset[Modality] = frozenset()
+    cost_tier: str = "standard"
+    auto_ingest: bool = False
 
     def __post_init__(self) -> None:
         _validate_tool_name(self.name)
@@ -124,6 +161,12 @@ class ToolDefinition:
             raise ValidationError("tool description must be nonempty text")
         object.__setattr__(self, "input_schema", _freeze_json_object(self.input_schema))
         object.__setattr__(self, "output_schema", _freeze_json_object(self.output_schema))
+        object.__setattr__(self, "capability_kind", _validate_capability_kind(self.capability_kind))
+        object.__setattr__(
+            self, "input_modalities", _validate_input_modalities(self.input_modalities)
+        )
+        object.__setattr__(self, "cost_tier", _validate_cost_tier(self.cost_tier))
+        object.__setattr__(self, "auto_ingest", strict_bool(self.auto_ingest, "tool auto_ingest"))
 
     def document(self) -> dict[str, object]:
         """Return an independent JSON-serializable description."""
@@ -132,6 +175,10 @@ class ToolDefinition:
             "description": self.description,
             "input_schema": _json_object_document(self.input_schema),
             "output_schema": _json_object_document(self.output_schema),
+            "capability_kind": None if self.capability_kind is None else self.capability_kind.value,
+            "input_modalities": sorted(modality.value for modality in self.input_modalities),
+            "cost_tier": self.cost_tier,
+            "auto_ingest": self.auto_ingest,
         }
 
 
@@ -261,6 +308,10 @@ class Tool(Generic[_Input, _Output]):
         handler: Callable[[_Input], _Output | MediaToolOutput[_Output]],
         *,
         resources: Sequence[Closable] = (),
+        capability_kind: CapabilityKind | None = None,
+        input_modalities: frozenset[Modality] = frozenset(),
+        cost_tier: str = "standard",
+        auto_ingest: bool = False,
     ) -> None:
         if (
             not isinstance(input_model, type)
@@ -280,6 +331,10 @@ class Tool(Generic[_Input, _Output]):
             description,
             input_schema,
             output_schema,
+            capability_kind=capability_kind,
+            input_modalities=input_modalities,
+            cost_tier=cost_tier,
+            auto_ingest=auto_ingest,
         )
         self._input_model = input_model
         self._output_model = output_model
@@ -397,6 +452,49 @@ class ToolRegistry:
         """Look up an explicitly registered object without invoking it."""
         with self._lock:
             return self._tools.get(name)
+
+    def unregister(self, name: str) -> bool:
+        """Remove one registered tool by name without closing or importing anything."""
+        _validate_tool_name(name)
+        with self._lock:
+            if self.closed:
+                raise ValidationError("tool registry is closed")
+            return self._tools.pop(name, None) is not None
+
+    def find_by_capability(
+        self,
+        kind: CapabilityKind,
+        modalities: frozenset[Modality] = frozenset(),
+    ) -> tuple[RegisteredTool, ...]:
+        """Return registered tools matching a capability kind and optional input modalities."""
+        target_kind = _validate_capability_kind(kind)
+        assert target_kind is not None
+        required_modalities = _validate_input_modalities(modalities)
+        cost_rank = {"low": 0, "standard": 1, "high": 2}
+        with self._lock:
+            candidates = [
+                (index, tool)
+                for index, tool in enumerate(self._tools.values())
+                if tool.definition.capability_kind is target_kind
+                and (
+                    not required_modalities
+                    or not tool.definition.input_modalities
+                    or required_modalities <= tool.definition.input_modalities
+                )
+            ]
+        candidates.sort(
+            key=lambda item: (
+                0
+                if (
+                    required_modalities
+                    and required_modalities <= item[1].definition.input_modalities
+                )
+                else 1,
+                cost_rank.get(item[1].definition.cost_tier, 1),
+                item[0],
+            )
+        )
+        return tuple(tool for _index, tool in candidates)
 
     def execute(self, call: ToolCall) -> ToolResult:
         """Resolve a model-proposed call without granting discovery or import authority."""

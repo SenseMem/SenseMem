@@ -20,7 +20,6 @@ from starlette.types import Message, Scope
 
 import sensemem.api.app as app_module
 import sensemem.infrastructure.local.store._connections as connections_module
-import sensemem.infrastructure.local.store.records as capture_queue_module
 import sensemem.kernel.lifecycle as lifecycle_module
 from sensemem import AsyncMemory, Memory, StorageError, ValidationError
 from sensemem._capacity import Capacity
@@ -59,21 +58,6 @@ def test_instance_budget_releases_failed_and_closed_owners(
             second.close()
         with Memory(tmp_path / "three", embedder=TinyEmbedder()) as recovered:
             assert recovered.list().items == ()
-
-
-def test_pending_capture_limit_is_atomic_and_duplicates_remain_idempotent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(capture_queue_module, "MAX_PENDING_CAPTURES", 1)
-    with Memory(tmp_path, embedder=TinyEmbedder()) as memory:
-        first = memory.capture("first")
-        with pytest.raises(StorageError) as failure:
-            memory.capture("second")
-        assert failure.value.reason == "capacity_exceeded"
-        assert [record.id for record in memory.list().items] == [first.id]
-        assert memory.capture("first").id == first.id
-        assert memory.settle() == 1
-        assert memory.capture("second").id != first.id
 
 
 def test_payload_budget_is_shared_and_released_on_failure(

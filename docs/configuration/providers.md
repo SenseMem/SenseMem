@@ -47,9 +47,10 @@ OpenAI completion slots (`generation` and `vision`) share these defaults unless 
 | `request_max_bytes` | `None` | Optional complete answer-request JSON byte cap |
 | `video_limit` | `8` | Retrieved-video cap (`None` disables) |
 | `min_video_seconds` | `None` | Convert shorter videos to four ordered stills (requires `image` modality) |
+| `audio_data_url` | `False` | Send audio as `audio_url` data URLs (`generation_audio_data_url`) instead of `input_audio` for compatible endpoints |
 | `media_policy` | `all` | Attach all eligible media, or select `on_demand` |
 | `media_max_items` | `2` | On-demand selection cap (`1`–`8`) |
-| `media_max_tokens` | `8192` | Positive output-token ceiling for media diagnosis |
+| `media_max_tokens` | `8192` | Positive media-diagnosis output-token ceiling applied when `max_tokens` is set |
 | `routes` | Empty | Specialized generation models |
 | `offline_gazetteer` | `None` | Pinned, caller-supplied local map index |
 
@@ -57,7 +58,7 @@ Modalities are atomic `text`, `image`, `video`, and `audio`. `temperature` accep
 
 ### Sampling and streaming
 
-Reasoning model families (`o1`/`o3`/`o4`, `gpt-5` reasoning variants) map `max_tokens` to `max_completion_tokens` (which includes reasoning tokens) and reject incompatible automatic `temperature`/`seed` controls; explicit unsupported values fail validation before inference.
+When `max_tokens` (`generation_max_tokens`) is `None` (the default), SenseMem omits both `max_tokens` and `max_completion_tokens` from outbound requests so the provider applies its own output ceiling. When set, reasoning model families (`o1`/`o3`/`o4`, `gpt-5` reasoning variants) map `max_tokens` to `max_completion_tokens` (which includes reasoning tokens) and reject incompatible automatic `temperature`/`seed` controls; explicit unsupported values fail validation before inference.
 
 Slot `stream: true` collects provider SSE before parsing (requiring the terminal usage chunk) and is independent of the public `ask_stream()` API.
 
@@ -88,7 +89,7 @@ Routing checks question and evidence together, preferring complete native suppor
 
 ## Media selection and byte limits
 
-`media_policy: on_demand` runs one text-only diagnosis call over up to 64 candidate attachments to select up to `media_max_items` for missing details or conflicting descriptions, bounded by `min(max_tokens, media_max_tokens)`. Direct composition uses `EvidenceGeneration(model, selector=model, media_max_items=2)`.
+`media_policy: on_demand` runs one text-only diagnosis call over up to 64 candidate attachments to select up to `media_max_items` for missing details or conflicting descriptions, bounded by `min(max_tokens, media_max_tokens)`. Without `max_tokens`, no request (answer, plan, or diagnosis) sends `max_tokens` or `max_completion_tokens`. Direct composition uses `EvidenceGeneration(model, selector=model, media_max_items=2)`.
 
 ### Complete request-byte limit
 
@@ -122,7 +123,7 @@ generation:
     budget_chars: 16000
 ```
 
-`index_path` and complete `index_sha256` are required; `radius_m` is `(0, 500]`, `limit` is `1`–`8`, and `budget_chars` is positive. Only verified original image EXIF GPS coordinates are queried, making no network calls and mutating no stored records. See [Offline gazetteer](../api/python-adapters.md#offline-gazetteer) for index format details.
+`index_path` and complete `index_sha256` are required; `radius_m` is `(0, 500]`, `limit` is `1`–`8`, and `budget_chars` is positive. Only verified original image EXIF GPS coordinates are queried, making no network calls and mutating no stored records.
 
 ## Local provider fields
 
@@ -136,4 +137,4 @@ generation:
 | Speech / OpenAI | None | `model=whisper-1`, `space=None`, plus connection fields |
 | Face / OpenCV | `detector_model`, `recognizer_model` | `score_threshold=0.9`, `nms_threshold=0.3`, `top_k=5000`, `frame_interval_ms=1000`, `max_video_frames=300` |
 
-Face thresholds accept `[0, 1]`. See [model setup](models.md) for loading and devices, and [entity matching thresholds](settings.md#entity-matching-thresholds) for calibration.
+Face thresholds accept `[0, 1]`. See [model setup](models.md) for loading and devices, and [runtime settings](settings.md) for retrieval and grounding controls.

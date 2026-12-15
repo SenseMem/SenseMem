@@ -1,19 +1,15 @@
 """Public tool contracts preserve schemas, JSON identity, and immutable snapshots."""
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import FrozenInstanceError
-from pathlib import Path
 from typing import cast
 
 import pytest
 from pydantic import BaseModel, RootModel
 
 from sensemem import (
-    EmbedTask,
-    Memory,
     Modality,
-    ModelInput,
     Tool,
     ToolCall,
     ToolDefinition,
@@ -21,8 +17,8 @@ from sensemem import (
     ToolRegistry,
     ToolResult,
     ValidationError,
-    memory_tools,
 )
+from sensemem.types import CapabilityKind
 
 
 def test_definition_call_and_result_documents_are_independent_json_snapshots() -> None:
@@ -119,41 +115,106 @@ def test_public_registration_produces_a_reachable_algorithm_without_optional_dep
     registry.close()
 
 
-class _MemoryToolEmbedder:
-    embedding_capabilities = frozenset({Modality.TEXT, Modality.VIDEO})
-    embedding_model = embedding_space = "memory-tool-contract:v1"
-    embedding_dimension = 2
+def test_tool_definition_capability_metadata_and_registry_discovery() -> None:
+    class In(BaseModel):
+        image_base64: str
 
-    def embed(
-        self, inputs: Sequence[ModelInput], task: EmbedTask = EmbedTask.DOCUMENT
-    ) -> tuple[tuple[float, ...], ...]:
-        return tuple((1.0, 0.0) for _value in inputs)
+    class Out(BaseModel):
+        faces: list[dict[str, object]]
 
-    def close(self) -> None:
-        pass
+    def detect_std(item: In) -> Out:
+        del item
+        return Out(faces=[])
+
+    def detect_fast(item: In) -> Out:
+        del item
+        return Out(faces=[])
+
+    registry = ToolRegistry()
+    std_tool = Tool(
+        "face_std",
+        "Standard face detector",
+        In,
+        Out,
+        detect_std,
+        capability_kind=CapabilityKind.FACE_IDENTITY,
+        input_modalities=frozenset({Modality.IMAGE}),
+        cost_tier="standard",
+    )
+    fast_tool = Tool(
+        "face_fast",
+        "Low-cost face detector",
+        In,
+        Out,
+        detect_fast,
+        capability_kind=CapabilityKind.FACE_IDENTITY,
+        input_modalities=frozenset({Modality.IMAGE, Modality.VIDEO}),
+        cost_tier="low",
+    )
+    other_tool = Tool(
+        "ocr_tool",
+        "OCR tool",
+        In,
+        Out,
+        detect_std,
+        capability_kind=CapabilityKind.OCR,
+        input_modalities=frozenset({Modality.IMAGE}),
+    )
+    registry.register(std_tool)
+    registry.register(fast_tool)
+    registry.register(other_tool)
+
+    assert std_tool.definition.capability_kind is CapabilityKind.FACE_IDENTITY
+    assert std_tool.definition.input_modalities == frozenset({Modality.IMAGE})
+    assert std_tool.definition.cost_tier == "standard"
+    doc = fast_tool.definition.document()
+    assert doc["capability_kind"] == "face_identity"
+    assert doc["input_modalities"] == ["image", "video"]
+    assert doc["cost_tier"] == "low"
+
+    image_faces = registry.find_by_capability(
+        CapabilityKind.FACE_IDENTITY, frozenset({Modality.IMAGE})
+    )
+    assert [tool.definition.name for tool in image_faces] == ["face_fast", "face_std"]
+    video_faces = registry.find_by_capability(
+        CapabilityKind.FACE_IDENTITY, frozenset({Modality.VIDEO})
+    )
+    assert [tool.definition.name for tool in video_faces] == ["face_fast"]
+    assert registry.find_by_capability(CapabilityKind.SPEECH) == ()
+
+    assert registry.unregister("face_std") is True
+    assert registry.unregister("face_std") is False
+    assert [
+        tool.definition.name for tool in registry.find_by_capability(CapabilityKind.FACE_IDENTITY)
+    ] == ["face_fast"]
+    registry.close()
 
 
-def test_memory_tools_register_progressive_recall_contracts(tmp_path: Path) -> None:
-    with Memory(tmp_path, embedder=_MemoryToolEmbedder()) as memory:
-        added = memory.add("Inspect valve V-62 tomorrow.")
-        for tool in memory_tools(memory):
-            memory.tools.register(tool)
-        names = {item.name for item in memory.tools.definitions}
-        assert {
-            "browse_timeline",
-            "search_events",
-            "live_window",
-            "zoom_in",
-            "operate",
-            "add_memory",
-            "get_memory",
-        } <= names
-        found = memory.tools.execute(
-            ToolCall("search", "search_events", {"query": "V-62", "include_live": False})
-        )
-        assert found.error is None and found.output is not None
-        hits = found.output["hits"]
-        assert isinstance(hits, tuple) and len(hits) == 1
-        fetched = memory.tools.execute(ToolCall("get", "get_memory", {"memory_id": added.id}))
-        assert fetched.error is None and fetched.output is not None
-        assert fetched.output["id"] == added.id
+def test_tool_definition_validates_and_exposes_auto_ingest() -> None:
+    class In(BaseModel):
+        text: str
+
+    class Out(BaseModel):
+        summary: str
+
+    schema = In.model_json_schema()
+    default_def = ToolDefinition("plain", "Plain tool", schema, schema)
+    assert default_def.auto_ingest is False
+    assert default_def.document()["auto_ingest"] is False
+
+    ingest_tool = Tool(
+        "auto_tagger",
+        "Auto-ingest tagger",
+        In,
+        Out,
+        lambda item: Out(summary=item.text),
+        capability_kind=CapabilityKind.CUSTOM,
+        input_modalities=frozenset({Modality.TEXT}),
+        auto_ingest=True,
+    )
+    assert ingest_tool.definition.auto_ingest is True
+    assert ingest_tool.definition.document()["auto_ingest"] is True
+
+    for invalid in (1, 0, "true", None):
+        with pytest.raises(ValidationError, match="auto_ingest"):
+            ToolDefinition("bad", "Bad tool", schema, schema, auto_ingest=cast(bool, invalid))

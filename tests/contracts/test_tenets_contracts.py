@@ -86,7 +86,10 @@ def test_declared_native_combinations_match_execution(tmp_path: Path, wrapping: 
             ["text", "video"],
         ]
         with pytest.raises(ModelError) as failure:
-            memory.ask(("question", Blob(b"image", "image/png"), Blob(b"clip", "video/mp4")))
+            memory.ask(
+                ("question", Blob(b"image", "image/png"), Blob(b"clip", "video/mp4")),
+                answer_policy="best_effort",
+            )
         assert failure.value.reason == "unsupported_modality"
 
 

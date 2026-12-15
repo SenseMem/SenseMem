@@ -1,53 +1,46 @@
-"""Operation leases, ownership, and media lease cleanup for one open memory."""
+"""Operation leases, ownership, and close coordination for one open memory."""
 
 from __future__ import annotations
 
 import math
 import os
-from collections.abc import Iterator, Sequence
+import threading
+from collections.abc import Iterator
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from threading import Condition, Thread
 from typing import Protocol
 
 from sensemem._capacity import Capacity
 from sensemem.exceptions import StorageError, ValidationError
-from sensemem.infrastructure.local.assets import AssetStoreError
-from sensemem.infrastructure.local.store.rows import StoredAsset
-from sensemem.kernel.runtime import Storage, translate_storage_errors
+from sensemem.kernel.runtime import Storage
 
 _PROCESS_OPERATIONS = Capacity(128)
 _PROCESS_MODELS = Capacity(28)
+_PROCESS_PAYLOAD = Capacity(512 * 1024 * 1024)
 
 
 class _CloseCallback(Protocol):
     def __call__(self) -> None: ...
 
 
-_PROCESS_PAYLOAD = Capacity(512 * 1024 * 1024)
-
-
 @dataclass(slots=True)
 class OperationLease:
-    """Media leases, cleanup queue, persisted markers, and payload budget for one operation."""
+    """Payload byte budget held for the lifetime of one active operation."""
 
-    leased: list[StoredAsset] = field(default_factory=list)
-    cleanup: list[StoredAsset] = field(default_factory=list)
-    persisted: set[str] = field(default_factory=set)
     payload_bytes: int = 0
 
 
 class Lifecycle:
-    """Operation leases and the media leases they hold, plus ownership and close coordination."""
+    """Operation admission, process ownership, and bounded close coordination."""
 
     def __init__(
         self,
         *,
         storage: Storage,
     ) -> None:
-        self._assets = storage.assets
         self._store = storage.store
         self._write_lock = storage.write_lock
         self._owner_pid = os.getpid()
@@ -58,7 +51,8 @@ class Lifecycle:
         self._close_reported = False
         self._closing = False
         self._closed = True
-        self._pending_asset_cleanup: dict[str, StoredAsset] = {}
+        self._allow_drain_ops = False
+        self._drain_local = threading.local()
 
     def mark_open(self) -> None:
         """Admit operations; the owner calls this once every resource is open."""
@@ -71,7 +65,11 @@ class Lifecycle:
             self._closing = False
             self._lifecycle.notify_all()
 
-    def _close_job(self, finish: _CloseCallback, timeout_seconds: float) -> Future[None] | None:
+    def _close_job(
+        self,
+        finish: _CloseCallback,
+        timeout_seconds: float,
+    ) -> Future[None] | None:
         self.require_owner_process()
         if (
             isinstance(timeout_seconds, bool)
@@ -114,7 +112,12 @@ class Lifecycle:
             stage="close",
         )
 
-    def close(self, finish: _CloseCallback, *, timeout_seconds: float) -> None:
+    def close(
+        self,
+        finish: _CloseCallback,
+        *,
+        timeout_seconds: float,
+    ) -> None:
         """Bound the caller's wait while retaining ownership until cleanup actually finishes."""
         future = self._close_job(finish, timeout_seconds)
         if future is None:
@@ -131,7 +134,11 @@ class Lifecycle:
             with self._lifecycle:
                 self._close_reported = True
 
-    def _finish_close(self, finish: _CloseCallback, future: Future[None]) -> None:
+    def _finish_close(
+        self,
+        finish: _CloseCallback,
+        future: Future[None],
+    ) -> None:
         with self._lifecycle:
             while self._active_operations:
                 self._lifecycle.wait()
@@ -143,10 +150,40 @@ class Lifecycle:
             future.set_result(None)
 
     @contextmanager
+    def drain_context(self) -> Iterator[None]:
+        """Allow internal close-drain work on this thread while rejecting external callers."""
+        previous = getattr(self._drain_local, "active", False)
+        self._drain_local.active = True
+        try:
+            yield
+        finally:
+            self._drain_local.active = previous
+
+    @contextmanager
+    def close_drain_scope(self) -> Iterator[None]:
+        """Enable internal close-drain operations on the close coordinator and worker threads."""
+        with self._lifecycle:
+            self._allow_drain_ops = True
+        try:
+            with self.drain_context():
+                yield
+        finally:
+            with self._lifecycle:
+                self._allow_drain_ops = False
+                self._lifecycle.notify_all()
+
+    def _can_enter_locked(self) -> bool:
+        if self._closed:
+            return False
+        if not self._closing:
+            return True
+        return self._allow_drain_ops and bool(getattr(self._drain_local, "active", False))
+
+    @contextmanager
     def operation(self, *, model_work: bool = False) -> Iterator[OperationLease]:
         self.require_owner_process()
         with self._lifecycle:
-            if self._closed or self._closing:
+            if not self._can_enter_locked():
                 raise StorageError("Memory is closed", reason="instance_unusable")
             if (
                 self._active_operations >= 32
@@ -167,36 +204,18 @@ class Lifecycle:
                 )
             self._active_operations += 1
             self._model_operations += int(model_work)
-        failed = False
         lease = OperationLease()
         try:
             yield lease
-        except BaseException:
-            failed = True
-            raise
         finally:
-            cleanup_error: BaseException | None = None
-            self.queue_asset_cleanup(lease.cleanup)
-            try:
-                self._assets.release(lease.leased)
-                with self._lifecycle:
-                    needs_cleanup = bool(self._pending_asset_cleanup)
-                if needs_cleanup:
-                    with self._write_lock:
-                        self.cleanup_pending_assets()
-            except BaseException as error:
-                cleanup_error = error
-            finally:
-                with self._lifecycle:
-                    self._active_operations -= 1
-                    self._model_operations -= int(model_work)
-                    if model_work:
-                        _PROCESS_MODELS.release()
-                    _PROCESS_OPERATIONS.release()
-                    _PROCESS_PAYLOAD.release(lease.payload_bytes)
-                    self._lifecycle.notify_all()
-            if cleanup_error is not None and not failed:
-                raise cleanup_error
+            with self._lifecycle:
+                self._active_operations -= 1
+                self._model_operations -= int(model_work)
+                if model_work:
+                    _PROCESS_MODELS.release()
+                _PROCESS_OPERATIONS.release()
+                _PROCESS_PAYLOAD.release(lease.payload_bytes)
+                self._lifecycle.notify_all()
 
     def reserve_payload(self, operation: OperationLease, size: int) -> None:
         if operation.payload_bytes + size > _PROCESS_PAYLOAD.limit:
@@ -220,111 +239,6 @@ class Lifecycle:
 
     def require_open(self) -> None:
         self.require_owner_process()
-        if self._closed or self._closing:
-            raise StorageError("Memory is closed", reason="instance_unusable")
-
-    def lease_assets(
-        self,
-        assets: Sequence[StoredAsset],
-        leased: list[StoredAsset],
-    ) -> None:
-        unique = tuple({asset.asset_id: asset for asset in assets}.values())
-        if not unique:
-            return
-        try:
-            self._assets.acquire(unique)
-        except AssetStoreError as error:
-            raise StorageError("failed to lease local media", reason="io_failed") from error
-        leased.extend(unique)
-
-    @contextmanager
-    def temporary_asset_lease(self, assets: Sequence[StoredAsset]) -> Iterator[None]:
-        """Protect candidate media until selected assets acquire operation-long leases."""
-        leased = tuple({asset.asset_id: asset for asset in assets}.values())
-        self._assets.acquire(leased, validate=False)
-        try:
-            yield
-        finally:
-            self._assets.release(leased)
-
-    def queue_asset_cleanup(self, assets: Sequence[StoredAsset]) -> None:
-        if not assets:
-            return
         with self._lifecycle:
-            for asset in assets:
-                self._pending_asset_cleanup.setdefault(asset.asset_id, asset)
-
-    def cleanup_pending_assets(self) -> None:
-        with self._lifecycle:
-            assets = tuple(self._pending_asset_cleanup.values())
-            for asset in assets:
-                self._pending_asset_cleanup.pop(asset.asset_id, None)
-        if not assets:
-            return
-        remaining = 0
-        try:
-            asset_ids = tuple(asset.asset_id for asset in assets)
-            with translate_storage_errors("check temporary media ownership"):
-                persisted_assets = self._store.media.read_assets(asset_ids)
-                unreferenced_assets = self._store.media.read_unreferenced_assets(asset_ids)
-            persisted = {asset.asset_id for asset in persisted_assets}
-            unreferenced = {asset.asset_id: asset for asset in unreferenced_assets}
-            for index, asset in enumerate(assets):
-                remaining = index
-                asset_id = asset.asset_id
-                if asset_id in persisted and asset_id not in unreferenced:
-                    remaining = index + 1
-                    continue
-                deleted = self._assets.delete_if_unleased(unreferenced.get(asset_id, asset))
-                if not deleted:
-                    self.queue_asset_cleanup((asset,))
-                    remaining = index + 1
-                    continue
-                if asset_id in unreferenced:
-                    with translate_storage_errors("delete orphaned media metadata"):
-                        if not self._store.media.delete_asset_if_unreferenced(asset_id):
-                            raise StorageError(
-                                "orphaned media became referenced during cleanup",
-                                reason="io_failed",
-                            )
-                remaining = index + 1
-        except AssetStoreError as error:
-            self.queue_asset_cleanup(assets[remaining:])
-            raise StorageError("failed to clean up orphaned media", reason="io_failed") from error
-        except BaseException:
-            self.queue_asset_cleanup(assets[remaining:])
-            raise
-
-    def collect_orphan_assets(self, *, scan_physical: bool) -> None:
-        while True:
-            with translate_storage_errors("list orphaned media"):
-                orphaned = self._store.media.list_unreferenced_assets(limit=256)
-            if not orphaned:
-                break
-            self._delete_orphan_assets(orphaned)
-        if not scan_physical:
-            return
-        try:
-            physical_ids = self._assets.list_ids()
-        except AssetStoreError as error:
-            raise StorageError("failed to scan local media", reason="io_failed") from error
-        with translate_storage_errors("reconcile local media"):
-            tracked_ids = {asset.asset_id for asset in self._store.media.read_assets(physical_ids)}
-        for asset_id in physical_ids:
-            if asset_id in tracked_ids:
-                continue
-            try:
-                self._assets.delete_id(asset_id)
-            except AssetStoreError as error:
-                raise StorageError(
-                    "failed to delete untracked local media", reason="io_failed"
-                ) from error
-
-    def _delete_orphan_assets(self, orphaned: Sequence[StoredAsset]) -> None:
-        for asset in orphaned:
-            try:
-                self._assets.delete(asset)
-            except AssetStoreError as error:
-                raise StorageError("failed to delete orphaned media", reason="io_failed") from error
-            with translate_storage_errors("delete orphaned media metadata"):
-                self._store.media.delete_asset_if_unreferenced(asset.asset_id)
+            if not self._can_enter_locked():
+                raise StorageError("Memory is closed", reason="instance_unusable")

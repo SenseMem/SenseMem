@@ -152,7 +152,7 @@ speech:
 
 ## Visual descriptions
 
-A `vision` slot appends labelled captions and OCR to indexed text while preserving original media:
+A `vision` slot generates structured captions and OCR facts attached as `DerivedView` entries (`visual_description` and `facts`) on `MemoryRecord.derived_views` and `SearchHit.derived_views` while keeping original media and caller `content` untouched:
 
 ```yaml
 vision:
@@ -161,7 +161,7 @@ vision:
   modalities: [image]
 ```
 
-Each write batch describes not-yet-described visuals in one completion, storing sections under `[visual description:<asset_id>]` and `[facts:<asset_id>]`. When speech is configured, video clip descriptions also receive diarised transcripts and may propose typed `SpeakerName` suggestions via `VisionAnalysisBackend`.
+Each write batch describes visuals in one completion inside `MemoryBridge` and persists the resulting `visual_description` and `facts` views in `ClaimGraph` (`derived_views`) rather than appending inline markers to `content`. When speech is configured, video clip descriptions also receive transcripts and may propose typed `SpeakerName` suggestions via `VisionAnalysisBackend`.
 
 | Control | Behavior |
 | --- | --- |
@@ -171,4 +171,4 @@ Each write batch describes not-yet-described visuals in one completion, storing 
 | Malformed reply | One bounded correction attempt using only schema and expected count |
 | Failure | Optional if native media or transcript remains usable; otherwise raises classified `ModelError` |
 
-Setting `settings.query_vision=True` temporarily describes query media during search to add description/OCR routes without writing durable records or descriptions; see [runtime settings](settings.md).
+Configure image/video captioning explicitly in `vision` when lexical search or text-only models need visual summaries; see [runtime settings](settings.md) for retrieval and grounding controls.

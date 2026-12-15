@@ -24,7 +24,6 @@ import sensemem.configuration as configuration
 import sensemem.models._openai_media as openai_media
 import sensemem.models._openai_protocol as openai_protocol
 import sensemem.models._openai_requests as openai_requests
-import sensemem.recipes as recipes
 from sensemem import (
     AssetRef,
     EvidenceGeneration,
@@ -285,7 +284,7 @@ def test_config_factory_injects_only_the_generation_adapter(
         captured.update(values)
         return marker
 
-    monkeypatch.setattr(recipes, "_owned_openai", build)
+    monkeypatch.setattr(configuration, "_owned_openai", build)
     value = configuration.OpenAIGenerationConfig.model_validate(
         {
             "provider": "openai",

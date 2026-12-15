@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import sqlite3
 import struct
@@ -14,18 +15,24 @@ from typing import Literal, TypeVar
 
 from pydantic import TypeAdapter
 
-from sensemem.content import ContentPart
+from sensemem.content import ContentPart, DerivedView
 from sensemem.infrastructure.local.store.errors import StoredDataError
 from sensemem.infrastructure.local.store.rows import (
     IndexDocument,
     StoredAsset,
     StoredEmbedding,
     StoredEntity,
+    StoredEntityLink,
+    StoredEntityMerge,
     StoredMemory,
+    StoredProceduralSkill,
+    StoredWalChunk,
     require_aware,
+    searchable_document,
 )
 
 _CONTENT_PARTS = TypeAdapter(tuple[ContentPart, ...])
+_DERIVED_VIEWS = TypeAdapter(tuple[DerivedView, ...])
 
 SQLITE_PARAMETER_BATCH = 900
 RECALL_FOLD_FUNCTION = "sensemem_fold"
@@ -91,6 +98,7 @@ def memory_from_row(
     *,
     assets: tuple[StoredAsset, ...] = (),
     source_event_ids: tuple[str, ...] = (),
+    source_known_at: tuple[tuple[str, datetime], ...] = (),
 ) -> StoredMemory:
     if (
         not assets
@@ -98,7 +106,12 @@ def memory_from_row(
         and len(row_text(row, "content")) + len(row_text(row, "metadata_json")) <= 2_048
     ):
         return _text_memory_from_row(row)
-    return _memory_from_row(row, assets=assets, source_event_ids=source_event_ids)
+    return _memory_from_row(
+        row,
+        assets=assets,
+        source_event_ids=source_event_ids,
+        source_known_at=source_known_at,
+    )
 
 
 @lru_cache(maxsize=1_024)
@@ -111,7 +124,9 @@ def _memory_from_row(
     *,
     assets: tuple[StoredAsset, ...] = (),
     source_event_ids: tuple[str, ...] = (),
+    source_known_at: tuple[tuple[str, datetime], ...] = (),
 ) -> StoredMemory:
+    columns = frozenset(row.keys())
     try:
         return StoredMemory(
             memory_id=row_text(row, "memory_id"),
@@ -122,6 +137,7 @@ def _memory_from_row(
             event_level=row_text(row, "event_level"),
             stream_id=optional_row_text(row, "stream_id"),
             source_event_ids=source_event_ids,
+            source_known_at=source_known_at,
             retention_tier=row_text(row, "retention_tier"),
             place_id=optional_row_text(row, "place_id"),
             assets=assets,
@@ -131,9 +147,126 @@ def _memory_from_row(
             created_at=parse_datetime(row_text(row, "created_at")),
             updated_at=parse_datetime(row_text(row, "updated_at")),
             forgotten_at=optional_datetime_from_row(row, "forgotten_at"),
+            valid_from=(
+                optional_datetime_from_row(row, "valid_from") if "valid_from" in columns else None
+            ),
+            valid_until=(
+                optional_datetime_from_row(row, "valid_until") if "valid_until" in columns else None
+            ),
+            superseded_by=(
+                optional_row_text(row, "superseded_by") if "superseded_by" in columns else None
+            ),
+            superseded_at=(
+                optional_datetime_from_row(row, "superseded_at")
+                if "superseded_at" in columns
+                else None
+            ),
+            confidence=(
+                row_float(row, "confidence")
+                if "confidence" in columns and row["confidence"] is not None
+                else 1.0
+            ),
+            access_count=(
+                row_int(row, "access_count")
+                if "access_count" in columns and row["access_count"] is not None
+                else 0
+            ),
+            last_accessed_at=(
+                optional_datetime_from_row(row, "last_accessed_at")
+                if "last_accessed_at" in columns
+                else None
+            ),
+            spatial_json=(
+                optional_row_text(row, "spatial_json") if "spatial_json" in columns else None
+            ),
+            derived_views=(
+                _DERIVED_VIEWS.validate_json(row_text(row, "derived_views_json"))
+                if "derived_views_json" in columns
+                else ()
+            ),
         )
     except ValueError as error:
         raise StoredDataError("stored memory is invalid") from error
+
+
+def decode_derived_views(value: str) -> tuple[DerivedView, ...]:
+    return _DERIVED_VIEWS.validate_json(value)
+
+
+def encode_derived_views(views: Sequence[DerivedView]) -> str:
+    """Serialize derived views in order; the column is their only durable form."""
+    return json.dumps(
+        [
+            {"kind": view.kind, "text": view.text, "asset_id": view.asset_id, "source": view.source}
+            for view in views
+        ],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+def wal_chunk_from_row(row: sqlite3.Row) -> StoredWalChunk:
+    try:
+        return StoredWalChunk(
+            seq=row_int(row, "seq"),
+            stream_id=row_text(row, "stream_id"),
+            open_event_id=row_text(row, "open_event_id"),
+            occurred_at=parse_datetime(row_text(row, "occurred_at")),
+            occurred_end=parse_datetime(row_text(row, "occurred_end")),
+            text=row_text(row, "text"),
+            metadata_json=row_text(row, "metadata_json"),
+            asset_ids_json=row_text(row, "asset_ids_json"),
+            embedding_blob=optional_row_blob(row, "embedding_blob"),
+            status=row_text(row, "status"),
+            created_at=parse_datetime(row_text(row, "created_at")),
+        )
+    except ValueError as error:
+        raise StoredDataError("stored wal chunk is invalid") from error
+
+
+def procedural_skill_from_row(row: sqlite3.Row) -> StoredProceduralSkill:
+    try:
+        return StoredProceduralSkill(
+            skill_id=row_text(row, "skill_id"),
+            capability_kind=row_text(row, "capability_kind"),
+            trigger_modalities_json=row_text(row, "trigger_modalities_json"),
+            tool_name=row_text(row, "tool_name"),
+            argument_template_json=row_text(row, "argument_template_json"),
+            success_count=row_int(row, "success_count"),
+            failure_count=row_int(row, "failure_count"),
+            crystallized=bool(row_int(row, "crystallized")),
+            created_at=parse_datetime(row_text(row, "created_at")),
+            updated_at=parse_datetime(row_text(row, "updated_at")),
+        )
+    except ValueError as error:
+        raise StoredDataError("stored procedural skill is invalid") from error
+
+
+def entity_link_from_row(row: sqlite3.Row) -> StoredEntityLink:
+    try:
+        return StoredEntityLink(
+            left_entity_id=row_text(row, "left_entity_id"),
+            right_entity_id=row_text(row, "right_entity_id"),
+            factor_type=row_text(row, "factor_type"),
+            weight=row_float(row, "weight"),
+            evidence_memory_id=optional_row_text(row, "evidence_memory_id"),
+            updated_at=parse_datetime(row_text(row, "updated_at")),
+        )
+    except ValueError as error:
+        raise StoredDataError("stored entity link is invalid") from error
+
+
+def entity_merge_from_row(row: sqlite3.Row) -> StoredEntityMerge:
+    try:
+        return StoredEntityMerge(
+            merge_id=row_text(row, "merge_id"),
+            target_entity_id=row_text(row, "target_entity_id"),
+            source_entity_id=row_text(row, "source_entity_id"),
+            source_snapshot_json=row_text(row, "source_snapshot_json"),
+            created_at=parse_datetime(row_text(row, "created_at")),
+        )
+    except ValueError as error:
+        raise StoredDataError("stored entity merge is invalid") from error
 
 
 def asset_from_row(row: sqlite3.Row, *, include_span: bool = False) -> StoredAsset:
@@ -184,7 +317,10 @@ def index_document_from_row(
 ) -> IndexDocument:
     return IndexDocument(
         embedding=embedding_from_row(row),
-        content=row_text(row, "content"),
+        content=searchable_document(
+            row_text(row, "content"),
+            _DERIVED_VIEWS.validate_json(row_text(row, "derived_views_json")),
+        ),
         metadata_json=row_text(row, "metadata_json"),
         memory_type=row_text(row, "memory_type"),
         occurred_at=optional_datetime_from_row(row, "occurred_at"),
@@ -219,6 +355,24 @@ def row_blob(row: sqlite3.Row, column: str) -> bytes:
     if not isinstance(value, bytes):
         raise StoredDataError(f"stored {column} is not a BLOB")
     return value
+
+
+def optional_row_blob(row: sqlite3.Row, column: str) -> bytes | None:
+    return None if row[column] is None else row_blob(row, column)
+
+
+def row_int(row: sqlite3.Row, column: str) -> int:
+    value = row[column]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise StoredDataError(f"stored {column} is not an integer")
+    return value
+
+
+def row_float(row: sqlite3.Row, column: str) -> float:
+    value = row[column]
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise StoredDataError(f"stored {column} is not a number")
+    return float(value)
 
 
 def require_storable_vector(values: tuple[float, ...], *, normalized: bool) -> None:
@@ -276,3 +430,20 @@ def parse_datetime(value: str) -> datetime:
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         raise StoredDataError("stored timestamp has no timezone")
     return parsed
+
+
+def queue_asset_entity_projection(connection: sqlite3.Connection, asset_id: str) -> None:
+    """Re-enqueue memories that reference an asset whose entities just changed."""
+    connection.execute(
+        """
+        INSERT INTO search_index_queue (embedding_id, action, enqueued_at)
+        SELECT e.embedding_id, 'upsert', ?
+        FROM embeddings AS e
+        WHERE EXISTS (
+            SELECT 1 FROM memory_assets AS ma
+            WHERE ma.memory_id = e.memory_id AND ma.asset_id = ?
+        )
+        ORDER BY e.embedding_id
+        """,
+        (datetime_text(datetime.now(timezone.utc)), asset_id),
+    )

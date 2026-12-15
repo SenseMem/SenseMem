@@ -18,6 +18,7 @@ from sensemem._capacity import Capacity
 from sensemem.api import app as rest
 from sensemem.api import mcp as mcp_adapter
 from sensemem.capabilities import MemoryCapabilities
+from sensemem.plugins import MemoryPlugins
 from sensemem.types import Modality
 
 EVERYTHING = MemoryCapabilities(
@@ -121,12 +122,12 @@ def test_only_the_operation_list_is_narrowed() -> None:
 
 
 def test_a_read_only_mcp_server_withholds_write_path_operations() -> None:
-    write_path = frozenset({"describe_vision", "compact_events", "apply_retention"})
+    write_path = frozenset({"apply_evidence_retention", "step_backfill"})
     assert EVERYTHING.operations >= write_path
 
     read_only = _operations(_greeting(write_operations=False))
     assert not (write_path & read_only)
-    assert "transcribe" in read_only
+    assert "search" in read_only
     assert _operations(_greeting(write_operations=True)) >= write_path
     assert _operations(_healthz()) >= write_path
 
@@ -136,7 +137,7 @@ def test_the_two_network_surfaces_narrow_one_document_identically() -> None:
 
 
 def test_doctor_still_publishes_the_whole_derivation() -> None:
-    probed = cli._doctor_capabilities({"embedder": _Embedder(), "transcriber": _Speech()})
+    probed = cli._doctor_capabilities(MemoryPlugins(embedder=_Embedder(), transcriber=_Speech()))
 
     assert probed is not None
     assert "perceive" in cast(list[str], probed["operations"])

@@ -23,6 +23,16 @@ from sensemem.prompts.embedding import EMBEDDINGGEMMA2_MODEL
 from sensemem.types import Modality
 
 _ATOMIC_MODALITIES = (Modality.TEXT, Modality.IMAGE, Modality.VIDEO, Modality.AUDIO)
+
+
+def _effective_batch_size(configured: int, batch: Sequence[ModelInput]) -> int:
+    if any(
+        Modality.VIDEO in value.modalities or Modality.AUDIO in value.modalities for value in batch
+    ):
+        return min(configured, 4)
+    return configured
+
+
 _STANDARD_RECIPE = "sentence-transformers-ordered-input-v2"
 _EMBEDDINGGEMMA2_DIMENSIONS = (128, 256, 512, 768)
 _EMBEDDINGGEMMA2_RECIPE = "embeddinggemma2-ordered-text-prompts-pyav-audio16k-v3"
@@ -214,7 +224,7 @@ class SentenceTransformersEmbedder:
                     convert_to_numpy=True,
                     normalize_embeddings=False,
                     truncate_dim=self._truncate_dim,
-                    batch_size=self._batch_size,
+                    batch_size=_effective_batch_size(self._batch_size, batch),
                     **encoding_kwargs,
                 )
             except Exception:

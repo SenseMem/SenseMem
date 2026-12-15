@@ -1,8 +1,8 @@
 """What the caller gave: content preparation, identity, and bounded text keys.
 
 The memory ID is a digest of canonical ordered content, so everything that contributes to it
-lives here and nowhere else. Derived text a model produced is the neighbouring derived
-module; this one never depends on it.
+lives here and nowhere else. Text a model derived from the media rides beside the caller's
+content as typed derived views, which never enter the identity or the original text.
 """
 
 from __future__ import annotations
@@ -15,18 +15,19 @@ from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
-from sensemem.content import Blob, ContentAtom, ContentPart
+from sensemem.content import Blob, ContentAtom, ContentPart, DerivedView
 from sensemem.exceptions import ValidationError
 from sensemem.infrastructure.local.store._codec import datetime_text, optional_datetime_text
 from sensemem.infrastructure.local.store.rows import (
     StoredAsset,
     StoredTextSelector,
     StoredTextSpanPiece,
+    searchable_document,
 )
-from sensemem.kernel.temporal import validated_occurred_at, validated_occurred_end
+from sensemem.kernel.validation import validated_occurred_at, validated_occurred_end
 from sensemem.models.base import ModelInput
-from sensemem.spatial import ObservationContext
-from sensemem.types import MemoryCategory, Modality
+from sensemem.spatial import ObservationContext, SpatialContext
+from sensemem.types import MemoryCategory, Modality, SpatialAnchor
 
 _MAX_METADATA_BYTES = 262_144
 
@@ -87,12 +88,18 @@ class PreparedContent:
     canonical_parts: tuple[tuple[ContentPartKind, str], ...]
     audio_transcript: bool = False
     visual_description: bool = False
+    derived_views: tuple[DerivedView, ...] = ()
 
     @property
     def parts(self) -> tuple[ContentPart, ...]:
         return tuple(
             ContentPart(kind=kind, value=value) for kind, value in self.canonical_parts if value
         )
+
+    @property
+    def searchable_text(self) -> str:
+        """Original text followed by derived view texts: the document retrieval reads."""
+        return searchable_document(self.text, self.derived_views)
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +112,10 @@ class PreparedMemory:
     memory_type: MemoryCategory
     context: ObservationContext | None = None
     place_id: str | None = None
+    valid_from: datetime | None = None
+    valid_until: datetime | None = None
+    confidence: float = 1.0
+    spatial_json: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,6 +183,75 @@ def prepare_memory(
         memory_type=memory_type,
         context=context,
         place_id=None if context is None else context.place_id,
+        valid_from=None if context is None else context.valid_from,
+        valid_until=None if context is None else context.valid_until,
+        confidence=1.0 if context is None else context.confidence,
+        spatial_json=None if context is None else encode_spatial_context(context.spatial),
+    )
+
+
+def encode_spatial_context(spatial: SpatialContext | None) -> str | None:
+    """Serialize an optional SpatialContext into canonical JSON for SQLite storage."""
+    if spatial is None:
+        return None
+    payload: dict[str, object] = {
+        "frame_id": spatial.frame_id,
+        "anchor": spatial.anchor.value,
+        "position_m": [spatial.x, spatial.y, spatial.z],
+        "orientation_xyzw": (
+            None if spatial.orientation_xyzw is None else list(spatial.orientation_xyzw)
+        ),
+        "position_uncertainty_m": spatial.position_uncertainty_m,
+    }
+    return json.dumps(
+        payload,
+        ensure_ascii=False,
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def decode_spatial_context(spatial_json: str | None) -> SpatialContext | None:
+    """Decode stored spatial_json into a validated SpatialContext."""
+    if spatial_json is None:
+        return None
+    payload = json.loads(spatial_json)
+    if not isinstance(payload, Mapping):
+        raise ValidationError("stored spatial_json must be a JSON object")
+    position = payload.get("position_m")
+    if isinstance(position, (list, tuple)) and len(position) == 3:
+        raw_x, raw_y, raw_z = position[0], position[1], position[2]
+    else:
+        raw_x, raw_y, raw_z = payload.get("x"), payload.get("y"), payload.get("z", 0.0)
+    if (
+        isinstance(raw_x, bool)
+        or not isinstance(raw_x, int | float)
+        or isinstance(raw_y, bool)
+        or not isinstance(raw_y, int | float)
+        or isinstance(raw_z, bool)
+        or not isinstance(raw_z, int | float)
+    ):
+        raise ValidationError("stored spatial coordinates must be numbers")
+    raw_orientation = payload.get("orientation_xyzw")
+    orientation: tuple[float, float, float, float] | None = None
+    if isinstance(raw_orientation, (list, tuple)) and len(raw_orientation) == 4:
+        orientation = (
+            float(raw_orientation[0]),
+            float(raw_orientation[1]),
+            float(raw_orientation[2]),
+            float(raw_orientation[3]),
+        )
+    raw_uncertainty = payload.get("position_uncertainty_m")
+    uncertainty = None if raw_uncertainty is None else float(raw_uncertainty)
+    return SpatialContext(
+        frame_id=str(payload["frame_id"]),
+        anchor=SpatialAnchor(str(payload["anchor"])),
+        x=float(raw_x),
+        y=float(raw_y),
+        z=float(raw_z),
+        orientation_xyzw=orientation,
+        position_uncertainty_m=uncertainty,
     )
 
 
@@ -301,6 +381,7 @@ def text_selector_map(
         not content.text
         or content.modality is not Modality.TEXT
         or content.assets
+        or content.derived_views
         or content.canonical_parts != (("text", content.text),)
     ):
         return {}
@@ -352,12 +433,8 @@ def prepared_modalities(prepared: PreparedContent) -> frozenset[Modality]:
 
 
 def is_derived_only_text(prepared: PreparedContent) -> bool:
-    """Whether prepared content carries media plus derived text, with no original caller text."""
-    return (
-        bool(prepared.assets)
-        and any(kind not in {"text", "asset"} for kind, _text in prepared.canonical_parts)
-        and not any(kind == "text" and text.strip() for kind, text in prepared.canonical_parts)
-    )
+    """Whether prepared content carries media plus derived views, with no original caller text."""
+    return bool(prepared.assets) and bool(prepared.derived_views) and not prepared.text.strip()
 
 
 def validated_metadata(metadata: Mapping[str, object]) -> dict[str, object]:

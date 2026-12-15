@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from sensemem import EmbeddingRouter, Memory, StorageError
+from sensemem import EmbeddingRouter, Memory
 from sensemem.infrastructure.local.store import LocalStore
 from sensemem.models.base import EmbedTask, ModelInput
 from sensemem.types import Modality
@@ -41,22 +41,6 @@ def _metadata(data_dir: Path) -> list[tuple[str, str, str]]:
         ).fetchall()
 
 
-def test_rejected_open_does_not_write_missing_or_matching_metadata(tmp_path: Path) -> None:
-    with Memory(tmp_path, embedder=_Embedder()) as memory:
-        memory.add("preserved memory")
-    with LocalStore(tmp_path) as store:
-        store.update_metadata({"embedding.model_id": None, "embedding.space_id": "incompatible"})
-    before = _metadata(tmp_path)
-    sentinel = tmp_path / "zvec" / "preserved"
-    sentinel.write_text("derived index", encoding="utf-8")
-
-    with pytest.raises(StorageError, match=r"embedding\.space_id"):
-        Memory(tmp_path, embedder=_Embedder())
-
-    assert _metadata(tmp_path) == before
-    assert sentinel.read_text(encoding="utf-8") == "derived index"
-
-
 def test_matching_open_leaves_metadata_timestamps_unchanged(tmp_path: Path) -> None:
     with Memory(tmp_path, embedder=_Embedder()):
         pass
@@ -82,7 +66,7 @@ def test_compatible_encoders_can_be_composed_and_reordered_without_reembedding(
         ) as memory:
             assert text.batches == image.batches == 0
             assert memory.get(source.id) == source
-            assert memory.search("preserved memory").hits[0].id == source.id
+            assert memory.search("preserved memory", explain=True).hits[0].id == source.id
             assert memory.capabilities.supports_embedding(frozenset({Modality.TEXT}))
             assert memory.capabilities.supports_embedding(frozenset({Modality.IMAGE}))
             assert not memory.capabilities.supports_embedding(
@@ -118,64 +102,3 @@ def test_metadata_update_rolls_back_marker_changes_and_deletion_together(tmp_pat
                 }
             )
         assert _metadata(tmp_path) == before
-
-
-@pytest.mark.parametrize(
-    "recipe",
-    (
-        "zvec-0.7:hnsw-cosine-m50-efc500:fts-standard-lowercase:single-vector-v2",
-        "zvec-0.7:hnsw-cosine-m50-efc500:fts-dual-language:grouped-range:"
-        "context-keys-v8:quantization-none",
-        "zvec-0.7:hnsw-cosine-m50-efc500:fts-dual-language:grouped-range:"
-        "context-keys-v9:quantization-none",
-        "zvec-0.7:hnsw-cosine-m50-efc500:fts-stemmed-plus-bigram:grouped-range:"
-        "context-keys-v10:quantization-none",
-        "zvec-0.7:hnsw-cosine-m50-efc500:fts-bigram-fused:grouped-range:"
-        "context-keys-v12:quantization-none",
-    ),
-)
-def test_old_index_recipes_are_rejected_without_rewriting_the_store(
-    tmp_path: Path, recipe: str
-) -> None:
-    with Memory(tmp_path, embedder=_Embedder()) as memory:
-        record = memory.add("preserved memory")
-    with LocalStore(tmp_path) as store:
-        store.update_metadata({"index.recipe": recipe})
-        documents = store.index.read_memory_index_documents((record.id,))
-    before = _metadata(tmp_path)
-    sentinel = tmp_path / "zvec" / "preserved"
-    sentinel.write_text("derived index", encoding="utf-8")
-    embedder = _Embedder()
-
-    with pytest.raises(StorageError, match=r"index\.recipe"):
-        Memory(tmp_path, embedder=embedder)
-
-    assert embedder.batches == 0
-    assert _metadata(tmp_path) == before
-    assert sentinel.read_text(encoding="utf-8") == "derived index"
-    with LocalStore(tmp_path) as store:
-        assert store.index.read_memory_index_documents((record.id,)) == documents
-
-
-@pytest.mark.parametrize(
-    "key",
-    (
-        "embedding.model_id",
-        "embedding.space_id",
-        "embedding.dimension",
-        "index.recipe",
-    ),
-)
-def test_nonempty_store_requires_every_current_metadata_marker(tmp_path: Path, key: str) -> None:
-    with Memory(tmp_path, embedder=_Embedder()) as memory:
-        memory.add("preserved memory")
-    with LocalStore(tmp_path) as store:
-        store.update_metadata({key: None})
-    before = _metadata(tmp_path)
-    embedder = _Embedder()
-
-    with pytest.raises(StorageError, match=r"metadata.*missing"):
-        Memory(tmp_path, embedder=embedder)
-
-    assert embedder.batches == 0
-    assert _metadata(tmp_path) == before

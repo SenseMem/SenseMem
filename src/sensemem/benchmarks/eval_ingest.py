@@ -22,6 +22,7 @@ from sensemem import (
     AsyncMemory,
     IndexUnavailableError,
     MemoryCategory,
+    ObservationContext,
     SenseMemError,
 )
 from sensemem.benchmarks.eval_adapters import (
@@ -198,6 +199,45 @@ def _durable_write(
         yield
 
 
+async def _stream_ingest_chunk(
+    memory: AsyncMemory,
+    chunk: Sequence[MemoryItem],
+    *,
+    on_failure: Callable[[FailureDetail], None] | None,
+    tracer: Tracer | None,
+    arm: str = DEFAULT_ARM,
+    model_semaphore: asyncio.Semaphore | None = None,
+) -> int:
+    """Ingest one chunk item-by-item through Memory.add with ObservationContext."""
+    failures = 0
+    with _durable_write(tracer, len(chunk), arm=arm):
+        for item in chunk:
+            source_id = item.source_id.strip() or None
+
+            async def _add_stream_item(
+                current: MemoryItem = item,
+                src_id: str | None = source_id,
+            ) -> None:
+                await memory.add(
+                    memory_content(current),
+                    occurred_at=current.occurred_at,
+                    occurred_end=current.occurred_end,
+                    metadata=memory_metadata(current),
+                    memory_type=MemoryCategory.EPISODIC,
+                    context=ObservationContext(source_id=src_id),
+                )
+
+            try:
+                await model_operation(model_semaphore, _add_stream_item)
+            except IndexUnavailableError:
+                raise
+            except (SenseMemError, OSError) as error:
+                failures += 1
+                if on_failure is not None:
+                    on_failure(failure_detail(error, source_id=item.source_id))
+    return failures
+
+
 async def _capture_chunk(
     memory: AsyncMemory,
     chunk: Sequence[MemoryItem],
@@ -207,44 +247,28 @@ async def _capture_chunk(
     arm: str = DEFAULT_ARM,
     model_semaphore: asyncio.Semaphore | None = None,
 ) -> int:
-    """Ingest one chunk through capture() + settle(), so both produce real
-    sensemem.capture and sensemem.settle spans -- the only way --ingest capture makes
-    capture acknowledgement and time-to-searchable measurable by a real run instead of
-    unmeasurable.
-    """
+    """Ingest one chunk item-by-item through Memory.add."""
     failures = 0
     with _durable_write(tracer, len(chunk), arm=arm):
         for item in chunk:
-            try:
-                await memory.capture(
-                    memory_content(item),
-                    occurred_at=item.occurred_at,
-                    occurred_end=item.occurred_end,
-                    metadata=memory_metadata(item),
+
+            async def _add_one(current: MemoryItem = item) -> None:
+                await memory.add(
+                    memory_content(current),
+                    occurred_at=current.occurred_at,
+                    occurred_end=current.occurred_end,
+                    metadata=memory_metadata(current),
                     memory_type=MemoryCategory.EPISODIC,
                 )
+
+            try:
+                await model_operation(model_semaphore, _add_one)
             except IndexUnavailableError:
                 raise
             except (SenseMemError, OSError) as error:
                 failures += 1
                 if on_failure is not None:
                     on_failure(failure_detail(error, source_id=item.source_id))
-        # Drain the store's whole capture queue so the span still measures durable-and-searchable
-        # wall time, as _ingest_json documents for the add path. Each AsyncMemory here is
-        # one evaluation unit's isolated store and cutoffs settle sequentially, so this only ever
-        # drains what this unit itself captured.
-        while True:
-            try:
-                settled = await model_operation(model_semaphore, lambda: memory.settle(limit=100))
-            except IndexUnavailableError:
-                raise
-            except (SenseMemError, OSError) as error:
-                failures += 1
-                if on_failure is not None:
-                    on_failure(failure_detail(error))
-                break
-            if not settled:
-                break
     return failures
 
 
@@ -336,7 +360,19 @@ async def ingest(  # noqa: C901 - bisection, systemic-outage abort, and transien
             model_semaphore=model_semaphore,
         )
 
-    chunk_ingest = capture_chunk if mode == "capture" else add_chunk
+    async def stream_chunk(chunk: Sequence[MemoryItem]) -> int:
+        return await _stream_ingest_chunk(
+            memory,
+            chunk,
+            on_failure=on_failure,
+            tracer=tracer,
+            arm=arm,
+            model_semaphore=model_semaphore,
+        )
+
+    chunk_ingest = (
+        capture_chunk if mode == "capture" else stream_chunk if mode == "stream" else add_chunk
+    )
     buffered_failures: dict[int, list[FailureDetail]] = {}
 
     async def concurrent_chunk(chunk: Sequence[MemoryItem]) -> int:
@@ -351,7 +387,7 @@ async def ingest(  # noqa: C901 - bisection, systemic-outage abort, and transien
             for detail in details:
                 on_failure(detail)
 
-    return await _ingest_chunks(
+    failures = await _ingest_chunks(
         chunk_ingest if ingest_concurrency == 1 else concurrent_chunk,
         items,
         batch_size=batch_size,
@@ -360,6 +396,16 @@ async def ingest(  # noqa: C901 - bisection, systemic-outage abort, and transien
         ingest_concurrency=ingest_concurrency,
         on_released=None if ingest_concurrency == 1 else release_chunk,
     )
+    if mode in {"capture", "stream"} and items:
+        try:
+            await memory.optimize()
+        except IndexUnavailableError:
+            raise
+        except (SenseMemError, OSError) as error:
+            failures += 1
+            if on_failure is not None:
+                on_failure(failure_detail(error))
+    return failures
 
 
 async def _ingest_chunks(  # noqa: C901 - bounded waves drain before releasing ordered receipts

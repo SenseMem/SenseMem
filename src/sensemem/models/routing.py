@@ -1,8 +1,9 @@
 """Explicit compositions of model capabilities, with no registry or product-state access."""
 
-from collections.abc import Generator, Sequence
+from collections.abc import Collection, Generator, Mapping, Sequence
 from datetime import datetime
 from functools import partial
+from types import MappingProxyType
 from typing import Protocol
 
 from sensemem._resources import unique_resources
@@ -174,24 +175,37 @@ class GenerationRouter:
 
 
 class EmbeddingRouter:
-    """Compose specialized encoders which explicitly share one vector space and dimension."""
+    """Compose homogeneous or heterogeneous specialized encoders under capability routing."""
 
     def __init__(self, backends: Sequence[EmbeddingBackend]) -> None:
-        self.backends = tuple(backends)
+        self.backends: tuple[EmbeddingBackend, ...] = tuple(
+            child
+            for backend in backends
+            for child in (backend.backends if isinstance(backend, EmbeddingRouter) else (backend,))
+        )
         if not self.backends or any(
             not isinstance(item, EmbeddingBackend) for item in self.backends
         ):
             raise ValidationError("embedding routes must contain EmbeddingBackend values")
+        space_dimensions: dict[str, int] = {}
+        space_caps: dict[str, set[Modality]] = {}
+        for item in self.backends:
+            existing_dim = space_dimensions.get(item.embedding_space)
+            if existing_dim is not None and existing_dim != item.embedding_dimension:
+                raise ValidationError(
+                    f"embedding space {item.embedding_space!r} cannot declare conflicting "
+                    f"dimensions ({existing_dim} vs {item.embedding_dimension})"
+                )
+            space_dimensions[item.embedding_space] = item.embedding_dimension
+            space_caps.setdefault(item.embedding_space, set()).update(item.embedding_capabilities)
         first = self.backends[0]
-        if any(
-            (item.embedding_space, item.embedding_dimension)
-            != (first.embedding_space, first.embedding_dimension)
-            for item in self.backends
-        ):
-            raise ValidationError("embedding routes must share one vector space and dimension")
         self.embedding_space = first.embedding_space
         self.embedding_model = "capability-routing"
         self.embedding_dimension = first.embedding_dimension
+        self.embedding_spaces: tuple[tuple[str, int], ...] = tuple(space_dimensions.items())
+        self.space_modalities: Mapping[str, frozenset[Modality]] = MappingProxyType(
+            {space_id: frozenset(mods) for space_id, mods in space_caps.items()}
+        )
         declared = tuple(item.embedding_capabilities for item in self.backends)
         self.embedding_capabilities = frozenset(
             modality for modalities in declared for modality in modalities
@@ -212,6 +226,18 @@ class EmbeddingRouter:
             if any(route.supports(modalities, assets_per_modality=asset_count) for route in routes)
         )
 
+    def model_for_space(self, space_id: str) -> str:
+        """Return the representative embedding model name for ``space_id``."""
+        for item in self.backends:
+            if item.embedding_space == space_id:
+                return item.embedding_model
+        raise ValidationError(f"unknown embedding space: {space_id}")
+
+    def is_cross_modal_space(self, space_id: str) -> bool:
+        """Return True when ``space_id`` aligns TEXT with at least one media modality."""
+        mods = self.space_modalities.get(space_id, frozenset())
+        return Modality.TEXT in mods and bool(mods - {Modality.TEXT})
+
     def embed(
         self, inputs: Sequence[ModelInput], task: EmbedTask = EmbedTask.DOCUMENT
     ) -> tuple[tuple[float, ...], ...]:
@@ -222,8 +248,12 @@ class EmbeddingRouter:
                 raise ModelError(
                     "no embedding route covers this input", reason="unsupported_modality"
                 )
+            primary_candidates = tuple(
+                item for item in candidates if item.embedding_space == self.embedding_space
+            )
+            pool = primary_candidates or candidates
             backend = min(
-                candidates, key=lambda item: len(item.embedding_capabilities - value.modalities)
+                pool, key=lambda item: len(item.embedding_capabilities - value.modalities)
             )
             grouped.setdefault(self.backends.index(backend), []).append((position, value))
         groups = tuple(grouped.items())
@@ -243,6 +273,74 @@ class EmbeddingRouter:
                 (position, vector) for (position, _), vector in zip(rows, vectors, strict=True)
             )
         return tuple(result[position] for position in range(len(inputs)))
+
+    def _group_space_inputs(
+        self,
+        inputs: Sequence[ModelInput],
+        *,
+        allowed_spaces: frozenset[str] | None,
+    ) -> dict[int, list[tuple[int, ModelInput]]]:
+        grouped: dict[int, list[tuple[int, ModelInput]]] = {}
+        for position, value in enumerate(inputs):
+            candidates = self._candidates(value)
+            if allowed_spaces is not None:
+                candidates = tuple(c for c in candidates if c.embedding_space in allowed_spaces)
+                if not candidates:
+                    continue
+            elif not candidates:
+                raise ModelError(
+                    "no embedding route covers this input", reason="unsupported_modality"
+                )
+            by_space: dict[str, list[EmbeddingBackend]] = {}
+            for candidate in candidates:
+                by_space.setdefault(candidate.embedding_space, []).append(candidate)
+            for space_candidates in by_space.values():
+                backend = min(
+                    space_candidates,
+                    key=lambda item: len(item.embedding_capabilities - value.modalities),
+                )
+                grouped.setdefault(self.backends.index(backend), []).append((position, value))
+        return grouped
+
+    def embed_by_space(
+        self,
+        inputs: Sequence[ModelInput],
+        *,
+        task: EmbedTask | str = EmbedTask.DOCUMENT,
+        spaces: Collection[str] | None = None,
+    ) -> dict[str, list[tuple[int, tuple[float, ...]]]]:
+        """Route each input to the narrowest matching backend per space, keyed by ``space_id``."""
+        resolved_task = EmbedTask(task) if isinstance(task, str) else task
+        allowed_spaces = None if spaces is None else frozenset(spaces)
+        if not inputs or (allowed_spaces is not None and not allowed_spaces):
+            return {}
+        grouped = self._group_space_inputs(inputs, allowed_spaces=allowed_spaces)
+        if not grouped:
+            return {}
+        groups = tuple(grouped.items())
+        batches = ordered_calls(
+            tuple(
+                partial(
+                    self.backends[index].embed,
+                    tuple(value for _, value in rows),
+                    task=resolved_task,
+                )
+                for index, rows in groups
+            )
+        )
+        by_space_results: dict[str, list[tuple[int, tuple[float, ...]]]] = {}
+        for (backend_index, rows), vectors in zip(groups, batches, strict=True):
+            if len(rows) != len(vectors):
+                raise ModelError(
+                    "embedding route returned invalid output", reason="response_invalid"
+                )
+            space_id = self.backends[backend_index].embedding_space
+            entries = by_space_results.setdefault(space_id, [])
+            for (position, _), vector in zip(rows, vectors, strict=True):
+                entries.append((position, vector))
+        for entries in by_space_results.values():
+            entries.sort(key=lambda entry: entry[0])
+        return by_space_results
 
     def resources(self) -> tuple[EmbeddingBackend, ...]:
         return self.backends

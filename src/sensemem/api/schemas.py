@@ -2,32 +2,33 @@
 
 from __future__ import annotations
 
-import math
+import base64
 from typing import Annotated
 
 from pydantic import (
     AwareDatetime,
-    ConfigDict,
     Field,
     JsonValue,
-    PrivateAttr,
     model_validator,
 )
 
 from sensemem.api.content import (
     Content,
-    Filename,
     Identifier,
     Limit,
     MediaType,
     StrictModel,
-    decode_base64,
+    Text,
 )
-from sensemem.content import Blob
+from sensemem.plugin_abi import AssociativeQuery, ClaimDraft, StreamFrame, TriggerTier
+from sensemem.settings import ProgressiveZoomMode
 from sensemem.spatial import ObservationContext, RetrievalScope
-from sensemem.types import AnswerPolicy, EventLevel, MemoryCategory, ZoomResolution
+from sensemem.types import AnswerPolicy, MemoryCategory
 
-_BodyMemoryId = Identifier
+_FiniteFloat = Annotated[float, Field(allow_inf_nan=False)]
+_NonNegativeInt = Annotated[int, Field(strict=True, ge=0)]
+_UnitFloat = Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)]
+_PositiveFloat = Annotated[float, Field(gt=0.0, allow_inf_nan=False)]
 
 
 class MemoryCreate(StrictModel):
@@ -37,6 +38,21 @@ class MemoryCreate(StrictModel):
     metadata: dict[str, JsonValue] | None = None
     memory_type: MemoryCategory = MemoryCategory.SEMANTIC
     context: ObservationContext | None = None
+    defer: Annotated[bool, Field(strict=True)] = False
+
+
+class MemoryBatchItem(StrictModel):
+    content: Content
+    occurred_at: AwareDatetime | None = None
+    occurred_end: AwareDatetime | None = None
+    metadata: dict[str, JsonValue] | None = None
+    context: ObservationContext | None = None
+
+
+class MemoryBatchCreate(StrictModel):
+    items: Annotated[tuple[MemoryBatchItem, ...], Field(min_length=1, max_length=1024)]
+    memory_type: MemoryCategory = MemoryCategory.SEMANTIC
+    defer: Annotated[bool, Field(strict=True)] = False
 
 
 class QueryRequest(StrictModel):
@@ -47,7 +63,7 @@ class QueryRequest(StrictModel):
     occurred_from: AwareDatetime | None = None
     occurred_until: AwareDatetime | None = None
     scope: RetrievalScope | None = None
-    explain: bool = False
+    explain: Annotated[bool, Field(strict=True)] = False
 
     @model_validator(mode="after")
     def validate_occurrence_range(self) -> QueryRequest:
@@ -67,110 +83,206 @@ class AnswerRequest(StrictModel):
     reference_at: AwareDatetime | None = None
     scope: RetrievalScope | None = None
     answer_policy: AnswerPolicy = "strict"
+    writeback: Annotated[bool, Field(strict=True)] | None = None
+    progressive_zoom: ProgressiveZoomMode | None = None
 
 
-class SettleRequest(StrictModel):
-    limit: Limit = 100
-    max_attempts: Annotated[int, Field(strict=True, ge=1)] = 3
-    memory_ids: Annotated[list[_BodyMemoryId], Field(min_length=1, max_length=100)] | None = None
-
-
-class StreamMediaInput(StrictModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    data_base64: str
+class StreamFrameRequest(StrictModel):
+    stream_id: Identifier
+    channel_id: Identifier
+    mono_ns: _NonNegativeInt
+    wall_utc_ns: _NonNegativeInt
     media_type: MediaType
-    name: Filename | None = None
-    _data: bytes = PrivateAttr(default=b"")
-
-    @model_validator(mode="after")
-    def validate_media(self) -> StreamMediaInput:
-        if self.media_type.endswith("/*") or self.media_type.split("/", 1)[0] not in {
-            "image",
-            "video",
-            "audio",
-        }:
-            raise ValueError("media_type must be a concrete image, video, or audio type")
-        self._data = decode_base64(self.data_base64)
-        return self
-
-    def blob(self) -> Blob:
-        return Blob(self._data, self.media_type, self.name)
-
-
-class StreamChunkRequest(StrictModel):
-    stream_id: Identifier = "default"
-    occurred_at: AwareDatetime
-    occurred_end: AwareDatetime
-    text: str = ""
-    media: tuple[StreamMediaInput, ...] = ()
+    payload_base64: str | None = None
+    samples: list[list[_FiniteFloat]] | list[_FiniteFloat] | None = None
+    mono_end_ns: _NonNegativeInt | None = None
+    sample_count: _NonNegativeInt = 0
+    axis_count: _NonNegativeInt = 0
+    sample_rate_hz: _PositiveFloat | None = None
     metadata: dict[str, JsonValue] = Field(default_factory=dict)
-    embedding: list[float] | None = None
 
     @model_validator(mode="after")
-    def validate_chunk(self) -> StreamChunkRequest:
-        if self.occurred_end < self.occurred_at:
-            raise ValueError("occurred_end must not precede occurred_at")
-        if self.embedding is not None and (
-            not self.embedding or any(not math.isfinite(item) for item in self.embedding)
-        ):
-            raise ValueError("embedding must be a non-empty list of finite numbers")
+    def validate_frame(self) -> StreamFrameRequest:
+        has_payload = self.payload_base64 is not None
+        has_samples = self.samples is not None
+        if has_payload == has_samples:
+            raise ValueError("exactly one of payload_base64 or samples is required")
+        if has_samples and self.sample_rate_hz is None:
+            raise ValueError("sample_rate_hz is required when samples are provided")
+        if self.mono_end_ns is not None and self.mono_end_ns < self.mono_ns:
+            raise ValueError("mono_end_ns must be >= mono_ns")
+        if has_payload:
+            assert self.payload_base64 is not None
+            try:
+                raw = base64.b64decode(self.payload_base64, validate=True)
+            except ValueError as error:
+                raise ValueError("payload_base64 must be valid base64") from error
+            if not raw:
+                raise ValueError("payload_base64 must decode to non-empty bytes")
+        return self
+
+    def to_frame(self) -> StreamFrame:
+        if self.samples is not None:
+            assert self.sample_rate_hz is not None
+            normalized_samples: list[list[float]] = [
+                list(row) if isinstance(row, list) else [float(row)] for row in self.samples
+            ]
+            return StreamFrame.from_samples(
+                stream_id=self.stream_id,
+                channel_id=self.channel_id,
+                mono_ns=self.mono_ns,
+                wall_utc_ns=self.wall_utc_ns,
+                media_type=self.media_type,
+                samples=normalized_samples,
+                sample_rate_hz=self.sample_rate_hz,
+                metadata=self.metadata,
+            )
+        assert self.payload_base64 is not None
+        payload = base64.b64decode(self.payload_base64, validate=True)
+        return StreamFrame(
+            stream_id=self.stream_id,
+            channel_id=self.channel_id,
+            mono_ns=self.mono_ns,
+            wall_utc_ns=self.wall_utc_ns,
+            media_type=self.media_type,
+            payload=payload,
+            mono_end_ns=self.mono_end_ns,
+            sample_count=self.sample_count,
+            axis_count=self.axis_count,
+            sample_rate_hz=self.sample_rate_hz,
+            metadata=self.metadata,
+        )
+
+
+class FlushEvidenceRequest(StrictModel):
+    stream_id: Identifier | None = None
+    before_mono_ns: _NonNegativeInt | None = None
+
+
+class SealSpanRequest(StrictModel):
+    stream_id: Identifier
+    mono_start_ns: _NonNegativeInt
+    mono_end_ns: _NonNegativeInt
+    span_id: Identifier | None = None
+    initial_surprise: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] = 0.0
+    run_plugins: Annotated[bool, Field(strict=True)] = False
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> SealSpanRequest:
+        if self.mono_end_ns < self.mono_start_ns:
+            raise ValueError("mono_end_ns must be >= mono_start_ns")
         return self
 
 
-class CompactEventsRequest(StrictModel):
-    stream_id: Identifier | None = None
-    episode_gap_seconds: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] = 300.0
-    min_atomic_per_episode: Annotated[int, Field(strict=True, ge=1)] = 2
+class LoadWindowRequest(StrictModel):
+    mono_start_ns: _NonNegativeInt
+    mono_end_ns: _NonNegativeInt
+    channels: tuple[Identifier, ...] | None = None
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> LoadWindowRequest:
+        if self.mono_end_ns < self.mono_start_ns:
+            raise ValueError("mono_end_ns must be >= mono_start_ns")
+        return self
 
 
-class SearchEventsRequest(StrictModel):
-    query: Content
+class ZoomSpanRequest(StrictModel):
+    plugin_ids: tuple[Identifier, ...] | None = None
+
+
+class BoostSalienceRequest(StrictModel):
+    delta: _FiniteFloat
+    related_span_ids: tuple[Identifier, ...] = ()
+    decay: _UnitFloat = 0.5
+
+
+class EvidenceRetentionRequest(StrictModel):
+    budget_bytes: _NonNegativeInt
+    span_sizes: dict[Identifier, _NonNegativeInt] | None = None
+
+
+class BackfillStepRequest(StrictModel):
+    max_steps: Annotated[int, Field(strict=True, ge=1, le=10_000)] = 10
+    respect_budget: Annotated[bool, Field(strict=True)] = True
+
+
+class AssociativeQueryRequest(StrictModel):
+    text: str = ""
+    embedding: tuple[_FiniteFloat, ...] | None = None
+    mono_from_ns: _NonNegativeInt | None = None
+    mono_until_ns: _NonNegativeInt | None = None
+    place: Identifier | None = None
+    trajectory: tuple[Identifier, Identifier] | None = None
+    activity: Identifier | None = None
+    co_present_entities: tuple[Identifier, ...] = ()
+    entity_ids: tuple[Identifier, ...] = ()
     limit: Limit = 10
-    level: EventLevel | None = None
-    occurred_from: AwareDatetime | None = None
-    occurred_until: AwareDatetime | None = None
-    stream_id: Identifier | None = None
-    include_live: Annotated[bool, Field(strict=True)] = True
 
-    @model_validator(mode="after")
-    def validate_occurrence_range(self) -> SearchEventsRequest:
-        if (
-            self.occurred_from is not None
-            and self.occurred_until is not None
-            and self.occurred_until <= self.occurred_from
-        ):
-            raise ValueError("occurred_until must be later than occurred_from")
-        return self
-
-
-class ZoomRequest(StrictModel):
-    start_ms: Annotated[int, Field(strict=True, ge=0)] | None = None
-    end_ms: Annotated[int, Field(strict=True, ge=0)] | None = None
-    resolution: ZoomResolution = ZoomResolution.CLIP
-    fps: Annotated[float, Field(gt=0.0, allow_inf_nan=False)] = 2.0
-    max_frames: Annotated[int, Field(strict=True, ge=1, le=64)] = 16
-
-    @model_validator(mode="after")
-    def validate_bounds(self) -> ZoomRequest:
-        if self.start_ms is not None and self.end_ms is not None and self.end_ms <= self.start_ms:
-            raise ValueError("end_ms must be greater than start_ms")
-        return self
+    def to_query(self) -> AssociativeQuery:
+        return AssociativeQuery(
+            text=self.text,
+            embedding=self.embedding,
+            mono_from_ns=self.mono_from_ns,
+            mono_until_ns=self.mono_until_ns,
+            place=self.place,
+            trajectory=self.trajectory,
+            activity=self.activity,
+            co_present_entities=frozenset(self.co_present_entities),
+            entity_ids=frozenset(self.entity_ids),
+            limit=self.limit,
+        )
 
 
-class OperateRequest(StrictModel):
-    operation: str | dict[str, JsonValue]
-    evidence_ids: list[_BodyMemoryId] | None = None
-    query: str = ""
+class ContextSearchRequest(StrictModel):
+    query: AssociativeQueryRequest
+    query_embedding: tuple[_FiniteFloat, ...] | None = None
+    read_policy_id: Identifier | None = None
 
 
-class RetentionApplyRequest(StrictModel):
-    max_hot_bytes: Annotated[int, Field(strict=True, ge=0)] | None = None
-    max_warm_bytes: Annotated[int, Field(strict=True, ge=0)] | None = None
-    hot_ttl_seconds: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
-    warm_ttl_seconds: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
-    now: AwareDatetime | None = None
+class ContextAskRequest(StrictModel):
+    question: Text
+    query: AssociativeQueryRequest | None = None
+    query_embedding: tuple[_FiniteFloat, ...] | None = None
+    read_policy_id: Identifier | None = None
 
 
-class EntityUpsertRequest(StrictModel):
-    label: Identifier | None = None
-    state: dict[str, JsonValue] | None = None
+class ClaimDraftInput(StrictModel):
+    kind: Identifier
+    subject_id: Identifier
+    predicate: Identifier
+    object_value: JsonValue
+    confidence: _UnitFloat = 1.0
+    evidence_refs: Annotated[tuple[Identifier, ...], Field(min_length=1)]
+    valid_from_ns: _NonNegativeInt
+    valid_until_ns: _NonNegativeInt | None = None
+    depends_on: tuple[Identifier, ...] = ()
+
+    def to_draft(self) -> ClaimDraft:
+        return ClaimDraft(
+            kind=self.kind,
+            subject_id=self.subject_id,
+            predicate=self.predicate,
+            object_value=self.object_value,
+            confidence=self.confidence,
+            evidence_refs=self.evidence_refs,
+            valid_from_ns=self.valid_from_ns,
+            valid_until_ns=self.valid_until_ns,
+            depends_on=self.depends_on,
+        )
+
+
+class CounterEvidenceRequest(StrictModel):
+    source_id: Identifier
+    target_claim_ids: Annotated[tuple[Identifier, ...], Field(min_length=1)]
+    replacement_drafts: tuple[ClaimDraftInput, ...] = ()
+    reason: Identifier = "counter_evidence"
+
+
+class RunPluginOnSpanRequest(StrictModel):
+    tier: TriggerTier = "seal_time"
+    env_bucket: Identifier = "default"
+
+
+class RevokePluginRequest(StrictModel):
+    plugin_version: Identifier | None = None
+    reason: Identifier = "plugin_unloaded"

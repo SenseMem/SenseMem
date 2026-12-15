@@ -2,6 +2,8 @@
 
 from sensemem.infrastructure.local.store._codec import datetime_text, optional_datetime_text
 from sensemem.infrastructure.local.store._schema import SCHEMA_VERSION
+from sensemem.infrastructure.local.store.claim_graph import ClaimGraphStore
+from sensemem.infrastructure.local.store.embeddings import EmbeddingProjectionStore
 from sensemem.infrastructure.local.store.errors import (
     LocalStoreCapacityError,
     LocalStoreClosedError,
@@ -9,42 +11,30 @@ from sensemem.infrastructure.local.store.errors import (
     StoredDataError,
     UnsupportedSchemaError,
 )
+from sensemem.infrastructure.local.store.evidence_axis import EvidenceAxisStore
 from sensemem.infrastructure.local.store.local_store import LocalStore
 from sensemem.infrastructure.local.store.rows import (
-    IndexCandidate,
     IndexDocument,
-    IndexOperation,
-    RecallDigest,
-    RecallRead,
-    SpeechPlan,
     StoredAsset,
     StoredEmbedding,
-    StoredEntity,
-    StoredMemory,
-    StoredTextSelector,
-    StoredTextSpanPiece,
     validate_asset_name,
 )
+from sensemem.infrastructure.local.store.salience_scheduler import SalienceSchedulerStore
 
 __all__ = [
     "SCHEMA_VERSION",
-    "IndexCandidate",
+    "ClaimGraphStore",
+    "EmbeddingProjectionStore",
+    "EvidenceAxisStore",
     "IndexDocument",
-    "IndexOperation",
     "LocalStore",
     "LocalStoreCapacityError",
     "LocalStoreClosedError",
-    "RecallDigest",
-    "RecallRead",
-    "SpeechPlan",
+    "SalienceSchedulerStore",
     "StaleOperationError",
     "StoredAsset",
     "StoredDataError",
     "StoredEmbedding",
-    "StoredEntity",
-    "StoredMemory",
-    "StoredTextSelector",
-    "StoredTextSpanPiece",
     "UnsupportedSchemaError",
     "datetime_text",
     "optional_datetime_text",

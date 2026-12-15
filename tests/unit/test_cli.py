@@ -28,7 +28,7 @@ from pydantic import TypeAdapter
 
 import sensemem.api.client as api_client
 import sensemem.cli as cli_module
-from sensemem import Memory, OpenAIEmbedder, cli, recipes
+from sensemem import Memory, MemoryPlugins, cli
 from sensemem.api import content as rest_content
 from sensemem.api import responses as rest
 from sensemem.api.errors import ErrorEnvelope
@@ -44,10 +44,8 @@ from sensemem.cli import (
 from sensemem.content import AssetRef, ContentPart
 from sensemem.exceptions import SenseMemError, ValidationError
 from sensemem.kernel.contracts import declared_capabilities
-from sensemem.models._openai_protocol import DEFAULT_EMBEDDING_MODEL
 from sensemem.models.base import EmbedTask, ModelInput
-from sensemem.models.funasr import DEFAULT_FUNASR_MODEL_ID
-from sensemem.records import AnswerResult, MemoryRecord, Page, PendingCapture, SearchHit
+from sensemem.records import AnswerResult, MemoryRecord, Page, SearchHit
 from sensemem.spatial import ObservationContext
 from sensemem.types import AbstentionReason, MemoryCategory, Modality
 
@@ -154,16 +152,25 @@ UNEXPOSED_OPERATIONS: dict[str, str] = {
         "returns the same answer"
     ),
     "read_asset": "returns retained media bytes rather than the descriptor JSON printed by commands",
-    "prepare_input": "returns a context manager whose resolved media lifetime belongs to its caller",
-    "call_tool": "uses a caller-defined tool registry and result schema without a CLI command contract",
+    "register_plugin": "OmniPlugin code registration grants host callables outside a single CLI invocation",
+    "register_read_policy": "ReadPolicyPlugin code registration grants host callables outside a single CLI invocation",
+    "unregister_plugin": "OmniPlugin removal stays in the owning Python process",
+    "run_plugin": "direct ad-hoc OmniPlugin invocation takes Python objects rather than stored span IDs",
 }
 
 _GROUPED_OR_ALIASED_OPERATIONS: dict[str, tuple[str, ...]] = {
-    "compact": ("compact_events",),
-    "entities": ("delete_entity", "get_entity", "list_entities", "upsert_entity"),
-    "retention": ("apply_retention",),
-    "timeline": ("browse_timeline",),
-    "zoom": ("zoom_in",),
+    "apply-retention": ("apply_evidence_retention",),
+    "boost-salience": ("boost_span_salience",),
+    "claims": ("query_claims",),
+    "clocks": ("evidence_clock_report",),
+    "clusters": ("entity_clusters",),
+    "counter-evidence": ("inject_counter_evidence",),
+    "load-window": ("load_evidence_window",),
+    "plugins": ("list_plugins",),
+    "revoke-plugin": ("revoke_plugin_claims",),
+    "run-plugin-span": ("run_plugin_on_span",),
+    "seal-span": ("seal_evidence_span",),
+    "zoom-span": ("zoom_evidence_span",),
 }
 
 
@@ -209,7 +216,7 @@ def test_error_envelope_matches_the_rest_envelope(
     assert set(envelope) == set(ErrorEnvelope.model_fields)
     assert re.fullmatch(r"trace_[0-9a-f]{32}", cast(str, envelope["trace_id"]))
     message = cast(str, envelope["message"])
-    assert all(flag in message for flag in ("--app", "--embedder", "--url"))
+    assert all(flag in message for flag in ("--app", "--config", "--url"))
 
 
 # Output parity with the REST response models
@@ -291,6 +298,7 @@ def test_memory_documents_equal_the_rest_response_models() -> None:
             memory_type=None,
             reference_at=None,
             scope=None,
+            answer_policy="strict",
         ),
     )
     assert document == rest.AnswerResponse.model_validate(answer).model_dump(mode="json")
@@ -548,37 +556,6 @@ def test_add_many_reads_jsonl_with_per_item_time_and_metadata(
     assert memories[1]["occurred_at"] == "2026-01-01T00:00:00Z"
 
 
-def test_add_stream_commits_before_reading_a_later_invalid_line(
-    app: str, capsys: pytest.CaptureFixture[str], tmp_path: Path
-) -> None:
-    source = tmp_path / "stream.jsonl"
-    source.write_text(
-        f"{json.dumps({'content': 'a red wrench', 'metadata': {'sequence': 0}})}\nnot-json\n",
-        encoding="utf-8",
-    )
-
-    status, document, stderr = _run(
-        capsys,
-        "--app",
-        app,
-        "-q",
-        "add-stream",
-        f"@{source}",
-        "--memory-type",
-        "episodic",
-    )
-
-    assert status == EXIT_CODES[ValidationError.code]
-    assert document is None
-    assert "line 2" in cast(dict[str, str], stderr[0])["message"]
-    assert cast(dict[str, object], stderr[0])["subject"] == "contents[1]"
-    with Memory(tmp_path / "store", embedder=_Embedder()) as memory:
-        records = memory.list().items
-    assert [(record.content, record.metadata, record.memory_type) for record in records] == [
-        ("a red wrench", {"sequence": 0}, MemoryCategory.EPISODIC)
-    ]
-
-
 def test_a_second_owner_of_the_directory_exits_nine(
     app: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -605,7 +582,7 @@ def test_an_application_target_that_is_not_a_memory_exits_ten(
 
 @pytest.mark.parametrize(
     ("option", "value"),
-    (("--answerer", "openai"), ("--transcriber", "openai"), ("--timeout", "1")),
+    (("--minimum-relevance", "0.5"), ("--timeout", "1")),
 )
 def test_composition_specific_options_are_refused_by_other_compositions(
     option: str,
@@ -624,252 +601,113 @@ def test_explain_reports_the_composition_and_executes_nothing(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     store = tmp_path / "store"
-    status, document, _ = _run(
-        capsys, "--embedder", "openai", "--data-dir", str(store), "--explain", "-q", "reindex"
+    config = json.dumps(
+        {
+            "data_dir": str(store),
+            "embedding": {"provider": "openai", "model": "fixture-embed"},
+        }
     )
+    status, document, _ = _run(capsys, "--config", config, "--explain", "-q", "reindex")
     assert status == 0
     composition = cast(dict[str, object], document)
-    assert composition["source"] == "--embedder openai"
-    models = cast(dict[str, object], cast(dict[str, object], composition["embedder"])["models"])
-    assert models["embedder"] == DEFAULT_EMBEDDING_MODEL
+    assert composition["source"] == "--config"
+    assert composition["data_dir"] == str(store)
+    assert cast(dict[str, object], composition["config"])["embedding"]["model"] == "fixture-embed"  # type: ignore[index]
     assert not store.exists()
 
 
-# Recipes
-
-
-def test_recipes_pin_identity_to_the_constants_in_the_source() -> None:
-    assert recipes.names() == ("funasr", "openai")
-    assert recipes.describe("funasr")["models"] == {"transcriber": DEFAULT_FUNASR_MODEL_ID}
-    assert recipes.describe("openai:gpt-5-mini")["models"] == {
-        "embedder": "gpt-5-mini",
-        "answerer": "gpt-5-mini",
-        "transcriber": "gpt-5-mini",
-        "vision": "gpt-5-mini",
-    }
-    assert "OPENAI_API_KEY" in cast(str, recipes.describe("openai")["credential"])
-    assert recipes.describe("openai")["classes"] == {
-        "embedder": "sensemem.models.openai_embedding.OpenAIEmbedder",
-        "transcriber": "sensemem.models.openai_speech.OpenAITranscriber",
-        "answerer": "sensemem.models.openai_completion.OpenAICompletion",
-        "vision": "sensemem.models.openai_completion.OpenAICompletion",
-    }
-
-
-@pytest.mark.parametrize(
-    ("slot", "keyword"),
-    (("answerer", "answerer"), ("transcriber", "transcriber"), ("vision", "vision_describer")),
-)
-def test_backend_flags_reach_the_memory_they_compose(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slot: str, keyword: str
-) -> None:
-
-    sentinel = object()
-    captured: dict[str, object] = {}
-    # Parse before patching: _parser derives its defaults from Memory's own signature.
-    arguments = cli._parser().parse_args(
-        ["--data-dir", str(tmp_path), "--embedder", "openai", f"--{slot}", "openai", "list"]
-    )
-    monkeypatch.setattr(recipes, "embedder", lambda name, **kw: object())
-    monkeypatch.setattr(recipes, slot, lambda name, **kw: sentinel)
-    monkeypatch.setattr(cli, "Memory", lambda *args, **kwargs: captured.update(kwargs))
-
-    cli._open_memory(arguments)
-
-    assert captured[keyword] is sentinel
-
-
-def test_the_vision_recipe_declares_a_visual_capability_memory_accepts(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A describer inheriting the text-only generation default is rejected by Memory."""
-    monkeypatch.setattr(recipes, "_openai_client", _SdkClient)
-    describer = recipes.vision("openai")
-    try:
-        assert describer.vision_capabilities == frozenset({Modality.IMAGE})
-        declared = declared_capabilities(embedder=_Embedder(), vision_describer=describer)
-        assert declared.vision == frozenset({Modality.IMAGE})
-    finally:
-        describer.close()
-
-
-def test_every_recipe_slot_has_a_command_line_flag() -> None:
-    """Expose a construction flag for every supported model slot."""
-
-    flags = {action.dest for action in cli._parser()._actions}
-    assert set(cli._SLOTS) <= flags
-
-
-def test_recipes_return_an_object_the_caller_owns(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(recipes, "_openai_client", _SdkClient)
-    embedder = recipes.embedder("openai")
-    try:
-        assert embedder.embedding_model == DEFAULT_EMBEDDING_MODEL
-        assert embedder.embedding_dimension == 1536
-    finally:
-        embedder.close()
-
-
-class _SdkClient:
-    """Stands in for the SDK client recipes constructs, which needs a credential to build."""
-
-    def __init__(self) -> None:
-        self.closed = False
-        self.close_calls = 0
-
-    def close(self) -> None:
-        self.closed = True
-        self.close_calls += 1
-
-
-@pytest.mark.parametrize("slot", ("embedder", "answerer", "transcriber", "vision"))
-def test_a_recipe_closes_the_sdk_client_it_constructed(
-    slot: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    clients: list[_SdkClient] = []
-
-    def build() -> _SdkClient:
-        clients.append(_SdkClient())
-        return clients[-1]
-
-    monkeypatch.setattr(recipes, "_openai_client", build)
-    backend = getattr(recipes, slot)("openai")
-    assert [client.closed for client in clients] == [False]
-
-    backend.close()
-    backend.close()
-
-    # OpenAICompletion.close() leaves a caller-supplied client open; a recipe-built one is the
-    # recipe's, so the connection pool goes when the returned backend does.
-    assert [client.closed for client in clients] == [True]
-    assert [client.close_calls for client in clients] == [1]
-
-
-@pytest.mark.parametrize("entry", ("recipe", "config"))
-def test_failed_backend_construction_closes_the_created_client(
-    entry: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    client = _SdkClient()
-    monkeypatch.setattr(recipes, "_openai_client", lambda **_values: client)
-    with pytest.raises(ValidationError, match="embedding_model"):
-        if entry == "recipe":
-            monkeypatch.setattr(recipes, "_OPENAI_MODELS", {"embedder": ""})
-            recipes.embedder("openai")
-        else:
-            recipes._owned_openai(OpenAIEmbedder, embedding_model="")
-
-    assert client.close_calls == 1
-
-
-@pytest.mark.parametrize(
-    "name",
-    ("unknown", "jina-omni", "openai:", "funasr:x"),
-)
-def test_unknown_or_misused_recipe_names_are_rejected(name: str) -> None:
-    with pytest.raises(ValidationError):
-        recipes.describe(name)
-
-
-def test_a_recipe_cannot_fill_a_slot_it_does_not_serve() -> None:
-    with pytest.raises(ValidationError):
-        recipes.answerer("funasr")
-    with pytest.raises(ValidationError):
-        recipes.embedder("funasr")
-
-
-def test_failed_recipe_construction_closes_prior_backends(
+def test_config_composition_opens_memory_with_resolved_spec(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    embedder = _Embedder()
-    closed = []
-    monkeypatch.setattr(embedder, "close", lambda: closed.append("embedder"))
-    monkeypatch.setattr(recipes, "embedder", lambda name: embedder)
+    store = tmp_path / "store"
+    config = json.dumps({"embedding": {"provider": "openai"}})
+    captured: dict[str, object] = {}
 
-    def fail(name: str) -> None:
-        raise ValidationError("recipe construction failed")
+    class _FakeMemory:
+        def __enter__(self) -> _FakeMemory:
+            return self
 
-    monkeypatch.setattr(recipes, "answerer", fail)
-    status, document, errors = _run(
+        def __exit__(self, *_err: object) -> None:
+            return None
+
+        def list(self, *, limit: int = 100, cursor: str | None = None) -> Page:
+            del limit, cursor
+            return Page(items=(), next_cursor=None)
+
+    def fake_from_config(spec: object) -> _FakeMemory:
+        captured["spec"] = spec
+        return _FakeMemory()
+
+    monkeypatch.setattr(Memory, "from_config", staticmethod(fake_from_config))
+    status, out, _ = _run(
         capsys,
-        "--embedder",
-        "openai",
-        "--answerer",
-        "openai",
+        "--config",
+        config,
         "--data-dir",
-        str(tmp_path),
+        str(store),
+        "--minimum-relevance",
+        "0.25",
         "-q",
-        "add",
-        "source",
+        "list",
     )
-    assert status == EXIT_CODES["configuration_error"]
-    assert document is None and errors
-    assert closed == ["embedder"]
+    assert status == 0
+    assert out == {"items": [], "next_cursor": None}
+    assert captured["spec"].data_dir == store  # type: ignore[attr-defined]
+    assert captured["spec"].settings.minimum_relevance == 0.25  # type: ignore[attr-defined]
 
 
 def test_doctor_reports_a_failed_loader_without_writing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    def refuse(name: str, *, load: bool = False) -> object:
-        raise ImportError("no module named torchaudio", name="torchaudio")
+    def refuse(_spec: object) -> object:
+        raise ValidationError("composition failed")
 
-    monkeypatch.setattr(recipes, "transcriber", refuse)
+    monkeypatch.setattr(cli_module, "build_memory_composition", refuse)
     store = tmp_path / "store"
-    status, document, _ = _run(
-        capsys,
-        "--embedder",
-        "openai",
-        "--transcriber",
-        "funasr",
-        "--data-dir",
-        str(store),
-        "-q",
-        "doctor",
-    )
-    report = cast(dict[str, object], document)
-    composition = cast(dict[str, object], report["composition"])
-    transcriber = cast(dict[str, object], composition["transcriber"])
-    assert transcriber["loader"] == "failed"
-    assert transcriber["reason"] == "missing_dependency"
-    assert transcriber["detail"] == "torchaudio"
-    assert transcriber["probe"] == "import"
-    assert report["data_dir_state"] == "absent"
+    config = json.dumps({"data_dir": str(store), "embedding": {"provider": "openai"}})
+    status, _stdout, stderr = _run(capsys, "--config", config, "-q", "doctor")
+    assert status == EXIT_CODES["validation_error"]
+    envelope = cast(dict[str, object], stderr[0])
+    assert envelope["code"] == "validation_error"
     assert not store.exists()
-    assert status == 0
 
 
 def test_doctor_publishes_the_capability_document_without_opening_a_store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """/healthz, the MCP greeting, and doctor must render one document, not three views."""
-    monkeypatch.setattr(recipes, "embedder", lambda name, *, load=False: _Embedder())
-    store = tmp_path / "store"
-    _status, document, _ = _run(
-        capsys, "--embedder", "openai", "--data-dir", str(store), "-q", "doctor"
+
+    class _Built:
+        def __init__(self, plugins: MemoryPlugins) -> None:
+            self.plugins = plugins
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        cli_module,
+        "build_memory_composition",
+        lambda _spec: _Built(MemoryPlugins(embedder=_Embedder())),
     )
+    store = tmp_path / "store"
+    config = json.dumps({"data_dir": str(store), "embedding": {"provider": "openai"}})
+    status, document, _ = _run(capsys, "--config", config, "-q", "doctor")
+    assert status == 0
     report = cast(dict[str, object], document)
 
     assert report["capabilities"] == declared_capabilities(embedder=_Embedder()).document()
     assert "describe_vision" not in cast(
         list[str], cast(dict[str, object], report["capabilities"])["operations"]
     )
-    # Declared by the backend, so the summary neither opens nor creates the data directory.
     assert report["data_dir_state"] == "absent"
     assert not store.exists()
 
-    # Every probed slot reaches the summary: a composed backend doctor loaded but omitted here
-    # would be reported as a capability the deployment does not have.
-    monkeypatch.setattr(recipes, "vision", lambda name, *, load=False: _Describer())
-    _status, seeing, _ = _run(
-        capsys,
-        "--embedder",
-        "openai",
-        "--vision",
-        "openai",
-        "--data-dir",
-        str(store),
-        "-q",
-        "doctor",
+    monkeypatch.setattr(
+        cli_module,
+        "build_memory_composition",
+        lambda _spec: _Built(MemoryPlugins(embedder=_Embedder(), vision_describer=_Describer())),
     )
+    _status, seeing, _ = _run(capsys, "--config", config, "-q", "doctor")
     capabilities = cast(dict[str, object], cast(dict[str, object], seeing)["capabilities"])
     assert (
         capabilities
@@ -890,11 +728,10 @@ def test_doctor_sees_a_directory_another_process_owns(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     store = tmp_path / "store"
+    config = json.dumps({"data_dir": str(store), "embedding": {"provider": "openai"}})
     with Memory(store, embedder=_Embedder()):
-        _status, document, _ = _run(
-            capsys, "--embedder", "openai", "--data-dir", str(store), "-q", "--explain", "doctor"
-        )
-        assert cast(dict[str, object], document)["source"] == "--embedder openai"
+        _status, document, _ = _run(capsys, "--config", config, "-q", "--explain", "doctor")
+        assert cast(dict[str, object], document)["source"] == "--config"
         _status, report, _ = _run(
             capsys, "--url", "http://127.0.0.1:0", "-q", "--explain", "doctor"
         )
@@ -1076,25 +913,20 @@ def test_remote_mode_passes_the_cursor_through_unparsed(
     assert calls[0][1] == "http://owner:8000/v1/memories?limit=100&cursor=WyJ2MSIsIngiXQ"
 
 
-@pytest.mark.parametrize(
-    ("command", "operands"),
-    (
-        ("add-stream", ("[]",)),
-        ("add-many", ("[]",)),
-        ("pending-captures", ()),
-        ("reindex", ()),
-        ("optimize", ()),
-    ),
-)
-def test_operations_without_a_rest_route_exit_ten_remotely(
-    command: str, operands: tuple[str, ...], capsys: pytest.CaptureFixture[str]
+def test_remote_doctor_calls_healthz(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    status, stdout, stderr = _run(capsys, "--url", "http://owner:8000", "-q", command, *operands)
-    assert status == 10
-    assert stdout is None
-    envelope = cast(dict[str, object], stderr[0])
-    assert envelope["reason"] == "unsupported_in_remote_mode"
-    assert envelope["subject"] == command
+    def fake_urlopen(request: object, *, timeout: float) -> _Response:
+        del timeout
+        req = cast(Request, request)
+        assert req.full_url == "http://owner:8000/healthz"
+        return _Response(b'{"status":"ok","capabilities":{"operations":["search"]}}')
+
+    monkeypatch.setattr(api_client, "urlopen", fake_urlopen)
+    status, stdout, _stderr = _run(capsys, "--url", "http://owner:8000", "-q", "doctor")
+    assert status == 0
+    health = cast(dict[str, object], cast(dict[str, object], stdout)["health"])
+    assert health["capabilities"] == {"operations": ["search"]}
 
 
 def test_a_local_path_is_never_sent_to_a_remote_owner(
@@ -1229,51 +1061,171 @@ def test_remote_timeout_must_be_positive_and_finite(
     assert "--timeout" in capsys.readouterr().err
 
 
-def test_capture_settle_and_pending_captures_round_trip(
-    app: str, capsys: pytest.CaptureFixture[str]
+def test_defer_add_and_microkernel_local_commands(
+    app: str,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """The three capture-plane commands are one loop: what capture queues, settle drains."""
-    status, captured, _ = _run(capsys, "--app", app, "-q", "capture", "a red wrench on the bench")
+    status, deferred, _ = _run(
+        capsys, "--app", app, "-q", "add", "--defer", "a red wrench on the bench"
+    )
     assert status == 0
-    memory_id = cast(dict[str, object], captured)["id"]
+    memory_id = cast(dict[str, object], deferred)["id"]
+    assert isinstance(memory_id, str)
 
-    status, waiting, _ = _run(capsys, "--app", app, "-q", "pending-captures")
-    assert status == 0
-    pending = cast(dict[str, list[dict[str, object]]], waiting)["pending"]
-    assert len(pending) == 1
-    assert {key: value for key, value in pending[0].items() if key != "enqueued_at"} == {
-        "memory_id": memory_id,
-        "attempts": 0,
-        "last_error": None,
-        "awaiting": "enrichment",
+    status, fetched, _ = _run(capsys, "--app", app, "-q", "get", memory_id)
+    assert status == 0 and cast(dict[str, object], fetched)["id"] == memory_id
+
+    payload = base64.b64encode(b"frame-bytes").decode("ascii")
+    status, framed, _ = _run(
+        capsys,
+        "--app",
+        app,
+        "-q",
+        "ingest-frame",
+        "--stream-id",
+        "cam-1",
+        "--channel-id",
+        "video",
+        "--mono-ns",
+        "1000",
+        "--wall-utc-ns",
+        "10000",
+        "--media-type",
+        "image/jpeg",
+        "--payload-base64",
+        payload,
+    )
+    assert status == 0 and framed == {"ok": True}
+
+    status, flushed, _ = _run(capsys, "--app", app, "-q", "flush-evidence", "--stream-id", "cam-1")
+    assert status == 0 and "durable_watermarks_ns" in cast(dict[str, object], flushed)
+
+    status, clocks, _ = _run(capsys, "--app", app, "-q", "clocks")
+    assert status == 0 and "clocks" in cast(dict[str, object], clocks)
+
+    status, sealed, _ = _run(
+        capsys,
+        "--app",
+        app,
+        "-q",
+        "seal-span",
+        "--stream-id",
+        "cam-1",
+        "--mono-start-ns",
+        "1000",
+        "--mono-end-ns",
+        "2000",
+        "--span-id",
+        "span-cli-1",
+    )
+    assert status == 0 and cast(dict[str, object], sealed)["span_id"] == "span-cli-1"
+
+    status, window, _ = _run(
+        capsys,
+        "--app",
+        app,
+        "-q",
+        "load-window",
+        "cam-1",
+        "--mono-start-ns",
+        "1000",
+        "--mono-end-ns",
+        "2000",
+    )
+    assert status == 0 and "slices" in cast(dict[str, object], window)
+
+    status, boosted, _ = _run(
+        capsys, "--app", app, "-q", "boost-salience", "span-cli-1", "--delta", "0.5"
+    )
+    assert status == 0 and cast(dict[str, object], boosted)["boost_score"] == 0.5
+
+    status, retained, _ = _run(
+        capsys, "--app", app, "-q", "apply-retention", "--budget-bytes", "1000000"
+    )
+    assert status == 0 and cast(dict[str, object], retained)["demoted_warm"] == []
+
+    status, clusters, _ = _run(capsys, "--app", app, "-q", "clusters")
+    assert status == 0 and clusters == {"clusters": []}
+
+    status, plugins, _ = _run(capsys, "--app", app, "-q", "plugins")
+    assert status == 0 and plugins == {"plugins": []}
+
+    status, ctx_hits, _ = _run(capsys, "--app", app, "-q", "search-context", "--text", "red wrench")
+    assert status == 0 and "hits" in cast(dict[str, object], ctx_hits)
+
+    status, ctx_ans, _ = _run(capsys, "--app", app, "-q", "ask-context", "Where is the wrench?")
+    assert status == 0 and "abstained" in cast(dict[str, object], ctx_ans)
+
+
+def test_cli_microkernel_remote_commands(
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    remote_calls: list[tuple[str, str]] = []
+    bodies = {
+        "/v1/reindex": {"memories": 1},
+        "/v1/optimize": {"ok": True},
+        "/v1/streams/clocks": {"clocks": {}},
+        "/v1/claims?limit=100": {"claims": []},
+        "/v1/entities/clusters": {"clusters": []},
+        "/v1/plugins": {"plugins": []},
+        "/v1/recall/associative": {"hits": []},
+        "/v1/context/search": {"hits": []},
+        "/v1/context/ask": {"abstained": True, "answer": "I do not know.", "hits": []},
+        "/v1/retention/apply": {
+            "kept_hot": [],
+            "demoted_warm": [],
+            "deferred_unconsolidated": [],
+            "hot_bytes_after": 0,
+        },
     }
-    # Every CLI timestamp is UTC with a trailing Z, which fromisoformat only parses from
-    # 3.11 on, so the offset is normalised before the timezone is asserted.
-    enqueued_at = cast(str, pending[0]["enqueued_at"])
-    assert enqueued_at.endswith("Z")
-    assert datetime.fromisoformat(enqueued_at[:-1] + "+00:00").tzinfo is not None
 
-    status, settled, _ = _run(capsys, "--app", app, "-q", "settle")
-    assert status == 0 and settled == {"settled": 1}
+    class _RemoteResponse:
+        def __init__(self, body: object) -> None:
+            self._body = json.dumps(body).encode("utf-8")
 
-    status, drained, _ = _run(capsys, "--app", app, "-q", "pending-captures")
-    assert status == 0 and drained == {"pending": []}
-    # Settling is what makes a captured memory searchable.
-    _status, found, _ = _run(capsys, "--app", app, "-q", "search", "red wrench")
-    assert [hit["id"] for hit in cast(dict[str, list[dict[str, object]]], found)["hits"]] == [
-        memory_id
+        def read(self) -> bytes:
+            return self._body
+
+        def __enter__(self) -> _RemoteResponse:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def fake_urlopen(request: object, *, timeout: float) -> _RemoteResponse:
+        del timeout
+        req = cast(Request, request)
+        remote_calls.append((req.get_method(), req.full_url))
+        for suffix, payload in bodies.items():
+            if req.full_url.endswith(suffix):
+                return _RemoteResponse(payload)
+        return _RemoteResponse({"ok": True})
+
+    monkeypatch.setattr(api_client, "urlopen", fake_urlopen)
+    for argv in (
+        ("reindex",),
+        ("optimize",),
+        ("clocks",),
+        ("claims",),
+        ("clusters",),
+        ("plugins",),
+        ("associative-recall", "--text", "wrench"),
+        ("search-context", "--text", "wrench"),
+        ("ask-context", "Where is the wrench?"),
+        ("apply-retention", "--budget-bytes", "1024"),
+    ):
+        status, _out, _ = _run(capsys, "--url", "http://owner:8000", "-q", *argv)
+        assert status == 0
+    assert remote_calls == [
+        ("POST", "http://owner:8000/v1/reindex"),
+        ("POST", "http://owner:8000/v1/optimize"),
+        ("GET", "http://owner:8000/v1/streams/clocks"),
+        ("GET", "http://owner:8000/v1/claims"),
+        ("GET", "http://owner:8000/v1/entities/clusters"),
+        ("GET", "http://owner:8000/v1/plugins"),
+        ("POST", "http://owner:8000/v1/recall/associative"),
+        ("POST", "http://owner:8000/v1/context/search"),
+        ("POST", "http://owner:8000/v1/context/ask"),
+        ("POST", "http://owner:8000/v1/retention/apply"),
     ]
-
-
-def test_every_cli_timestamp_spells_utc_the_same_way() -> None:
-    """One instant has one spelling: pending-captures renders Z like capture."""
-    instant = datetime(2026, 3, 1, 12, tzinfo=timezone.utc)
-
-    class _Pending:
-        def pending_captures(self, **_: object) -> list[PendingCapture]:
-            return [PendingCapture(memory_id="memory-1", enqueued_at=instant)]
-
-    arguments = argparse.Namespace(limit=100, memory_ids=[])
-    pending = cli_module._pending_captures(cast(Memory, _Pending()), arguments)
-    row = cast(list[dict[str, object]], pending["pending"])[0]
-    assert row["enqueued_at"] == "2026-03-01T12:00:00Z"

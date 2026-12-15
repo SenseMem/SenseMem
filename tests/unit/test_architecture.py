@@ -12,7 +12,7 @@ SUBPACKAGES = frozenset({"api", "benchmarks", "infrastructure", "kernel", "model
 PURE_LEAVES = frozenset(
     {
         "sensemem.events",
-        "sensemem.stream_values",
+        "sensemem.plugin_abi",
         "sensemem._grounded_literals",
         "sensemem.evidence_ops",
         "sensemem.spatial",
@@ -306,11 +306,19 @@ def _all_imported_targets(path: Path) -> list[str]:
     return targets
 
 
-def test_live_window_and_boundary_have_no_sqlite_or_model_sdks() -> None:
+def test_microkernel_modules_have_no_model_sdks_or_api_imports() -> None:
     forbidden_prefixes = (
-        "sqlite3",
-        "sensemem.infrastructure.local.store",
-        "sensemem.models",
+        "sensemem.api",
+        "sensemem.benchmarks",
+        "sensemem.models.openai_agent",
+        "sensemem.models.openai_completion",
+        "sensemem.models.openai_embedding",
+        "sensemem.models.openai_speech",
+        "sensemem.models.sentence_transformers",
+        "sensemem.models.qwen3_vl_reranking",
+        "sensemem.models.vllm_reranking",
+        "sensemem.models.funasr",
+        "sensemem.models.opencv_face",
         "openai",
         "torch",
         "torchaudio",
@@ -322,7 +330,14 @@ def test_live_window_and_boundary_have_no_sqlite_or_model_sdks() -> None:
         "librosa",
         "soundfile",
     )
-    for rel in ("kernel/live_window.py", "kernel/boundary.py"):
+    for rel in (
+        "kernel/evidence_axis.py",
+        "kernel/claim_graph.py",
+        "kernel/plugin_runtime.py",
+        "kernel/salience_scheduler.py",
+        "kernel/unified_recall.py",
+        "kernel/memory_bridge.py",
+    ):
         targets = _all_imported_targets(SOURCE / rel)
         bad = [
             target

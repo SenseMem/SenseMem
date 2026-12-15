@@ -123,6 +123,15 @@ def printable_label(value: object, name: str, *, max_length: int = 255) -> str:
     return text
 
 
+def open_media_type(value: object) -> str:
+    if not isinstance(value, str):
+        raise ValidationError("media_type must be a concrete type/subtype")
+    normalized = value.strip().lower()
+    if MEDIA_TYPE_PATTERN.fullmatch(normalized) is None:
+        raise ValidationError("media_type must be a concrete type/subtype")
+    return normalized
+
+
 def media_type(value: object) -> str:
     if not isinstance(value, str):
         raise ValidationError("media_type must be an image, video, or audio media type")

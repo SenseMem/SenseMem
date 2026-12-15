@@ -6,10 +6,10 @@ import asyncio
 import base64
 import inspect
 import json
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
-from datetime import datetime, timedelta
+from datetime import datetime
 from threading import Event
 from typing import cast
 
@@ -48,7 +48,7 @@ from sensemem.exceptions import (
     ValidationError,
 )
 from sensemem.memory import Memory
-from sensemem.records import AnswerChunk, AnswerResult, MemoryRecord, Page, RetentionPolicy
+from sensemem.records import AnswerChunk, AnswerResult, MemoryRecord, Page
 from sensemem.spatial import ObservationContext, RetrievalScope
 from sensemem.types import AnswerPolicy, MemoryCategory, Modality
 
@@ -91,19 +91,21 @@ class FakeMemory(MemoryStub):
         metadata: Mapping[str, object] | None = None,
         memory_type: MemoryCategory = MemoryCategory.SEMANTIC,
         context: ObservationContext | None = None,
+        defer: bool = False,
     ) -> MemoryRecord:
         del context
         self._fail()
         copied_metadata = dict(metadata or {})
-        self.calls.append(("add", content, occurred_at, occurred_end, copied_metadata, memory_type))
+        op = "capture" if defer else "add"
+        self.calls.append((op, content, occurred_at, occurred_end, copied_metadata, memory_type))
         return _record(
             "memory_1",
             content if isinstance(content, str) else "Multimodal memory.",
             occurred_at=occurred_at,
             occurred_end=occurred_end,
             metadata=copied_metadata,
-            assets=() if isinstance(content, str) else (ASSET,),
-            modality=Modality.TEXT if isinstance(content, str) else Modality.IMAGE,
+            assets=() if (defer or isinstance(content, str)) else (ASSET,),
+            modality=Modality.TEXT if (defer or isinstance(content, str)) else Modality.IMAGE,
             memory_type=memory_type,
         )
 
@@ -116,8 +118,10 @@ class FakeMemory(MemoryStub):
         reference_at: datetime | None = None,
         scope: RetrievalScope | None = None,
         answer_policy: AnswerPolicy = "strict",
+        writeback: bool | None = None,
+        progressive_zoom: str | None = None,
     ) -> Generator[AnswerChunk, None, AnswerResult]:
-        del scope
+        del scope, writeback, progressive_zoom
         self._fail()
         self.calls.append(
             (
@@ -155,42 +159,9 @@ class FakeMemory(MemoryStub):
         self.calls.append(("delete", memory_id))
         return self.deleted
 
-    def capture(
-        self,
-        content: ContentInput,
-        *,
-        occurred_at: datetime | None = None,
-        occurred_end: datetime | None = None,
-        metadata: Mapping[str, object] | None = None,
-        memory_type: MemoryCategory = MemoryCategory.SEMANTIC,
-        context: ObservationContext | None = None,
-    ) -> MemoryRecord:
-        del context
+    def reindex(self) -> int:
         self._fail()
-        copied_metadata = dict(metadata or {})
-        self.calls.append(
-            ("capture", content, occurred_at, occurred_end, copied_metadata, memory_type)
-        )
-        return _record(
-            "memory_1",
-            content if isinstance(content, str) else "Multimodal memory.",
-            occurred_at=occurred_at,
-            occurred_end=occurred_end,
-            metadata=copied_metadata,
-            memory_type=memory_type,
-        )
-
-    def settle(
-        self,
-        *,
-        limit: int = 100,
-        max_attempts: int = 3,
-        memory_ids: Sequence[str] | None = None,
-    ) -> int:
-        self._fail()
-        self.calls.append(
-            ("settle", limit, max_attempts, tuple(memory_ids) if memory_ids else None)
-        )
+        self.calls.append(("reindex",))
         return 2
 
 
@@ -280,82 +251,116 @@ def test_resource_routes_map_the_public_memory_values() -> None:
     assert all(name not in serialized_schema for name in ("tenant_id", "user_id", "run_id"))
 
 
-def test_streaming_event_retention_and_entity_routes() -> None:
+def test_microkernel_evidence_claims_recall_and_plugin_routes() -> None:
     memory = FakeMemory()
-    wav_b64 = base64.b64encode(b"RIFF....WAVE").decode("ascii")
+    payload_b64 = base64.b64encode(b"frame-bytes").decode("ascii")
     with TestClient(create_app(memory=memory)) as client:
-        chunk_res = client.post(
-            "/v1/streams/chunk",
+        frame_res = client.post(
+            "/v1/streams/frames",
             json={
                 "stream_id": "cam-1",
-                "occurred_at": NOW.isoformat(),
-                "occurred_end": (NOW + timedelta(seconds=2)).isoformat(),
-                "text": "Entered kitchen",
-                "media": [{"data_base64": wav_b64, "media_type": "audio/wav", "name": "clip.wav"}],
-                "embedding": [1.0, 0.0],
+                "channel_id": "video",
+                "mono_ns": 1_000,
+                "wall_utc_ns": 10_000,
+                "media_type": "image/jpeg",
+                "payload_base64": payload_b64,
             },
         )
-        flush_res = client.post("/v1/streams/cam-1/flush")
-        compact_res = client.post(
-            "/v1/events/compact",
-            json={"stream_id": "cam-1", "episode_gap_seconds": 120.0, "min_atomic_per_episode": 2},
+        flush_res = client.post("/v1/streams/flush", json={"stream_id": "cam-1"})
+        clocks_res = client.get("/v1/streams/clocks")
+        window_res = client.post(
+            "/v1/streams/cam-1/window",
+            json={"mono_start_ns": 1_000, "mono_end_ns": 2_000, "channels": ["imu"]},
         )
-        timeline_res = client.get(
-            "/v1/timeline",
-            params={"level": "atomic", "stream_id": "cam-1", "include_live": True, "limit": 10},
-        )
-        events_search = client.post(
-            "/v1/events/search",
-            json={"query": "kitchen", "level": "atomic", "stream_id": "cam-1", "limit": 5},
-        )
-        live_res = client.get("/v1/live-window", params={"stream_id": "cam-1"})
-        zoom_res = client.post(
-            "/v1/events/event_1/zoom",
-            json={"start_ms": 0, "end_ms": 1000, "resolution": "clip", "fps": 2.0, "max_frames": 4},
-        )
-        operate_res = client.post(
-            "/v1/operate",
+        seal_res = client.post(
+            "/v1/spans/seal",
             json={
-                "operation": {"operation": "count"},
-                "evidence_ids": ["event_1"],
-                "query": "how many",
+                "stream_id": "cam-1",
+                "mono_start_ns": 1_000,
+                "mono_end_ns": 2_000,
+                "span_id": "span_1",
+                "initial_surprise": 0.4,
             },
         )
-        retention_res = client.post(
-            "/v1/retention/apply",
-            json={"max_hot_bytes": 1024, "now": NOW.isoformat()},
+        zoom_res = client.post(
+            "/v1/spans/span_1/zoom", json={"plugin_ids": ["sensemem.builtin.ocr"]}
         )
-        put_entity = client.put(
-            "/v1/entities/entity_1",
-            json={"label": "Ann", "state": {"role": "visitor"}},
+        salience_res = client.post(
+            "/v1/spans/span_1/salience",
+            json={"delta": 0.5, "related_span_ids": ["span_0"], "decay": 0.5},
         )
-        list_entities = client.get("/v1/entities", params={"limit": 10})
-        get_entity = client.get("/v1/entities/entity_1")
-        del_entity = client.delete("/v1/entities/entity_1")
+        retention_res = client.post("/v1/retention/apply", json={"budget_bytes": 1024})
+        backfill_res = client.post(
+            "/v1/backfill/step", json={"max_steps": 5, "respect_budget": True}
+        )
+        claims_res = client.get("/v1/claims", params={"subject_id": "entity_1", "status": "active"})
+        claim_view_res = client.get(
+            "/v1/claims/view", params={"subject_id": "entity_1", "predicate": "role"}
+        )
+        counter_res = client.post(
+            "/v1/claims/counter-evidence",
+            json={"source_id": "src_1", "target_claim_ids": ["claim_1"], "reason": "contradiction"},
+        )
+        clusters_res = client.get("/v1/entities/clusters")
+        assoc_res = client.post(
+            "/v1/recall/associative",
+            json={"text": "toolbox", "place": "workshop", "limit": 5},
+        )
+        ctx_search_res = client.post(
+            "/v1/context/search",
+            json={"query": {"text": "toolbox", "limit": 5}},
+        )
+        ctx_ask_res = client.post(
+            "/v1/context/ask",
+            json={"question": "Where is the toolbox?"},
+        )
+        plugins_res = client.get("/v1/plugins")
+        breaker_res = client.get("/v1/plugins/sensemem.builtin.ocr/breaker")
+        run_plugin_res = client.post(
+            "/v1/plugins/sensemem.builtin.ocr/spans/span_1/run",
+            json={"tier": "seal_time"},
+        )
+        revoke_res = client.post(
+            "/v1/plugins/sensemem.builtin.ocr/revoke",
+            json={"reason": "plugin_unloaded"},
+        )
 
-    assert chunk_res.status_code == 200
-    assert chunk_res.json()["snapshot"]["stream_id"] == "cam-1"
-    assert flush_res.status_code == 200
-    assert flush_res.json()["sealed"]["id"] == "event_1"
-    assert compact_res.status_code == 200 and compact_res.json()["episodes_created"] == 1
-    assert timeline_res.status_code == 200 and timeline_res.json()["entries"][0]["id"] == "event_1"
-    assert events_search.status_code == 200 and events_search.json()["hits"][0]["id"] == "memory_1"
-    assert live_res.status_code == 200 and live_res.json()["snapshots"][0]["stream_id"] == "cam-1"
-    assert zoom_res.status_code == 200
-    assert zoom_res.json()["event_id"] == "event_1"
-    assert zoom_res.json()["assets"][0]["data_base64"] == base64.b64encode(b"clip").decode("ascii")
-    assert operate_res.status_code == 200 and operate_res.json()["answer"] == "1"
-    assert retention_res.status_code == 200 and retention_res.json()["demoted_to_warm"] == 1
-    assert put_entity.status_code == 200 and put_entity.json()["label"] == "Ann"
-    assert list_entities.status_code == 200 and len(list_entities.json()["entities"]) == 1
-    assert get_entity.status_code == 200 and get_entity.json()["entity_id"] == "entity_1"
-    assert del_entity.status_code == 200 and del_entity.json() == {"deleted": True}
-    assert any(
-        call[0] == "apply_retention"
-        and call[1] == RetentionPolicy(max_hot_bytes=1024)
-        and call[2] == NOW
-        for call in memory.calls
+    assert frame_res.status_code == 200 and frame_res.json() == {"ok": True}
+    assert flush_res.status_code == 200 and flush_res.json()["sensor_chunks_committed"] == 2
+    assert (
+        clocks_res.status_code == 200
+        and clocks_res.json()["clocks"]["cam-1"]["watermark_ns"] == 1_000_000
     )
+    assert window_res.status_code == 200 and "imu" in window_res.json()["slices"]
+    assert seal_res.status_code == 200 and seal_res.json()["span_id"] == "span_1"
+    assert zoom_res.status_code == 200 and zoom_res.json()["results"][0]["ok"] is True
+    assert salience_res.status_code == 200 and salience_res.json()["boost_score"] == 0.5
+    assert retention_res.status_code == 200 and retention_res.json()["demoted_warm"] == ["span_0"]
+    assert backfill_res.status_code == 200 and backfill_res.json()["executed"] == 1
+    assert claims_res.status_code == 200 and claims_res.json()["claims"][0]["claim_id"] == "claim_1"
+    assert claim_view_res.status_code == 200 and claim_view_res.json()["value"] == {
+        "role": "engineer"
+    }
+    assert counter_res.status_code == 200 and counter_res.json()["revoked_claim_ids"] == ["claim_1"]
+    assert (
+        clusters_res.status_code == 200 and clusters_res.json()["clusters"][0]["label"] == "Alice"
+    )
+    assert assoc_res.status_code == 200 and assoc_res.json()["hits"][0]["span_id"] == "span_1"
+    assert (
+        ctx_search_res.status_code == 200
+        and ctx_search_res.json()["hits"][0]["span_id"] == "span_1"
+    )
+    assert ctx_ask_res.status_code == 200 and ctx_ask_res.json()["answer"] == "The toolbox is blue."
+    assert (
+        plugins_res.status_code == 200
+        and plugins_res.json()["plugins"][0]["plugin_id"] == "sensemem.builtin.ocr"
+    )
+    assert breaker_res.status_code == 200 and breaker_res.json()["breaker"]["state"] == "closed"
+    assert (
+        run_plugin_res.status_code == 200
+        and run_plugin_res.json()["plugin_id"] == "sensemem.builtin.ocr"
+    )
+    assert revoke_res.status_code == 200 and revoke_res.json()["revoked_claim_ids"] == ["claim_1"]
 
 
 def test_answer_stream_sends_deltas_then_one_grounded_result_with_transport_timing() -> None:
@@ -393,6 +398,54 @@ def test_answer_stream_sends_deltas_then_one_grounded_result_with_transport_timi
     assert time_to_headers <= time_to_body <= total
 
 
+def test_answer_stream_sends_status_events_without_mixing_them_into_answer_text() -> None:
+    class ZoomingMemory(FakeMemory):
+        def ask_stream(
+            self,
+            question: ContentInput,
+            *,
+            limit: int = 5,
+            memory_type: MemoryCategory | None = None,
+            reference_at: datetime | None = None,
+            scope: RetrievalScope | None = None,
+            answer_policy: AnswerPolicy = "strict",
+            writeback: bool | None = None,
+            progressive_zoom: str | None = None,
+        ) -> Generator[AnswerChunk, None, AnswerResult]:
+            del (
+                question,
+                limit,
+                memory_type,
+                reference_at,
+                scope,
+                answer_policy,
+                writeback,
+                progressive_zoom,
+            )
+            result = AnswerResult(answer="It is blue.", hits=(_hit(),))
+            yield AnswerChunk(status="zooming")
+            yield AnswerChunk(text="It is blue.")
+            yield AnswerChunk(result=result)
+            return result
+
+    with TestClient(create_app(memory=ZoomingMemory())) as client:
+        response = client.post("/v1/ask/stream", json={"question": "What color is it?"})
+
+    assert response.status_code == 200
+    events = [
+        (block.split("\n", 1)[0], json.loads(block.split("data: ", 1)[1]))
+        for block in response.text.strip().split("\n\n")
+    ]
+    assert [name for name, _payload in events] == [
+        "event: status",
+        "event: delta",
+        "event: result",
+    ]
+    assert events[0][1] == {"status": "zooming"}
+    assert events[1][1] == {"text": "It is blue."}
+    assert events[2][1]["answer"] == "It is blue."
+
+
 def test_answer_stream_failure_before_first_delta_keeps_the_json_error_contract() -> None:
     failure = ModelError("provider is busy", reason="rate_limited", stage="generate")
     provider = TracerProvider()
@@ -427,8 +480,19 @@ def test_answer_stream_failure_after_a_delta_ends_with_an_error_event() -> None:
             reference_at: datetime | None = None,
             scope: RetrievalScope | None = None,
             answer_policy: AnswerPolicy = "strict",
+            writeback: bool | None = None,
+            progressive_zoom: str | None = None,
         ) -> Generator[AnswerChunk, None, AnswerResult]:
-            del question, limit, memory_type, reference_at, scope, answer_policy
+            del (
+                question,
+                limit,
+                memory_type,
+                reference_at,
+                scope,
+                answer_policy,
+                writeback,
+                progressive_zoom,
+            )
             yield AnswerChunk(text="partial answer")
             failure = ModelError(
                 "generation request failed", reason="rate_limited", stage="generate"
@@ -475,8 +539,19 @@ async def test_answer_stream_closes_after_the_transport_send_fails(
             reference_at: datetime | None = None,
             scope: RetrievalScope | None = None,
             answer_policy: AnswerPolicy = "strict",
+            writeback: bool | None = None,
+            progressive_zoom: str | None = None,
         ) -> Generator[AnswerChunk, None, AnswerResult]:
-            del question, limit, memory_type, reference_at, scope, answer_policy
+            del (
+                question,
+                limit,
+                memory_type,
+                reference_at,
+                scope,
+                answer_policy,
+                writeback,
+                progressive_zoom,
+            )
             result = AnswerResult(answer="answer")
             try:
                 yield AnswerChunk(text="answer")
@@ -765,7 +840,7 @@ def test_memory_routes_are_sync_for_fastapi_threadpool_execution() -> None:
     ]
 
     assert routes
-    assert len(routes) == 24
+    assert len(routes) == 33
     assert {
         route.operation_id for route in routes if inspect.iscoroutinefunction(route.endpoint)
     } == {"askStream"}
@@ -798,7 +873,11 @@ def test_old_isolation_fields_are_rejected_without_echoing_values(field: str) ->
             "occurred_at",
         ),
         ("/v1/search", {"query": "memory", "limit": 101}, "limit"),
-        ("/v1/events/event_1/zoom", {"start_ms": 100, "end_ms": 50}, "end_ms"),
+        (
+            "/v1/spans/seal",
+            {"stream_id": "cam-1", "mono_start_ns": 100, "mono_end_ns": 50},
+            "mono_end_ns",
+        ),
     ],
 )
 def test_request_boundaries_are_strict(
@@ -945,15 +1024,17 @@ def test_health_reports_the_live_composition() -> None:
         "vision_model": None,
         "face_model": None,
         "speaker_recognition": True,
+        "embedding_spaces": [],
+        "dynamic_capabilities": [],
         "operations": [
-            "apply_retention",
+            "apply_evidence_retention",
             "ask",
-            "browse_timeline",
-            "compact_events",
-            "live_window",
-            "operate",
-            "search_events",
-            "zoom_in",
+            "ask_context",
+            "associative_recall",
+            "search",
+            "search_context",
+            "step_backfill",
+            "zoom_evidence_span",
         ],
     }
 
@@ -1106,7 +1187,7 @@ def test_search_keeps_its_default_shape_and_explains_an_empty_result() -> None:
     ]
 
 
-def test_capture_and_settle_routes_reach_the_sdk() -> None:
+def test_capture_and_maintenance_routes_reach_the_sdk() -> None:
     memory = FakeMemory()
 
     with TestClient(create_app(memory=memory)) as client:
@@ -1114,17 +1195,15 @@ def test_capture_and_settle_routes_reach_the_sdk() -> None:
             "/v1/memories/capture",
             json={"content": "The spare key is in the blue toolbox.", "metadata": {"room": "hall"}},
         )
-        settled = client.post(
-            "/v1/memories/settle",
-            json={"limit": 10, "max_attempts": 5, "memory_ids": ["memory_1", "memory_2"]},
-        )
-        settled_defaults = client.post("/v1/memories/settle", json={})
+        reindexed = client.post("/v1/reindex")
+        optimized = client.post("/v1/optimize")
 
     assert captured.status_code == 201
     assert captured.json()["content"] == "The spare key is in the blue toolbox."
-    assert settled.status_code == 200
-    assert settled.json() == {"settled": 2}
-    assert settled_defaults.json() == {"settled": 2}
+    assert reindexed.status_code == 200
+    assert reindexed.json() == {"memories": 2}
+    assert optimized.status_code == 200
+    assert optimized.json() == {"ok": True}
     assert memory.calls == [
         (
             "capture",
@@ -1134,8 +1213,8 @@ def test_capture_and_settle_routes_reach_the_sdk() -> None:
             {"room": "hall"},
             MemoryCategory.SEMANTIC,
         ),
-        ("settle", 10, 5, ("memory_1", "memory_2")),
-        ("settle", 100, 3, None),
+        ("reindex",),
+        ("optimize",),
     ]
 
 

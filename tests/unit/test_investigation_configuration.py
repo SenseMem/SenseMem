@@ -7,26 +7,18 @@ from pathlib import Path
 from typing import Literal, cast
 
 import httpx2 as httpx
+import openai
 import pytest
 from _feature_support import TinyEmbedder
 from openai import OpenAI
 from pydantic import ValidationError as PydanticValidationError
 
 import sensemem.configuration as configuration
-import sensemem.recipes as recipes
 from sensemem import Memory, MemorySpec, Modality, ModelInput, SearchHit, ValidationError
 from sensemem.benchmarks.eval_config import evaluation_memory_config
 from sensemem.benchmarks.model_config import ModelConfig
 from sensemem.models.base import GenerationBackend
 from sensemem.models.openai_completion import OpenAICompletion
-
-
-@pytest.mark.parametrize("value", [0, 33, True, "6"])
-def test_investigation_query_limit_is_strict_and_bounded(value: object) -> None:
-    with pytest.raises(PydanticValidationError):
-        MemorySpec.model_validate(
-            {"embedding": {"provider": "openai"}, "settings": {"recall_max_queries": value}}
-        )
 
 
 def test_structured_answer_controls_map_to_the_generation_adapter(
@@ -39,7 +31,7 @@ def test_structured_answer_controls_map_to_the_generation_adapter(
         captured.update(values)
         return marker
 
-    monkeypatch.setattr(recipes, "_owned_openai", build)
+    monkeypatch.setattr(configuration, "_owned_openai", build)
     config = configuration.OpenAIGenerationConfig(
         provider="openai", answer_format="structured", source_metadata_key="document_id"
     )
@@ -80,7 +72,7 @@ def test_declarative_structured_adapter_constructs_and_binds_custom_source_ids(
         client = OpenAI(
             api_key="fixture", base_url="https://fixture.test/v1", http_client=transport
         )
-        monkeypatch.setattr(recipes, "_openai_client", lambda **_values: client)
+        monkeypatch.setattr(openai, "OpenAI", lambda **_values: client)
         adapter = configuration._build_generation(
             configuration.OpenAIGenerationConfig(
                 provider="openai",
@@ -163,12 +155,12 @@ def test_reranker_is_an_owned_optional_declarative_backend(
             "data_dir": tmp_path,
             "embedding": {"provider": "openai"},
             "reranking": reranking,
-            "settings": {"recall_max_queries": 4},
+            "settings": {"evidence_budget_chars": 4000},
         }
     )
     composition = configuration.build_memory_composition(config)
     assert isinstance(composition.plugins.reranker, Reranker)
-    assert composition.settings.recall_max_queries == 4
+    assert composition.settings.evidence_budget_chars == 4000
     composition.close()
     assert closed == ["reranker"]
     expected: dict[str, object] = {

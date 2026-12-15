@@ -1,4 +1,4 @@
-"""The current SQLite schema (v26) and its structural validation for SenseMem 2.0."""
+"""The current SQLite schema (v31) and its structural validation for SenseMem."""
 
 from __future__ import annotations
 
@@ -7,280 +7,219 @@ import sqlite3
 from sensemem.infrastructure.local.store._codec import row_text
 from sensemem.infrastructure.local.store.errors import UnsupportedSchemaError
 
-SCHEMA_VERSION = 26
+SCHEMA_VERSION = 31
 
 
 REQUIRED_TABLES = frozenset(
     {
-        "memory_records",
-        "memory_sources",
-        "media_assets",
-        "memory_assets",
-        "embeddings",
-        "embedding_text_selectors",
-        "embedding_text_span_pieces",
-        "search_index_queue",
-        "capture_queue",
-        "entities",
-        "entity_exemplars",
-        "speech_analyses",
-        "speech_segments",
-        "face_analyses",
-        "face_observations",
-        "visual_descriptions",
         "store_metadata",
+        "evidence_blobs",
+        "channels",
+        "sensor_chunks",
+        "event_spans",
+        "span_blobs",
+        "channel_rollups",
+        "clock_offsets",
+        "plugin_breakers",
+        "claims",
+        "claim_edges",
+        "claim_status_log",
+        "claim_views",
+        "claims_fts",
+        "span_salience",
+        "backfill_queue",
+        "embeddings",
     }
 )
 
 
-_TEXT_SELECTOR_SCHEMA = """
-CREATE TABLE embedding_text_selectors (
-    embedding_id TEXT NOT NULL REFERENCES embeddings (embedding_id) ON DELETE CASCADE,
-    selector_position INTEGER NOT NULL CHECK (selector_position >= 0),
-    parent_content_sha256 TEXT NOT NULL CHECK (
-        length(parent_content_sha256) = 64
-        AND parent_content_sha256 NOT GLOB '*[^0-9a-f]*'
-    ),
-    embedding_input_sha256 TEXT NOT NULL CHECK (
-        length(embedding_input_sha256) = 64
-        AND embedding_input_sha256 NOT GLOB '*[^0-9a-f]*'
-    ),
-    recipe_version TEXT NOT NULL CHECK (length(trim(recipe_version)) > 0),
-    PRIMARY KEY (embedding_id, selector_position)
-);
-
-CREATE TABLE embedding_text_span_pieces (
-    embedding_id TEXT NOT NULL,
-    selector_position INTEGER NOT NULL,
-    piece_position INTEGER NOT NULL CHECK (piece_position >= 0),
-    role TEXT NOT NULL CHECK (role IN ('context', 'body')),
-    start_codepoint INTEGER NOT NULL CHECK (start_codepoint >= 0),
-    end_codepoint INTEGER NOT NULL CHECK (end_codepoint > start_codepoint),
-    piece_sha256 TEXT NOT NULL CHECK (
-        length(piece_sha256) = 64
-        AND piece_sha256 NOT GLOB '*[^0-9a-f]*'
-    ),
-    PRIMARY KEY (embedding_id, selector_position, piece_position),
-    FOREIGN KEY (embedding_id, selector_position)
-      REFERENCES embedding_text_selectors (embedding_id, selector_position) ON DELETE CASCADE
-);
-"""
-
-
-_ASSET_SCHEMA = """
-CREATE TABLE media_assets (
-    asset_id TEXT PRIMARY KEY,
-    modality TEXT NOT NULL CHECK (modality IN ('image', 'video', 'audio')),
-    mime_type TEXT NOT NULL CHECK (length(trim(mime_type)) > 0),
+_EVIDENCE_AXIS_SCHEMA = """
+CREATE TABLE evidence_blobs (
+    blob_id TEXT PRIMARY KEY,
+    media_type TEXT NOT NULL CHECK (instr(media_type, '/') > 1),
     size_bytes INTEGER NOT NULL CHECK (size_bytes > 0),
     sha256 TEXT NOT NULL UNIQUE CHECK (
         length(sha256) = 64
         AND sha256 NOT GLOB '*[^0-9a-f]*'
-        AND asset_id = sha256
+        AND blob_id = sha256
     ),
     relative_path TEXT NOT NULL UNIQUE CHECK (length(trim(relative_path)) > 0),
-    name TEXT,
-    transcript TEXT,
     retention_tier TEXT NOT NULL DEFAULT 'hot' CHECK (retention_tier IN ('hot', 'warm', 'cold')),
-    duration_ms INTEGER CHECK (duration_ms IS NULL OR duration_ms >= 0),
-    keyframe_index_json TEXT,
-    parent_asset_id TEXT REFERENCES media_assets (asset_id) ON DELETE SET NULL,
-    created_at TEXT NOT NULL,
-    CHECK (name IS NULL OR length(trim(name)) > 0)
+    parent_blob_id TEXT REFERENCES evidence_blobs (blob_id) ON DELETE SET NULL,
+    created_at_ns INTEGER NOT NULL CHECK (created_at_ns >= 0)
 );
 
-CREATE INDEX media_assets_tier_idx ON media_assets (retention_tier, created_at, asset_id);
+CREATE TABLE channels (
+    stream_id TEXT NOT NULL CHECK (length(trim(stream_id)) > 0),
+    channel_id TEXT NOT NULL CHECK (length(trim(channel_id)) > 0),
+    media_type TEXT NOT NULL CHECK (instr(media_type, '/') > 1),
+    sample_rate_hz REAL CHECK (sample_rate_hz IS NULL OR sample_rate_hz > 0.0),
+    axis_count INTEGER CHECK (axis_count IS NULL OR axis_count > 0),
+    dtype TEXT,
+    backpressure_policy TEXT NOT NULL DEFAULT 'drop_oldest'
+        CHECK (backpressure_policy IN ('drop_oldest', 'drop_non_keyframe', 'spill_wal', 'reject')),
+    PRIMARY KEY (stream_id, channel_id)
+);
 
-CREATE TABLE memory_assets (
-    memory_id TEXT NOT NULL REFERENCES memory_records (memory_id) ON DELETE CASCADE,
+CREATE TABLE sensor_chunks (
+    chunk_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    stream_id TEXT NOT NULL CHECK (length(trim(stream_id)) > 0),
+    channel_id TEXT NOT NULL CHECK (length(trim(channel_id)) > 0),
+    mono_start_ns INTEGER NOT NULL CHECK (mono_start_ns >= 0),
+    mono_end_ns INTEGER NOT NULL CHECK (mono_end_ns >= mono_start_ns),
+    wall_start_ns INTEGER NOT NULL CHECK (wall_start_ns >= 0),
+    sample_count INTEGER NOT NULL CHECK (sample_count >= 1),
+    late INTEGER NOT NULL DEFAULT 0 CHECK (late IN (0, 1)),
+    payload_blob BLOB NOT NULL,
+    wall_blob BLOB NOT NULL,
+    FOREIGN KEY (stream_id, channel_id) REFERENCES channels (stream_id, channel_id)
+);
+
+CREATE INDEX sensor_chunks_mono_idx
+    ON sensor_chunks (stream_id, channel_id, mono_start_ns, mono_end_ns);
+
+CREATE TABLE event_spans (
+    span_id TEXT PRIMARY KEY CHECK (length(trim(span_id)) > 0),
+    stream_id TEXT NOT NULL CHECK (length(trim(stream_id)) > 0),
+    mono_start_ns INTEGER NOT NULL CHECK (mono_start_ns >= 0),
+    mono_end_ns INTEGER NOT NULL CHECK (mono_end_ns >= mono_start_ns),
+    wall_start_ns INTEGER NOT NULL CHECK (wall_start_ns >= 0),
+    wall_end_ns INTEGER NOT NULL CHECK (wall_end_ns >= 0),
+    retention_tier TEXT NOT NULL DEFAULT 'hot' CHECK (retention_tier IN ('hot', 'warm', 'cold')),
+    consolidated INTEGER NOT NULL DEFAULT 0 CHECK (consolidated IN (0, 1)),
+    created_at_ns INTEGER NOT NULL CHECK (created_at_ns >= 0)
+);
+
+CREATE INDEX event_spans_mono_idx ON event_spans (stream_id, mono_start_ns, mono_end_ns);
+
+CREATE TABLE span_blobs (
+    span_id TEXT NOT NULL REFERENCES event_spans (span_id) ON DELETE CASCADE,
     position INTEGER NOT NULL CHECK (position >= 0),
-    asset_id TEXT NOT NULL REFERENCES media_assets (asset_id) ON DELETE RESTRICT,
-    start_ms INTEGER CHECK (start_ms IS NULL OR start_ms >= 0),
-    end_ms INTEGER CHECK (
-        end_ms IS NULL OR (start_ms IS NOT NULL AND end_ms > start_ms)
-    ),
-    PRIMARY KEY (memory_id, position)
+    blob_id TEXT NOT NULL REFERENCES evidence_blobs (blob_id) ON DELETE RESTRICT,
+    channel_id TEXT NOT NULL DEFAULT '',
+    mono_start_ns INTEGER NOT NULL CHECK (mono_start_ns >= 0),
+    mono_end_ns INTEGER NOT NULL CHECK (mono_end_ns >= mono_start_ns),
+    PRIMARY KEY (span_id, position)
 );
 
-CREATE INDEX memory_assets_asset_idx ON memory_assets (asset_id);
+CREATE TABLE channel_rollups (
+    span_id TEXT NOT NULL REFERENCES event_spans (span_id) ON DELETE CASCADE,
+    channel_id TEXT NOT NULL CHECK (length(trim(channel_id)) > 0),
+    mean_json TEXT NOT NULL CHECK (json_valid(mean_json)),
+    std_json TEXT NOT NULL CHECK (json_valid(std_json)),
+    min_json TEXT NOT NULL CHECK (json_valid(min_json)),
+    max_json TEXT NOT NULL CHECK (json_valid(max_json)),
+    p95_json TEXT NOT NULL CHECK (json_valid(p95_json)),
+    summary_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(summary_json)),
+    PRIMARY KEY (span_id, channel_id)
+);
+
+CREATE TABLE clock_offsets (
+    stream_id TEXT NOT NULL CHECK (length(trim(stream_id)) > 0),
+    mono_ns INTEGER NOT NULL CHECK (mono_ns >= 0),
+    offset_ns INTEGER NOT NULL,
+    PRIMARY KEY (stream_id, mono_ns)
+);
+
+CREATE TABLE plugin_breakers (
+    plugin_id TEXT PRIMARY KEY CHECK (length(trim(plugin_id)) > 0),
+    state TEXT NOT NULL DEFAULT 'closed' CHECK (state IN ('closed', 'open', 'half_open')),
+    consecutive_failures INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_failures >= 0),
+    opened_at_ns INTEGER,
+    total_calls INTEGER NOT NULL DEFAULT 0 CHECK (total_calls >= 0),
+    total_timeouts INTEGER NOT NULL DEFAULT 0 CHECK (total_timeouts >= 0),
+    latency_ewma_ms REAL NOT NULL DEFAULT 0.0 CHECK (latency_ewma_ms >= 0.0)
+);
 """
 
 
-_INDEX_TRIGGERS = """
-CREATE TRIGGER embeddings_queue_insert
-AFTER INSERT ON embeddings
-BEGIN
-    INSERT INTO search_index_queue (embedding_id, action, enqueued_at)
-    VALUES (NEW.embedding_id, 'upsert', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
-END;
-
-CREATE TRIGGER embeddings_queue_update
-AFTER UPDATE ON embeddings
-BEGIN
-    INSERT INTO search_index_queue (embedding_id, action, enqueued_at)
-    VALUES (NEW.embedding_id, 'upsert', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
-END;
-
-CREATE TRIGGER embeddings_queue_delete
-AFTER DELETE ON embeddings
-BEGIN
-    INSERT INTO search_index_queue (embedding_id, action, enqueued_at)
-    VALUES (OLD.embedding_id, 'delete', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'));
-END;
-"""
-
-
-_ENTITY_SCHEMA = """
-CREATE TABLE entities (
-    entity_id TEXT PRIMARY KEY CHECK (length(trim(entity_id)) > 0),
-    label TEXT CHECK (label IS NULL OR length(trim(label)) > 0),
-    state_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(state_json)),
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL CHECK (updated_at >= created_at)
+_CLAIM_GRAPH_AND_SCHEDULER_SCHEMA = """
+CREATE TABLE claims (
+    claim_id TEXT PRIMARY KEY CHECK (length(trim(claim_id)) > 0),
+    kind TEXT NOT NULL CHECK (length(trim(kind)) > 0),
+    subject_id TEXT NOT NULL CHECK (length(trim(subject_id)) > 0),
+    predicate TEXT NOT NULL CHECK (length(trim(predicate)) > 0),
+    object_json TEXT NOT NULL CHECK (json_valid(object_json)),
+    plugin_id TEXT NOT NULL CHECK (length(trim(plugin_id)) > 0),
+    plugin_version TEXT NOT NULL CHECK (length(trim(plugin_version)) > 0),
+    confidence REAL NOT NULL CHECK (confidence >= 0.0 AND confidence <= 1.0),
+    evidence_refs TEXT NOT NULL CHECK (json_valid(evidence_refs)),
+    valid_from_ns INTEGER NOT NULL CHECK (valid_from_ns >= 0),
+    valid_until_ns INTEGER CHECK (valid_until_ns IS NULL OR valid_until_ns >= valid_from_ns),
+    known_at_ns INTEGER NOT NULL CHECK (known_at_ns >= 0),
+    status TEXT NOT NULL DEFAULT 'active'
+        CHECK (status IN ('active', 'contested', 'retracted', 'plugin_revoked')),
+    epoch INTEGER NOT NULL CHECK (epoch >= 1)
 );
 
-CREATE TABLE entity_exemplars (
-    entity_id TEXT NOT NULL REFERENCES entities (entity_id) ON DELETE CASCADE,
-    modality TEXT NOT NULL CHECK (modality IN ('face', 'voice')),
-    position INTEGER NOT NULL CHECK (position >= 0),
-    model_id TEXT NOT NULL CHECK (length(trim(model_id)) > 0),
-    space_id TEXT NOT NULL CHECK (length(trim(space_id)) > 0),
-    dimension INTEGER NOT NULL CHECK (dimension > 0),
-    vector BLOB NOT NULL CHECK (length(vector) = dimension * 4),
-    created_at TEXT NOT NULL,
-    PRIMARY KEY (entity_id, modality, position)
+CREATE INDEX claims_plugin_idx ON claims (plugin_id, plugin_version, status);
+CREATE INDEX claims_key_idx ON claims (subject_id, predicate, status, valid_from_ns);
+CREATE INDEX claims_kind_valid_idx ON claims (kind, status, valid_from_ns, valid_until_ns);
+CREATE INDEX claims_epoch_idx ON claims (epoch);
+
+CREATE TABLE claim_edges (
+    parent_claim_id TEXT NOT NULL REFERENCES claims (claim_id),
+    child_claim_id TEXT NOT NULL REFERENCES claims (claim_id),
+    PRIMARY KEY (parent_claim_id, child_claim_id)
 );
 
-CREATE INDEX entity_exemplars_space_idx
-    ON entity_exemplars (modality, space_id, dimension, entity_id, position);
+CREATE INDEX claim_edges_child_idx ON claim_edges (child_claim_id);
 
-CREATE TABLE speech_analyses (
-    asset_id TEXT PRIMARY KEY REFERENCES media_assets (asset_id) ON DELETE CASCADE,
-    model_id TEXT NOT NULL CHECK (length(trim(model_id)) > 0),
-    space_id TEXT NOT NULL CHECK (length(trim(space_id)) > 0),
-    transcript TEXT NOT NULL,
-    created_at TEXT NOT NULL
+CREATE VIRTUAL TABLE claims_fts USING fts5(
+    claim_id UNINDEXED,
+    span_id UNINDEXED,
+    subject_id,
+    predicate,
+    text,
+    tokenize='unicode61'
 );
 
-CREATE TABLE speech_segments (
-    asset_id TEXT NOT NULL REFERENCES speech_analyses (asset_id) ON DELETE CASCADE,
-    position INTEGER NOT NULL CHECK (position >= 0),
-    start_ms INTEGER NOT NULL CHECK (start_ms >= 0),
-    end_ms INTEGER NOT NULL CHECK (end_ms > start_ms),
-    transcript TEXT NOT NULL CHECK (length(trim(transcript)) > 0),
-    entity_id TEXT REFERENCES entities (entity_id) ON DELETE SET NULL,
-    identity_score REAL CHECK (
-        identity_score IS NULL OR (identity_score >= 0.0 AND identity_score <= 1.0)
-    ),
-    PRIMARY KEY (asset_id, position)
+CREATE TABLE claim_status_log (
+    log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    claim_id TEXT NOT NULL REFERENCES claims (claim_id),
+    status TEXT NOT NULL CHECK (status IN ('active', 'contested', 'retracted', 'plugin_revoked')),
+    epoch INTEGER NOT NULL CHECK (epoch >= 1),
+    reason TEXT NOT NULL
 );
 
-CREATE INDEX speech_segments_entity_idx ON speech_segments (entity_id);
-
-CREATE TABLE face_analyses (
-    asset_id TEXT PRIMARY KEY REFERENCES media_assets (asset_id) ON DELETE CASCADE,
-    model_id TEXT NOT NULL CHECK (length(trim(model_id)) > 0),
-    space_id TEXT NOT NULL CHECK (length(trim(space_id)) > 0),
-    created_at TEXT NOT NULL
+CREATE TABLE claim_views (
+    subject_id TEXT NOT NULL,
+    predicate TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    value_json TEXT NOT NULL CHECK (json_valid(value_json)),
+    winning_claim_id TEXT NOT NULL REFERENCES claims (claim_id),
+    status TEXT NOT NULL CHECK (status IN ('active', 'contested', 'retracted', 'plugin_revoked')),
+    epoch INTEGER NOT NULL CHECK (epoch >= 1),
+    PRIMARY KEY (subject_id, predicate)
 );
 
-CREATE TABLE face_observations (
-    asset_id TEXT NOT NULL REFERENCES face_analyses (asset_id) ON DELETE CASCADE,
-    position INTEGER NOT NULL CHECK (position >= 0),
-    observed_at_ms INTEGER CHECK (observed_at_ms IS NULL OR observed_at_ms >= 0),
-    box_x REAL NOT NULL CHECK (box_x >= 0.0 AND box_x <= 1.0),
-    box_y REAL NOT NULL CHECK (box_y >= 0.0 AND box_y <= 1.0),
-    box_width REAL NOT NULL CHECK (box_width > 0.0 AND box_x + box_width <= 1.0),
-    box_height REAL NOT NULL CHECK (box_height > 0.0 AND box_y + box_height <= 1.0),
-    entity_id TEXT REFERENCES entities (entity_id) ON DELETE SET NULL,
-    identity_score REAL CHECK (
-        identity_score IS NULL OR (identity_score >= 0.0 AND identity_score <= 1.0)
-    ),
-    PRIMARY KEY (asset_id, position)
+CREATE TABLE span_salience (
+    span_id TEXT PRIMARY KEY CHECK (length(trim(span_id)) > 0),
+    initial_surprise REAL NOT NULL DEFAULT 0.0,
+    boost_score REAL NOT NULL DEFAULT 0.0,
+    access_count INTEGER NOT NULL DEFAULT 0 CHECK (access_count >= 0),
+    salience REAL NOT NULL DEFAULT 0.0,
+    pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+    updated_at_ns INTEGER NOT NULL CHECK (updated_at_ns >= 0)
 );
 
-CREATE INDEX face_observations_entity_idx ON face_observations (entity_id);
+CREATE TABLE backfill_queue (
+    span_id TEXT NOT NULL CHECK (length(trim(span_id)) > 0),
+    plugin_id TEXT NOT NULL CHECK (length(trim(plugin_id)) > 0),
+    plugin_version TEXT NOT NULL CHECK (length(trim(plugin_version)) > 0),
+    priority REAL NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'running', 'done', 'failed')),
+    enqueued_at_ns INTEGER NOT NULL CHECK (enqueued_at_ns >= 0),
+    PRIMARY KEY (span_id, plugin_id, plugin_version)
+);
+
+CREATE INDEX backfill_queue_ready_idx
+    ON backfill_queue (status, priority DESC, enqueued_at_ns);
 """
 
 
 _SCHEMA_CURRENT = f"""
 BEGIN IMMEDIATE;
-
-CREATE TABLE memory_records (
-    memory_id TEXT PRIMARY KEY,
-    content TEXT NOT NULL,
-    parts_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(parts_json)),
-    modality TEXT NOT NULL CHECK (modality IN ('text', 'image', 'video', 'audio', 'omni')),
-    memory_type TEXT NOT NULL DEFAULT 'semantic'
-        CHECK (memory_type IN ('semantic', 'episodic', 'procedural')),
-    event_level TEXT NOT NULL DEFAULT 'raw'
-        CHECK (event_level IN ('raw', 'atomic', 'episode', 'day', 'state')),
-    stream_id TEXT CHECK (
-        stream_id IS NULL OR (length(stream_id) > 0 AND stream_id = trim(stream_id))
-    ),
-    retention_tier TEXT NOT NULL DEFAULT 'hot'
-        CHECK (retention_tier IN ('hot', 'warm', 'cold')),
-    metadata_json TEXT NOT NULL,
-    occurred_at TEXT,
-    occurred_end TEXT CHECK (
-        occurred_end IS NULL OR (occurred_at IS NOT NULL AND occurred_end > occurred_at)
-    ),
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL CHECK (updated_at >= created_at),
-    place_id TEXT CHECK (
-        place_id IS NULL OR (length(place_id) > 0 AND place_id = trim(place_id))
-    ),
-    forgotten_at TEXT
-);
-
-CREATE INDEX memory_records_created_idx
-    ON memory_records (created_at DESC, memory_id DESC);
-CREATE INDEX memory_records_timeline_idx
-    ON memory_records (event_level, COALESCE(occurred_at, created_at), memory_id);
-CREATE INDEX memory_records_stream_idx
-    ON memory_records (stream_id, COALESCE(occurred_at, created_at), memory_id)
-    WHERE stream_id IS NOT NULL;
-CREATE INDEX memory_records_place_idx
-    ON memory_records (place_id, memory_id)
-    WHERE place_id IS NOT NULL;
-
-CREATE TABLE memory_sources (
-    memory_id TEXT NOT NULL REFERENCES memory_records (memory_id) ON DELETE CASCADE,
-    source_id TEXT NOT NULL REFERENCES memory_records (memory_id) ON DELETE CASCADE,
-    position INTEGER NOT NULL CHECK (position >= 0),
-    PRIMARY KEY (memory_id, source_id),
-    CHECK (memory_id <> source_id)
-);
-
-CREATE INDEX memory_sources_source_idx ON memory_sources (source_id, memory_id);
-
-CREATE TABLE embeddings (
-    embedding_id TEXT PRIMARY KEY,
-    memory_id TEXT NOT NULL REFERENCES memory_records (memory_id) ON DELETE CASCADE,
-    object_part INTEGER NOT NULL DEFAULT 0 CHECK (object_part >= 0),
-    model_id TEXT NOT NULL CHECK (length(trim(model_id)) > 0),
-    space_id TEXT NOT NULL CHECK (length(trim(space_id)) > 0),
-    task TEXT NOT NULL CHECK (length(trim(task)) > 0),
-    dimension INTEGER NOT NULL CHECK (dimension > 0),
-    normalized INTEGER NOT NULL CHECK (normalized IN (0, 1)),
-    vector BLOB NOT NULL CHECK (length(vector) = dimension * 4),
-    created_at TEXT NOT NULL,
-    UNIQUE (memory_id, object_part, model_id, task)
-);
-
-CREATE INDEX embeddings_memory_idx ON embeddings (memory_id);
-
-{_TEXT_SELECTOR_SCHEMA}
-
-{_ASSET_SCHEMA}
-{_ENTITY_SCHEMA}
-
-CREATE TABLE capture_queue (
-    memory_id TEXT PRIMARY KEY REFERENCES memory_records (memory_id) ON DELETE CASCADE,
-    enqueued_at TEXT NOT NULL,
-    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
-    last_error TEXT CHECK (last_error IS NULL OR length(trim(last_error)) > 0)
-);
 
 CREATE TABLE store_metadata (
     key TEXT PRIMARY KEY CHECK (length(trim(key)) > 0),
@@ -288,23 +227,29 @@ CREATE TABLE store_metadata (
     updated_at TEXT NOT NULL
 );
 
-CREATE TABLE search_index_queue (
-    operation_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    embedding_id TEXT NOT NULL,
-    action TEXT NOT NULL CHECK (action IN ('upsert', 'delete')),
-    enqueued_at TEXT NOT NULL
-);
-
-{_INDEX_TRIGGERS}
-
-CREATE TABLE visual_descriptions (
-    asset_id TEXT NOT NULL REFERENCES media_assets (asset_id) ON DELETE CASCADE,
-    space_id TEXT NOT NULL CHECK (length(trim(space_id)) > 0),
+CREATE TABLE embeddings (
+    embedding_id TEXT PRIMARY KEY CHECK (length(trim(embedding_id)) > 0),
+    span_id TEXT NOT NULL CHECK (length(trim(span_id)) > 0),
     model_id TEXT NOT NULL CHECK (length(trim(model_id)) > 0),
-    description TEXT NOT NULL CHECK (length(trim(description)) > 0),
-    created_at TEXT NOT NULL,
-    PRIMARY KEY (asset_id, space_id)
+    space_id TEXT NOT NULL CHECK (length(trim(space_id)) > 0),
+    task TEXT NOT NULL CHECK (length(trim(task)) > 0),
+    dimension INTEGER NOT NULL CHECK (dimension > 0),
+    vector_blob BLOB NOT NULL CHECK (length(vector_blob) = dimension * 4),
+    content TEXT NOT NULL,
+    metadata_json TEXT NOT NULL,
+    memory_type TEXT NOT NULL DEFAULT 'semantic'
+        CHECK (memory_type IN ('semantic', 'episodic', 'procedural')),
+    occurred_at INTEGER,
+    occurred_end INTEGER,
+    place_id TEXT,
+    created_at_ns INTEGER NOT NULL
 );
+
+CREATE INDEX embeddings_span_idx ON embeddings (span_id);
+
+{_EVIDENCE_AXIS_SCHEMA}
+
+{_CLAIM_GRAPH_AND_SCHEDULER_SCHEMA}
 
 PRAGMA user_version = {SCHEMA_VERSION};
 COMMIT;

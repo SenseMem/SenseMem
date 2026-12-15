@@ -29,10 +29,10 @@ from sensemem import IndexQuantization
 from sensemem.benchmarks._contracts import positive_int
 from sensemem.benchmarks.eval_statistics import percentile
 from sensemem.infrastructure.local import (
+    EmbeddingProjectionStore,
     IndexDocument,
     LocalStore,
     StoredEmbedding,
-    StoredMemory,
 )
 from sensemem.infrastructure.local.zvec_index import ZvecIndex, index_recipe_for
 
@@ -71,14 +71,14 @@ def run_benchmark(
         ingest_started = perf_counter()
         for offset in range(0, rows, _BATCH_SIZE):
             batch_rows = min(_BATCH_SIZE, rows - offset)
-            memories, embeddings, documents = _synthetic_batch(
+            documents = _synthetic_batch(
                 rng,
                 fp32,
                 offset=offset,
                 rows=batch_rows,
             )
-            store.records.write_memories(memories, embeddings)
-            _drain_batch(store, index, documents)
+            store.embeddings.upsert(documents)
+            _drain_batch(index, documents)
         ingest_seconds = perf_counter() - ingest_started
 
         optimize_started = perf_counter()
@@ -87,7 +87,7 @@ def run_benchmark(
         optimize_seconds = perf_counter() - optimize_started
 
         query_vectors = tuple(_normalized_fp32(rng, fp32) for _query in range(queries))
-        recall, latencies = _measure_queries(store, index, query_vectors, rows=rows, k=k)
+        recall, latencies = _measure_queries(store.embeddings, index, query_vectors, k=k)
 
     query_seconds = sum(latencies)
     sqlite_bytes = sum(
@@ -176,21 +176,15 @@ def _synthetic_batch(
     *,
     offset: int,
     rows: int,
-) -> tuple[list[StoredMemory], list[StoredEmbedding], list[IndexDocument]]:
-    memories = []
-    embeddings = []
+) -> list[IndexDocument]:
     documents = []
     for row in range(offset, offset + rows):
-        memory = StoredMemory(
-            memory_id=f"memory-{row:09d}",
-            content=f"Synthetic memory row {row}",
-            metadata_json=f'{{"row":{row}}}',
-            created_at=_NOW,
-            updated_at=_NOW,
-        )
+        memory_id = f"memory-{row:09d}"
+        content = f"Synthetic memory row {row}"
+        metadata_json = f'{{"row":{row}}}'
         embedding = StoredEmbedding(
             embedding_id=f"embedding-{row:09d}",
-            memory_id=memory.memory_id,
+            memory_id=memory_id,
             values=_normalized_fp32(rng, fp32),
             model_id=_MODEL_ID,
             space_id=_SPACE_ID,
@@ -198,41 +192,29 @@ def _synthetic_batch(
             created_at=_NOW,
             normalized=True,
         )
-        memories.append(memory)
-        embeddings.append(embedding)
         documents.append(
             IndexDocument(
                 embedding=embedding,
-                content=memory.content,
-                metadata_json=memory.metadata_json,
+                content=content,
+                metadata_json=metadata_json,
             )
         )
-    return memories, embeddings, documents
+    return documents
 
 
 def _drain_batch(
-    store: LocalStore,
     index: ZvecIndex,
     documents: Sequence[IndexDocument],
 ) -> None:
-    operations = store.index.pending_index_operations(limit=len(documents))
-    expected_ids = tuple(document.embedding.embedding_id for document in documents)
-    if tuple(operation.embedding_id for operation in operations) != expected_ids or any(
-        operation.action != "upsert" for operation in operations
-    ):
-        raise RuntimeError("local index outbox does not match the synthetic write batch")
     index.upsert(documents)
     index.flush()
-    if store.index.acknowledge_index_operations(operations) != len(operations):
-        raise RuntimeError("local index outbox acknowledgement was incomplete")
 
 
 def _measure_queries(
-    store: LocalStore,
+    embeddings: EmbeddingProjectionStore,
     index: ZvecIndex,
     query_vectors: Sequence[tuple[float, ...]],
     *,
-    rows: int,
     k: int,
 ) -> tuple[float, tuple[float, ...]]:
     index.search(
@@ -260,19 +242,17 @@ def _measure_queries(
     query_matrix /= np.linalg.norm(query_matrix, axis=1, keepdims=True)
     closest_scores: list[list[float]] = [[] for _vector in query_vectors]
     found_scores: list[list[float]] = [[] for _vector in query_vectors]
-    for offset in range(0, rows, _BATCH_SIZE):
-        parts = tuple(
-            store.index.iter_memory_embedding_parts(
-                tuple(
-                    f"memory-{row:09d}" for row in range(offset, min(rows, offset + _BATCH_SIZE))
-                ),
-                space_id=_SPACE_ID,
-                task=_TASK,
-            )
+    stored_documents = [
+        document
+        for document in embeddings.list_documents()
+        if document.embedding.space_id == _SPACE_ID and document.embedding.task == _TASK
+    ]
+    for offset in range(0, len(stored_documents), _BATCH_SIZE):
+        batch = stored_documents[offset : offset + _BATCH_SIZE]
+        document_matrix = np.asarray(
+            [document.embedding.values for document in batch],
+            dtype=np.float64,
         )
-        document_matrix = np.stack(
-            [np.frombuffer(packed, dtype="<f4") for _memory_id, _embedding_id, packed in parts]
-        ).astype(np.float64)
         document_matrix /= np.linalg.norm(document_matrix, axis=1, keepdims=True)
         scores = query_matrix @ document_matrix.T
         for query_number, query_scores in enumerate(scores):
@@ -281,10 +261,8 @@ def _measure_queries(
             )
             found_scores[query_number].extend(
                 float(score)
-                for score, (_memory_id, embedding_id, _packed) in zip(
-                    query_scores, parts, strict=True
-                )
-                if embedding_id in approximate_ids[query_number]
+                for score, document in zip(query_scores, batch, strict=True)
+                if document.embedding.embedding_id in approximate_ids[query_number]
             )
     # Every member of a tie at the kth boundary is a correct neighbor, including in dimension
     # one where many normalized vectors are identical. Keep k as the denominator for all ties.

@@ -9,9 +9,9 @@ from typing import Literal, TypeAlias
 
 from sensemem._validation import (
     SHA256_PATTERN,
-    media_type,
     non_negative_int,
     nonempty_text,
+    open_media_type,
     optional_media_type,
     optional_text,
     require_matching_media_type,
@@ -33,7 +33,7 @@ class Blob:
     def __post_init__(self) -> None:
         if not isinstance(self.data, bytes) or not self.data:
             raise ValidationError("Blob data must be non-empty bytes")
-        object.__setattr__(self, "media_type", media_type(self.media_type))
+        object.__setattr__(self, "media_type", open_media_type(self.media_type))
         object.__setattr__(self, "name", optional_text(self.name, "Blob name"))
 
 
@@ -168,3 +168,44 @@ class ContentPart:
         }:
             raise ValidationError("content part kind is invalid")
         nonempty_text(self.value, "content part value")
+
+
+DerivedViewKind: TypeAlias = Literal[
+    "audio_transcript",
+    "visual_description",
+    "facts",
+    "speech_identities",
+    "face_identities",
+    "model_interpretation",
+    "stage_interpretation",
+    "tool_output",
+]
+_DERIVED_VIEW_KINDS = frozenset(
+    {
+        "audio_transcript",
+        "visual_description",
+        "facts",
+        "speech_identities",
+        "face_identities",
+        "model_interpretation",
+        "stage_interpretation",
+        "tool_output",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class DerivedView:
+    """Machine-derived view stored separately from original caller content."""
+
+    kind: DerivedViewKind
+    text: str
+    asset_id: str | None = None
+    source: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.kind not in _DERIVED_VIEW_KINDS:
+            raise ValidationError("derived view kind is invalid")
+        object.__setattr__(self, "text", nonempty_text(self.text, "derived view text"))
+        object.__setattr__(self, "asset_id", optional_text(self.asset_id, "derived view asset_id"))
+        object.__setattr__(self, "source", optional_text(self.source, "derived view source"))

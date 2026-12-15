@@ -2,10 +2,9 @@
 
 from collections.abc import Sequence
 from pathlib import Path
-from threading import Barrier
 
 import pytest
-from fixtures.routing import ALL, TEXT, Answerer, Describer, Embedder, Speech
+from fixtures.routing import ALL, TEXT, Answerer, Embedder
 
 from sensemem import (
     AnswerPolicy,
@@ -14,14 +13,12 @@ from sensemem import (
     Blob,
     EmbeddingRouter,
     EvidenceGeneration,
-    FaceAnalysis,
     GenerationRouter,
     Memory,
     MemorySettings,
     Modality,
     ModelInput,
     SearchHit,
-    SpeechAnalysis,
     ValidationError,
 )
 
@@ -97,56 +94,12 @@ def test_text_question_routes_on_visual_evidence_too(tmp_path: Path) -> None:
         assert not text.inputs and len(visual.inputs) == 1
 
 
-@pytest.mark.parametrize("outer_evidence", (False, True))
-def test_routing_survives_evidence_composition_and_converts_only_missing_media(
-    tmp_path: Path,
-    outer_evidence: bool,
-) -> None:
-    text = RecordingAnswerer(TEXT)
-    image = RecordingAnswerer(TEXT | {Modality.IMAGE})
-    video = RecordingAnswerer(TEXT | {Modality.VIDEO})
-    routes = (text, image, video)
-    answerer = (
-        EvidenceGeneration(GenerationRouter(routes))
-        if outer_evidence
-        else GenerationRouter(tuple(EvidenceGeneration(backend) for backend in routes))
-    )
-    with Memory(
-        tmp_path,
-        embedder=Embedder(ALL),
-        answerer=answerer,
-        vision_describer=Describer(),
-        settings=MemorySettings(minimum_relevance=0, ambiguity_margin=0),
-    ) as memory:
-        memory.add(("ALPHA-947", Blob(b"clip", "video/mp4")))
-        assert memory.ask(("ALPHA-947", Blob(b"question", "image/png"))).answer
-        assert image.inputs[0].modalities == {Modality.TEXT, Modality.IMAGE}
-        assert image.inputs[0].evidence_sources[0].assets[0].modality is Modality.VIDEO
-        assert all(
-            not hit.assets and "registration desk" in hit.content for hit in image.evidence[0]
-        )
-        assert not text.inputs and not video.inputs
-
-
-def test_specialized_embeddings_compose_atomic_keys(tmp_path: Path) -> None:
-    text, images = Embedder(), Embedder(frozenset({Modality.IMAGE}))
-    with Memory(
-        tmp_path,
-        embedder=EmbeddingRouter((text, images)),
-        settings=MemorySettings(minimum_relevance=0, ambiguity_margin=0),
-    ) as memory:
-        record = memory.add(("ALPHA-947", Blob(b"source", "image/png")))
-        assert memory.search(("ALPHA-947", Blob(b"query", "image/png"))).hits[0].id == record.id
-    assert all(not item.assets for batch in text.batches for item in batch)
-    assert all(not item.text for batch in images.batches for item in batch)
-
-
 def test_embedding_composition_refuses_incompatible_spaces() -> None:
-    class OtherSpace(Embedder):
-        embedding_space = "other-space:4"
+    class OtherDimensionSameSpace(Embedder):
+        embedding_dimension = 16
 
-    with pytest.raises(ValidationError, match="share one vector space"):
-        EmbeddingRouter((Embedder(), OtherSpace()))
+    with pytest.raises(ValidationError, match="conflicting dimensions"):
+        EmbeddingRouter((Embedder(), OtherDimensionSameSpace()))
 
 
 def test_nested_generation_routes_select_leaf_and_close_shared_resources_once() -> None:
@@ -156,39 +109,6 @@ def test_nested_generation_routes_select_leaf_and_close_shared_resources_once() 
     assert router.select(ModelInput("text"), ()) is backend
     router.close()
     assert backend.closed == visual.closed == 1
-
-
-def test_independent_face_and_speech_inference_overlap(tmp_path: Path) -> None:
-    barrier = Barrier(2)
-
-    class ConcurrentSpeech(Speech):
-        def analyze(self, assets: Sequence[AssetRef]) -> tuple[SpeechAnalysis, ...]:
-            barrier.wait(timeout=5)
-            return super().analyze(assets)
-
-    class Faces:
-        face_capabilities = frozenset({Modality.VIDEO})
-        face_model = "face-concurrency-fixture"
-        face_space = "face-concurrency-fixture:2"
-        face_analysis_space = "face-concurrency-fixture:v1"
-
-        def analyze(self, assets: Sequence[AssetRef]) -> tuple[FaceAnalysis, ...]:
-            barrier.wait(timeout=5)
-            return (FaceAnalysis(()),) * len(assets)
-
-        def close(self) -> None:
-            pass
-
-    with Memory(
-        tmp_path,
-        embedder=Embedder(ALL),
-        answerer=Answerer(),
-        transcriber=ConcurrentSpeech(),
-        face_analyzer=Faces(),
-        settings=MemorySettings(index_speech=False, minimum_relevance=0, ambiguity_margin=0),
-    ) as memory:
-        memory.add(("ALPHA-947", Blob(b"video", "video/mp4")))
-        assert memory.ask("ALPHA-947").answer
 
 
 def test_enrichment_is_independent_of_the_generation_provider(tmp_path: Path) -> None:

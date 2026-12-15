@@ -248,3 +248,108 @@ def test_opencv_face_analyzer_rejects_a_video_when_no_sample_decodes(
         analyzer.analyze((_asset(video_path, Modality.VIDEO),))
 
     assert capture.released is True
+
+
+def test_opencv_cross_frame_tracking_and_mouth_activity(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    detector_model = tmp_path / "yunet.onnx"
+    recognizer_model = tmp_path / "sface.onnx"
+    video_path = tmp_path / "two_people.mp4"
+    detector_model.write_bytes(b"yunet")
+    recognizer_model.write_bytes(b"sface")
+    video_path.write_bytes(b"video")
+
+    frame_rows = [
+        [
+            [20.0, 20.0, 40.0, 40.0, 0, 0, 0, 0, 0, 0, 30.0, 50.0, 50.0, 50.0, 0.99],
+            [120.0, 20.0, 40.0, 40.0, 0, 0, 0, 0, 0, 0, 130.0, 50.0, 150.0, 50.0, 0.98],
+        ],
+        [
+            [121.0, 20.0, 40.0, 40.0, 0, 0, 0, 0, 0, 0, 131.0, 50.0, 151.0, 50.0, 0.98],
+            [22.0, 20.0, 40.0, 40.0, 0, 0, 0, 0, 0, 0, 32.0, 56.0, 52.0, 56.0, 0.99],
+        ],
+        [
+            [23.0, 20.0, 40.0, 40.0, 0, 0, 0, 0, 0, 0, 33.0, 48.0, 53.0, 48.0, 0.99],
+            [121.0, 20.0, 40.0, 40.0, 0, 0, 0, 0, 0, 0, 131.0, 50.0, 151.0, 50.0, 0.98],
+        ],
+    ]
+    frame_idx = -1
+
+    class _Detector:
+        def setInputSize(self, _size: tuple[int, int]) -> None:
+            pass
+
+        def detect(self, image: object) -> tuple[int, object]:
+            idx = int(np.asarray(image)[0, 0, 0])
+            rows = [np.asarray(r, dtype=np.float32) for r in frame_rows[idx]]
+            return len(rows), rows
+
+    class _Recognizer:
+        def alignCrop(self, _image: object, face: object) -> object:
+            return face
+
+        def feature(self, face: object) -> object:
+            arr = np.asarray(face, dtype=np.float32)
+            vec = [1.0, 0.0, 0.0, 0.0] if float(arr[0]) < 80.0 else [0.0, 1.0, 0.0, 0.0]
+            return np.asarray(vec, dtype=np.float32)
+
+    class _Capture:
+        def isOpened(self) -> bool:
+            return True
+
+        def get(self, property_id: int) -> float:
+            return 30.0 if property_id == 1 else 61.0
+
+        def set(self, _property_id: int, _value: float) -> bool:
+            return True
+
+        def read(self) -> tuple[bool, object]:
+            nonlocal frame_idx
+            frame_idx += 1
+            return True, np.full((100, 200, 3), frame_idx, dtype=np.uint8)
+
+        def release(self) -> None:
+            pass
+
+    cv = SimpleNamespace(
+        FaceDetectorYN=SimpleNamespace(create=lambda *_args: _Detector()),
+        FaceRecognizerSF=SimpleNamespace(create=lambda *_args: _Recognizer()),
+        imread=lambda _path: None,
+        VideoCapture=lambda _path: _Capture(),
+        CAP_PROP_FPS=1,
+        CAP_PROP_FRAME_COUNT=2,
+        CAP_PROP_POS_MSEC=3,
+    )
+    monkeypatch.setattr(opencv_face, "import_module", lambda _name: cv)
+    analyzer = OpenCVFaceAnalyzer(
+        detector_model, recognizer_model, frame_interval_ms=1000, max_video_frames=3
+    )
+    asset = _asset(video_path, Modality.VIDEO)
+    analysis = analyzer.analyze((asset,))[0]
+    assert len(analysis.faces) == 6
+
+    track_0 = [f for f in analysis.faces if f.track_id == "track_0"]
+    track_1 = [f for f in analysis.faces if f.track_id == "track_1"]
+    assert len(track_0) == 3 and len(track_1) == 3
+    assert all(f.face_label == "track_0" for f in track_0)
+    assert all(f.face_label == "track_1" for f in track_1)
+    assert track_0[1].mouth_activity is not None and track_0[1].mouth_activity >= 0.15
+    assert track_0[2].mouth_activity is not None and track_0[2].mouth_activity >= 0.15
+    assert track_1[1].mouth_activity is not None and track_1[1].mouth_activity < 0.05
+    assert track_1[2].mouth_activity is not None and track_1[2].mouth_activity < 0.05
+
+
+def test_opencv_lower_third_luminance_delta() -> None:
+    img_closed = np.zeros((100, 100, 3), dtype=np.uint8)
+    img_open = np.zeros((100, 100, 3), dtype=np.uint8)
+    img_open[45:60, 25:55] = 200
+    box = (0.2, 0.2, 0.4, 0.4)
+    g0 = opencv_face._lower_third_luminance_grid(img_closed, box, width=100, height=100)
+    g1 = opencv_face._lower_third_luminance_grid(img_open, box, width=100, height=100)
+    assert g0 is not None and g1 is not None
+    activity = opencv_face._compute_mouth_activity(
+        prev_landmarks=None, curr_landmarks=None, prev_crop=g0, curr_crop=g1
+    )
+    assert activity >= 0.15

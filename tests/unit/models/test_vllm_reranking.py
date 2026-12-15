@@ -5,7 +5,7 @@ import hashlib
 import json
 import threading
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import httpx2 as httpx
@@ -650,18 +650,19 @@ def test_request_limit_is_shared_across_callers(monkeypatch: pytest.MonkeyPatch)
     adapter = VLLMReranker(
         client, model_id="org/model", base_url="https://fixture.test", request_concurrency=2
     )
-    submit = adapter._workers.submit
 
-    def observe_submit(fn: Callable[..., httpx.Response], *args: object) -> Future[httpx.Response]:
-        nonlocal submissions
-        future = submit(fn, *args)
-        with lock:
-            submissions += 1
-            if submissions == 3:
-                submitted.set()
-        return future
+    class ObservedSlots(threading.BoundedSemaphore):
+        def acquire(self, blocking: bool = True, timeout: float | None = None) -> bool:
+            nonlocal submissions
+            with lock:
+                submissions += 1
+                if submissions == 3:
+                    submitted.set()
+            return super().acquire(blocking, timeout)
 
-    monkeypatch.setattr(adapter._workers, "submit", observe_submit)
+        __enter__ = acquire
+
+    monkeypatch.setattr(adapter, "_request_slots", ObservedSlots(2))
     try:
         with ThreadPoolExecutor(max_workers=3) as executor:
             results = [

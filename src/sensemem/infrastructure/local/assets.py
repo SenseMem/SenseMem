@@ -143,9 +143,13 @@ class AssetStore:
 
     def release(self, assets: Iterable[StoredAsset]) -> None:
         """Release leases acquired while one public operation was using media."""
-        supplied = tuple(assets)
+        self.release_ids(asset.asset_id for asset in assets)
+
+    def release_ids(self, asset_ids: Iterable[str]) -> None:
+        """Release leases by asset ID while keeping store rows opaque to callers."""
+        supplied = tuple(asset_ids)
         with self._write_lock:
-            counts = Counter(asset.asset_id for asset in supplied)
+            counts = Counter(supplied)
             if any(self._leases[asset_id] < count for asset_id, count in counts.items()):
                 raise AssetStoreError("asset lease accounting is inconsistent")
             self._leases.subtract(counts)

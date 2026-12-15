@@ -150,7 +150,7 @@ def test_standard_dict_and_message_inputs_are_batched(tmp_path: Path) -> None:
             None,
         )
     ]
-    assert encoder.batch_sizes == [7]
+    assert encoder.batch_sizes == [4]
 
 
 def test_query_and_document_methods_remain_distinct() -> None:

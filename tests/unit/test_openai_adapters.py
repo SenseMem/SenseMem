@@ -19,7 +19,6 @@ from typing import cast
 import httpx2 as httpx
 import openai
 import pytest
-from _feature_support import TinyEmbedder
 from openai import OpenAI
 from openai.types import CompletionUsage
 from openai.types.chat import ChatCompletionChunk
@@ -35,7 +34,6 @@ import sensemem.models._openai_protocol as openai_protocol
 import sensemem.models._openai_requests as openai_requests
 import sensemem.models._openai_telemetry as openai_telemetry
 import sensemem.models.openai_completion as openai_completion
-from sensemem import Blob, Memory
 from sensemem._telemetry import (
     GEN_AI_FINISH_REASONS,
     GEN_AI_OPENAI_RESPONSE_SYSTEM_FINGERPRINT,
@@ -1295,9 +1293,9 @@ def test_vision_kernel_respects_sdk_retry_budget(tmp_path: Path, budget: int) ->
             _sdk_client(client).with_options(max_retries=budget),
             capabilities=frozenset({Modality.IMAGE}),
         )
-        with Memory(tmp_path, embedder=TinyEmbedder(), vision_describer=model) as memory:
-            record = memory.add(Blob(b"image", "image/png"))
-            assert memory.get(record.id).id == record.id
+        asset = _asset(tmp_path, "image", Modality.IMAGE, "image/png", b"image")
+        with pytest.raises(ModelError):
+            model.describe((ModelInput(assets=(asset,)),))
         assert requests == budget + 1
 
 
@@ -2035,6 +2033,41 @@ def test_answer_can_pin_sampling_for_reproducible_evaluation() -> None:
         assert payload["temperature"] == 0.0
         assert payload["max_tokens"] == 512
         assert payload["chat_template_kwargs"] == {"enable_thinking": False}
+
+
+@pytest.mark.parametrize("model", ["answer-model", "gpt-5-mini"])
+def test_unset_generation_max_tokens_omits_every_output_limit(model: str) -> None:
+    # Some OpenAI-compatible providers reject either limit field, so None must send neither.
+    requests: list[dict[str, object]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        payload = cast(dict[str, object], json.loads(request.content))
+        requests.append(payload)
+        content = '{"requests":[]}' if len(requests) == 3 else "Pinned."
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"index": 0, "message": {"content": content}, "finish_reason": "stop"}]
+            },
+        )
+
+    hit = SearchHit(id="memory_1", content="evidence", score=0.9, created_at=NOW)
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        models = OpenAICompletion(
+            _sdk_client(client),
+            generation_model=model,
+            generation_capabilities=ALL_MODALITIES,
+            generation_max_tokens=None,
+            generation_response_format="json_object",
+        )
+        assert models.answer(ModelInput(text="What?"), (hit,)).answer == "Pinned."
+        assert models.plan_recall("What?", reference_at=NOW, corpus_digest="") == "Pinned."
+        assert models.select_media({}, count=1, max_items=1) == ()
+
+    assert len(requests) == 3
+    for payload in requests:
+        assert "max_tokens" not in payload
+        assert "max_completion_tokens" not in payload
 
 
 @pytest.mark.parametrize("ending", ["abandoned", "completed", "invalid"])

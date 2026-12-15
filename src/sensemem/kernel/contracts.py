@@ -13,9 +13,9 @@ from typing import Protocol, runtime_checkable
 from sensemem._resources import Closable, present_resources, unique_resources
 from sensemem._validation import nonempty_text, positive_int
 from sensemem.capabilities import MemoryCapabilities
+from sensemem.content import DerivedViewKind
 from sensemem.exceptions import ModelError, ValidationError
 from sensemem.kernel.content import PreparedContent, is_derived_only_text, prepared_modalities
-from sensemem.kernel.derived import SPEECH_IDENTITIES_PREFIX
 from sensemem.models.base import (
     EmbeddingBackend,
     FaceBackend,
@@ -31,15 +31,22 @@ from sensemem.models.base import (
 from sensemem.types import Modality
 
 _NO_TRANSCRIPTION_SPACE = "none:asr-v1"
-
-
 _NO_FACE_SPACE = "none:face-v1"
+_NO_EMBEDDING_SPACE = "none:embed-v1"
+SPEECH_VIEW_KINDS: frozenset[DerivedViewKind] = frozenset({"audio_transcript", "speech_identities"})
+VISUAL_VIEW_KINDS: frozenset[DerivedViewKind] = frozenset({"visual_description", "facts"})
 
 
 @runtime_checkable
 class _NamedGenerationBackend(Protocol):
     @property
     def generation_model(self) -> str | None: ...
+
+
+@runtime_checkable
+class _MultiSpaceEmbedder(Protocol):
+    @property
+    def embedding_spaces(self) -> tuple[tuple[str, int], ...]: ...
 
 
 def generation_model_name(backend: object) -> str | None:
@@ -57,13 +64,13 @@ def fallback_unsupported(
     rescuable: frozenset[Modality] = frozenset(),
 ) -> frozenset[Modality]:
     unsupported = prepared_modalities(prepared) - supported
+    view_kinds = {view.kind for view in prepared.derived_views}
     fallback = {Modality.AUDIO}
-    if (
-        any(asset.transcript is not None for asset in prepared.assets)
-        or SPEECH_IDENTITIES_PREFIX in prepared.text
+    if any(asset.transcript is not None for asset in prepared.assets) or (
+        view_kinds & SPEECH_VIEW_KINDS
     ):
         fallback.add(Modality.VIDEO)
-    if prepared.visual_description:
+    if prepared.visual_description or (view_kinds & VISUAL_VIEW_KINDS):
         fallback.update((Modality.IMAGE, Modality.VIDEO))
     # Before derived text exists, callers name modalities their configured perception can read.
     fallback.update(rescuable)
@@ -132,8 +139,10 @@ def _face_contract(
 
 
 def _embedding_contract(
-    embedder: EmbeddingBackend,
+    embedder: EmbeddingBackend | None,
 ) -> tuple[frozenset[Modality], str, str, int]:
+    if embedder is None:
+        return frozenset(), "none", _NO_EMBEDDING_SPACE, 1
     return (
         _modalities(embedder.embedding_capabilities, "embedding"),
         nonempty_text(embedder.embedding_model, "embedding model"),
@@ -151,7 +160,7 @@ def _embedding_space(value: object) -> str:
 
 def declared_capabilities(
     *,
-    embedder: EmbeddingBackend,
+    embedder: EmbeddingBackend | None = None,
     answerer: GenerationBackend | None = None,
     transcriber: SpeechBackend | TranscriptionBackend | None = None,
     vision_describer: VisionDescriptionBackend | None = None,
@@ -173,7 +182,7 @@ def declared_capabilities(
 class Backends:
     """The injected model backends and the contracts they declared, validated once."""
 
-    embedder: EmbeddingBackend
+    embedder: EmbeddingBackend | None
     answerer: GenerationBackend | None
     transcriber: SpeechBackend | TranscriptionBackend | None
     vision_describer: VisionDescriptionBackend | None
@@ -198,7 +207,11 @@ class Backends:
     capabilities: MemoryCapabilities = field(init=False)
 
     def __post_init__(self) -> None:
-        native_embedding = embedding_routes(self.embedder, self.embedding_capabilities)
+        native_embedding = (
+            ()
+            if self.embedder is None
+            else embedding_routes(self.embedder, self.embedding_capabilities)
+        )
         if self.embedding_capabilities and not native_embedding:
             raise ValidationError("embedding routes must not be empty for a configured embedder")
         routes = (
@@ -210,6 +223,13 @@ class Backends:
         )
         if self.generation_capabilities and not routes:
             raise ValidationError("generation routes must not be empty for a configured answerer")
+        spaces = (
+            ()
+            if self.embedder is None
+            else self.embedder.embedding_spaces
+            if isinstance(self.embedder, _MultiSpaceEmbedder) and self.embedder.embedding_spaces
+            else ((self.space_id, self.embedding_dimension),)
+        )
         object.__setattr__(
             self,
             "capabilities",
@@ -219,6 +239,7 @@ class Backends:
                 embedding_space=self.space_id,
                 embedding_dimension=self.embedding_dimension,
                 embedding_routes=native_embedding,
+                embedding_spaces=spaces,
                 generation=self.generation_capabilities,
                 generation_routes=routes,
                 transcription=self.transcription_capabilities,
@@ -250,11 +271,11 @@ class Backends:
 
 def resolve_backends(
     *,
-    embedder: EmbeddingBackend,
-    answerer: GenerationBackend | None,
-    transcriber: SpeechBackend | TranscriptionBackend | None,
-    vision_describer: VisionDescriptionBackend | None,
-    face_analyzer: FaceBackend | None,
+    embedder: EmbeddingBackend | None = None,
+    answerer: GenerationBackend | None = None,
+    transcriber: SpeechBackend | TranscriptionBackend | None = None,
+    vision_describer: VisionDescriptionBackend | None = None,
+    face_analyzer: FaceBackend | None = None,
     reranker: RerankingBackend | None = None,
 ) -> Backends:
     """Validate each backend's declared contract and fold the results into one value."""
@@ -266,7 +287,7 @@ def resolve_backends(
         ("face_analyzer", face_analyzer, (FaceBackend,)),
         ("reranker", reranker, (RerankingBackend,)),
     ):
-        if backend is None and name != "embedder":
+        if backend is None:
             continue
         if not isinstance(backend, protocols):
             expected = " or ".join(protocol.__name__ for protocol in protocols)
