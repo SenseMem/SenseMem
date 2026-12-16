@@ -252,6 +252,7 @@ class OCRPlugin:
             max_concurrency=max_concurrency,
             cost_units=cost_units,
             max_standby=max_standby,
+            produces_predicates=frozenset({"ocr_text"}),
         )
         self._reader = resolved_reader
         self._backend = resolved_backend

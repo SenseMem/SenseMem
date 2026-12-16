@@ -16,7 +16,7 @@ from sensemem.infrastructure.local.store.claim_graph import (
     STATUS_RANK,
     ClaimGraphStore,
 )
-from sensemem.kernel.claim_graph import ClaimGraph
+from sensemem.kernel.claim_graph import ClaimGraph, classify_conflict_policy
 from sensemem.plugin_abi import AssociativeQuery, ClaimDraft
 
 
@@ -66,8 +66,9 @@ def test_append_deterministic_reduction_and_evidence_independence(tmp_path: Path
             "1.0.0",
             [
                 _draft(
+                    kind="observation",
                     subject_id="alice",
-                    predicate="location",
+                    predicate="observed_place",
                     object_value={"place": "home"},
                     confidence=0.70,
                     evidence_refs=("span_1", "blob_1"),
@@ -77,7 +78,7 @@ def test_append_deterministic_reduction_and_evidence_independence(tmp_path: Path
         )
         assert len(first) == 1
         assert first[0].epoch == 1
-        assert graph.view("alice", "location") == {"place": "home"}
+        assert graph.view("alice", "observed_place") == {"place": "home"}
 
         # Duplicate / subset evidence_refs for the same (subject, predicate, object) must NOT inflate.
         dup_exact = graph.append_claims(
@@ -85,8 +86,9 @@ def test_append_deterministic_reduction_and_evidence_independence(tmp_path: Path
             "1.0.0",
             [
                 _draft(
+                    kind="observation",
                     subject_id="alice",
-                    predicate="location",
+                    predicate="observed_place",
                     object_value={"place": "home"},
                     confidence=0.99,
                     evidence_refs=("span_1",),
@@ -96,7 +98,7 @@ def test_append_deterministic_reduction_and_evidence_independence(tmp_path: Path
         )
         assert dup_exact == ()
         assert store.count_claims() == 1
-        assert store.read_claim_view("alice", "location") is not None
+        assert store.read_claim_view("alice", "observed_place") is not None
         assert graph.query_claims(subject_id="alice")[0].confidence == pytest.approx(0.70)
 
         # Independent evidence_refs IS accepted and wins by higher confidence.
@@ -105,8 +107,9 @@ def test_append_deterministic_reduction_and_evidence_independence(tmp_path: Path
             "1.0.0",
             [
                 _draft(
+                    kind="observation",
                     subject_id="alice",
-                    predicate="location",
+                    predicate="observed_place",
                     object_value={"place": "home"},
                     confidence=0.85,
                     evidence_refs=("span_2",),
@@ -123,8 +126,9 @@ def test_append_deterministic_reduction_and_evidence_independence(tmp_path: Path
             "1.0.0",
             [
                 _draft(
+                    kind="observation",
                     subject_id="alice",
-                    predicate="location",
+                    predicate="observed_place",
                     object_value={"place": "cafe"},
                     confidence=0.90,
                     evidence_refs=("span_2",),
@@ -133,7 +137,7 @@ def test_append_deterministic_reduction_and_evidence_independence(tmp_path: Path
             known_at_ns=3_000,
         )
         assert len(competing) == 1
-        assert graph.view("alice", "location") == {"place": "cafe"}
+        assert graph.view("alice", "observed_place") == {"place": "cafe"}
 
         # Equal confidence breaks tie by newer known_at_ns.
         newer_tie = graph.append_claims(
@@ -141,8 +145,9 @@ def test_append_deterministic_reduction_and_evidence_independence(tmp_path: Path
             "1.0.0",
             [
                 _draft(
+                    kind="observation",
                     subject_id="alice",
-                    predicate="location",
+                    predicate="observed_place",
                     object_value={"place": "lab"},
                     confidence=0.90,
                     evidence_refs=("span_3",),
@@ -151,7 +156,7 @@ def test_append_deterministic_reduction_and_evidence_independence(tmp_path: Path
             known_at_ns=4_000,
         )
         assert len(newer_tie) == 1
-        assert graph.view("alice", "location") == {"place": "lab"}
+        assert graph.view("alice", "observed_place") == {"place": "lab"}
 
         # Monotonic epoch and append-only status log.
         append_epochs = [
@@ -1153,3 +1158,484 @@ def test_label_conflict_marks_contested_and_candidate_link_does_not_merge(
         assert c_face is not None and c_face["members"] == ["face_obs_1"]
         assert c_voice is not None and c_voice["members"] == ["voice_obs_2"]
         assert graph.cluster_for("self_only") is None
+
+
+def test_classify_conflict_policy_tiers() -> None:
+    assert classify_conflict_policy("entity_label", "display") == "conservative_identity"
+    assert classify_conflict_policy("identity_binding", "custom") == "conservative_identity"
+    assert classify_conflict_policy("state", " Label ") == "conservative_identity"
+    assert classify_conflict_policy("fact", "NAME") == "conservative_identity"
+    assert classify_conflict_policy("observation", "same_as") == "conservative_identity"
+    assert classify_conflict_policy("observation", "observed_as") == "conservative_identity"
+
+    assert classify_conflict_policy("fact", "favorite_color") == "evolvable_single"
+    assert classify_conflict_policy("state", "mood") == "evolvable_single"
+    assert classify_conflict_policy("skill_plan", "step_1") == "evolvable_single"
+    assert classify_conflict_policy("preference", "drink") == "evolvable_single"
+    assert classify_conflict_policy("observation", "lives_in") == "evolvable_single"
+    assert classify_conflict_policy("observation", "location") == "evolvable_single"
+    assert classify_conflict_policy("observation", "meeting_room") == "evolvable_single"
+    assert classify_conflict_policy("observation", "crystallized_mapping") == "evolvable_single"
+    assert classify_conflict_policy("observation", "current_place") == "evolvable_single"
+    assert classify_conflict_policy("observation", "status") == "evolvable_single"
+    assert classify_conflict_policy("observation", "preference") == "evolvable_single"
+    assert classify_conflict_policy("observation", "Current_Project") == "evolvable_single"
+
+    assert classify_conflict_policy("observation", "speech_transcript") == "multi_valued"
+    assert classify_conflict_policy("derived_view", "summary") == "multi_valued"
+    assert classify_conflict_policy("candidate_link", "candidate_same_as") == "multi_valued"
+    assert classify_conflict_policy("context_primitive", "Place") == "multi_valued"
+    assert classify_conflict_policy("memory_record", "episode") == "multi_valued"
+
+
+def test_option_c_evolvable_single_auto_supersedes_higher_confidence_stale_fact(
+    tmp_path: Path,
+) -> None:
+    with _open_graph(tmp_path) as (_conns, store, graph):
+        (stale,) = graph.append_claims(
+            "fact_extractor",
+            "1.0.0",
+            [
+                _draft(
+                    kind="fact",
+                    subject_id="alice",
+                    predicate="lives_in",
+                    object_value="Seattle",
+                    confidence=0.96,
+                    evidence_refs=("span_1",),
+                    valid_from_ns=1_000,
+                    valid_until_ns=None,
+                )
+            ],
+            known_at_ns=1_000,
+        )
+        (dependent,) = graph.append_claims(
+            "state_reasoner",
+            "1.0.0",
+            [
+                _draft(
+                    kind="state",
+                    subject_id="alice",
+                    predicate="timezone",
+                    object_value="America/Los_Angeles",
+                    confidence=0.90,
+                    evidence_refs=("span_1",),
+                    valid_from_ns=1_000,
+                    valid_until_ns=None,
+                    depends_on=(stale.claim_id,),
+                )
+            ],
+            known_at_ns=1_500,
+        )
+        assert graph.view("alice", "lives_in") == "Seattle"
+        assert graph.view("alice", "timezone") == "America/Los_Angeles"
+
+        # Strictly newer fact with LOWER confidence (0.88 < 0.96) supersedes & retracts stale fact.
+        (newer,) = graph.append_claims(
+            "fact_extractor",
+            "1.0.0",
+            [
+                _draft(
+                    kind="fact",
+                    subject_id="alice",
+                    predicate="lives_in",
+                    object_value="Tokyo",
+                    confidence=0.88,
+                    evidence_refs=("span_2",),
+                    valid_from_ns=2_000,
+                    valid_until_ns=None,
+                )
+            ],
+            known_at_ns=2_000,
+        )
+        assert newer.status == "active"
+        assert graph.view("alice", "lives_in") == "Tokyo"
+        assert graph.view("alice", "timezone") is None
+
+        reloaded_stale = store.fetch_claims([stale.claim_id])[0]
+        reloaded_dep = store.fetch_claims([dependent.claim_id])[0]
+        assert reloaded_stale.status == "retracted"
+        assert reloaded_dep.status == "retracted"
+        assert store.list_status_log(claim_id=stale.claim_id)[-1].reason == "temporal_supersede"
+        assert (
+            store.list_status_log(claim_id=dependent.claim_id)[-1].reason
+            == "dependent:temporal_supersede"
+        )
+
+        # Idempotent re-append of Tokyo is a no-op; same-value independent evidence coexists.
+        assert (
+            graph.append_claims(
+                "fact_extractor",
+                "1.0.0",
+                [
+                    _draft(
+                        kind="fact",
+                        subject_id="alice",
+                        predicate="lives_in",
+                        object_value="Tokyo",
+                        confidence=0.88,
+                        evidence_refs=("span_2",),
+                        valid_from_ns=2_000,
+                        valid_until_ns=None,
+                    )
+                ],
+                known_at_ns=2_500,
+            )
+            == ()
+        )
+        (corroborating,) = graph.append_claims(
+            "fact_extractor_b",
+            "1.0.0",
+            [
+                _draft(
+                    kind="fact",
+                    subject_id="alice",
+                    predicate="lives_in",
+                    object_value="Tokyo",
+                    confidence=0.91,
+                    evidence_refs=("span_3",),
+                    valid_from_ns=2_100,
+                    valid_until_ns=None,
+                )
+            ],
+            known_at_ns=2_600,
+        )
+        assert store.fetch_claims([newer.claim_id])[0].status == "active"
+        assert store.fetch_claims([corroborating.claim_id])[0].status == "active"
+
+        # Older incoming draft must NOT retract already-active newer Tokyo claims.
+        (late_old,) = graph.append_claims(
+            "backfill_plugin",
+            "1.0.0",
+            [
+                _draft(
+                    kind="fact",
+                    subject_id="alice",
+                    predicate="lives_in",
+                    object_value="Berlin",
+                    confidence=0.99,
+                    evidence_refs=("span_0",),
+                    valid_from_ns=500,
+                    valid_until_ns=None,
+                )
+            ],
+            known_at_ns=3_000,
+        )
+        assert late_old.status == "active"
+        assert store.fetch_claims([newer.claim_id])[0].status == "active"
+        assert store.fetch_claims([corroborating.claim_id])[0].status == "active"
+        assert graph.view("alice", "lives_in") == "Tokyo"
+
+        # Batch-internal superseding works regardless of order within the batch.
+        batch_forward = graph.append_claims(
+            "fact_extractor",
+            "1.0.0",
+            [
+                _draft(
+                    kind="state",
+                    subject_id="bob",
+                    predicate="current_place",
+                    object_value="London",
+                    confidence=0.95,
+                    evidence_refs=("span_b1",),
+                    valid_from_ns=1_000,
+                    valid_until_ns=None,
+                ),
+                _draft(
+                    kind="state",
+                    subject_id="bob",
+                    predicate="current_place",
+                    object_value="Paris",
+                    confidence=0.80,
+                    evidence_refs=("span_b2",),
+                    valid_from_ns=2_000,
+                    valid_until_ns=None,
+                ),
+            ],
+            known_at_ns=4_000,
+        )
+        assert [claim.status for claim in batch_forward] == ["retracted", "active"]
+        assert graph.view("bob", "current_place") == "Paris"
+
+        batch_reverse = graph.append_claims(
+            "fact_extractor",
+            "1.0.0",
+            [
+                _draft(
+                    kind="state",
+                    subject_id="carol",
+                    predicate="current_place",
+                    object_value="Zurich",
+                    confidence=0.75,
+                    evidence_refs=("span_c2",),
+                    valid_from_ns=5_000,
+                    valid_until_ns=None,
+                ),
+                _draft(
+                    kind="state",
+                    subject_id="carol",
+                    predicate="current_place",
+                    object_value="Madrid",
+                    confidence=0.99,
+                    evidence_refs=("span_c1",),
+                    valid_from_ns=4_000,
+                    valid_until_ns=None,
+                ),
+            ],
+            known_at_ns=4_500,
+        )
+        assert [claim.status for claim in batch_reverse] == ["active", "retracted"]
+        assert graph.view("carol", "current_place") == "Zurich"
+
+
+def test_option_c_conservative_identity_contests_and_multi_valued_coexists(
+    tmp_path: Path,
+) -> None:
+    with _open_graph(tmp_path) as (_conns, store, graph):
+        # Conservative identity marks conflicting labels as contested without retracting.
+        (label_1,) = graph.append_claims(
+            "namer_1",
+            "1.0.0",
+            [
+                _draft(
+                    kind="entity_label",
+                    subject_id="person_x",
+                    predicate="label",
+                    object_value="Alex",
+                    confidence=0.92,
+                    evidence_refs=("span_1",),
+                    valid_from_ns=1_000,
+                    valid_until_ns=None,
+                )
+            ],
+            known_at_ns=1_000,
+        )
+        (label_2,) = graph.append_claims(
+            "namer_2",
+            "1.0.0",
+            [
+                _draft(
+                    kind="entity_label",
+                    subject_id="person_x",
+                    predicate="label",
+                    object_value="Alexander",
+                    confidence=0.85,
+                    evidence_refs=("span_2",),
+                    valid_from_ns=2_000,
+                    valid_until_ns=None,
+                )
+            ],
+            known_at_ns=2_000,
+        )
+        assert store.fetch_claims([label_1.claim_id])[0].status == "active"
+        assert store.fetch_claims([label_2.claim_id])[0].status == "active"
+        label_view = store.read_claim_view("person_x", "label")
+        assert label_view is not None and label_view.status == "contested"
+        assert graph.view("person_x", "label") is None
+        assert graph.view("person_x", "label", include_contested=True) == "Alex"
+
+        # Multi-valued observations coexist without retraction; confidence ordering applies.
+        (obs_1,) = graph.append_claims(
+            "asr",
+            "1.0.0",
+            [
+                _draft(
+                    kind="observation",
+                    subject_id="span_10",
+                    predicate="speech_transcript",
+                    object_value={"text": "morning standup"},
+                    confidence=0.95,
+                    evidence_refs=("span_10:audio_1",),
+                    valid_from_ns=1_000,
+                    valid_until_ns=None,
+                )
+            ],
+            known_at_ns=1_000,
+        )
+        (obs_2,) = graph.append_claims(
+            "asr",
+            "1.0.0",
+            [
+                _draft(
+                    kind="observation",
+                    subject_id="span_10",
+                    predicate="speech_transcript",
+                    object_value={"text": "afternoon review"},
+                    confidence=0.80,
+                    evidence_refs=("span_10:audio_2",),
+                    valid_from_ns=2_000,
+                    valid_until_ns=None,
+                )
+            ],
+            known_at_ns=2_000,
+        )
+        assert store.fetch_claims([obs_1.claim_id])[0].status == "active"
+        assert store.fetch_claims([obs_2.claim_id])[0].status == "active"
+        assert graph.view("span_10", "speech_transcript") == {"text": "morning standup"}
+
+
+def test_indexed_recall_avoids_full_table_scan_with_500_unrelated_claims(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _open_graph(tmp_path) as (connections, store, graph):
+        bg_drafts: list[ClaimDraft] = []
+        for idx in range(500):
+            if idx % 2 == 0:
+                bg_drafts.append(
+                    _draft(
+                        kind="state",
+                        subject_id=f"bg_subj_{idx}",
+                        predicate="status",
+                        object_value=f"idle_{idx}",
+                        evidence_refs=(f"bg_span_{idx}",),
+                        valid_from_ns=1_000 + idx,
+                        valid_until_ns=1_500 + idx,
+                    )
+                )
+            else:
+                bg_drafts.append(
+                    _draft(
+                        kind="observation",
+                        subject_id=f"bg_span_{idx}",
+                        predicate="speech_transcript",
+                        object_value={"text": f"unrelated background chatter {idx}"},
+                        evidence_refs=(f"bg_span_{idx}:audio",),
+                        valid_from_ns=1_000 + idx,
+                        valid_until_ns=1_500 + idx,
+                    )
+                )
+        graph.append_claims("bg_plugin", "1.0.0", bg_drafts, known_at_ns=1_000)
+
+        graph.append_claims(
+            "target_plugins",
+            "1.0.0",
+            [
+                _draft(
+                    kind="context_primitive",
+                    subject_id="span_target",
+                    predicate="Place",
+                    object_value={"place": "tea_house"},
+                    evidence_refs=("span_target:gps",),
+                    valid_from_ns=10_000,
+                    valid_until_ns=12_000,
+                ),
+                _draft(
+                    kind="context_primitive",
+                    subject_id="span_target",
+                    predicate="Activity",
+                    object_value={"label": "reading"},
+                    evidence_refs=("span_target:imu",),
+                    valid_from_ns=10_000,
+                    valid_until_ns=12_000,
+                ),
+                _draft(
+                    kind="context_primitive",
+                    subject_id="span_target",
+                    predicate="CoPresence",
+                    object_value={"entities": ["obs_taro"]},
+                    evidence_refs=("span_target:cam",),
+                    valid_from_ns=10_000,
+                    valid_until_ns=12_000,
+                ),
+                _draft(
+                    kind="identity_binding",
+                    subject_id="obs_taro",
+                    predicate="same_as",
+                    object_value="taro",
+                    evidence_refs=("span_target:cam",),
+                    valid_from_ns=10_000,
+                    valid_until_ns=12_000,
+                ),
+                _draft(
+                    kind="observation",
+                    subject_id="span_target",
+                    predicate="speech_transcript",
+                    object_value={"text": "matcha latte architecture notes"},
+                    evidence_refs=("span_target:audio",),
+                    valid_from_ns=10_000,
+                    valid_until_ns=12_000,
+                ),
+            ],
+            known_at_ns=10_000,
+        )
+
+        def _forbid_full_scan(*_args: object, **_kwargs: object) -> tuple[object, ...]:
+            raise AssertionError("list_active_claims full-table scan must not be called in recall")
+
+        monkeypatch.setattr(store, "list_active_claims", _forbid_full_scan)
+
+        fts_hits = graph.recall(AssociativeQuery(text="matcha latte", limit=5))
+        assert len(fts_hits) == 1
+        assert fts_hits[0].span_id == "span_target"
+        assert fts_hits[0].matched_axes == ("semantic",)
+
+        ctx_hits = graph.recall(
+            AssociativeQuery(
+                place="tea_house",
+                activity="reading",
+                entity_ids=frozenset({"taro"}),
+                limit=5,
+            )
+        )
+        assert len(ctx_hits) == 1
+        assert ctx_hits[0].span_id == "span_target"
+        assert ctx_hits[0].matched_axes == ("spatiotemporal", "entity")
+
+        combined_hits = graph.recall(
+            AssociativeQuery(
+                text="matcha",
+                place="tea_house",
+                mono_from_ns=10_500,
+                mono_until_ns=11_500,
+                limit=5,
+            )
+        )
+        assert len(combined_hits) == 1
+        assert combined_hits[0].span_id == "span_target"
+        assert combined_hits[0].matched_axes == ("semantic", "temporal", "spatiotemporal")
+
+        temporal_hits = graph.recall(
+            AssociativeQuery(mono_from_ns=10_500, mono_until_ns=11_500, limit=5)
+        )
+        assert len(temporal_hits) == 1
+        assert temporal_hits[0].span_id == "span_target"
+        assert temporal_hits[0].matched_axes == ("temporal",)
+
+        fetched = store.fetch_active_claims_for_recall(
+            mono_from_ns=10_500,
+            mono_until_ns=11_500,
+            subjects=("taro", "obs_taro"),
+            kinds=("context_primitive",),
+        )
+        assert len(fetched) == 4
+
+        with connections.read_transaction() as conn:
+            kind_plan = [
+                str(row["detail"])
+                for row in conn.execute(
+                    """
+                    EXPLAIN QUERY PLAN
+                    SELECT claim_id FROM claims
+                    WHERE kind IN (?) AND status = 'active'
+                      AND (valid_until_ns IS NULL OR valid_until_ns >= ?)
+                      AND valid_from_ns <= ?
+                    """,
+                    ("context_primitive", 10_500, 11_500),
+                ).fetchall()
+            ]
+            subj_plan = [
+                str(row["detail"])
+                for row in conn.execute(
+                    """
+                    EXPLAIN QUERY PLAN
+                    SELECT claim_id FROM claims
+                    WHERE subject_id IN (?, ?) AND status = 'active'
+                    """,
+                    ("taro", "obs_taro"),
+                ).fetchall()
+            ]
+        assert any("claims_kind_valid_idx" in detail for detail in kind_plan)
+        assert not any("SCAN claims" in detail for detail in kind_plan)
+        assert any("claims_key_idx" in detail for detail in subj_plan)
+        assert not any("SCAN claims" in detail for detail in subj_plan)

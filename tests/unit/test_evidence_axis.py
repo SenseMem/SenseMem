@@ -6,6 +6,7 @@ import multiprocessing
 import os
 import signal
 import sqlite3
+import threading
 import time
 from collections.abc import Sequence
 from multiprocessing.connection import Connection
@@ -23,10 +24,12 @@ from sensemem import (
     Modality,
     StreamFrame,
 )
-from sensemem.exceptions import ValidationError
+from sensemem.exceptions import StorageError, ValidationError
 from sensemem.infrastructure.local import DataDirectoryInUseError, LocalStore
-from sensemem.kernel.evidence_axis import EvidenceAxis
+from sensemem.infrastructure.local.store.evidence_axis import StoredEvidenceBlob
+from sensemem.kernel.evidence_axis import AdaptiveSpanCutter, EvidenceAxis
 from sensemem.models.base import EmbedTask, ModelInput
+from sensemem.types import RetentionTier
 
 
 class _TinyEmbedder:
@@ -452,3 +455,516 @@ def test_seal_span_flushes_overlapping_buffer_and_preserves_blobs_on_error(tmp_p
         # Multi-span rollup query returns rollups for all intersecting spans without overwriting.
         rollups = store.evidence_axis.load_rollups_for_window("s1", 0, 1_000_000_000)
         assert [r.span_id for r in rollups["imu"]] == ["dup_span", "fresh_span"]
+
+
+def _gate_worker_blob_writes(
+    store: LocalStore,
+) -> tuple[threading.Event, threading.Event]:
+    worker_entered = threading.Event()
+    release_worker = threading.Event()
+    orig_store_blob = store.evidence_axis.store_blob
+
+    def gated_store_blob(
+        payload: bytes,
+        *,
+        media_type: str,
+        created_at_ns: int,
+        retention_tier: RetentionTier = RetentionTier.HOT,
+        parent_blob_id: str | None = None,
+    ) -> StoredEvidenceBlob:
+        if threading.current_thread().name == "sensemem-evidence-wal":
+            worker_entered.set()
+            assert release_worker.wait(timeout=5.0)
+        return orig_store_blob(
+            payload,
+            media_type=media_type,
+            created_at_ns=created_at_ns,
+            retention_tier=retention_tier,
+            parent_blob_id=parent_blob_id,
+        )
+
+    store.evidence_axis.store_blob = gated_store_blob  # type: ignore[method-assign]
+    return worker_entered, release_worker
+
+
+def _gate_worker_chunk_writes(
+    store: LocalStore,
+) -> tuple[threading.Event, threading.Event]:
+    worker_entered = threading.Event()
+    release_worker = threading.Event()
+    orig_append = store.evidence_axis.append_sensor_chunks_batch
+
+    def gated_append(
+        chunks: Sequence[object],
+        *,
+        channels_meta: object = None,
+    ) -> tuple[int, ...]:
+        if threading.current_thread().name == "sensemem-evidence-wal":
+            worker_entered.set()
+            assert release_worker.wait(timeout=5.0)
+        return orig_append(chunks, channels_meta=channels_meta)  # type: ignore[arg-type]
+
+    store.evidence_axis.append_sensor_chunks_batch = gated_append  # type: ignore[method-assign]
+    return worker_entered, release_worker
+
+
+def test_evidence_axis_backpressure_policy_inference_and_channel_persistence(
+    tmp_path: Path,
+) -> None:
+    with LocalStore(tmp_path / "policy_infer") as store:
+        axis = EvidenceAxis(store=store.evidence_axis, allowed_lateness_ns=0)
+        base_wall = 1_700_000_000_000_000_000
+
+        axis.configure_channel_backpressure("s1", "custom.reject", "reject")
+        with pytest.raises(ValidationError, match="backpressure policy"):
+            axis.configure_channel_backpressure("s1", "bad", "unknown")  # type: ignore[arg-type]
+
+        axis.ingest(
+            StreamFrame.from_samples(
+                stream_id="s1",
+                channel_id="imu.main",
+                mono_ns=0,
+                wall_utc_ns=base_wall,
+                media_type="sensor/imu",
+                samples=np.ones((4, 3), dtype=np.float32),
+                sample_rate_hz=50.0,
+            )
+        )
+        axis.ingest(
+            StreamFrame.from_samples(
+                stream_id="s1",
+                channel_id="gps.fix",
+                mono_ns=10_000_000,
+                wall_utc_ns=base_wall + 10_000_000,
+                media_type="sensor/gps",
+                samples=np.array([[37.7, -122.4]], dtype=np.float32),
+                sample_rate_hz=1.0,
+            )
+        )
+        for idx, (cid, mtype) in enumerate(
+            (
+                ("cam.jpg", "image/jpeg"),
+                ("cam.h264", "video/h264"),
+                ("cam.patch", "sensor/visual_patch"),
+                ("mic.raw", "audio/wav"),
+                ("ocr.txt", "text/plain"),
+                ("custom.reject", "application/x-telemetry"),
+            ),
+            start=2,
+        ):
+            axis.ingest(
+                StreamFrame(
+                    stream_id="s1",
+                    channel_id=cid,
+                    mono_ns=idx * 10_000_000,
+                    wall_utc_ns=base_wall + idx * 10_000_000,
+                    media_type=mtype,
+                    payload=f"p-{idx}".encode(),
+                )
+            )
+        axis.close()
+
+        with store._connections.read_transaction() as conn:
+            rows = conn.execute(
+                "SELECT channel_id, backpressure_policy FROM channels WHERE stream_id = ?",
+                ("s1",),
+            ).fetchall()
+        policies = {str(r["channel_id"]): str(r["backpressure_policy"]) for r in rows}
+        assert policies == {
+            "imu.main": "drop_oldest",
+            "gps.fix": "spill_wal",
+            "cam.jpg": "drop_non_keyframe",
+            "cam.h264": "drop_non_keyframe",
+            "cam.patch": "drop_non_keyframe",
+            "mic.raw": "spill_wal",
+            "ocr.txt": "spill_wal",
+            "custom.reject": "reject",
+        }
+
+
+def test_evidence_axis_backpressure_drop_oldest_for_imu(tmp_path: Path) -> None:
+    with LocalStore(tmp_path / "bp_drop_oldest") as store:
+        entered, release = _gate_worker_chunk_writes(store)
+        axis = EvidenceAxis(
+            store=store.evidence_axis,
+            allowed_lateness_ns=0,
+            batch_window_ns=1_000_000,
+            max_pending_writes=2,
+        )
+        base_wall = 1_700_000_000_000_000_000
+        try:
+            for idx in range(5):
+                mono = idx * 10_000_000
+                axis.ingest(
+                    StreamFrame.from_samples(
+                        stream_id="s1",
+                        channel_id="imu0",
+                        mono_ns=mono,
+                        wall_utc_ns=base_wall + mono,
+                        media_type="sensor/imu",
+                        samples=np.full((2, 3), float(idx), dtype=np.float32),
+                        sample_rate_hz=100.0,
+                    )
+                )
+                if idx == 0:
+                    assert entered.wait(timeout=2.0)
+
+            stats = axis.backpressure_stats()
+            assert stats["dropped_frames"] == 2
+            assert stats["spilled_frames"] == 0
+            assert stats["pending_writes"] == 3
+        finally:
+            release.set()
+
+        span = axis.seal_span("s1", 0, 100_000_000, span_id="s_drop")
+        assert span.span_id == "s_drop"
+        win = axis.load_window("s1", 0, 100_000_000)
+        vals = sorted({round(float(x), 1) for x in win["imu0"].samples_array()[:, 0]})
+        # Chunk 0 was in-flight, chunks 1 & 2 were evicted, chunks 3 & 4 were kept.
+        assert vals == [0.0, 3.0, 4.0]
+        axis.close()
+
+
+def test_evidence_axis_backpressure_drop_non_keyframe(tmp_path: Path) -> None:
+    with LocalStore(tmp_path / "bp_non_kf") as store:
+        entered, release = _gate_worker_blob_writes(store)
+        axis = EvidenceAxis(
+            store=store.evidence_axis,
+            allowed_lateness_ns=0,
+            max_pending_writes=2,
+        )
+        base_wall = 1_700_000_000_000_000_000
+        try:
+            # Frame 0 blocks worker; queue holds [KF1, P1]; KF2 evicts P1; P2 is dropped incoming.
+            frames: tuple[tuple[int, bytes, dict[str, object]], ...] = (
+                (0, b"in-flight", {"keyframe": True}),
+                (10_000_000, b"kf1", {"keyframe": True}),
+                (20_000_000, b"p1", {"keyframe": False}),
+                (30_000_000, b"kf2", {"is_keyframe": True}),
+                (40_000_000, b"p2", {}),
+            )
+            for idx, (mono, payload, meta) in enumerate(frames):
+                axis.ingest(
+                    StreamFrame(
+                        stream_id="s1",
+                        channel_id="cam0",
+                        mono_ns=mono,
+                        wall_utc_ns=base_wall + mono,
+                        media_type="image/jpeg",
+                        payload=payload,
+                        metadata=meta,
+                    )
+                )
+                if idx == 0:
+                    assert entered.wait(timeout=2.0)
+
+            stats = axis.backpressure_stats()
+            assert stats["dropped_frames"] == 2
+            assert stats["spilled_frames"] == 0
+        finally:
+            release.set()
+
+        span = axis.seal_span("s1", 0, 50_000_000, span_id="s_kf")
+        kept_payloads = {store.evidence_axis.read_blob_bytes(bid) for bid in span.blob_ids}
+        assert kept_payloads == {b"in-flight", b"kf1", b"kf2"}
+        axis.close()
+
+
+def test_evidence_axis_backpressure_spill_wal_and_reject(tmp_path: Path) -> None:
+    with LocalStore(tmp_path / "bp_spill_reject") as store:
+        entered, release = _gate_worker_blob_writes(store)
+        axis = EvidenceAxis(
+            store=store.evidence_axis,
+            allowed_lateness_ns=0,
+            max_pending_writes=2,
+        )
+        axis.configure_channel_backpressure("s1", "alerts.reject", "reject")
+        base_wall = 1_700_000_000_000_000_000
+        try:
+            for idx in range(4):
+                mono = idx * 10_000_000
+                axis.ingest(
+                    StreamFrame(
+                        stream_id="s1",
+                        channel_id="gps.events",
+                        mono_ns=mono,
+                        wall_utc_ns=base_wall + mono,
+                        media_type="sensor/gps",
+                        payload=f"gps-{idx}".encode(),
+                    )
+                )
+                if idx == 0:
+                    assert entered.wait(timeout=2.0)
+
+            stats = axis.backpressure_stats()
+            assert stats["spilled_frames"] == 1
+            assert stats["dropped_frames"] == 0
+
+            # Refill queue to hit reject on alerts.reject.
+            for idx in range(4, 6):
+                mono = idx * 10_000_000
+                axis.ingest(
+                    StreamFrame(
+                        stream_id="s1",
+                        channel_id="alerts.reject",
+                        mono_ns=mono,
+                        wall_utc_ns=base_wall + mono,
+                        media_type="text/plain",
+                        payload=f"alert-{idx}".encode(),
+                    )
+                )
+            with pytest.raises(StorageError) as exc_info:
+                axis.ingest(
+                    StreamFrame(
+                        stream_id="s1",
+                        channel_id="alerts.reject",
+                        mono_ns=60_000_000,
+                        wall_utc_ns=base_wall + 60_000_000,
+                        media_type="text/plain",
+                        payload=b"alert-overflow",
+                    )
+                )
+            assert exc_info.value.reason == "capacity_exceeded"
+            assert exc_info.value.stage == "admission"
+            assert exc_info.value.retryable is True
+        finally:
+            release.set()
+
+        span = axis.seal_span("s1", 0, 100_000_000, span_id="s_spill")
+        assert len(span.blob_ids) == 6
+        gps_links = [
+            link
+            for link in store.evidence_axis.load_span_blobs("s_spill")
+            if link.channel_id == "gps.events"
+        ]
+        assert [link.mono_start_ns for link in gps_links] == [0, 10_000_000, 20_000_000, 30_000_000]
+        axis.close()
+
+
+def test_evidence_axis_async_wal_barriers_and_close(tmp_path: Path) -> None:
+    with LocalStore(tmp_path / "async_barriers") as store:
+        entered, release = _gate_worker_blob_writes(store)
+        axis = EvidenceAxis(
+            store=store.evidence_axis,
+            allowed_lateness_ns=0,
+            max_pending_writes=16,
+            async_wal=True,
+        )
+        base_wall = 1_700_000_000_000_000_000
+        axis.ingest(
+            StreamFrame(
+                stream_id="s1",
+                channel_id="txt",
+                mono_ns=1_000_000,
+                wall_utc_ns=base_wall + 1_000_000,
+                media_type="text/plain",
+                payload=b"first",
+            )
+        )
+        assert entered.wait(timeout=2.0)
+        axis.ingest(
+            StreamFrame(
+                stream_id="s1",
+                channel_id="txt",
+                mono_ns=2_000_000,
+                wall_utc_ns=base_wall + 2_000_000,
+                media_type="text/plain",
+                payload=b"second",
+            )
+        )
+        # clock_report() is synchronous in RAM even while WAL worker is blocked.
+        assert axis.clock_report()["s1"].max_mono_ns == 2_000_000
+        assert axis.backpressure_stats()["pending_writes"] == 2
+
+        # Release worker slightly after raw_digest() enters to prove raw_digest() blocks to drain.
+        timer = threading.Timer(0.05, release.set)
+        timer.start()
+        try:
+            blob_count, chunk_count, digest = axis.raw_digest()
+        finally:
+            timer.cancel()
+            release.set()
+        assert blob_count == 2
+        assert chunk_count == 0
+        assert len(digest) == 64
+        assert axis.backpressure_stats()["pending_writes"] == 0
+
+        # Verify load_window() barrier drains pending async writes too.
+        axis.ingest(
+            StreamFrame(
+                stream_id="s1",
+                channel_id="txt",
+                mono_ns=3_000_000,
+                wall_utc_ns=base_wall + 3_000_000,
+                media_type="text/plain",
+                payload=b"third",
+            )
+        )
+        seal_res = axis.seal_span("s1", 0, 5_000_000, span_id="span_barrier")
+        assert len(seal_res.blob_ids) == 3
+        loaded = axis.load_window("s1", 0, 5_000_000)
+        assert len(loaded["txt"].blob_ids) == 3
+
+        worker = axis._worker_thread
+        axis.close()
+        axis.close()  # Idempotent.
+        assert worker is not None and not worker.is_alive()
+
+
+def test_adaptive_span_cutter_visual_imu_and_max_window() -> None:
+    cutter = AdaptiveSpanCutter(
+        min_window_ns=2_000_000_000,
+        max_window_ns=15_000_000_000,
+        soft_cut_min_ns=5_000_000_000,
+        visual_z_threshold=8.0,
+    )
+    base_wall = 1_700_000_000_000_000_000
+
+    # 1) Surprise signal below min_window_ns does NOT cut; at/above min_window_ns DOES cut.
+    for t_ns, signal_val in (
+        (0, 0.0),
+        (1_000_000_000, 9.5),
+        (2_500_000_000, 6.0),
+    ):
+        cut = cutter.observe(
+            StreamFrame(
+                stream_id="s1",
+                channel_id="cam0",
+                mono_ns=t_ns,
+                wall_utc_ns=base_wall + t_ns,
+                media_type="image/jpeg",
+                payload=b"img",
+            ),
+            surprise_signal=signal_val,
+        )
+        if t_ns < 2_000_000_000:
+            assert cut is None
+        else:
+            assert cut == (0, 2_500_000_000)
+
+    # 2) Visual patch z-score ignores global brightness flicker, cuts on localized patch spike.
+    bg = np.arange(64, dtype=np.float32).reshape(8, 8) + 10.0
+    flicker = bg * 2.0 + 25.0
+    localized = flicker.copy()
+    localized[3, 3] += 250.0
+
+    assert (
+        cutter.observe(
+            StreamFrame.from_samples(
+                stream_id="s2",
+                channel_id="patch",
+                mono_ns=0,
+                wall_utc_ns=base_wall,
+                media_type="sensor/visual_patch",
+                samples=bg,
+                sample_rate_hz=10.0,
+            )
+        )
+        is None
+    )
+    assert (
+        cutter.observe(
+            StreamFrame.from_samples(
+                stream_id="s2",
+                channel_id="patch",
+                mono_ns=3_000_000_000,
+                wall_utc_ns=base_wall + 3_000_000_000,
+                media_type="sensor/visual_patch",
+                samples=flicker,
+                sample_rate_hz=10.0,
+            )
+        )
+        is None
+    )
+    z_cut = cutter.observe(
+        StreamFrame.from_samples(
+            stream_id="s2",
+            channel_id="patch",
+            mono_ns=4_000_000_000,
+            wall_utc_ns=base_wall + 4_000_000_000,
+            media_type="sensor/visual_patch",
+            samples=localized,
+            sample_rate_hz=10.0,
+        )
+    )
+    assert z_cut is not None and z_cut[0] == 0 and z_cut[1] >= 4_000_000_000
+
+    # 3) IMU activity mode change cuts at soft_cut_min_ns, but gyro_peak >= 2.5 suppresses cut.
+    still = np.zeros((20, 6), dtype=np.float32)
+    still[:, 2] = 9.81
+    walking = np.zeros((20, 6), dtype=np.float32)
+    t_arr = np.arange(20, dtype=np.float64) / 20.0
+    walking[:, 0] = (0.5 * np.sin(2.0 * np.pi * 1.8 * t_arr)).astype(np.float32)
+    walking[:, 2] = (9.81 + 0.8 * np.sin(2.0 * np.pi * 1.8 * t_arr)).astype(np.float32)
+    walking[:, 3] = 0.2
+    shake = walking.copy()
+    shake[:, 3] = 3.0  # gyro_peak >= 2.5
+
+    assert (
+        cutter.observe(
+            StreamFrame.from_samples(
+                stream_id="s3",
+                channel_id="imu",
+                mono_ns=0,
+                wall_utc_ns=base_wall,
+                media_type="sensor/imu",
+                samples=still,
+                sample_rate_hz=20.0,
+            )
+        )
+        is None
+    )
+    assert (
+        cutter.observe(
+            StreamFrame.from_samples(
+                stream_id="s3",
+                channel_id="imu",
+                mono_ns=6_000_000_000,
+                wall_utc_ns=base_wall + 6_000_000_000,
+                media_type="sensor/imu",
+                samples=shake,
+                sample_rate_hz=20.0,
+            )
+        )
+        is None
+    )
+    imu_cut = cutter.observe(
+        StreamFrame.from_samples(
+            stream_id="s3",
+            channel_id="imu",
+            mono_ns=7_000_000_000,
+            wall_utc_ns=base_wall + 7_000_000_000,
+            media_type="sensor/imu",
+            samples=walking,
+            sample_rate_hz=20.0,
+        )
+    )
+    assert imu_cut is not None and imu_cut[0] == 0 and imu_cut[1] >= 7_000_000_000
+
+    # 4) Steady state eventually cuts on max_window_ns.
+    assert (
+        cutter.observe(
+            StreamFrame.from_samples(
+                stream_id="s3",
+                channel_id="imu",
+                mono_ns=8_000_000_000,
+                wall_utc_ns=base_wall + 8_000_000_000,
+                media_type="sensor/imu",
+                samples=walking,
+                sample_rate_hz=20.0,
+            )
+        )
+        is None
+    )
+    max_cut = cutter.observe(
+        StreamFrame.from_samples(
+            stream_id="s3",
+            channel_id="imu",
+            mono_ns=23_000_000_000,
+            wall_utc_ns=base_wall + 23_000_000_000,
+            media_type="sensor/imu",
+            samples=walking,
+            sample_rate_hz=20.0,
+        )
+    )
+    assert max_cut is not None and max_cut[0] == 8_000_000_000 and max_cut[1] >= 23_000_000_000

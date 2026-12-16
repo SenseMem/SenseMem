@@ -56,7 +56,14 @@ class _StubEmbedder:
         self, inputs: Sequence[ModelInput], task: EmbedTask = EmbedTask.DOCUMENT
     ) -> tuple[tuple[float, ...], ...]:
         del task
-        return tuple((1.0, 0.0, 0.0, 0.0) for _ in inputs)
+        vectors: list[tuple[float, ...]] = []
+        for item in inputs:
+            lowered = item.text.lower()
+            if "submarine" in lowered or "nonexistent" in lowered:
+                vectors.append((0.0, 0.0, 0.0, 1.0))
+            else:
+                vectors.append((1.0, 0.0, 0.0, 0.0))
+        return tuple(vectors)
 
     def close(self) -> None:
         return None

@@ -32,15 +32,24 @@ TriggerTier: TypeAlias = Literal[
     "lazy_read_time",
 ]
 IsolationMode: TypeAlias = Literal["inline", "thread", "process"]
-PluginRole: TypeAlias = Literal["stream", "read_policy"]
+PluginRole: TypeAlias = Literal["stream", "read_policy", "embedding", "generation"]
 DeviceProfile: TypeAlias = Literal["glasses", "mobile", "edge_host"]
+BackpressurePolicy: TypeAlias = Literal["drop_oldest", "drop_non_keyframe", "spill_wal", "reject"]
+ConflictPolicyTier: TypeAlias = Literal[
+    "evolvable_single",
+    "multi_valued",
+    "conservative_identity",
+]
 BreakerStatus: TypeAlias = Literal["closed", "open", "half_open"]
 ClaimStatus: TypeAlias = Literal["active", "contested", "retracted", "plugin_revoked"]
 
+DEFAULT_DEVICE_PROFILE: DeviceProfile = "edge_host"
+
 _TRIGGER_TIERS = frozenset({"hot_path", "boundary", "seal_time", "idle_backfill", "lazy_read_time"})
 _ISOLATION_MODES = frozenset({"inline", "thread", "process"})
-_PLUGIN_ROLES = frozenset({"stream", "read_policy"})
+_PLUGIN_ROLES = frozenset({"stream", "read_policy", "embedding", "generation"})
 _DEVICE_PROFILES = frozenset({"glasses", "mobile", "edge_host"})
+_BACKPRESSURE_POLICIES = frozenset({"drop_oldest", "drop_non_keyframe", "spill_wal", "reject"})
 _MIME_PATTERN_RE = re.compile(r"(?:\*/\*|[!#$&^_.+0-9A-Za-z-]+/(?:\*|[!#$&^_.+0-9A-Za-z-]+))\Z")
 
 
@@ -202,6 +211,8 @@ class PluginManifest:
     embedding_space_id: str | None = None
     max_standby: int = 0
     role: PluginRole = "stream"
+    depends_on_capabilities: frozenset[str] = frozenset()
+    produces_predicates: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "plugin_id", nonempty_text(self.plugin_id, "plugin_id"))
@@ -232,7 +243,17 @@ class PluginManifest:
         )
         non_negative_int(self.max_standby, "plugin max_standby")
         if self.role not in _PLUGIN_ROLES:
-            raise ValidationError("plugin role must be stream or read_policy")
+            raise ValidationError(
+                "plugin role must be stream, read_policy, embedding, or generation"
+            )
+        dep_caps = frozenset(
+            nonempty_text(cap, "depends_on_capability") for cap in self.depends_on_capabilities
+        )
+        object.__setattr__(self, "depends_on_capabilities", dep_caps)
+        preds = frozenset(
+            nonempty_text(pred, "produces_predicate") for pred in self.produces_predicates
+        )
+        object.__setattr__(self, "produces_predicates", preds)
 
     def accepts_media_type(self, media_type: str) -> bool:
         """Whether this plugin accepts the normalized concrete MIME type."""
@@ -624,6 +645,43 @@ class ReadPolicyPlugin(Protocol):
     def rank(self, context: ReadContext) -> ReadProposal: ...
 
     def close(self) -> None: ...
+
+
+@runtime_checkable
+class EmbeddingPlugin(Protocol):
+    """Unified embedding plugin hosted by PluginRuntime (role='embedding')."""
+
+    @property
+    def manifest(self) -> PluginManifest: ...
+
+    @property
+    def embedding_dimension(self) -> int: ...
+
+    @property
+    def embedding_space_id(self) -> str: ...
+
+    def embed(
+        self, items: Sequence[object], *, task: str = "document"
+    ) -> tuple[tuple[float, ...], ...]: ...
+
+    def close(self) -> None: ...
+
+
+@runtime_checkable
+class GenerationPlugin(Protocol):
+    """Unified answer-generation plugin hosted by PluginRuntime (role='generation')."""
+
+    @property
+    def manifest(self) -> PluginManifest: ...
+
+    def generate(
+        self, prompt: object, hits: Sequence[object], *, answer_policy: str = "strict"
+    ) -> object: ...
+
+    def close(self) -> None: ...
+
+
+RuntimePlugin: TypeAlias = OmniPlugin | ReadPolicyPlugin | EmbeddingPlugin | GenerationPlugin
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

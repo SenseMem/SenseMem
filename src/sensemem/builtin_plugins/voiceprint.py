@@ -433,6 +433,7 @@ class VoiceprintPlugin:
             cost_units=cost_units,
             embedding_space_id=resolved_space,
             max_standby=max_standby,
+            produces_predicates=frozenset({"voice_observed", "CoPresence"}),
         )
         self._f0_gallery = _parse_f0_gallery(voice_gallery_f0)
         self._embedding_gallery = _parse_voice_embedding_gallery(embedding_gallery)

@@ -353,6 +353,7 @@ class FacePlugin:
             cost_units=cost_units,
             embedding_space_id=resolved_space,
             max_standby=max_standby,
+            produces_predicates=frozenset({"face_observed"}),
         )
         self._gallery = _normalize_gallery(gallery)
         self._detector = resolved_detector

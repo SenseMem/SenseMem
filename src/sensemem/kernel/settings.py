@@ -8,6 +8,7 @@ from typing import Literal
 
 from sensemem.exceptions import ValidationError
 from sensemem.infrastructure.local.zvec_index import index_recipe_for
+from sensemem.plugin_abi import DeviceProfile
 from sensemem.settings import MemorySettings
 from sensemem.types import IndexQuantization, RetrievalMode
 
@@ -26,6 +27,9 @@ class ResolvedSettings:
     writeback: bool
     access_reinforcement: bool
     progressive_zoom: Literal["reactive", "plan"]
+    device_profile: DeviceProfile
+    enable_default_plugins: bool
+    auto_span_segmentation: bool
 
 
 def resolve_settings(config: MemorySettings | None) -> ResolvedSettings:
@@ -49,4 +53,7 @@ def resolve_settings(config: MemorySettings | None) -> ResolvedSettings:
         writeback=config.writeback,
         access_reinforcement=config.access_reinforcement,
         progressive_zoom=config.progressive_zoom,
+        device_profile=config.device_profile,
+        enable_default_plugins=config.enable_default_plugins,
+        auto_span_segmentation=config.auto_span_segmentation,
     )

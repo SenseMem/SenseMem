@@ -2,25 +2,29 @@
 
 from __future__ import annotations
 
+import math
 import multiprocessing
 import os
 import signal
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import suppress
 from multiprocessing.connection import Connection
 from multiprocessing.context import SpawnProcess
-from typing import cast
+from typing import TypeVar, cast
 
 from sensemem._validation import nonempty_text, positive_finite, positive_int
 from sensemem.exceptions import ValidationError
 from sensemem.infrastructure.local.store.evidence_axis import EvidenceAxisStore
 from sensemem.plugin_abi import (
+    DEFAULT_DEVICE_PROFILE,
     BreakerSnapshot,
     BreakerStatus,
     DeviceProfileConfig,
+    EmbeddingPlugin,
+    GenerationPlugin,
     OmniPlugin,
     PluginExecutionResult,
     PluginInput,
@@ -30,14 +34,17 @@ from sensemem.plugin_abi import (
     ReadContext,
     ReadPolicyPlugin,
     ReadProposal,
+    RuntimePlugin,
     TriggerTier,
     validate_plugin_output,
 )
 
 _MP_CTX = multiprocessing.get_context("spawn")
+_PLUGIN_ROLES = frozenset({"stream", "read_policy", "embedding", "generation"})
+_T = TypeVar("_T")
 
 
-def _plugin_worker_loop(conn: Connection, plugin: OmniPlugin | ReadPolicyPlugin) -> None:
+def _plugin_worker_loop(conn: Connection, plugin: RuntimePlugin) -> None:
     """Top-level spawn worker loop for optional process-level fault recovery."""
     try:
         conn.send("ready")
@@ -56,6 +63,14 @@ def _plugin_worker_loop(conn: Connection, plugin: OmniPlugin | ReadPolicyPlugin)
                 elif op == "read_policy":
                     _, context = message
                     output = cast(ReadPolicyPlugin, plugin).rank(context)
+                elif op == "embedding":
+                    _, items, task = message
+                    output = cast(EmbeddingPlugin, plugin).embed(items, task=task)
+                elif op == "generation":
+                    _, prompt, hits, answer_policy = message
+                    output = cast(GenerationPlugin, plugin).generate(
+                        prompt, hits, answer_policy=answer_policy
+                    )
                 else:
                     raise ValidationError(f"unsupported worker op: {op!r}")
                 conn.send(("ok", output))
@@ -210,7 +225,7 @@ class _CircuitBreaker:
 
 
 class _WorkerHandle:
-    def __init__(self, plugin: OmniPlugin | ReadPolicyPlugin) -> None:
+    def __init__(self, plugin: RuntimePlugin) -> None:
         parent_conn, child_conn = _MP_CTX.Pipe()
         proc = _MP_CTX.Process(
             target=_plugin_worker_loop,
@@ -255,53 +270,133 @@ class _WorkerHandle:
 
 
 class _ProcessExecutor:
-    def __init__(self, plugin: OmniPlugin | ReadPolicyPlugin, *, max_standby: int) -> None:
+    def __init__(self, plugin: RuntimePlugin, *, max_standby: int) -> None:
         self._plugin = plugin
         self._max_standby = max_standby
         self._lock = threading.Lock()
         self._closed = False
+        self._replenish_scheduled = False
         self._primary: _WorkerHandle | None = _WorkerHandle(plugin)
         self._standby: _WorkerHandle | None = _WorkerHandle(plugin) if max_standby > 0 else None
+        self._replenish_pool: ThreadPoolExecutor | None = (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="sensemem-standby")
+            if max_standby > 0
+            else None
+        )
+
+    def _next_replenish_target_locked(self) -> str | None:
+        if self._closed or self._max_standby <= 0:
+            self._replenish_scheduled = False
+            return None
+        if self._primary is not None and self._standby is not None:
+            self._replenish_scheduled = False
+            return None
+        return "primary" if self._primary is None else "standby"
+
+    def _install_handle_locked(self, target: str, handle: _WorkerHandle) -> _WorkerHandle | None:
+        if self._closed:
+            self._replenish_scheduled = False
+            return handle
+        if target == "primary" and self._primary is None:
+            self._primary = handle
+            return None
+        if self._standby is None and self._max_standby > 0:
+            self._standby = handle
+            return None
+        self._replenish_scheduled = False
+        return handle
+
+    def _replenish(self) -> None:
+        try:
+            while True:
+                with self._lock:
+                    target = self._next_replenish_target_locked()
+                if target is None:
+                    return
+                try:
+                    handle = _WorkerHandle(self._plugin)
+                except Exception:
+                    with self._lock:
+                        self._replenish_scheduled = False
+                    return
+                with self._lock:
+                    discard = self._install_handle_locked(target, handle)
+                if discard is not None:
+                    discard.close()
+                    return
+        except BaseException:
+            with self._lock:
+                self._replenish_scheduled = False
+            raise
+
+    def _claim_replenish_pool_locked(self) -> ThreadPoolExecutor | None:
+        if (
+            self._closed
+            or self._max_standby <= 0
+            or self._replenish_pool is None
+            or self._replenish_scheduled
+            or (self._primary is not None and self._standby is not None)
+        ):
+            return None
+        self._replenish_scheduled = True
+        return self._replenish_pool
+
+    def _promote_standby_locked(self) -> None:
+        self._primary = self._standby
+        self._standby = None
+
+    def _ensure_primary_locked(self) -> _WorkerHandle:
+        if self._primary is None:
+            if self._standby is not None:
+                self._promote_standby_locked()
+            else:
+                self._primary = _WorkerHandle(self._plugin)
+        assert self._primary is not None
+        return self._primary
 
     def call(self, message: object, timeout_s: float) -> tuple[str, object, bool]:
+        pool_to_submit: ThreadPoolExecutor | None = None
         with self._lock:
             if self._closed:
                 return "unregistered", "plugin was unregistered", False
-            if self._primary is None:
-                if self._standby is not None:
-                    self._primary = self._standby
-                    self._standby = None
-                else:
-                    self._primary = _WorkerHandle(self._plugin)
-            handle = self._primary
+            handle = self._ensure_primary_locked()
             try:
                 kind, payload, killed = handle.call(message, timeout_s)
             except (EOFError, BrokenPipeError, OSError, ValueError) as error:
                 handle.kill()
-                self._primary = self._standby
-                self._standby = None
+                self._promote_standby_locked()
                 if self._closed:
                     return "unregistered", "plugin was unregistered", False
-                return "error", str(error), False
-            if killed:
-                self._primary = self._standby
-                self._standby = (
-                    _WorkerHandle(self._plugin)
-                    if not self._closed and self._max_standby > 0
-                    else None
-                )
-            elif not self._closed and self._max_standby > 0 and self._standby is None:
-                self._standby = _WorkerHandle(self._plugin)
-            return kind, payload, killed
+                pool_to_submit = self._claim_replenish_pool_locked()
+                result: tuple[str, object, bool] = ("error", str(error), False)
+            else:
+                if killed:
+                    self._promote_standby_locked()
+                pool_to_submit = self._claim_replenish_pool_locked()
+                result = (kind, payload, killed)
+        if pool_to_submit is not None:
+            try:
+                pool_to_submit.submit(self._replenish)
+            except RuntimeError:
+                with self._lock:
+                    self._replenish_scheduled = False
+        return result
 
     def close(self) -> None:
         with self._lock:
             self._closed = True
-            for handle in (self._primary, self._standby):
-                if handle is not None:
-                    handle.close()
+            pool = self._replenish_pool
+            self._replenish_pool = None
+            primary = self._primary
+            standby = self._standby
             self._primary = None
             self._standby = None
+        if primary is not None:
+            primary.close()
+        if standby is not None:
+            standby.close()
+        if pool is not None:
+            pool.shutdown(wait=True)
 
 
 def _validate_read_proposal(payload: object, context: ReadContext) -> ReadProposal:
@@ -314,11 +409,89 @@ def _validate_read_proposal(payload: object, context: ReadContext) -> ReadPropos
     return payload
 
 
+def _validate_embedding_output(
+    payload: object, expected_count: int
+) -> tuple[tuple[float, ...], ...]:
+    if isinstance(payload, str | bytes) or not isinstance(payload, Sequence):
+        raise ValidationError("embedding plugin must return a sequence of float vectors")
+    if len(payload) != expected_count:
+        raise ValidationError(
+            f"embedding plugin returned {len(payload)} vectors for {expected_count} items"
+        )
+    vectors: list[tuple[float, ...]] = []
+    expected_dim: int | None = None
+    for raw_vec in payload:
+        if isinstance(raw_vec, str | bytes) or not isinstance(raw_vec, Sequence) or not raw_vec:
+            raise ValidationError("each embedding vector must be a non-empty float sequence")
+        coords: list[float] = []
+        for value in raw_vec:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int | float)
+                or not math.isfinite(value)
+            ):
+                raise ValidationError("embedding vectors must contain only finite numbers")
+            coords.append(float(value))
+        if expected_dim is None:
+            expected_dim = len(coords)
+        elif len(coords) != expected_dim:
+            raise ValidationError("embedding vectors in a batch must have uniform dimension")
+        vectors.append(tuple(coords))
+    return tuple(vectors)
+
+
+def _validate_generation_output(payload: object) -> object:
+    if payload is None:
+        raise ValidationError("generation plugin must return a non-None output")
+    return payload
+
+
+def _build_dependency_graph(
+    manifests: Iterable[PluginManifest],
+) -> tuple[dict[str, PluginManifest], dict[str, tuple[str, ...]]]:
+    by_id = {manifest.plugin_id: manifest for manifest in manifests}
+    providers: dict[str, list[str]] = {}
+    for manifest in by_id.values():
+        for cap in manifest.capabilities:
+            providers.setdefault(cap, []).append(manifest.plugin_id)
+    deps_by_id: dict[str, tuple[str, ...]] = {}
+    for pid, manifest in by_id.items():
+        deps = {
+            provider_id
+            for cap in manifest.depends_on_capabilities
+            for provider_id in providers.get(cap, ())
+        }
+        deps_by_id[pid] = tuple(sorted(deps))
+    return by_id, deps_by_id
+
+
+def _validate_no_dependency_cycles(manifests: Iterable[PluginManifest]) -> None:
+    by_id, deps_by_id = _build_dependency_graph(manifests)
+    # 0 = unvisited, 1 = visiting, 2 = visited
+    state: dict[str, int] = {}
+
+    def dfs(pid: str) -> None:
+        state[pid] = 1
+        for dep_id in deps_by_id[pid]:
+            dep_state = state.get(dep_id, 0)
+            if dep_state == 1:
+                raise ValidationError(
+                    f"plugin capability dependency cycle involving {pid} -> {dep_id}"
+                )
+            if dep_state == 0:
+                dfs(dep_id)
+        state[pid] = 2
+
+    for pid in sorted(by_id):
+        if state.get(pid, 0) == 0:
+            dfs(pid)
+
+
 class _RegisteredPlugin:
     def __init__(
         self,
         *,
-        plugin: OmniPlugin | ReadPolicyPlugin,
+        plugin: RuntimePlugin,
         breaker: _CircuitBreaker,
         max_standby: int,
     ) -> None:
@@ -346,44 +519,65 @@ class _RegisteredPlugin:
             return self._closed
 
     def invoke(self, tier: TriggerTier, plugin_input: PluginInput) -> PluginExecutionResult:
-        if self._is_closed():
-            return self._unregistered_result(tier)
-        now_ns = time.time_ns()
-        allowed, current_status = self.breaker.allow(now_ns)
-        if not allowed:
-            return PluginExecutionResult(
-                plugin_id=self.manifest.plugin_id,
-                version=self.manifest.version,
-                tier=tier,
-                ok=False,
-                output=None,
-                error_code="circuit_open",
-                error_detail="plugin circuit breaker is open",
-                elapsed_ms=0.0,
-                breaker_state=current_status,
-            )
-        start_ns = time.perf_counter_ns()
-        try:
-            kind, payload, killed = self._dispatch_stream(tier, plugin_input)
-        except BaseException:
-            self.breaker.release_probe()
-            raise
-        elapsed_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
-        if kind == "unregistered":
-            self.breaker.release_probe()
-            return self._unregistered_result(tier, elapsed_ms=elapsed_ms)
-        return self._finalize(
+        stream_plugin = cast(OmniPlugin, self.plugin)
+        _, _, result = self._run_isolated(
             tier=tier,
-            plugin_input=plugin_input,
-            kind=kind,
-            payload=payload,
-            killed=killed,
-            elapsed_ms=elapsed_ms,
+            inline_fn=lambda: stream_plugin.process(tier, plugin_input),
+            worker_msg=("stream", tier, plugin_input),
+            validator=lambda payload: validate_plugin_output(payload, plugin_input),
         )
+        return result
 
     def invoke_read_policy(
         self, context: ReadContext, *, tier: TriggerTier = "lazy_read_time"
     ) -> tuple[bool, ReadProposal | None, PluginExecutionResult]:
+        policy_plugin = cast(ReadPolicyPlugin, self.plugin)
+        return self._run_isolated(
+            tier=tier,
+            inline_fn=lambda: policy_plugin.rank(context),
+            worker_msg=("read_policy", context),
+            validator=lambda payload: _validate_read_proposal(payload, context),
+        )
+
+    def invoke_embedding(
+        self,
+        items: tuple[object, ...],
+        *,
+        task: str = "document",
+        tier: TriggerTier = "hot_path",
+    ) -> tuple[bool, tuple[tuple[float, ...], ...] | None, PluginExecutionResult]:
+        embed_plugin = cast(EmbeddingPlugin, self.plugin)
+        return self._run_isolated(
+            tier=tier,
+            inline_fn=lambda: embed_plugin.embed(items, task=task),
+            worker_msg=("embedding", items, task),
+            validator=lambda payload: _validate_embedding_output(payload, len(items)),
+        )
+
+    def invoke_generation(
+        self,
+        prompt: object,
+        hits: tuple[object, ...],
+        *,
+        answer_policy: str = "strict",
+        tier: TriggerTier = "lazy_read_time",
+    ) -> tuple[bool, object | None, PluginExecutionResult]:
+        gen_plugin = cast(GenerationPlugin, self.plugin)
+        return self._run_isolated(
+            tier=tier,
+            inline_fn=lambda: gen_plugin.generate(prompt, hits, answer_policy=answer_policy),
+            worker_msg=("generation", prompt, hits, answer_policy),
+            validator=_validate_generation_output,
+        )
+
+    def _run_isolated(
+        self,
+        *,
+        tier: TriggerTier,
+        inline_fn: Callable[[], object],
+        worker_msg: object,
+        validator: Callable[[object], _T],
+    ) -> tuple[bool, _T | None, PluginExecutionResult]:
         if self._is_closed():
             return False, None, self._unregistered_result(tier)
         now_ns = time.time_ns()
@@ -406,7 +600,10 @@ class _RegisteredPlugin:
             )
         start_ns = time.perf_counter_ns()
         try:
-            kind, payload, killed = self._dispatch_read_policy(context)
+            kind, payload, killed = self._dispatch_call(
+                inline_fn=inline_fn,
+                worker_msg=worker_msg,
+            )
         except BaseException:
             self.breaker.release_probe()
             raise
@@ -414,13 +611,13 @@ class _RegisteredPlugin:
         if kind == "unregistered":
             self.breaker.release_probe()
             return False, None, self._unregistered_result(tier, elapsed_ms=elapsed_ms)
-        return self._finalize_read_policy(
+        return self._finalize_value(
             tier=tier,
-            context=context,
             kind=kind,
             payload=payload,
             killed=killed,
             elapsed_ms=elapsed_ms,
+            validator=validator,
         )
 
     def _unregistered_result(
@@ -436,22 +633,6 @@ class _RegisteredPlugin:
             error_detail="plugin was unregistered",
             elapsed_ms=elapsed_ms,
             breaker_state=self.breaker.snapshot().state,
-        )
-
-    def _dispatch_stream(
-        self, tier: TriggerTier, plugin_input: PluginInput
-    ) -> tuple[str, object, bool]:
-        stream_plugin = cast(OmniPlugin, self.plugin)
-        return self._dispatch_call(
-            inline_fn=lambda: stream_plugin.process(tier, plugin_input),
-            worker_msg=("stream", tier, plugin_input),
-        )
-
-    def _dispatch_read_policy(self, context: ReadContext) -> tuple[str, object, bool]:
-        policy_plugin = cast(ReadPolicyPlugin, self.plugin)
-        return self._dispatch_call(
-            inline_fn=lambda: policy_plugin.rank(context),
-            worker_msg=("read_policy", context),
         )
 
     def _dispatch_call(
@@ -484,72 +665,16 @@ class _RegisteredPlugin:
         assert self._proc_exec is not None
         return self._proc_exec.call(worker_msg, timeout_s)
 
-    def _finalize(
+    def _finalize_value(
         self,
         *,
         tier: TriggerTier,
-        plugin_input: PluginInput,
         kind: str,
         payload: object,
         killed: bool,
         elapsed_ms: float,
-    ) -> PluginExecutionResult:
-        now_ns = time.time_ns()
-        if kind != "ok":
-            timed_out = kind == "timeout"
-            snap = self.breaker.record(
-                ok=False, timed_out=timed_out, elapsed_ms=elapsed_ms, now_ns=now_ns
-            )
-            return PluginExecutionResult(
-                plugin_id=self.manifest.plugin_id,
-                version=self.manifest.version,
-                tier=tier,
-                ok=False,
-                output=None,
-                error_code="timeout" if timed_out else "execution_failed",
-                error_detail=str(payload),
-                elapsed_ms=elapsed_ms,
-                breaker_state=snap.state,
-                killed_on_timeout=killed,
-            )
-        try:
-            validated: PluginOutput = validate_plugin_output(payload, plugin_input)
-        except ValidationError as error:
-            snap = self.breaker.record(
-                ok=False, timed_out=False, elapsed_ms=elapsed_ms, now_ns=now_ns
-            )
-            return PluginExecutionResult(
-                plugin_id=self.manifest.plugin_id,
-                version=self.manifest.version,
-                tier=tier,
-                ok=False,
-                output=None,
-                error_code="invalid_output",
-                error_detail=str(error),
-                elapsed_ms=elapsed_ms,
-                breaker_state=snap.state,
-            )
-        snap = self.breaker.record(ok=True, timed_out=False, elapsed_ms=elapsed_ms, now_ns=now_ns)
-        return PluginExecutionResult(
-            plugin_id=self.manifest.plugin_id,
-            version=self.manifest.version,
-            tier=tier,
-            ok=True,
-            output=validated,
-            elapsed_ms=elapsed_ms,
-            breaker_state=snap.state,
-        )
-
-    def _finalize_read_policy(
-        self,
-        *,
-        tier: TriggerTier,
-        context: ReadContext,
-        kind: str,
-        payload: object,
-        killed: bool,
-        elapsed_ms: float,
-    ) -> tuple[bool, ReadProposal | None, PluginExecutionResult]:
+        validator: Callable[[object], _T],
+    ) -> tuple[bool, _T | None, PluginExecutionResult]:
         now_ns = time.time_ns()
         if kind != "ok":
             timed_out = kind == "timeout"
@@ -573,7 +698,7 @@ class _RegisteredPlugin:
                 ),
             )
         try:
-            proposal = _validate_read_proposal(payload, context)
+            validated = validator(payload)
         except ValidationError as error:
             snap = self.breaker.record(
                 ok=False, timed_out=False, elapsed_ms=elapsed_ms, now_ns=now_ns
@@ -596,13 +721,13 @@ class _RegisteredPlugin:
         snap = self.breaker.record(ok=True, timed_out=False, elapsed_ms=elapsed_ms, now_ns=now_ns)
         return (
             True,
-            proposal,
+            validated,
             PluginExecutionResult(
                 plugin_id=self.manifest.plugin_id,
                 version=self.manifest.version,
                 tier=tier,
                 ok=True,
-                output=None,
+                output=validated if isinstance(validated, PluginOutput) else None,
                 elapsed_ms=elapsed_ms,
                 breaker_state=snap.state,
             ),
@@ -637,7 +762,9 @@ class PluginRuntime:
         positive_int(failure_threshold, "failure_threshold")
         positive_finite(cooldown_seconds, "cooldown_seconds")
         self._store = store
-        self._profile = DeviceProfileConfig.for_profile("mobile") if profile is None else profile
+        self._profile = (
+            DeviceProfileConfig.for_profile(DEFAULT_DEVICE_PROFILE) if profile is None else profile
+        )
         self._failure_threshold = failure_threshold
         self._cooldown_ns = round(cooldown_seconds * 1_000_000_000)
         self._lock = threading.RLock()
@@ -647,10 +774,16 @@ class PluginRuntime:
     def profile(self) -> DeviceProfileConfig:
         return self._profile
 
-    def register_plugin(self, plugin: OmniPlugin | ReadPolicyPlugin) -> PluginManifest:
-        """Validate and register an OmniPlugin or ReadPolicyPlugin matching manifest.role."""
-        if not isinstance(plugin, OmniPlugin | ReadPolicyPlugin):
-            raise ValidationError("plugin must implement OmniPlugin or ReadPolicyPlugin")
+    def register_plugin(self, plugin: RuntimePlugin, *, replace: bool = False) -> PluginManifest:
+        """Validate and register a RuntimePlugin matching manifest.role."""
+        if not isinstance(
+            plugin,
+            OmniPlugin | ReadPolicyPlugin | EmbeddingPlugin | GenerationPlugin,
+        ):
+            raise ValidationError(
+                "plugin must implement OmniPlugin, ReadPolicyPlugin, "
+                "EmbeddingPlugin, or GenerationPlugin"
+            )
         manifest = plugin.manifest
         if not isinstance(manifest, PluginManifest):
             raise ValidationError("plugin.manifest must be a PluginManifest")
@@ -658,9 +791,15 @@ class PluginRuntime:
             raise ValidationError("stream plugin must implement OmniPlugin")
         if manifest.role == "read_policy" and not isinstance(plugin, ReadPolicyPlugin):
             raise ValidationError("read_policy plugin must implement ReadPolicyPlugin")
-        return self._register_entry(plugin, manifest)
+        if manifest.role == "embedding" and not isinstance(plugin, EmbeddingPlugin):
+            raise ValidationError("embedding plugin must implement EmbeddingPlugin")
+        if manifest.role == "generation" and not isinstance(plugin, GenerationPlugin):
+            raise ValidationError("generation plugin must implement GenerationPlugin")
+        return self._register_entry(plugin, manifest, replace=replace)
 
-    def register_read_policy(self, plugin: ReadPolicyPlugin) -> PluginManifest:
+    def register_read_policy(
+        self, plugin: ReadPolicyPlugin, *, replace: bool = False
+    ) -> PluginManifest:
         """Validate and register a ReadPolicyPlugin (role='read_policy')."""
         if not isinstance(plugin, ReadPolicyPlugin):
             raise ValidationError("plugin must implement ReadPolicyPlugin")
@@ -669,14 +808,25 @@ class PluginRuntime:
             raise ValidationError("plugin.manifest must be a PluginManifest")
         if manifest.role != "read_policy":
             raise ValidationError("read_policy plugin manifest must declare role='read_policy'")
-        return self._register_entry(plugin, manifest)
+        return self._register_entry(plugin, manifest, replace=replace)
 
     def _register_entry(
-        self, plugin: OmniPlugin | ReadPolicyPlugin, manifest: PluginManifest
+        self,
+        plugin: RuntimePlugin,
+        manifest: PluginManifest,
+        *,
+        replace: bool = False,
     ) -> PluginManifest:
+        previous: _RegisteredPlugin | None = None
         with self._lock:
-            if manifest.plugin_id in self._plugins:
+            existing = self._plugins.get(manifest.plugin_id)
+            if existing is not None and not replace:
                 raise ValidationError(f"plugin already registered: {manifest.plugin_id}")
+            candidate_manifests = [
+                entry.manifest for pid, entry in self._plugins.items() if pid != manifest.plugin_id
+            ]
+            candidate_manifests.append(manifest)
+            _validate_no_dependency_cycles(candidate_manifests)
             breaker = _CircuitBreaker(
                 plugin_id=manifest.plugin_id,
                 store=self._store,
@@ -686,11 +836,15 @@ class PluginRuntime:
             standby = (
                 manifest.max_standby if manifest.max_standby > 0 else self._profile.max_standby
             )
-            self._plugins[manifest.plugin_id] = _RegisteredPlugin(
+            new_entry = _RegisteredPlugin(
                 plugin=plugin,
                 breaker=breaker,
                 max_standby=standby,
             )
+            previous = self._plugins.pop(manifest.plugin_id, None)
+            self._plugins[manifest.plugin_id] = new_entry
+        if previous is not None:
+            previous.close()
         return manifest
 
     def unregister_plugin(self, plugin_id: str) -> bool:
@@ -707,6 +861,24 @@ class PluginRuntime:
         """Return manifests for all currently registered plugins."""
         with self._lock:
             return tuple(entry.manifest for entry in self._plugins.values())
+
+    def plugins_by_role(self, role: PluginRole) -> tuple[PluginManifest, ...]:
+        """Return manifests for all currently registered plugins with the given role."""
+        if role not in _PLUGIN_ROLES:
+            raise ValidationError(
+                "plugin role must be stream, read_policy, embedding, or generation"
+            )
+        with self._lock:
+            return tuple(
+                entry.manifest for entry in self._plugins.values() if entry.manifest.role == role
+            )
+
+    def get_plugin(self, plugin_id: str) -> RuntimePlugin | None:
+        """Return the registered plugin instance for plugin_id, or None if absent."""
+        pid = nonempty_text(plugin_id, "plugin_id")
+        with self._lock:
+            entry = self._plugins.get(pid)
+        return None if entry is None else entry.plugin
 
     def plugins_for(
         self,
@@ -731,6 +903,39 @@ class PluginRuntime:
             matched.append(entry.manifest)
         return tuple(matched)
 
+    def execution_waves(
+        self,
+        tier: TriggerTier,
+        media_types: frozenset[str] = frozenset(),
+        *,
+        role: PluginRole = "stream",
+    ) -> tuple[tuple[PluginManifest, ...], ...]:
+        """Topologically sort matched plugins into parallel execution waves."""
+        matched = self.plugins_for(tier, media_types, role=role)
+        if not matched:
+            return ()
+        by_id, deps_by_id = _build_dependency_graph(matched)
+        in_degree: dict[str, int] = {}
+        dependents: dict[str, list[str]] = {pid: [] for pid in by_id}
+        for pid, deps in deps_by_id.items():
+            filtered = [dep_id for dep_id in deps if dep_id != pid]
+            in_degree[pid] = len(filtered)
+            for provider_id in filtered:
+                dependents[provider_id].append(pid)
+
+        waves: list[tuple[PluginManifest, ...]] = []
+        ready = sorted(pid for pid, deg in in_degree.items() if deg == 0)
+        while ready:
+            waves.append(tuple(by_id[pid] for pid in ready))
+            next_ready: list[str] = []
+            for pid in ready:
+                for child_id in dependents[pid]:
+                    in_degree[child_id] -= 1
+                    if in_degree[child_id] == 0:
+                        next_ready.append(child_id)
+            ready = sorted(next_ready)
+        return tuple(waves)
+
     def breaker_snapshot(self, plugin_id: str) -> BreakerSnapshot | None:
         """Return current CircuitBreaker telemetry for a registered or persisted plugin."""
         pid = nonempty_text(plugin_id, "plugin_id")
@@ -740,62 +945,20 @@ class PluginRuntime:
             return entry.breaker.snapshot()
         return self._store.load_breaker(pid)
 
-    def invoke(
+    def _lookup_for_invoke(
         self,
         plugin_id: str,
-        tier: TriggerTier,
-        plugin_input: PluginInput,
-    ) -> PluginExecutionResult:
-        """Invoke one registered stream plugin with boundary validation and circuit breaking."""
-        pid = nonempty_text(plugin_id, "plugin_id")
-        if not isinstance(plugin_input, PluginInput):
-            raise ValidationError("plugin_input must be a PluginInput instance")
-        with self._lock:
-            entry = self._plugins.get(pid)
-        if entry is None:
-            raise ValidationError(f"unknown plugin: {pid}")
-        if entry.manifest.role != "stream":
-            return PluginExecutionResult(
-                plugin_id=pid,
-                version=entry.manifest.version,
-                tier=tier,
-                ok=False,
-                output=None,
-                error_code="role_mismatch",
-                error_detail=f"plugin role is {entry.manifest.role}, use invoke_read_policy",
-                breaker_state=entry.breaker.snapshot().state,
-            )
-        if tier not in entry.manifest.trigger_tiers:
-            return PluginExecutionResult(
-                plugin_id=pid,
-                version=entry.manifest.version,
-                tier=tier,
-                ok=False,
-                output=None,
-                error_code="unsupported_tier",
-                error_detail=f"plugin does not declare trigger tier {tier}",
-                breaker_state=entry.breaker.snapshot().state,
-            )
-        return entry.invoke(tier, plugin_input)
-
-    def invoke_read_policy(
-        self,
-        plugin_id: str,
-        context: ReadContext,
         *,
-        tier: TriggerTier = "lazy_read_time",
-    ) -> tuple[bool, ReadProposal | None, PluginExecutionResult]:
-        """Invoke one registered ReadPolicyPlugin under timeout and breaker isolation."""
+        expected_role: PluginRole,
+        tier: TriggerTier,
+    ) -> tuple[_RegisteredPlugin | None, PluginExecutionResult | None]:
         pid = nonempty_text(plugin_id, "plugin_id")
-        if not isinstance(context, ReadContext):
-            raise ValidationError("context must be a ReadContext instance")
         with self._lock:
             entry = self._plugins.get(pid)
         if entry is None:
             raise ValidationError(f"unknown plugin: {pid}")
-        if entry.manifest.role != "read_policy":
+        if entry.manifest.role != expected_role:
             return (
-                False,
                 None,
                 PluginExecutionResult(
                     plugin_id=pid,
@@ -804,13 +967,12 @@ class PluginRuntime:
                     ok=False,
                     output=None,
                     error_code="role_mismatch",
-                    error_detail=f"plugin role is {entry.manifest.role}, use invoke",
+                    error_detail=f"plugin role is {entry.manifest.role}, expected {expected_role}",
                     breaker_state=entry.breaker.snapshot().state,
                 ),
             )
         if tier not in entry.manifest.trigger_tiers:
             return (
-                False,
                 None,
                 PluginExecutionResult(
                     plugin_id=pid,
@@ -823,7 +985,83 @@ class PluginRuntime:
                     breaker_state=entry.breaker.snapshot().state,
                 ),
             )
+        return entry, None
+
+    def invoke(
+        self,
+        plugin_id: str,
+        tier: TriggerTier,
+        plugin_input: PluginInput,
+    ) -> PluginExecutionResult:
+        """Invoke one registered stream plugin with boundary validation and circuit breaking."""
+        if not isinstance(plugin_input, PluginInput):
+            raise ValidationError("plugin_input must be a PluginInput instance")
+        entry, error_result = self._lookup_for_invoke(plugin_id, expected_role="stream", tier=tier)
+        if error_result is not None:
+            return error_result
+        assert entry is not None
+        return entry.invoke(tier, plugin_input)
+
+    def invoke_read_policy(
+        self,
+        plugin_id: str,
+        context: ReadContext,
+        *,
+        tier: TriggerTier = "lazy_read_time",
+    ) -> tuple[bool, ReadProposal | None, PluginExecutionResult]:
+        """Invoke one registered ReadPolicyPlugin under timeout and breaker isolation."""
+        if not isinstance(context, ReadContext):
+            raise ValidationError("context must be a ReadContext instance")
+        entry, error_result = self._lookup_for_invoke(
+            plugin_id, expected_role="read_policy", tier=tier
+        )
+        if error_result is not None:
+            return False, None, error_result
+        assert entry is not None
         return entry.invoke_read_policy(context, tier=tier)
+
+    def invoke_embedding(
+        self,
+        plugin_id: str,
+        items: Sequence[object],
+        *,
+        task: str = "document",
+        tier: TriggerTier = "hot_path",
+    ) -> tuple[bool, tuple[tuple[float, ...], ...] | None, PluginExecutionResult]:
+        """Invoke one registered EmbeddingPlugin under timeout and breaker isolation."""
+        if isinstance(items, str | bytes) or not isinstance(items, Sequence):
+            raise ValidationError("items must be a sequence")
+        normalized_task = nonempty_text(task, "task")
+        entry, error_result = self._lookup_for_invoke(
+            plugin_id, expected_role="embedding", tier=tier
+        )
+        if error_result is not None:
+            return False, None, error_result
+        assert entry is not None
+        return entry.invoke_embedding(tuple(items), task=normalized_task, tier=tier)
+
+    def invoke_generation(
+        self,
+        plugin_id: str,
+        prompt: object,
+        hits: Sequence[object],
+        *,
+        answer_policy: str = "strict",
+        tier: TriggerTier = "lazy_read_time",
+    ) -> tuple[bool, object | None, PluginExecutionResult]:
+        """Invoke one registered GenerationPlugin under timeout and breaker isolation."""
+        if isinstance(hits, str | bytes) or not isinstance(hits, Sequence):
+            raise ValidationError("hits must be a sequence")
+        normalized_policy = nonempty_text(answer_policy, "answer_policy")
+        entry, error_result = self._lookup_for_invoke(
+            plugin_id, expected_role="generation", tier=tier
+        )
+        if error_result is not None:
+            return False, None, error_result
+        assert entry is not None
+        return entry.invoke_generation(
+            prompt, tuple(hits), answer_policy=normalized_policy, tier=tier
+        )
 
     def close(self) -> None:
         """Shut down all registered plugins and their worker pools or subprocesses."""

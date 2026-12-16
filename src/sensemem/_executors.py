@@ -36,7 +36,6 @@ class _ProcessWorkers:
         )
         self.seal = ThreadPoolExecutor(max_workers=8, thread_name_prefix="sensemem-seal")
         self.live_id = ThreadPoolExecutor(max_workers=2, thread_name_prefix="sensemem-live-id")
-        self.boundary = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sensemem-boundary")
         self.model_work = ThreadPoolExecutor(
             max_workers=16, thread_name_prefix="sensemem-model", initializer=_mark_model_worker
         )

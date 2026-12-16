@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
@@ -20,6 +21,25 @@ from sensemem.plugin_abi import (
 _DEFAULT_TIERS: frozenset[TriggerTier] = frozenset({"seal_time", "idle_backfill", "lazy_read_time"})
 _FACE_PREDICATES = frozenset({"face_observed", "face_obs"})
 _VOICE_PREDICATES = frozenset({"voice_observed", "voice_obs"})
+_TRANSCRIPT_PREDICATES = frozenset({"speech_transcript"})
+_LABEL_PREDICATES = frozenset({"label"})
+
+_SELF_INTRO_EN_IM_RE = re.compile(
+    r"\b(?:I|i)(?:'m|\u2019m|\s+am)\s+([A-Z][a-zA-Z'-]+(?:\s+[A-Z][a-zA-Z'-]+)?)(?=$|[\s,!.?;:])"
+)
+_SELF_INTRO_EN_MYNAME_RE = re.compile(
+    r"\b[Mm]y\s+name(?:'s|\u2019s|\s+is)\s+([A-Za-z][a-zA-Z'-]+(?:\s+[A-Z][a-zA-Z'-]+)?)(?=$|[\s,!.?;:])"
+)
+_SELF_INTRO_ZH_RE = re.compile(
+    r"(?:\u6211\u662f|\u6211\u53eb)\s*([A-Za-z][a-zA-Z'-]+(?:\s+[A-Za-z][a-zA-Z'-]+)?|[\u4e00-\u9fff]{1,4})(?=$|[\s\uff0c,\u3002\uff01\uff1f!.?;:])"
+)
+_DIRECT_ADDR_EN_RE = re.compile(
+    r"\b(?:[Hh]ey|[Hh]i|[Hh]ello|[Tt]hanks)\s+([A-Z][a-zA-Z'-]+(?:\s+[A-Z][a-zA-Z'-]+)?)(?=\s*[,!.?;:]|$|\s+[a-z])"
+)
+_DIRECT_ADDR_ZH_RE = re.compile(
+    r"\u4f60\u597d[\s\uff0c,]*([A-Za-z][a-zA-Z'-]+|[\u4e00-\u9fff]{1,4})(?=$|[\s\uff0c,\u3002\uff01\uff1f!.?;:])"
+)
+_ZH_NON_NAME_PARTICLES = frozenset({"吗", "啊", "呀", "呢", "吧", "哦", "嘛"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,10 +57,29 @@ class _VoiceObs:
     confidence: float
 
 
+@dataclass(frozen=True, slots=True)
+class _ResolvedTarget:
+    entity_id: str
+    claim_ids: tuple[str, ...]
+    confidence: float
+
+
 def _unit_threshold(value: float, label: str) -> float:
     if isinstance(value, bool) or not math.isfinite(value) or not (0.0 <= value <= 1.0):
         raise ValidationError(f"{label} must be within [0.0, 1.0]")
     return float(value)
+
+
+def _positive_int(value: int, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValidationError(f"{label} must be an integer >= 1")
+    return int(value)
+
+
+def _non_neg_int(value: int, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValidationError(f"{label} must be an integer >= 0")
+    return int(value)
 
 
 def _optional_unit_float(value: object) -> float | None:
@@ -68,6 +107,12 @@ def _claim_matches_span(
         ):
             return True
     return False
+
+
+def _claim_in_window(claim: ClaimView, win_start: int, win_end: int) -> bool:
+    if claim.valid_from_ns > win_end:
+        return False
+    return claim.valid_until_ns is None or claim.valid_until_ns >= win_start
 
 
 def _collect_container_mouth(
@@ -150,13 +195,182 @@ def _merge_face_obs(existing: _FaceObs | None, incoming: _FaceObs) -> _FaceObs:
     return incoming if incoming.confidence > existing.confidence else existing
 
 
+def _extract_target_id(object_value: object) -> str | None:
+    if not isinstance(object_value, Mapping):
+        return None
+    raw = object_value.get("target")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
+
+
+def _find_superseded_same_as(
+    existing_claims: Sequence[ClaimView], face_id: str, voice_id: str
+) -> tuple[str, ...]:
+    superseded: list[str] = []
+    for claim in existing_claims:
+        if claim.status != "active" or claim.predicate != "same_as":
+            continue
+        target = _extract_target_id(claim.object_value)
+        if target == voice_id and claim.subject_id != face_id:
+            superseded.append(claim.claim_id)
+    return tuple(dict.fromkeys(superseded))
+
+
+def _find_candidate_accumulation(
+    existing_claims: Sequence[ClaimView], face_id: str, voice_id: str
+) -> tuple[tuple[str, ...], bool]:
+    matching_ids: list[str] = []
+    has_conflict = False
+    for claim in existing_claims:
+        if claim.status != "active" or claim.predicate != "candidate_same_as":
+            continue
+        target = _extract_target_id(claim.object_value)
+        if target is None:
+            continue
+        if (claim.subject_id == face_id and target == voice_id) or (
+            claim.subject_id == voice_id and target == face_id
+        ):
+            matching_ids.append(claim.claim_id)
+        elif claim.subject_id in {face_id, voice_id} or target in {face_id, voice_id}:
+            has_conflict = True
+    return tuple(dict.fromkeys(matching_ids)), has_conflict
+
+
+def _extract_transcript_text(claim: ClaimView) -> str | None:
+    if isinstance(claim.object_value, Mapping):
+        raw = claim.object_value.get("text")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    elif isinstance(claim.object_value, str) and claim.object_value.strip():
+        return claim.object_value.strip()
+    return None
+
+
+def _extract_discourse_names(text: str) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add(name: str, role: str) -> None:
+        clean = name.strip()
+        if not clean or clean in _ZH_NON_NAME_PARTICLES:
+            return
+        key = (clean, role)
+        if key not in seen:
+            seen.add(key)
+            found.append(key)
+
+    for pattern in (_SELF_INTRO_EN_IM_RE, _SELF_INTRO_EN_MYNAME_RE, _SELF_INTRO_ZH_RE):
+        for match in pattern.finditer(text):
+            add(match.group(1), "self_intro")
+    for pattern in (_DIRECT_ADDR_EN_RE, _DIRECT_ADDR_ZH_RE):
+        for match in pattern.finditer(text):
+            add(match.group(1), "direct_address")
+    return found
+
+
+def _claim_span_ref(claim: ClaimView) -> str | None:
+    if isinstance(claim.object_value, Mapping):
+        raw_span = claim.object_value.get("span_id")
+        if isinstance(raw_span, str) and raw_span.strip():
+            return raw_span.strip()
+    for ref in claim.evidence_refs:
+        if ref.startswith("span:"):
+            return ref.removeprefix("span:")
+        if ":" in ref:
+            return ref.split(":", 1)[0]
+    for ref in claim.evidence_refs:
+        if ref.startswith("span"):
+            return ref
+    return None
+
+
+def _collect_observations_in_window(
+    existing_claims: Sequence[ClaimView],
+    win_start: int,
+    win_end: int,
+    *,
+    rollup_mouth_by_entity: Mapping[str, float],
+    target_span_id: str | None = None,
+) -> tuple[list[_FaceObs], list[_VoiceObs]]:
+    faces_by_subj: dict[str, _FaceObs] = {}
+    voices_by_subj: dict[str, _VoiceObs] = {}
+    for claim in existing_claims:
+        if claim.status != "active":
+            continue
+        matches_span = target_span_id is not None and _claim_span_ref(claim) == target_span_id
+        if not matches_span and not _claim_in_window(claim, win_start, win_end):
+            continue
+        if claim.predicate in _FACE_PREDICATES:
+            obs = _FaceObs(
+                subject_id=claim.subject_id,
+                claim_id=claim.claim_id,
+                confidence=claim.confidence,
+                mouth_activity=_extract_claim_mouth(claim, rollup_mouth_by_entity),
+            )
+            faces_by_subj[claim.subject_id] = _merge_face_obs(
+                faces_by_subj.get(claim.subject_id), obs
+            )
+        elif claim.predicate in _VOICE_PREDICATES:
+            v_obs = _VoiceObs(
+                subject_id=claim.subject_id,
+                claim_id=claim.claim_id,
+                confidence=claim.confidence,
+            )
+            prev_v = voices_by_subj.get(claim.subject_id)
+            if prev_v is None or v_obs.confidence > prev_v.confidence:
+                voices_by_subj[claim.subject_id] = v_obs
+    faces = list(faces_by_subj.values())
+    voices = sorted(voices_by_subj.values(), key=lambda v: (-v.confidence, v.subject_id))
+    return faces, voices
+
+
+def _active_same_as_map(existing_claims: Sequence[ClaimView]) -> dict[str, tuple[str, str]]:
+    mapping: dict[str, tuple[str, str]] = {}
+    for claim in existing_claims:
+        if claim.status != "active" or claim.predicate != "same_as":
+            continue
+        target = _extract_target_id(claim.object_value)
+        if target is not None and target not in mapping:
+            mapping[target] = (claim.subject_id, claim.claim_id)
+    return mapping
+
+
+def _label_already_present(
+    existing_claims: Sequence[ClaimView],
+    subject_id: str,
+    name: str,
+    role: str,
+    transcript_claim_id: str,
+) -> bool:
+    for claim in existing_claims:
+        if claim.status != "active":
+            continue
+        if claim.kind != "entity_label" and claim.predicate not in _LABEL_PREDICATES:
+            continue
+        if claim.subject_id != subject_id:
+            continue
+        if transcript_claim_id not in claim.evidence_refs:
+            continue
+        if (
+            isinstance(claim.object_value, Mapping)
+            and claim.object_value.get("name") == name
+            and claim.object_value.get("discourse_role", role) == role
+        ):
+            return True
+    return False
+
+
 class CrossModalIdentityPlugin:
-    """Evidence-gated cross-modal face <-> voice identity linker over OmniPluginABI.
+    """Evidence-gated cross-modal face <-> voice <-> name identity linker over OmniPluginABI.
 
     Consumes active atomic ``face_observed`` and ``voice_observed`` claims for the
-    current span and emits ``same_as`` merges only when visual mouth activity and
-    multi-face disambiguation margins satisfy strict evidence gates, otherwise
-    emitting non-merging ``candidate_same_as`` links.
+    current span and emits ``same_as`` merges only when visual mouth activity,
+    multi-face disambiguation margins, or accumulated unambiguous co-occurrence
+    satisfy strict evidence gates, otherwise emitting non-merging ``candidate_same_as``
+    links. Also binds discourse-gated self-introductions and direct addresses from
+    ``speech_transcript`` claims within ``delayed_name_window_ns`` into
+    ``entity_label`` claims.
     """
 
     def __init__(
@@ -165,6 +379,9 @@ class CrossModalIdentityPlugin:
         active_speaker_min_mouth: float = 0.70,
         active_speaker_min_margin: float = 0.35,
         off_screen_max_mouth: float = 0.30,
+        min_candidate_hits: int = 2,
+        delayed_name_window_ns: int = 30_000_000_000,
+        require_mouth_for_single_face: bool = True,
         version: str = "1.0.0",
         isolation: IsolationMode = "inline",
         timeout_ms: int = 300,
@@ -179,6 +396,11 @@ class CrossModalIdentityPlugin:
             active_speaker_min_margin, "active_speaker_min_margin"
         )
         self._off_screen_max_mouth = _unit_threshold(off_screen_max_mouth, "off_screen_max_mouth")
+        self._min_candidate_hits = _positive_int(min_candidate_hits, "min_candidate_hits")
+        self._delayed_name_window_ns = _non_neg_int(
+            delayed_name_window_ns, "delayed_name_window_ns"
+        )
+        self._require_mouth_for_single_face = bool(require_mouth_for_single_face)
         self._manifest = PluginManifest(
             plugin_id="sensemem.builtin.identity_linker",
             version=version,
@@ -190,6 +412,10 @@ class CrossModalIdentityPlugin:
             max_concurrency=max_concurrency,
             cost_units=cost_units,
             max_standby=max_standby,
+            depends_on_capabilities=frozenset(
+                {"identity.face", "identity.voiceprint", "perception.asr"}
+            ),
+            produces_predicates=frozenset({"same_as", "candidate_same_as", "label"}),
         )
 
     @property
@@ -197,12 +423,14 @@ class CrossModalIdentityPlugin:
         return self._manifest
 
     def _collect_span_observations(
-        self, plugin_input: PluginInput
+        self,
+        plugin_input: PluginInput,
+        rollup_mouth_by_entity: Mapping[str, float],
+        scalar_mouth: float | None,
     ) -> tuple[list[_FaceObs], list[_VoiceObs]]:
         span_blobs = frozenset(
             bid for sl in plugin_input.channel_slices.values() for bid in sl.blob_ids
         )
-        rollup_mouth_by_entity, scalar_mouth = _extract_rollup_mouth_map(plugin_input)
         faces_by_subj: dict[str, _FaceObs] = {}
         voices_by_subj: dict[str, _VoiceObs] = {}
         for claim in plugin_input.existing_claims:
@@ -244,22 +472,130 @@ class CrossModalIdentityPlugin:
 
     def process(self, tier: TriggerTier, plugin_input: PluginInput) -> PluginOutput:
         del tier
-        faces, voices = self._collect_span_observations(plugin_input)
-        if not faces or not voices:
-            return PluginOutput()
+        rollup_mouth_by_entity, scalar_mouth = _extract_rollup_mouth_map(plugin_input)
+        faces, voices = self._collect_span_observations(
+            plugin_input, rollup_mouth_by_entity, scalar_mouth
+        )
         mono_start, mono_end = plugin_input.mono_window_ns
-        if len(voices) > 1:
-            return self._emit_multi_voice_candidates(
-                plugin_input.span_id, faces, voices, mono_start, mono_end
-            )
-        if len(faces) == 1:
-            return self._link_single_face(
-                plugin_input.span_id, faces[0], voices[0], mono_start, mono_end
-            )
-        return self._link_multi_face(plugin_input.span_id, faces, voices[0], mono_start, mono_end)
+
+        linking_claims: list[ClaimDraft] = []
+        new_same_as: dict[str, tuple[str, tuple[str, ...]]] = {}
+        if faces and voices:
+            if len(voices) > 1:
+                linking_claims.extend(
+                    self._emit_multi_voice_candidates(
+                        plugin_input.span_id, faces, voices, mono_start, mono_end
+                    )
+                )
+            elif len(faces) == 1:
+                linking_claims.extend(
+                    self._link_single_face(
+                        plugin_input.span_id,
+                        faces[0],
+                        voices[0],
+                        mono_start,
+                        mono_end,
+                        plugin_input.existing_claims,
+                        new_same_as,
+                    )
+                )
+            else:
+                linking_claims.extend(
+                    self._link_multi_face(
+                        plugin_input.span_id,
+                        faces,
+                        voices[0],
+                        mono_start,
+                        mono_end,
+                        plugin_input.existing_claims,
+                        new_same_as,
+                    )
+                )
+
+        name_claims = self._bind_discourse_names(
+            plugin_input=plugin_input,
+            span_faces=faces,
+            span_voices=voices,
+            new_same_as=new_same_as,
+            rollup_mouth_by_entity=rollup_mouth_by_entity,
+        )
+        all_claims = (*linking_claims, *name_claims)
+        if not all_claims:
+            return PluginOutput()
+        return PluginOutput(claims=all_claims)
 
     def close(self) -> None:
         return None
+
+    def _same_as_claim(
+        self,
+        *,
+        span_id: str,
+        face: _FaceObs,
+        voice: _VoiceObs,
+        reason: str,
+        confidence: float,
+        mono_start: int,
+        mono_end: int,
+        existing_claims: Sequence[ClaimView],
+        extra_obj: Mapping[str, object] | None = None,
+        extra_claim_ids: tuple[str, ...] = (),
+        new_same_as: dict[str, tuple[str, tuple[str, ...]]],
+    ) -> ClaimDraft:
+        refs = tuple(dict.fromkeys([span_id, face.claim_id, voice.claim_id, *extra_claim_ids]))
+        deps = tuple(dict.fromkeys([face.claim_id, voice.claim_id, *extra_claim_ids]))
+        obj: dict[str, object] = {
+            "target": voice.subject_id,
+            "reason": reason,
+            "span_id": span_id,
+        }
+        if extra_obj is not None:
+            obj.update(extra_obj)
+        superseded = _find_superseded_same_as(existing_claims, face.subject_id, voice.subject_id)
+        if superseded:
+            obj["supersedes_claim_ids"] = list(superseded)
+        new_same_as[voice.subject_id] = (face.subject_id, (face.claim_id, voice.claim_id))
+        return ClaimDraft(
+            kind="identity_binding",
+            subject_id=face.subject_id,
+            predicate="same_as",
+            object_value=obj,
+            confidence=confidence,
+            evidence_refs=refs,
+            valid_from_ns=mono_start,
+            valid_until_ns=mono_end,
+            depends_on=deps,
+        )
+
+    def _candidate_claim(
+        self,
+        *,
+        span_id: str,
+        face: _FaceObs,
+        voice: _VoiceObs,
+        reason: str,
+        mono_start: int,
+        mono_end: int,
+        mouth_activity: float | None = None,
+    ) -> ClaimDraft:
+        obj: dict[str, object] = {
+            "target": voice.subject_id,
+            "reason": reason,
+            "span_id": span_id,
+        }
+        if mouth_activity is not None:
+            obj["mouth_activity"] = round(mouth_activity, 4)
+        return ClaimDraft(
+            kind="candidate_link",
+            subject_id=face.subject_id,
+            predicate="candidate_same_as",
+            object_value=obj,
+            confidence=round(min(face.confidence, voice.confidence) * 0.5, 4),
+            evidence_refs=(span_id, face.claim_id, voice.claim_id),
+            valid_from_ns=mono_start,
+            valid_until_ns=mono_end,
+            depends_on=(face.claim_id, voice.claim_id),
+        )
 
     def _link_single_face(
         self,
@@ -268,53 +604,96 @@ class CrossModalIdentityPlugin:
         voice: _VoiceObs,
         mono_start: int,
         mono_end: int,
-    ) -> PluginOutput:
+        existing_claims: Sequence[ClaimView],
+        new_same_as: dict[str, tuple[str, tuple[str, ...]]],
+    ) -> tuple[ClaimDraft, ...]:
         if face.subject_id == voice.subject_id:
-            return PluginOutput()
-        refs = (span_id, face.claim_id, voice.claim_id)
-        deps = (face.claim_id, voice.claim_id)
-        if face.mouth_activity is not None and face.mouth_activity < self._off_screen_max_mouth:
-            return PluginOutput(
-                claims=(
-                    ClaimDraft(
-                        kind="candidate_link",
-                        subject_id=face.subject_id,
-                        predicate="candidate_same_as",
-                        object_value={
-                            "target": voice.subject_id,
-                            "reason": "off_screen_voice",
-                            "mouth_activity": round(face.mouth_activity, 4),
-                            "span_id": span_id,
-                        },
-                        confidence=round(min(face.confidence, voice.confidence) * 0.5, 4),
-                        evidence_refs=refs,
-                        valid_from_ns=mono_start,
-                        valid_until_ns=mono_end,
-                        depends_on=deps,
+            return ()
+
+        if face.mouth_activity is not None:
+            if face.mouth_activity < self._off_screen_max_mouth:
+                return (
+                    self._candidate_claim(
+                        span_id=span_id,
+                        face=face,
+                        voice=voice,
+                        reason="off_screen_voice",
+                        mono_start=mono_start,
+                        mono_end=mono_end,
+                        mouth_activity=face.mouth_activity,
                     ),
                 )
-            )
-        obj: dict[str, object] = {
-            "target": voice.subject_id,
-            "reason": "single_face_cooccurrence",
-            "span_id": span_id,
-        }
-        if face.mouth_activity is not None:
-            obj["mouth_activity"] = round(face.mouth_activity, 4)
-        return PluginOutput(
-            claims=(
-                ClaimDraft(
-                    kind="identity_binding",
-                    subject_id=face.subject_id,
-                    predicate="same_as",
-                    object_value=obj,
-                    confidence=round(min(face.confidence, voice.confidence), 4),
-                    evidence_refs=refs,
-                    valid_from_ns=mono_start,
-                    valid_until_ns=mono_end,
-                    depends_on=deps,
+            if face.mouth_activity >= self._active_speaker_min_mouth:
+                return (
+                    self._same_as_claim(
+                        span_id=span_id,
+                        face=face,
+                        voice=voice,
+                        reason="single_face_active_speaker",
+                        confidence=round(min(face.confidence, voice.confidence), 4),
+                        mono_start=mono_start,
+                        mono_end=mono_end,
+                        existing_claims=existing_claims,
+                        extra_obj={"mouth_activity": round(face.mouth_activity, 4)},
+                        new_same_as=new_same_as,
+                    ),
+                )
+            return (
+                self._candidate_claim(
+                    span_id=span_id,
+                    face=face,
+                    voice=voice,
+                    reason="weak_mouth_activity",
+                    mono_start=mono_start,
+                    mono_end=mono_end,
+                    mouth_activity=face.mouth_activity,
                 ),
             )
+
+        # face.mouth_activity is None
+        if not self._require_mouth_for_single_face:
+            return (
+                self._same_as_claim(
+                    span_id=span_id,
+                    face=face,
+                    voice=voice,
+                    reason="single_face_cooccurrence",
+                    confidence=round(min(face.confidence, voice.confidence), 4),
+                    mono_start=mono_start,
+                    mono_end=mono_end,
+                    existing_claims=existing_claims,
+                    new_same_as=new_same_as,
+                ),
+            )
+
+        prior_hits, has_conflict = _find_candidate_accumulation(
+            existing_claims, face.subject_id, voice.subject_id
+        )
+        if not has_conflict and len(prior_hits) >= self._min_candidate_hits - 1:
+            return (
+                self._same_as_claim(
+                    span_id=span_id,
+                    face=face,
+                    voice=voice,
+                    reason="accumulated_cooccurrence",
+                    confidence=round(min(face.confidence, voice.confidence), 4),
+                    mono_start=mono_start,
+                    mono_end=mono_end,
+                    existing_claims=existing_claims,
+                    extra_obj={"candidate_hits": len(prior_hits) + 1},
+                    extra_claim_ids=prior_hits,
+                    new_same_as=new_same_as,
+                ),
+            )
+        return (
+            self._candidate_claim(
+                span_id=span_id,
+                face=face,
+                voice=voice,
+                reason="missing_mouth_telemetry",
+                mono_start=mono_start,
+                mono_end=mono_end,
+            ),
         )
 
     def _link_multi_face(
@@ -324,7 +703,9 @@ class CrossModalIdentityPlugin:
         voice: _VoiceObs,
         mono_start: int,
         mono_end: int,
-    ) -> PluginOutput:
+        existing_claims: Sequence[ClaimView],
+        new_same_as: dict[str, tuple[str, tuple[str, ...]]],
+    ) -> tuple[ClaimDraft, ...]:
         ranked = sorted(
             faces,
             key=lambda f: (
@@ -344,27 +725,23 @@ class CrossModalIdentityPlugin:
             and margin >= self._active_speaker_min_margin
         ):
             if top.subject_id == voice.subject_id:
-                return PluginOutput()
-            return PluginOutput(
-                claims=(
-                    ClaimDraft(
-                        kind="identity_binding",
-                        subject_id=top.subject_id,
-                        predicate="same_as",
-                        object_value={
-                            "target": voice.subject_id,
-                            "reason": "active_speaker",
-                            "mouth_activity": round(top_mouth, 4),
-                            "margin": round(margin, 4),
-                            "span_id": span_id,
-                        },
-                        confidence=round(min(top.confidence, voice.confidence, top_mouth), 4),
-                        evidence_refs=(span_id, top.claim_id, voice.claim_id),
-                        valid_from_ns=mono_start,
-                        valid_until_ns=mono_end,
-                        depends_on=(top.claim_id, voice.claim_id),
-                    ),
-                )
+                return ()
+            return (
+                self._same_as_claim(
+                    span_id=span_id,
+                    face=top,
+                    voice=voice,
+                    reason="active_speaker",
+                    confidence=round(min(top.confidence, voice.confidence, top_mouth), 4),
+                    mono_start=mono_start,
+                    mono_end=mono_end,
+                    existing_claims=existing_claims,
+                    extra_obj={
+                        "mouth_activity": round(top_mouth, 4),
+                        "margin": round(margin, 4),
+                    },
+                    new_same_as=new_same_as,
+                ),
             )
 
         reason = (
@@ -376,24 +753,17 @@ class CrossModalIdentityPlugin:
                 continue
             mouth_val = 0.0 if face.mouth_activity is None else face.mouth_activity
             drafts.append(
-                ClaimDraft(
-                    kind="candidate_link",
-                    subject_id=face.subject_id,
-                    predicate="candidate_same_as",
-                    object_value={
-                        "target": voice.subject_id,
-                        "reason": reason,
-                        "mouth_activity": round(mouth_val, 4),
-                        "span_id": span_id,
-                    },
-                    confidence=round(min(face.confidence, voice.confidence) * 0.5, 4),
-                    evidence_refs=(span_id, face.claim_id, voice.claim_id),
-                    valid_from_ns=mono_start,
-                    valid_until_ns=mono_end,
-                    depends_on=(face.claim_id, voice.claim_id),
+                self._candidate_claim(
+                    span_id=span_id,
+                    face=face,
+                    voice=voice,
+                    reason=reason,
+                    mono_start=mono_start,
+                    mono_end=mono_end,
+                    mouth_activity=mouth_val,
                 )
             )
-        return PluginOutput(claims=tuple(drafts))
+        return tuple(drafts)
 
     def _emit_multi_voice_candidates(
         self,
@@ -402,7 +772,7 @@ class CrossModalIdentityPlugin:
         voices: Sequence[_VoiceObs],
         mono_start: int,
         mono_end: int,
-    ) -> PluginOutput:
+    ) -> tuple[ClaimDraft, ...]:
         ranked_faces = sorted(
             faces,
             key=lambda f: (
@@ -418,24 +788,274 @@ class CrossModalIdentityPlugin:
                 continue
             mouth_val = 0.0 if face.mouth_activity is None else face.mouth_activity
             drafts.append(
-                ClaimDraft(
-                    kind="candidate_link",
-                    subject_id=face.subject_id,
-                    predicate="candidate_same_as",
-                    object_value={
-                        "target": top_voice.subject_id,
-                        "reason": "multiple_voices",
-                        "mouth_activity": round(mouth_val, 4),
-                        "span_id": span_id,
-                    },
-                    confidence=round(min(face.confidence, top_voice.confidence) * 0.5, 4),
-                    evidence_refs=(span_id, face.claim_id, top_voice.claim_id),
-                    valid_from_ns=mono_start,
-                    valid_until_ns=mono_end,
-                    depends_on=(face.claim_id, top_voice.claim_id),
+                self._candidate_claim(
+                    span_id=span_id,
+                    face=face,
+                    voice=top_voice,
+                    reason="multiple_voices",
+                    mono_start=mono_start,
+                    mono_end=mono_end,
+                    mouth_activity=mouth_val,
                 )
             )
-        return PluginOutput(claims=tuple(drafts))
+        return tuple(drafts)
+
+    def _resolve_active_speaker(
+        self,
+        faces: Sequence[_FaceObs],
+        voices: Sequence[_VoiceObs],
+        same_as_existing: Mapping[str, tuple[str, str]],
+        new_same_as: Mapping[str, tuple[str, tuple[str, ...]]],
+    ) -> _ResolvedTarget | None:
+        if len(voices) == 1:
+            voice = voices[0]
+            if voice.subject_id in new_same_as:
+                face_id, pair_claims = new_same_as[voice.subject_id]
+                face_conf = next(
+                    (f.confidence for f in faces if f.subject_id == face_id), voice.confidence
+                )
+                return _ResolvedTarget(
+                    entity_id=face_id,
+                    claim_ids=pair_claims,
+                    confidence=min(face_conf, voice.confidence),
+                )
+            if voice.subject_id in same_as_existing:
+                face_id, sa_claim_id = same_as_existing[voice.subject_id]
+                matching_face = next((f for f in faces if f.subject_id == face_id), None)
+                cids = (
+                    (matching_face.claim_id, voice.claim_id, sa_claim_id)
+                    if matching_face is not None
+                    else (voice.claim_id, sa_claim_id)
+                )
+                conf = (
+                    min(matching_face.confidence, voice.confidence)
+                    if matching_face is not None
+                    else voice.confidence
+                )
+                return _ResolvedTarget(entity_id=face_id, claim_ids=cids, confidence=conf)
+            return _ResolvedTarget(
+                entity_id=voice.subject_id,
+                claim_ids=(voice.claim_id,),
+                confidence=voice.confidence,
+            )
+
+        if len(voices) > 1:
+            return None
+
+        if len(faces) == 1:
+            f = faces[0]
+            if f.mouth_activity is not None and f.mouth_activity >= self._active_speaker_min_mouth:
+                return _ResolvedTarget(
+                    entity_id=f.subject_id,
+                    claim_ids=(f.claim_id,),
+                    confidence=f.confidence,
+                )
+            return None
+
+        if len(faces) > 1:
+            ranked = sorted(
+                faces,
+                key=lambda f: (
+                    -(0.0 if f.mouth_activity is None else f.mouth_activity),
+                    -f.confidence,
+                    f.subject_id,
+                ),
+            )
+            top = ranked[0]
+            second = ranked[1]
+            top_mouth = 0.0 if top.mouth_activity is None else top.mouth_activity
+            second_mouth = 0.0 if second.mouth_activity is None else second.mouth_activity
+            if (
+                top_mouth >= self._active_speaker_min_mouth
+                and (top_mouth - second_mouth) >= self._active_speaker_min_margin
+            ):
+                return _ResolvedTarget(
+                    entity_id=top.subject_id,
+                    claim_ids=(top.claim_id,),
+                    confidence=top.confidence,
+                )
+        return None
+
+    def _resolve_addressee(
+        self,
+        faces: Sequence[_FaceObs],
+        speaker: _ResolvedTarget | None,
+    ) -> _ResolvedTarget | None:
+        speaker_id = speaker.entity_id if speaker is not None else None
+        listeners = [
+            f
+            for f in faces
+            if f.subject_id != speaker_id
+            and (f.mouth_activity is None or f.mouth_activity < self._active_speaker_min_mouth)
+        ]
+        if len(listeners) == 1:
+            listener = listeners[0]
+            return _ResolvedTarget(
+                entity_id=listener.subject_id,
+                claim_ids=(listener.claim_id,),
+                confidence=listener.confidence,
+            )
+        return None
+
+    def _resolve_transcript_targets(
+        self,
+        claim: ClaimView,
+        *,
+        in_current_span: bool,
+        span_speaker: _ResolvedTarget | None,
+        span_addressee: _ResolvedTarget | None,
+        window_speaker: _ResolvedTarget | None,
+        window_addressee: _ResolvedTarget | None,
+        existing_claims: Sequence[ClaimView],
+        same_as_existing: Mapping[str, tuple[str, str]],
+        new_same_as: Mapping[str, tuple[str, tuple[str, ...]]],
+        rollup_mouth_by_entity: Mapping[str, float],
+    ) -> tuple[_ResolvedTarget | None, _ResolvedTarget | None]:
+        if in_current_span:
+            return (
+                span_speaker if span_speaker is not None else window_speaker,
+                span_addressee if span_addressee is not None else window_addressee,
+            )
+        tx_end = claim.valid_until_ns if claim.valid_until_ns is not None else claim.valid_from_ns
+        tx_faces, tx_voices = _collect_observations_in_window(
+            existing_claims,
+            claim.valid_from_ns,
+            tx_end,
+            rollup_mouth_by_entity=rollup_mouth_by_entity,
+            target_span_id=_claim_span_ref(claim),
+        )
+        tx_speaker = self._resolve_active_speaker(
+            tx_faces, tx_voices, same_as_existing, new_same_as
+        )
+        tx_addressee = self._resolve_addressee(tx_faces, tx_speaker)
+        return (
+            tx_speaker if tx_speaker is not None else window_speaker,
+            tx_addressee if tx_addressee is not None else window_addressee,
+        )
+
+    def _window_targets(
+        self,
+        *,
+        plugin_input: PluginInput,
+        span_faces: Sequence[_FaceObs],
+        span_voices: Sequence[_VoiceObs],
+        same_as_existing: Mapping[str, tuple[str, str]],
+        new_same_as: Mapping[str, tuple[str, tuple[str, ...]]],
+        rollup_mouth_by_entity: Mapping[str, float],
+        window_start: int,
+        mono_end: int,
+    ) -> tuple[_ResolvedTarget | None, _ResolvedTarget | None]:
+        window_faces, window_voices = _collect_observations_in_window(
+            plugin_input.existing_claims,
+            window_start,
+            mono_end,
+            rollup_mouth_by_entity=rollup_mouth_by_entity,
+        )
+        merged_faces_map: dict[str, _FaceObs] = {f.subject_id: f for f in window_faces}
+        for f in span_faces:
+            merged_faces_map[f.subject_id] = _merge_face_obs(merged_faces_map.get(f.subject_id), f)
+        merged_voices_map: dict[str, _VoiceObs] = {v.subject_id: v for v in window_voices}
+        for v in span_voices:
+            prev_v = merged_voices_map.get(v.subject_id)
+            if prev_v is None or v.confidence > prev_v.confidence:
+                merged_voices_map[v.subject_id] = v
+        merged_faces = list(merged_faces_map.values())
+        merged_voices = sorted(
+            merged_voices_map.values(), key=lambda v: (-v.confidence, v.subject_id)
+        )
+        window_speaker = self._resolve_active_speaker(
+            merged_faces, merged_voices, same_as_existing, new_same_as
+        )
+        return window_speaker, self._resolve_addressee(merged_faces, window_speaker)
+
+    def _bind_discourse_names(
+        self,
+        *,
+        plugin_input: PluginInput,
+        span_faces: Sequence[_FaceObs],
+        span_voices: Sequence[_VoiceObs],
+        new_same_as: Mapping[str, tuple[str, tuple[str, ...]]],
+        rollup_mouth_by_entity: Mapping[str, float],
+    ) -> list[ClaimDraft]:
+        mono_start, mono_end = plugin_input.mono_window_ns
+        window_start = max(0, mono_start - self._delayed_name_window_ns)
+        span_blobs = frozenset(
+            bid for sl in plugin_input.channel_slices.values() for bid in sl.blob_ids
+        )
+        same_as_existing = _active_same_as_map(plugin_input.existing_claims)
+        span_speaker = self._resolve_active_speaker(
+            span_faces, span_voices, same_as_existing, new_same_as
+        )
+        span_addressee = self._resolve_addressee(span_faces, span_speaker)
+        window_speaker, window_addressee = self._window_targets(
+            plugin_input=plugin_input,
+            span_faces=span_faces,
+            span_voices=span_voices,
+            same_as_existing=same_as_existing,
+            new_same_as=new_same_as,
+            rollup_mouth_by_entity=rollup_mouth_by_entity,
+            window_start=window_start,
+            mono_end=mono_end,
+        )
+
+        drafts: list[ClaimDraft] = []
+        emitted_keys: set[tuple[str, str, str, str]] = set()
+        for claim in plugin_input.existing_claims:
+            if claim.status != "active" or claim.predicate not in _TRANSCRIPT_PREDICATES:
+                continue
+            in_current_span = _claim_matches_span(
+                claim, plugin_input.span_id, span_blobs, plugin_input.mono_window_ns
+            )
+            if not in_current_span and not (window_start <= claim.valid_from_ns <= mono_end):
+                continue
+            text = _extract_transcript_text(claim)
+            names = _extract_discourse_names(text) if text is not None else []
+            if not names:
+                continue
+            tx_speaker, tx_addressee = self._resolve_transcript_targets(
+                claim,
+                in_current_span=in_current_span,
+                span_speaker=span_speaker,
+                span_addressee=span_addressee,
+                window_speaker=window_speaker,
+                window_addressee=window_addressee,
+                existing_claims=plugin_input.existing_claims,
+                same_as_existing=same_as_existing,
+                new_same_as=new_same_as,
+                rollup_mouth_by_entity=rollup_mouth_by_entity,
+            )
+            for name, role in names:
+                target = tx_speaker if role == "self_intro" else tx_addressee
+                if target is None:
+                    continue
+                dedup_key = (target.entity_id, name, role, claim.claim_id)
+                if dedup_key in emitted_keys or _label_already_present(
+                    plugin_input.existing_claims, target.entity_id, name, role, claim.claim_id
+                ):
+                    continue
+                emitted_keys.add(dedup_key)
+                refs = tuple(
+                    dict.fromkeys([plugin_input.span_id, claim.claim_id, *target.claim_ids])
+                )
+                deps = tuple(dict.fromkeys([claim.claim_id, *target.claim_ids]))
+                drafts.append(
+                    ClaimDraft(
+                        kind="entity_label",
+                        subject_id=target.entity_id,
+                        predicate="label",
+                        object_value={
+                            "name": name,
+                            "discourse_role": role,
+                            "span_id": plugin_input.span_id,
+                        },
+                        confidence=round(min(claim.confidence, target.confidence), 4),
+                        evidence_refs=refs,
+                        valid_from_ns=mono_start,
+                        valid_until_ns=mono_end,
+                        depends_on=deps,
+                    )
+                )
+        return drafts
 
 
 __all__ = ["CrossModalIdentityPlugin"]

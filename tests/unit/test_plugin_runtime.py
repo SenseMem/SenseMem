@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import multiprocessing
+import os
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -19,6 +21,7 @@ from sensemem import (
     DeviceProfileConfig,
     Memory,
     MemoryPlugins,
+    MemorySettings,
     Modality,
     PluginDerivedView,
     PluginInput,
@@ -35,6 +38,7 @@ from sensemem.exceptions import ValidationError
 from sensemem.infrastructure.local import LocalStore
 from sensemem.kernel.plugin_runtime import PluginRuntime
 from sensemem.models.base import EmbedTask, ModelInput
+from sensemem.plugin_abi import IsolationMode, PluginRole
 
 
 class _StubEmbedder:
@@ -250,10 +254,11 @@ def test_memory_hotplug_imu_gps_and_face_voiceprint_without_asr(tmp_path: Path) 
     with Memory.from_plugins(
         tmp_path / "mem",
         plugins=MemoryPlugins(embedder=_StubEmbedder()),
+        settings=MemorySettings(enable_default_plugins=False),
     ) as mem:
         imu_manifest = mem.register_plugin(_ImuGpsContextPlugin())
         fv_manifest = mem.register_plugin(_FaceVoicePlugin())
-        assert {m.plugin_id for m in mem.list_plugins()} == {
+        assert {m.plugin_id for m in mem.list_plugins() if m.role == "stream"} == {
             imu_manifest.plugin_id,
             fv_manifest.plugin_id,
         }
@@ -286,7 +291,7 @@ def test_memory_hotplug_imu_gps_and_face_voiceprint_without_asr(tmp_path: Path) 
 
         assert mem.unregister_plugin("ext.imu_gps_context") is True
         assert mem.unregister_plugin("ext.imu_gps_context") is False
-        assert len(mem.list_plugins()) == 1
+        assert len([m for m in mem.list_plugins() if m.role == "stream"]) == 1
 
 
 def test_boundary_validation_and_persisted_circuit_breaker(tmp_path: Path) -> None:
@@ -760,3 +765,451 @@ def test_mcp_plugin_adapter_repairs_and_crystallizes_after_two_successes(tmp_pat
             ]
         finally:
             rt.close()
+
+
+class _CrashingOrSlowProcessPlugin:
+    def __init__(self, *, plugin_id: str = "ext.standby_proc") -> None:
+        self._plugin_id = plugin_id
+
+    @property
+    def manifest(self) -> PluginManifest:
+        return PluginManifest(
+            plugin_id=self._plugin_id,
+            version="1.0.0",
+            capabilities=frozenset({"test.standby"}),
+            accepted_media_types=frozenset({"*/*"}),
+            trigger_tiers=frozenset({"seal_time"}),
+            isolation="process",
+            timeout_ms=100,
+            max_standby=0,
+        )
+
+    def process(self, tier: TriggerTier, plugin_input: PluginInput) -> PluginOutput:
+        del tier
+        if plugin_input.span_id.endswith("hang"):
+            time.sleep(5.0)
+        if plugin_input.span_id.endswith("crash"):
+            os._exit(1)
+        return PluginOutput(
+            claims=(
+                ClaimDraft(
+                    kind="observation",
+                    subject_id=plugin_input.span_id,
+                    predicate="pid",
+                    object_value=os.getpid(),
+                    confidence=1.0,
+                    evidence_refs=(plugin_input.span_id,),
+                    valid_from_ns=plugin_input.mono_window_ns[0],
+                ),
+            )
+        )
+
+    def close(self) -> None:
+        return None
+
+
+class _WavePlugin:
+    def __init__(
+        self,
+        *,
+        plugin_id: str,
+        version: str = "1.0.0",
+        capabilities: frozenset[str],
+        depends_on_capabilities: frozenset[str] = frozenset(),
+        trigger_tiers: frozenset[TriggerTier] = frozenset({"seal_time"}),
+        accepted_media_types: frozenset[str] = frozenset({"*/*"}),
+        role: PluginRole = "stream",
+    ) -> None:
+        self._manifest = PluginManifest(
+            plugin_id=plugin_id,
+            version=version,
+            role=role,
+            capabilities=capabilities,
+            depends_on_capabilities=depends_on_capabilities,
+            accepted_media_types=accepted_media_types,
+            trigger_tiers=trigger_tiers,
+            isolation="inline",
+        )
+        self.closed = False
+
+    @property
+    def manifest(self) -> PluginManifest:
+        return self._manifest
+
+    def process(self, tier: TriggerTier, plugin_input: PluginInput) -> PluginOutput:
+        del tier, plugin_input
+        return PluginOutput()
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _StubEmbeddingPlugin:
+    def __init__(
+        self,
+        *,
+        plugin_id: str = "ext.embed",
+        isolation: IsolationMode = "thread",
+        timeout_ms: int = 80,
+        sleep_s: float = 0.0,
+        bad_output: bool = False,
+        fail: bool = False,
+    ) -> None:
+        self._plugin_id = plugin_id
+        self._isolation = isolation
+        self._timeout_ms = timeout_ms
+        self._sleep_s = sleep_s
+        self._bad_output = bad_output
+        self._fail = fail
+
+    @property
+    def manifest(self) -> PluginManifest:
+        return PluginManifest(
+            plugin_id=self._plugin_id,
+            version="1.0.0",
+            role="embedding",
+            capabilities=frozenset({"embed.text"}),
+            accepted_media_types=frozenset({"text/*"}),
+            trigger_tiers=frozenset({"hot_path", "lazy_read_time"}),
+            isolation=self._isolation,
+            timeout_ms=self._timeout_ms,
+            embedding_space_id="stub-embed-v1",
+            max_standby=0,
+        )
+
+    @property
+    def embedding_dimension(self) -> int:
+        return 3
+
+    @property
+    def embedding_space_id(self) -> str:
+        return "stub-embed-v1"
+
+    def embed(
+        self, items: Sequence[object], *, task: str = "document"
+    ) -> tuple[tuple[float, ...], ...]:
+        if self._sleep_s > 0.0:
+            time.sleep(self._sleep_s)
+        if self._fail:
+            raise RuntimeError("embed failure")
+        if self._bad_output:
+            return ()  # Mismatched count when items is non-empty.
+        scale = 2.0 if task == "query" else 1.0
+        return tuple((scale, float(idx), 0.5) for idx, _ in enumerate(items))
+
+    def close(self) -> None:
+        return None
+
+
+class _StubGenerationPlugin:
+    def __init__(
+        self,
+        *,
+        plugin_id: str = "ext.gen",
+        isolation: IsolationMode = "thread",
+        timeout_ms: int = 80,
+        sleep_s: float = 0.0,
+        return_none: bool = False,
+        fail: bool = False,
+    ) -> None:
+        self._plugin_id = plugin_id
+        self._isolation = isolation
+        self._timeout_ms = timeout_ms
+        self._sleep_s = sleep_s
+        self._return_none = return_none
+        self._fail = fail
+
+    @property
+    def manifest(self) -> PluginManifest:
+        return PluginManifest(
+            plugin_id=self._plugin_id,
+            version="1.0.0",
+            role="generation",
+            capabilities=frozenset({"gen.answer"}),
+            accepted_media_types=frozenset({"text/*"}),
+            trigger_tiers=frozenset({"lazy_read_time"}),
+            isolation=self._isolation,
+            timeout_ms=self._timeout_ms,
+            max_standby=0,
+        )
+
+    def generate(
+        self, prompt: object, hits: Sequence[object], *, answer_policy: str = "strict"
+    ) -> object:
+        if self._sleep_s > 0.0:
+            time.sleep(self._sleep_s)
+        if self._fail:
+            raise RuntimeError("gen failure")
+        if self._return_none:
+            return None
+        return f"{answer_policy}:{prompt}:{len(hits)}"
+
+    def close(self) -> None:
+        return None
+
+
+def test_default_profile_is_edge_host_with_standby(tmp_path: Path) -> None:
+    with LocalStore(tmp_path / "default_prof") as store:
+        rt = PluginRuntime(store=store.evidence_axis)
+        try:
+            assert rt.profile.profile == "edge_host"
+            assert rt.profile.max_standby == 1
+        finally:
+            rt.close()
+
+
+def test_async_standby_sigkill_and_crash_recovery_sla(tmp_path: Path) -> None:
+    with LocalStore(tmp_path / "standby_sla") as store:
+        rt = PluginRuntime(
+            store=store.evidence_axis,
+            failure_threshold=10,
+            cooldown_seconds=1.0,
+        )
+        rt.register_plugin(_CrashingOrSlowProcessPlugin())
+        try:
+            first_ok = rt.invoke("ext.standby_proc", "seal_time", _sample_input("span_init"))
+            assert first_ok.ok and first_ok.output is not None
+            initial_pid = first_ok.output.claims[0].object_value
+
+            # Timeout triggers SIGKILL + immediate standby promotion (async replenishment).
+            hung = rt.invoke("ext.standby_proc", "seal_time", _sample_input("span_hang"))
+            assert not hung.ok
+            assert hung.error_code == "timeout"
+            assert hung.killed_on_timeout is True
+
+            # Pre-warmed standby serves next healthy call within sub-50ms SLA.
+            t0 = time.perf_counter()
+            post_kill = rt.invoke("ext.standby_proc", "seal_time", _sample_input("span_ok"))
+            post_kill_elapsed = time.perf_counter() - t0
+            assert post_kill.ok and post_kill.output is not None
+            assert post_kill.output.claims[0].subject_id == "span_ok"
+            assert post_kill.output.claims[0].object_value != initial_pid
+            assert post_kill_elapsed < 0.05
+
+            # Wait briefly so background replenishment finishes, then test abrupt crash recovery.
+            deadline = time.monotonic() + 5.0
+            proc_exec = rt._plugins["ext.standby_proc"]._proc_exec
+            assert proc_exec is not None
+            while time.monotonic() < deadline:
+                with proc_exec._lock:
+                    if proc_exec._standby is not None:
+                        break
+                time.sleep(0.01)
+            assert proc_exec._standby is not None
+
+            crashed = rt.invoke("ext.standby_proc", "seal_time", _sample_input("span_crash"))
+            assert not crashed.ok
+            assert crashed.error_code == "execution_failed"
+
+            t1 = time.perf_counter()
+            post_crash = rt.invoke("ext.standby_proc", "seal_time", _sample_input("span_after"))
+            post_crash_elapsed = time.perf_counter() - t1
+            assert post_crash.ok and post_crash.output is not None
+            assert post_crash.output.claims[0].subject_id == "span_after"
+            assert post_crash_elapsed < 0.05
+
+            # Trigger another SIGKILL and close immediately while replenish may be in flight.
+            hung2 = rt.invoke("ext.standby_proc", "seal_time", _sample_input("span_hang"))
+            assert not hung2.ok and hung2.killed_on_timeout is True
+        finally:
+            rt.close()
+
+    assert multiprocessing.active_children() == []
+
+
+def test_execution_waves_cycle_rejection_and_replace(tmp_path: Path) -> None:
+    with LocalStore(tmp_path / "dag") as store:
+        rt = PluginRuntime(store=store.evidence_axis)
+        try:
+            p_z = _WavePlugin(plugin_id="p.z", capabilities=frozenset({"cap.z"}))
+            p_a = _WavePlugin(plugin_id="p.a", capabilities=frozenset({"cap.a"}))
+            p_mid2 = _WavePlugin(
+                plugin_id="p.mid2",
+                capabilities=frozenset({"cap.mid2"}),
+                depends_on_capabilities=frozenset({"cap.a", "cap.z"}),
+                accepted_media_types=frozenset({"audio/*"}),
+            )
+            p_mid1 = _WavePlugin(
+                plugin_id="p.mid1",
+                capabilities=frozenset({"cap.mid1"}),
+                depends_on_capabilities=frozenset({"cap.a"}),
+            )
+            p_leaf = _WavePlugin(
+                plugin_id="p.leaf",
+                capabilities=frozenset({"cap.leaf"}),
+                depends_on_capabilities=frozenset({"cap.mid1", "cap.mid2"}),
+            )
+            p_other_tier = _WavePlugin(
+                plugin_id="p.other_tier",
+                capabilities=frozenset({"cap.other"}),
+                trigger_tiers=frozenset({"hot_path"}),
+            )
+            for p in (p_leaf, p_mid2, p_z, p_mid1, p_a, p_other_tier):
+                rt.register_plugin(p)
+
+            assert rt.get_plugin("p.a") is p_a
+            assert rt.get_plugin("missing") is None
+            assert len(rt.plugins_by_role("stream")) == 6
+            assert rt.plugins_by_role("embedding") == ()
+
+            waves = rt.execution_waves("seal_time")
+            assert [[m.plugin_id for m in w] for w in waves] == [
+                ["p.a", "p.z"],
+                ["p.mid1", "p.mid2"],
+                ["p.leaf"],
+            ]
+
+            # Filtering by media_types restricts matched plugins before wave computation.
+            img_waves = rt.execution_waves("seal_time", media_types=frozenset({"image/jpeg"}))
+            assert [[m.plugin_id for m in w] for w in img_waves] == [
+                ["p.a", "p.z"],
+                ["p.mid1"],
+                ["p.leaf"],
+            ]
+
+            # Duplicate without replace=True fails cleanly.
+            p_a_v2 = _WavePlugin(
+                plugin_id="p.a",
+                version="2.0.0",
+                capabilities=frozenset({"cap.a"}),
+            )
+            with pytest.raises(ValidationError, match="already registered"):
+                rt.register_plugin(p_a_v2)
+
+            # replace=True closes previous plugin and installs the replacement.
+            replaced = rt.register_plugin(p_a_v2, replace=True)
+            assert replaced.version == "2.0.0"
+            assert p_a.closed is True
+            assert rt.get_plugin("p.a") is p_a_v2
+
+            # Self-cycle is rejected.
+            with pytest.raises(ValidationError, match="cycle"):
+                rt.register_plugin(
+                    _WavePlugin(
+                        plugin_id="p.self_cycle",
+                        capabilities=frozenset({"cap.self"}),
+                        depends_on_capabilities=frozenset({"cap.self"}),
+                    )
+                )
+
+            # Multi-plugin cycle is rejected and leaves existing plugins intact.
+            p_c1 = _WavePlugin(
+                plugin_id="p.c1",
+                capabilities=frozenset({"cap.c1"}),
+                depends_on_capabilities=frozenset({"cap.c2"}),
+            )
+            rt.register_plugin(p_c1)
+            with pytest.raises(ValidationError, match="cycle"):
+                rt.register_plugin(
+                    _WavePlugin(
+                        plugin_id="p.c2",
+                        capabilities=frozenset({"cap.c2"}),
+                        depends_on_capabilities=frozenset({"cap.c1"}),
+                    )
+                )
+            assert rt.get_plugin("p.c2") is None
+            with pytest.raises(ValidationError, match="cycle"):
+                rt.register_plugin(
+                    _WavePlugin(
+                        plugin_id="p.a",
+                        version="3.0.0",
+                        capabilities=frozenset({"cap.a"}),
+                        depends_on_capabilities=frozenset({"cap.leaf"}),
+                    ),
+                    replace=True,
+                )
+            assert rt.get_plugin("p.a") is p_a_v2
+        finally:
+            rt.close()
+
+
+def test_embedding_and_generation_plugins_breaker_and_process_isolation(tmp_path: Path) -> None:
+    with LocalStore(tmp_path / "unified_roles") as store:
+        rt = PluginRuntime(
+            store=store.evidence_axis,
+            profile=DeviceProfileConfig.for_profile("mobile"),
+            failure_threshold=2,
+            cooldown_seconds=1.0,
+        )
+        try:
+            # Role mismatch on register_plugin fails cleanly.
+            with pytest.raises(ValidationError, match="EmbeddingPlugin"):
+                rt.register_plugin(
+                    _WavePlugin(
+                        plugin_id="bad.embed",
+                        capabilities=frozenset({"embed.bad"}),
+                        role="embedding",
+                    )
+                )
+
+            embed_ok = _StubEmbeddingPlugin(plugin_id="ext.embed_ok", isolation="thread")
+            gen_ok = _StubGenerationPlugin(plugin_id="ext.gen_ok", isolation="thread")
+            rt.register_plugin(embed_ok)
+            rt.register_plugin(gen_ok)
+
+            assert [m.plugin_id for m in rt.plugins_by_role("embedding")] == ["ext.embed_ok"]
+            assert [m.plugin_id for m in rt.plugins_by_role("generation")] == ["ext.gen_ok"]
+
+            ok_e, vecs, res_e = rt.invoke_embedding(
+                "ext.embed_ok", ["hello", "world"], task="query"
+            )
+            assert ok_e and res_e.ok
+            assert vecs == ((2.0, 0.0, 0.5), (2.0, 1.0, 0.5))
+
+            ok_g, answer, res_g = rt.invoke_generation(
+                "ext.gen_ok", "where are keys?", ["hit1", "hit2"], answer_policy="concise"
+            )
+            assert ok_g and res_g.ok
+            assert answer == "concise:where are keys?:2"
+
+            # Role mismatch on invoke returns role_mismatch without raising.
+            ok_mm, vec_mm, res_mm = rt.invoke_embedding("ext.gen_ok", ["a"], tier="lazy_read_time")
+            assert not ok_mm and vec_mm is None and res_mm.error_code == "role_mismatch"
+            ok_mm2, ans_mm2, res_mm2 = rt.invoke_generation("ext.embed_ok", "q", ["h"])
+            assert not ok_mm2 and ans_mm2 is None and res_mm2.error_code == "role_mismatch"
+
+            # Invalid outputs are caught and trip/record failures cleanly.
+            rt.register_plugin(_StubEmbeddingPlugin(plugin_id="ext.embed_bad", bad_output=True))
+            ok_bad_e, _, res_bad_e = rt.invoke_embedding("ext.embed_bad", ["one"])
+            assert not ok_bad_e and res_bad_e.error_code == "invalid_output"
+
+            rt.register_plugin(_StubGenerationPlugin(plugin_id="ext.gen_none", return_none=True))
+            ok_bad_g, _, res_bad_g = rt.invoke_generation("ext.gen_none", "q", [])
+            assert not ok_bad_g and res_bad_g.error_code == "invalid_output"
+
+            # Timeout trips circuit breaker for embedding and generation plugins.
+            rt.register_plugin(
+                _StubEmbeddingPlugin(plugin_id="ext.embed_slow", timeout_ms=40, sleep_s=0.2)
+            )
+            assert rt.invoke_embedding("ext.embed_slow", ["a"])[2].error_code == "timeout"
+            t2 = rt.invoke_embedding("ext.embed_slow", ["a"])[2]
+            assert t2.error_code == "timeout" and t2.breaker_state == "open"
+            assert rt.invoke_embedding("ext.embed_slow", ["a"])[2].error_code == "circuit_open"
+
+            rt.register_plugin(
+                _StubGenerationPlugin(plugin_id="ext.gen_slow", timeout_ms=40, sleep_s=0.2)
+            )
+            assert rt.invoke_generation("ext.gen_slow", "q", [])[2].error_code == "timeout"
+            g2 = rt.invoke_generation("ext.gen_slow", "q", [])[2]
+            assert g2.error_code == "timeout" and g2.breaker_state == "open"
+            assert rt.invoke_generation("ext.gen_slow", "q", [])[2].error_code == "circuit_open"
+
+            # Process isolation works for both embedding and generation plugins.
+            rt.register_plugin(
+                _StubEmbeddingPlugin(
+                    plugin_id="ext.embed_proc", isolation="process", timeout_ms=1000
+                )
+            )
+            rt.register_plugin(
+                _StubGenerationPlugin(
+                    plugin_id="ext.gen_proc", isolation="process", timeout_ms=1000
+                )
+            )
+            ok_ep, vecs_p, _ = rt.invoke_embedding("ext.embed_proc", ["x"])
+            ok_gp, ans_p, _ = rt.invoke_generation("ext.gen_proc", "prompt", ["hit"])
+            assert ok_ep and vecs_p == ((1.0, 0.0, 0.5),)
+            assert ok_gp and ans_p == "strict:prompt:1"
+        finally:
+            rt.close()
+
+    assert multiprocessing.active_children() == []

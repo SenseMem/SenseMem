@@ -9,6 +9,7 @@ from pathlib import Path
 
 from opentelemetry.trace import Tracer
 
+from sensemem.builtin_plugins import MCPCapabilityDiscovery
 from sensemem.capabilities import MemoryCapabilities
 from sensemem.configuration import MemorySpec, PluginFactory
 from sensemem.content import Blob, ContentInput
@@ -17,15 +18,16 @@ from sensemem.memory import Memory
 from sensemem.plugin_abi import (
     AssociativeQuery,
     BackfillReport,
+    BackpressurePolicy,
     BreakerSnapshot,
     ChannelSlice,
     ClaimDraft,
     ClaimStatus,
     ClaimView,
     ClockReport,
+    DeviceProfileConfig,
     EventSpan,
     EvidenceFlushReport,
-    OmniPlugin,
     PluginExecutionResult,
     PluginInput,
     PluginManifest,
@@ -33,6 +35,7 @@ from sensemem.plugin_abi import (
     RecallHit,
     RetentionOutcome,
     RevocationReport,
+    RuntimePlugin,
     SalienceSnapshot,
     StreamFrame,
     TriggerTier,
@@ -217,16 +220,54 @@ class AsyncMemory:
         )
         return self._memory._execution.pump(stream)
 
-    async def register_plugin(
-        self, plugin: OmniPlugin, *, enqueue_backfill: bool = True
-    ) -> PluginManifest:
-        return await self._memory._execution.run_in_worker(
-            self._memory.register_plugin, plugin, enqueue_backfill=enqueue_backfill
+    @property
+    def device_profile(self) -> DeviceProfileConfig:
+        """Return the resolved hardware profile wired across kernel planes."""
+        return self._memory.device_profile
+
+    async def configure_channel_backpressure(
+        self, stream_id: str, channel_id: str, policy: BackpressurePolicy
+    ) -> None:
+        await self._memory._execution.run_in_worker(
+            self._memory.configure_channel_backpressure, stream_id, channel_id, policy
         )
 
-    async def register_read_policy(self, plugin: ReadPolicyPlugin) -> PluginManifest:
+    async def backpressure_stats(self) -> dict[str, int]:
+        return await self._memory._execution.run_in_worker(self._memory.backpressure_stats)
+
+    async def register_plugin(
+        self,
+        plugin: RuntimePlugin,
+        *,
+        enqueue_backfill: bool = True,
+        replace: bool = False,
+    ) -> PluginManifest:
         return await self._memory._execution.run_in_worker(
-            self._memory.register_read_policy, plugin
+            self._memory.register_plugin,
+            plugin,
+            enqueue_backfill=enqueue_backfill,
+            replace=replace,
+        )
+
+    async def discover_mcp_plugins(
+        self,
+        discovery: MCPCapabilityDiscovery,
+        media_types: Sequence[str],
+        *,
+        enqueue_backfill: bool = True,
+    ) -> tuple[PluginManifest, ...]:
+        return await self._memory._execution.run_in_worker(
+            self._memory.discover_mcp_plugins,
+            discovery,
+            media_types,
+            enqueue_backfill=enqueue_backfill,
+        )
+
+    async def register_read_policy(
+        self, plugin: ReadPolicyPlugin, *, replace: bool = False
+    ) -> PluginManifest:
+        return await self._memory._execution.run_in_worker(
+            self._memory.register_read_policy, plugin, replace=replace
         )
 
     async def unregister_plugin(self, plugin_id: str, *, revoke_claims: bool = False) -> bool:

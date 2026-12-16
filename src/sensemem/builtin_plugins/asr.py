@@ -294,6 +294,7 @@ class ASRPlugin:
             max_concurrency=max_concurrency,
             cost_units=cost_units,
             max_standby=max_standby,
+            produces_predicates=frozenset({"speech_transcript"}),
         )
         self._transcriber = resolved_transcriber
         self._backend = resolved_backend

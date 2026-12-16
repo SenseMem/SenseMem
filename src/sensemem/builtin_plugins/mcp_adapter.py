@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
+import re
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -10,6 +13,9 @@ from dataclasses import dataclass
 from sensemem.exceptions import ValidationError
 from sensemem.plugin_abi import (
     ClaimDraft,
+    ClaimView,
+    IsolationMode,
+    OmniPlugin,
     PluginDerivedView,
     PluginInput,
     PluginManifest,
@@ -22,6 +28,7 @@ MCPToolCallable = Callable[[Mapping[str, object]], Mapping[str, object]]
 RepairFn = Callable[[Mapping[str, object], str], Mapping[str, object]]
 
 _Path = tuple[str, ...]
+_MIME_PATTERN_RE = re.compile(r"(?:\*/\*|[!#$&^_.+0-9A-Za-z-]+/(?:\*|[!#$&^_.+0-9A-Za-z-]+))\Z")
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +36,36 @@ class _Binding:
     target_path: _Path
     source_path: _Path | None
     literal: object = None
+
+
+def compute_schema_hash(input_schema: Mapping[str, object]) -> str:
+    """Compute a deterministic SHA-256 hex digest for an MCP tool input schema."""
+    if not isinstance(input_schema, Mapping):
+        raise ValidationError("input_schema must be a mapping")
+    canonical = json.dumps(
+        json_ready_value(input_schema),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _normalize_media_type(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValidationError("media_type must be a string")
+    normalized = value.strip().lower()
+    if not normalized or "/" not in normalized or _MIME_PATTERN_RE.fullmatch(normalized) is None:
+        raise ValidationError(f"invalid media type: {value!r}")
+    return normalized
+
+
+def _mime_matches(pattern: str, media_type: str) -> bool:
+    if pattern == "*/*":
+        return True
+    if pattern.endswith("/*"):
+        return media_type.split("/", 1)[0] == pattern.split("/", 1)[0]
+    return pattern == media_type
 
 
 def _freeze_value(value: object) -> object:
@@ -201,6 +238,78 @@ def _apply_plan(canonical: Mapping[str, object], plan: tuple[_Binding, ...]) -> 
         else:
             _set_path(out, binding.target_path, _thaw_value(binding.literal))
     return out
+
+
+def _serialize_plan(plan: tuple[_Binding, ...]) -> list[dict[str, object]]:
+    return [
+        {
+            "target_path": list(binding.target_path),
+            "source_path": list(binding.source_path) if binding.source_path is not None else None,
+            "literal": _thaw_value(binding.literal),
+        }
+        for binding in plan
+    ]
+
+
+def _parse_path(raw: object) -> _Path | None:
+    if not isinstance(raw, Sequence) or isinstance(raw, str | bytes | bytearray):
+        return None
+    parts: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item:
+            return None
+        parts.append(item)
+    return tuple(parts) if parts else None
+
+
+def _deserialize_plan(raw_bindings: object) -> tuple[_Binding, ...] | None:
+    if not isinstance(raw_bindings, Sequence) or isinstance(raw_bindings, str | bytes | bytearray):
+        return None
+    bindings: list[_Binding] = []
+    for item in raw_bindings:
+        if not isinstance(item, Mapping):
+            return None
+        target_path = _parse_path(item.get("target_path"))
+        if target_path is None:
+            return None
+        raw_source = item.get("source_path")
+        source_path: _Path | None = None
+        if raw_source is not None:
+            source_path = _parse_path(raw_source)
+            if source_path is None:
+                return None
+        literal = _freeze_value(json_ready_value(item.get("literal")))
+        bindings.append(_Binding(target_path=target_path, source_path=source_path, literal=literal))
+    return tuple(bindings)
+
+
+def _hydrate_plan_from_claims(
+    existing_claims: Sequence[ClaimView],
+    *,
+    plugin_id: str,
+    schema_hash: str | None,
+    rejected_claim_ids: frozenset[str] | set[str],
+) -> tuple[str, tuple[_Binding, ...]] | None:
+    candidates: list[ClaimView] = []
+    for claim in existing_claims:
+        if claim.status != "active":
+            continue
+        if claim.kind != "skill_plan" or claim.predicate != "crystallized_mapping":
+            continue
+        if claim.subject_id != plugin_id or claim.claim_id in rejected_claim_ids:
+            continue
+        if not isinstance(claim.object_value, Mapping):
+            continue
+        if schema_hash is not None and claim.object_value.get("schema_hash") != schema_hash:
+            continue
+        candidates.append(claim)
+    candidates.sort(key=lambda c: (c.known_at_ns, c.epoch, c.claim_id), reverse=True)
+    for claim in candidates:
+        if isinstance(claim.object_value, Mapping):
+            plan = _deserialize_plan(claim.object_value.get("bindings"))
+            if plan is not None:
+                return claim.claim_id, plan
+    return None
 
 
 def _apply_arg_mapping(
@@ -392,7 +501,7 @@ def _validate_int_bound(value: int, *, name: str, minimum: int) -> int:
 
 
 class MCPPluginAdapter:
-    """Wrap an MCP-style callable as an OmniPlugin with bounded schema repair and crystallization."""
+    """Wrap an MCP-style callable as an OmniPlugin with ClaimGraph-persisted crystallization."""
 
     def __init__(
         self,
@@ -403,6 +512,8 @@ class MCPPluginAdapter:
         repair_fn: RepairFn | None = None,
         crystallize_after: int = 2,
         max_repair_attempts: int = 1,
+        input_schema: Mapping[str, object] | None = None,
+        schema_hash: str | None = None,
         close_fn: Callable[[], None] | None = None,
     ) -> None:
         if not isinstance(manifest, PluginManifest) or manifest.role != "stream":
@@ -411,6 +522,15 @@ class MCPPluginAdapter:
             raise ValidationError("call_fn must be callable")
         if repair_fn is not None and not callable(repair_fn):
             raise ValidationError("repair_fn must be callable")
+        if input_schema is not None and not isinstance(input_schema, Mapping):
+            raise ValidationError("input_schema must be a mapping")
+        resolved_hash: str | None = None
+        if schema_hash is not None:
+            if not isinstance(schema_hash, str) or not schema_hash.strip():
+                raise ValidationError("schema_hash must be a non-empty string")
+            resolved_hash = schema_hash.strip()
+        elif input_schema is not None:
+            resolved_hash = compute_schema_hash(input_schema)
 
         self._manifest = manifest
         self._call_fn = call_fn
@@ -422,6 +542,7 @@ class MCPPluginAdapter:
         self._max_repair_attempts = _validate_int_bound(
             max_repair_attempts, name="max_repair_attempts", minimum=0
         )
+        self._schema_hash = resolved_hash
         self._close_fn = close_fn
         self._lock = threading.Lock()
         self._candidate_plan: tuple[_Binding, ...] | None = None
@@ -429,10 +550,16 @@ class MCPPluginAdapter:
         self._crystallized = False
         self._repair_successes = 0
         self._repair_calls = 0
+        self._rejected_plan_claim_ids: set[str] = set()
 
     @property
     def manifest(self) -> PluginManifest:
         return self._manifest
+
+    @property
+    def schema_hash(self) -> str | None:
+        """Deterministic schema hash tracked for persisted skill crystallization."""
+        return self._schema_hash
 
     @property
     def crystallized(self) -> bool:
@@ -480,34 +607,31 @@ class MCPPluginAdapter:
             raise ValidationError(str(detail))
         return result
 
-    def process(self, tier: TriggerTier, plugin_input: PluginInput) -> PluginOutput:
-        """Invoke the wrapped MCP callable, repairing and crystallizing non-canonical schemas."""
-        canonical = _canonical_payload(tier, plugin_input)
+    def _prepare_invocation(
+        self, existing_claims: Sequence[ClaimView]
+    ) -> tuple[bool, tuple[_Binding, ...] | None, str | None]:
+        hydrated_claim_id: str | None = None
         with self._lock:
-            is_crystallized = self._crystallized
-            crystallized_plan = self._crystallized_plan
+            if not self._crystallized:
+                hydrated = _hydrate_plan_from_claims(
+                    existing_claims,
+                    plugin_id=self._manifest.plugin_id,
+                    schema_hash=self._schema_hash,
+                    rejected_claim_ids=self._rejected_plan_claim_ids,
+                )
+                if hydrated is not None:
+                    hydrated_claim_id, plan = hydrated
+                    self._crystallized_plan = plan
+                    self._crystallized = True
+            return self._crystallized, self._crystallized_plan, hydrated_claim_id
 
-        if is_crystallized and crystallized_plan is not None:
-            args = _apply_plan(canonical, crystallized_plan)
-        else:
-            args = _apply_arg_mapping(canonical, self._arg_mapping)
-
-        try:
-            raw_result = self._invoke_tool(args)
-            return _to_plugin_output(
-                raw_result, plugin_id=self._manifest.plugin_id, plugin_input=plugin_input
-            )
-        except Exception as initial_error:
-            if self._repair_fn is None or self._max_repair_attempts == 0:
-                raise
-            if is_crystallized:
-                with self._lock:
-                    self._crystallized = False
-                    self._crystallized_plan = None
-                    self._candidate_plan = None
-                    self._repair_successes = 0
-            last_error: Exception = initial_error
-
+    def _run_repair_loop(
+        self,
+        canonical: Mapping[str, object],
+        plugin_input: PluginInput,
+        initial_error: Exception,
+    ) -> PluginOutput:
+        last_error: Exception = initial_error
         for _ in range(self._max_repair_attempts):
             assert self._repair_fn is not None
             error_msg = f"{type(last_error).__name__}: {last_error}"
@@ -522,6 +646,7 @@ class MCPPluginAdapter:
                 last_error = repair_error
                 continue
             learned = _learn_plan(canonical, repaired)
+            just_crystallized = False
             with self._lock:
                 if self._candidate_plan == learned:
                     self._repair_successes += 1
@@ -531,13 +656,207 @@ class MCPPluginAdapter:
                 if self._repair_successes >= self._crystallize_after:
                     self._crystallized_plan = self._candidate_plan
                     self._crystallized = True
+                    just_crystallized = True
+            output = _to_plugin_output(
+                raw_result, plugin_id=self._manifest.plugin_id, plugin_input=plugin_input
+            )
+            if just_crystallized:
+                skill_claim = ClaimDraft(
+                    kind="skill_plan",
+                    subject_id=self._manifest.plugin_id,
+                    predicate="crystallized_mapping",
+                    object_value={
+                        "schema_hash": self._schema_hash or "default",
+                        "bindings": _serialize_plan(learned),
+                    },
+                    confidence=1.0,
+                    evidence_refs=(plugin_input.span_id,),
+                    valid_from_ns=plugin_input.mono_window_ns[0],
+                )
+                return PluginOutput(
+                    claims=(*output.claims, skill_claim),
+                    surprise_signal=output.surprise_signal,
+                    derived_views=output.derived_views,
+                )
+            return output
+        raise last_error
+
+    def process(self, tier: TriggerTier, plugin_input: PluginInput) -> PluginOutput:
+        """Invoke the wrapped MCP callable, hydrating or crystallizing persisted skill plans."""
+        canonical = _canonical_payload(tier, plugin_input)
+        is_crystallized, crystallized_plan, hydrated_claim_id = self._prepare_invocation(
+            plugin_input.existing_claims
+        )
+        try:
+            args = (
+                _apply_plan(canonical, crystallized_plan)
+                if is_crystallized and crystallized_plan is not None
+                else _apply_arg_mapping(canonical, self._arg_mapping)
+            )
+            raw_result = self._invoke_tool(args)
             return _to_plugin_output(
                 raw_result, plugin_id=self._manifest.plugin_id, plugin_input=plugin_input
             )
-
-        raise last_error
+        except Exception as initial_error:
+            if is_crystallized:
+                with self._lock:
+                    if hydrated_claim_id is not None:
+                        self._rejected_plan_claim_ids.add(hydrated_claim_id)
+                    self._crystallized = False
+                    self._crystallized_plan = None
+                    self._candidate_plan = None
+                    self._repair_successes = 0
+            if self._repair_fn is None or self._max_repair_attempts == 0:
+                raise
+            return self._run_repair_loop(canonical, plugin_input, initial_error)
 
     def close(self) -> None:
         """Close the wrapped MCP callable if a close hook was supplied."""
         if self._close_fn is not None:
             self._close_fn()
+
+
+@dataclass(frozen=True, slots=True)
+class MCPToolDescriptor:
+    """Declarative descriptor for an external MCP tool eligible for capability discovery."""
+
+    tool_id: str
+    accepted_media_types: frozenset[str]
+    capabilities: frozenset[str]
+    input_schema: Mapping[str, object]
+    schema_hash: str = ""
+    version: str = "1.0.0"
+    call_fn: MCPToolCallable | None = None
+    repair_fn: RepairFn | None = None
+    trigger_tiers: frozenset[TriggerTier] = frozenset({"seal_time", "idle_backfill"})
+    isolation: IsolationMode = "thread"
+    timeout_ms: int = 500
+    arg_mapping: Mapping[str, str] | None = None
+    produces_predicates: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.tool_id, str) or not self.tool_id.strip():
+            raise ValidationError("tool_id must be a non-empty string")
+        object.__setattr__(self, "tool_id", self.tool_id.strip())
+        if not isinstance(self.version, str) or not self.version.strip():
+            raise ValidationError("version must be a non-empty string")
+        object.__setattr__(self, "version", self.version.strip())
+        media = frozenset(_normalize_media_type(m) for m in self.accepted_media_types)
+        if not media:
+            raise ValidationError("accepted_media_types must be non-empty")
+        object.__setattr__(self, "accepted_media_types", media)
+        caps = frozenset(c.strip() for c in self.capabilities if isinstance(c, str) and c.strip())
+        if not caps:
+            raise ValidationError("capabilities must be non-empty")
+        object.__setattr__(self, "capabilities", caps)
+        if not isinstance(self.input_schema, Mapping):
+            raise ValidationError("input_schema must be a mapping")
+        if not isinstance(self.schema_hash, str):
+            raise ValidationError("schema_hash must be a string")
+        resolved_hash = self.schema_hash.strip() or compute_schema_hash(self.input_schema)
+        object.__setattr__(self, "schema_hash", resolved_hash)
+        if self.call_fn is not None and not callable(self.call_fn):
+            raise ValidationError("call_fn must be callable")
+        if self.repair_fn is not None and not callable(self.repair_fn):
+            raise ValidationError("repair_fn must be callable")
+        preds = frozenset(
+            p.strip() for p in self.produces_predicates if isinstance(p, str) and p.strip()
+        )
+        object.__setattr__(self, "produces_predicates", preds)
+
+
+class MCPCapabilityDiscovery:
+    """Registry matching uncovered open-MIME media types to external MCPToolDescriptors."""
+
+    def __init__(self, descriptors: Sequence[MCPToolDescriptor] = ()) -> None:
+        self._descriptors: list[MCPToolDescriptor] = []
+        self._by_id: dict[str, int] = {}
+        for descriptor in descriptors:
+            self.register(descriptor)
+
+    @property
+    def descriptors(self) -> tuple[MCPToolDescriptor, ...]:
+        """Return registered tool descriptors in registration order."""
+        return tuple(self._descriptors)
+
+    def register(self, descriptor: MCPToolDescriptor) -> None:
+        """Register or replace an MCPToolDescriptor by tool_id."""
+        if not isinstance(descriptor, MCPToolDescriptor):
+            raise ValidationError("descriptor must be an MCPToolDescriptor instance")
+        if descriptor.tool_id in self._by_id:
+            self._descriptors[self._by_id[descriptor.tool_id]] = descriptor
+        else:
+            self._by_id[descriptor.tool_id] = len(self._descriptors)
+            self._descriptors.append(descriptor)
+
+    def discover_for_media_types(
+        self,
+        missing_media_types: Sequence[str],
+        existing_plugins: Sequence[OmniPlugin] = (),
+    ) -> tuple[MCPPluginAdapter, ...]:
+        """Match uncovered open-MIME types against registered descriptors and build adapters."""
+        normalized_missing = tuple(
+            dict.fromkeys(_normalize_media_type(m) for m in missing_media_types)
+        )
+        if not normalized_missing:
+            return ()
+
+        existing_ids = {plugin.manifest.plugin_id for plugin in existing_plugins}
+        uncovered: list[str] = []
+        for media_type in normalized_missing:
+            covered = any(
+                pattern != "*/*" and _mime_matches(pattern, media_type)
+                for plugin in existing_plugins
+                for pattern in plugin.manifest.accepted_media_types
+            )
+            if not covered:
+                uncovered.append(media_type)
+        if not uncovered:
+            return ()
+
+        discovered: list[MCPPluginAdapter] = []
+        for desc in self._descriptors:
+            if desc.tool_id in existing_ids:
+                continue
+            if not any(
+                _mime_matches(pattern, media_type)
+                for media_type in uncovered
+                for pattern in desc.accepted_media_types
+            ):
+                continue
+            if desc.call_fn is None:
+                raise ValidationError(
+                    f"MCPToolDescriptor {desc.tool_id!r} requires call_fn for instantiation"
+                )
+            manifest = PluginManifest(
+                plugin_id=desc.tool_id,
+                version=desc.version,
+                capabilities=desc.capabilities,
+                accepted_media_types=desc.accepted_media_types,
+                trigger_tiers=desc.trigger_tiers,
+                isolation=desc.isolation,
+                timeout_ms=desc.timeout_ms,
+                produces_predicates=desc.produces_predicates,
+            )
+            discovered.append(
+                MCPPluginAdapter(
+                    manifest,
+                    desc.call_fn,
+                    arg_mapping=desc.arg_mapping,
+                    repair_fn=desc.repair_fn,
+                    input_schema=desc.input_schema,
+                    schema_hash=desc.schema_hash,
+                )
+            )
+            existing_ids.add(desc.tool_id)
+        return tuple(discovered)
+
+
+__all__ = [
+    "MCPCapabilityDiscovery",
+    "MCPPluginAdapter",
+    "MCPToolCallable",
+    "MCPToolDescriptor",
+    "RepairFn",
+    "compute_schema_hash",
+]

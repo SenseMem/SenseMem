@@ -18,13 +18,20 @@ from sensemem import (
     AssociativeQuery,
     ClaimDraft,
     ClaimView,
+    CrossModalIdentityPlugin,
     DeviceProfileConfig,
     FacePlugin,
     GroundingPlugin,
+    MCPCapabilityDiscovery,
+    MCPPluginAdapter,
+    MCPToolDescriptor,
     Memory,
     MemoryPlugins,
+    MemorySettings,
+    MemorySpec,
     Modality,
     OmniPlugin,
+    PluginDerivedView,
     PluginInput,
     PluginManifest,
     PluginOutput,
@@ -32,7 +39,6 @@ from sensemem import (
     TriggerTier,
     VoiceprintPlugin,
 )
-from sensemem.builtin_plugins.mcp_adapter import MCPPluginAdapter
 from sensemem.infrastructure.local import LocalStore
 from sensemem.kernel.claim_graph import ClaimGraph
 from sensemem.kernel.evidence_axis import EvidenceAxis
@@ -1083,3 +1089,475 @@ def test_gate3_multirate_chaos_and_5x_sigkill_recovery(tmp_path: Path) -> None:
 
     assert multiprocessing.active_children() == []
     assert _count_zombie_children() == 0
+
+
+class _HotSurprisePlugin:
+    def __init__(self, trace_log: list[str]) -> None:
+        self._trace_log = trace_log
+
+    @property
+    def manifest(self) -> PluginManifest:
+        return PluginManifest(
+            plugin_id="ext.hot_surprise",
+            version="1.0.0",
+            capabilities=frozenset({"perception.hot_surprise"}),
+            accepted_media_types=frozenset({"image/*"}),
+            trigger_tiers=frozenset({"hot_path", "seal_time"}),
+            isolation="inline",
+            produces_predicates=frozenset({"hot_marker"}),
+        )
+
+    def process(self, tier: TriggerTier, plugin_input: PluginInput) -> PluginOutput:
+        self._trace_log.append(f"{tier}:{self.manifest.plugin_id}")
+        if tier == "hot_path":
+            for sl in plugin_input.channel_slices.values():
+                val = sl.rollup.get("surprise") if sl.rollup else None
+                if not isinstance(val, bool) and isinstance(val, int | float):
+                    return PluginOutput(surprise_signal=float(val))
+            return PluginOutput()
+        return PluginOutput(
+            claims=(
+                ClaimDraft(
+                    kind="state",
+                    subject_id=plugin_input.span_id,
+                    predicate="hot_marker",
+                    object_value={"ok": True},
+                    confidence=0.9,
+                    evidence_refs=(plugin_input.span_id,),
+                    valid_from_ns=plugin_input.mono_window_ns[0],
+                    valid_until_ns=plugin_input.mono_window_ns[1],
+                ),
+            )
+        )
+
+    def close(self) -> None:
+        return None
+
+
+class _DownstreamViewPlugin:
+    def __init__(self, trace_log: list[str]) -> None:
+        self._trace_log = trace_log
+
+    @property
+    def manifest(self) -> PluginManifest:
+        return PluginManifest(
+            plugin_id="ext.downstream_view",
+            version="1.0.0",
+            capabilities=frozenset({"semantic.view"}),
+            depends_on_capabilities=frozenset({"perception.hot_surprise"}),
+            accepted_media_types=frozenset({"image/*"}),
+            trigger_tiers=frozenset({"seal_time"}),
+            isolation="inline",
+        )
+
+    def process(self, tier: TriggerTier, plugin_input: PluginInput) -> PluginOutput:
+        self._trace_log.append(f"{tier}:{self.manifest.plugin_id}")
+        return PluginOutput(
+            derived_views=(
+                PluginDerivedView(
+                    kind="scene_caption",
+                    text="telemetry calibration bench alert",
+                    evidence_refs=(plugin_input.span_id,),
+                ),
+            )
+        )
+
+    def close(self) -> None:
+        return None
+
+
+def test_convergence_edge_host_default_and_spec_override(tmp_path: Path) -> None:
+    with Memory(tmp_path / "default_edge") as mem:
+        assert mem.device_profile.profile == "edge_host"
+        assert mem.device_profile.max_standby == 1
+        assert mem._evidence_axis._batch_window_ns == 1_000_000_000
+        assert mem._plugin_runtime.profile.profile == "edge_host"
+        assert mem._salience._rate_ms_per_s == 200.0
+
+    with Memory.from_config(
+        MemorySpec(data_dir=tmp_path / "mobile_override", device_profile="mobile")
+    ) as mobile_mem:
+        assert mobile_mem.device_profile.profile == "mobile"
+        assert mobile_mem.device_profile.max_standby == 0
+        assert mobile_mem._salience._rate_ms_per_s == 150.0
+
+
+def test_convergence_default_builtin_plugins_replace_and_revoke(tmp_path: Path) -> None:
+    expected_defaults = {
+        "sensemem.builtin.face",
+        "sensemem.builtin.voiceprint",
+        "sensemem.builtin.asr",
+        "sensemem.builtin.ocr",
+        "sensemem.builtin.grounding",
+        "sensemem.builtin.visual_surprise",
+        "sensemem.builtin.identity_linker",
+    }
+    with Memory(tmp_path / "defaults") as mem:
+        registered = {m.plugin_id for m in mem.list_plugins()}
+        assert expected_defaults.issubset(registered)
+
+        class _CustomFace:
+            @property
+            def manifest(self) -> PluginManifest:
+                return PluginManifest(
+                    plugin_id="sensemem.builtin.face",
+                    version="2.0.0",
+                    capabilities=frozenset({"identity.face"}),
+                    accepted_media_types=frozenset({"image/*"}),
+                    trigger_tiers=frozenset({"seal_time"}),
+                    isolation="inline",
+                )
+
+            def process(self, tier: TriggerTier, plugin_input: PluginInput) -> PluginOutput:
+                del tier
+                return PluginOutput(
+                    claims=(
+                        ClaimDraft(
+                            kind="identity_binding",
+                            subject_id="custom_face_1",
+                            predicate="face_observed",
+                            object_value={"entity_id": "custom_face_1"},
+                            confidence=0.95,
+                            evidence_refs=(plugin_input.span_id,),
+                            valid_from_ns=plugin_input.mono_window_ns[0],
+                        ),
+                    )
+                )
+
+            def close(self) -> None:
+                return None
+
+        replaced = mem.register_plugin(_CustomFace())
+        assert replaced.version == "2.0.0"
+        mem.ingest_frame(
+            StreamFrame(
+                stream_id="cam",
+                channel_id="cam.rgb",
+                mono_ns=1_000_000_000,
+                wall_utc_ns=_BASE_WALL_NS + 1_000_000_000,
+                media_type="image/jpeg",
+                payload=b"frame",
+            )
+        )
+        mem.seal_evidence_span(
+            "cam", 1_000_000_000, 1_500_000_000, span_id="sp1", run_plugins=False
+        )
+        res = mem.run_plugin_on_span("sensemem.builtin.face", "sp1")
+        assert res.ok
+        assert mem.query_claims(plugin_id="sensemem.builtin.face", status="active")
+
+        assert mem.unregister_plugin("sensemem.builtin.face", revoke_claims=True) is True
+        assert not mem.query_claims(plugin_id="sensemem.builtin.face", status="active")
+        assert mem.query_claims(plugin_id="sensemem.builtin.face", status="plugin_revoked")
+
+
+def test_convergence_hot_path_adaptive_cut_dag_waves_and_dense_derived_views(
+    tmp_path: Path,
+) -> None:
+    trace_log: list[str] = []
+
+    class _KeywordEmbedder:
+        @property
+        def embedding_capabilities(self) -> frozenset[Modality]:
+            return frozenset({Modality.TEXT})
+
+        @property
+        def embedding_model(self) -> str:
+            return "kw-v1"
+
+        @property
+        def embedding_space(self) -> str:
+            return "kw-space-v1"
+
+        @property
+        def embedding_dimension(self) -> int:
+            return 4
+
+        def embed(
+            self, inputs: Sequence[ModelInput], task: EmbedTask = EmbedTask.DOCUMENT
+        ) -> tuple[tuple[float, ...], ...]:
+            del task
+            return tuple(
+                (1.0, 0.0, 0.0, 0.0) if "calibration" in item.text.lower() else (0.0, 1.0, 0.0, 0.0)
+                for item in inputs
+            )
+
+        def close(self) -> None:
+            return None
+
+    with Memory.from_plugins(
+        tmp_path / "adaptive",
+        plugins=MemoryPlugins(embedder=_KeywordEmbedder()),
+        settings=MemorySettings(enable_default_plugins=False, auto_span_segmentation=True),
+    ) as mem:
+        mem.register_plugin(_DownstreamViewPlugin(trace_log))
+        mem.register_plugin(_HotSurprisePlugin(trace_log))
+
+        mem.ingest_frame(
+            StreamFrame(
+                stream_id="cam",
+                channel_id="cam.rgb",
+                mono_ns=0,
+                wall_utc_ns=_BASE_WALL_NS,
+                media_type="image/jpeg",
+                payload=b"frame-0",
+                metadata={"surprise": 1.0},
+            )
+        )
+        mem.ingest_frame(
+            StreamFrame(
+                stream_id="cam",
+                channel_id="cam.rgb",
+                mono_ns=6_000_000_000,
+                wall_utc_ns=_BASE_WALL_NS + 6_000_000_000,
+                media_type="image/jpeg",
+                payload=b"frame-1",
+                metadata={"surprise": 9.5},
+            )
+        )
+
+        spans = mem._evidence_axis.list_spans()
+        assert len(spans) == 1
+        assert spans[0].consolidated is True
+        seal_trace = [entry for entry in trace_log if entry.startswith("seal_time:")]
+        assert seal_trace == ["seal_time:ext.hot_surprise", "seal_time:ext.downstream_view"]
+        assert "hot_path:ext.hot_surprise" in trace_log
+
+        dense_hits = mem.search_context(AssociativeQuery(text="calibration alert"))
+        assert len(dense_hits) == 1
+        assert dense_hits[0].span_id == spans[0].span_id
+
+        sdk_hits = mem.search("calibration alert")
+        assert len(sdk_hits.hits) >= 1
+        assert sdk_hits.hits[0].id == spans[0].span_id
+
+
+def test_convergence_three_way_identity_binding_and_contradiction_rollback(
+    tmp_path: Path,
+) -> None:
+    with Memory(
+        tmp_path / "identity_3way",
+        settings=MemorySettings(enable_default_plugins=False),
+    ) as mem:
+        linker = CrossModalIdentityPlugin()
+        mem.register_plugin(linker)
+        graph = mem._claim_graph
+
+        mem.ingest_frame(
+            StreamFrame(
+                stream_id="cam",
+                channel_id="cam.rgb",
+                mono_ns=1_000_000_000,
+                wall_utc_ns=_BASE_WALL_NS + 1_000_000_000,
+                media_type="image/jpeg",
+                payload=b"sp1",
+            )
+        )
+        mem.seal_evidence_span(
+            "cam", 1_000_000_000, 2_000_000_000, span_id="sp1", run_plugins=False
+        )
+        mem.ingest_frame(
+            StreamFrame(
+                stream_id="cam",
+                channel_id="cam.rgb",
+                mono_ns=5_000_000_000,
+                wall_utc_ns=_BASE_WALL_NS + 5_000_000_000,
+                media_type="image/jpeg",
+                payload=b"sp2",
+            )
+        )
+        mem.seal_evidence_span(
+            "cam", 5_000_000_000, 6_000_000_000, span_id="sp2", run_plugins=False
+        )
+
+        graph.append_claims(
+            "sensemem.builtin.face",
+            "1.0.0",
+            [
+                ClaimDraft(
+                    kind="identity_binding",
+                    subject_id="face_lin",
+                    predicate="face_observed",
+                    object_value={"entity_id": "face_lin", "mouth_activity": 0.85},
+                    confidence=0.95,
+                    evidence_refs=("sp1",),
+                    valid_from_ns=1_000_000_000,
+                    valid_until_ns=2_000_000_000,
+                ),
+                ClaimDraft(
+                    kind="identity_binding",
+                    subject_id="face_lin",
+                    predicate="face_observed",
+                    object_value={"entity_id": "face_lin", "mouth_activity": 0.90},
+                    confidence=0.96,
+                    evidence_refs=("sp2",),
+                    valid_from_ns=5_000_000_000,
+                    valid_until_ns=6_000_000_000,
+                ),
+            ],
+        )
+        graph.append_claims(
+            "sensemem.builtin.voiceprint",
+            "1.0.0",
+            [
+                ClaimDraft(
+                    kind="identity_binding",
+                    subject_id="voice_lin",
+                    predicate="voice_observed",
+                    object_value={"entity_id": "voice_lin"},
+                    confidence=0.93,
+                    evidence_refs=("sp1",),
+                    valid_from_ns=1_000_000_000,
+                    valid_until_ns=2_000_000_000,
+                ),
+                ClaimDraft(
+                    kind="identity_binding",
+                    subject_id="voice_lin",
+                    predicate="voice_observed",
+                    object_value={"entity_id": "voice_lin"},
+                    confidence=0.94,
+                    evidence_refs=("sp2",),
+                    valid_from_ns=5_000_000_000,
+                    valid_until_ns=6_000_000_000,
+                ),
+            ],
+        )
+        graph.append_claims(
+            "sensemem.builtin.asr",
+            "1.0.0",
+            [
+                ClaimDraft(
+                    kind="speech_transcript",
+                    subject_id="sp2",
+                    predicate="speech_transcript",
+                    object_value={"text": "Hi, my name is Lin"},
+                    confidence=0.92,
+                    evidence_refs=("sp2",),
+                    valid_from_ns=5_000_000_000,
+                    valid_until_ns=6_000_000_000,
+                )
+            ],
+        )
+
+        res1 = mem.run_plugin_on_span(linker.manifest.plugin_id, "sp1")
+        res2 = mem.run_plugin_on_span(linker.manifest.plugin_id, "sp2")
+        assert res1.ok and res2.ok
+        cluster = graph.cluster_for("face_lin")
+        assert cluster is not None and isinstance(cluster["members"], list)
+        assert "voice_lin" in cluster["members"]
+        label_view = graph.view("face_lin", "label")
+        assert isinstance(label_view, Mapping) and label_view["name"] == "Lin"
+
+        same_claims = [
+            c
+            for c in mem.query_claims(subject_id="face_lin", status="active")
+            if c.predicate == "same_as"
+        ]
+        assert same_claims
+        mem.inject_counter_evidence(
+            "reviewer",
+            [c.claim_id for c in same_claims],
+            reason="manual_split",
+        )
+        rolled_back = graph.cluster_for("face_lin")
+        assert rolled_back is None or rolled_back.get("members") == ["face_lin"]
+
+
+def test_convergence_mcp_discovery_and_skill_plan_persistence_across_reopen(
+    tmp_path: Path,
+) -> None:
+    calls: list[dict[str, object]] = []
+
+    def _exec(payload: Mapping[str, object]) -> Mapping[str, object]:
+        if "sensor_tag" not in payload:
+            raise ValueError("missing required field: sensor_tag")
+        calls.append(dict(payload))
+        return {
+            "claims": [
+                {
+                    "kind": "observation",
+                    "subject_id": str(payload.get("span_id", "unknown")),
+                    "predicate": "telemetry.parsed",
+                    "object_value": {"sensor_tag": payload["sensor_tag"]},
+                    "confidence": 0.9,
+                }
+            ]
+        }
+
+    def _repair(canonical: Mapping[str, object], _err: str) -> Mapping[str, object]:
+        return {"span_id": canonical["span_id"], "sensor_tag": "lidar.front"}
+
+    schema = {"type": "object", "required": ["span_id", "sensor_tag"]}
+    discovery = MCPCapabilityDiscovery(
+        descriptors=(
+            MCPToolDescriptor(
+                tool_id="mcp.lidar_parser",
+                accepted_media_types=frozenset({"sensor/lidar"}),
+                capabilities=frozenset({"perception.lidar"}),
+                input_schema=schema,
+                call_fn=_exec,
+                repair_fn=_repair,
+                produces_predicates=frozenset({"telemetry.parsed"}),
+            ),
+        )
+    )
+
+    db_path = tmp_path / "mcp_reopen"
+    with Memory(db_path, settings=MemorySettings(enable_default_plugins=False)) as mem1:
+        manifests = mem1.discover_mcp_plugins(discovery, ("sensor/lidar",))
+        assert len(manifests) == 1
+        plugin_id = manifests[0].plugin_id
+
+        for idx, (sid, t0) in enumerate((("sp_lidar_1", 100), ("sp_lidar_2", 300))):
+            mem1.ingest_frame(
+                StreamFrame(
+                    stream_id="bot",
+                    channel_id="lidar.front",
+                    mono_ns=t0,
+                    wall_utc_ns=_BASE_WALL_NS + idx * 100,
+                    media_type="sensor/lidar",
+                    payload=f"points-{idx}".encode(),
+                )
+            )
+            mem1.seal_evidence_span("bot", t0, t0 + 50, span_id=sid, run_plugins=True)
+
+        skill_plans = mem1.query_claims(kind="skill_plan", subject_id=plugin_id, status="active")
+        assert len(skill_plans) >= 1
+
+    # Reopen with an adapter using the persisted skill_plan (no repair_fn provided).
+    reopened_calls: list[dict[str, object]] = []
+
+    def _reopened_exec(payload: Mapping[str, object]) -> Mapping[str, object]:
+        reopened_calls.append(dict(payload))
+        return {"claims": []}
+
+    with Memory(db_path, settings=MemorySettings(enable_default_plugins=False)) as mem2:
+        persisted = mem2.query_claims(kind="skill_plan", subject_id=plugin_id, status="active")
+        assert persisted
+        adapter_reopened = MCPPluginAdapter(
+            PluginManifest(
+                plugin_id=plugin_id,
+                version="1.0.0",
+                capabilities=frozenset({"perception.lidar"}),
+                accepted_media_types=frozenset({"sensor/lidar"}),
+                trigger_tiers=frozenset({"seal_time"}),
+                isolation="thread",
+            ),
+            _reopened_exec,
+            input_schema=schema,
+        )
+        mem2.register_plugin(adapter_reopened, enqueue_backfill=False)
+        mem2.ingest_frame(
+            StreamFrame(
+                stream_id="bot",
+                channel_id="lidar.front",
+                mono_ns=500,
+                wall_utc_ns=_BASE_WALL_NS + 500,
+                media_type="sensor/lidar",
+                payload=b"points-2",
+            )
+        )
+        res2 = mem2.seal_evidence_span("bot", 500, 600, span_id="sp_lidar_3", run_plugins=True)
+        assert res2.span_id == "sp_lidar_3"
+        assert len(reopened_calls) == 1
+        assert reopened_calls[0]["sensor_tag"] == "lidar.front"

@@ -63,6 +63,7 @@ from sensemem.models.sentence_transformers import (
     SentenceTransformersReranker,
 )
 from sensemem.models.vllm_reranking import VLLMReranker
+from sensemem.plugin_abi import DeviceProfile
 from sensemem.plugins import MemoryPlugins
 from sensemem.settings import MemorySettings
 from sensemem.types import Modality
@@ -361,6 +362,7 @@ class MemorySpec(_ConfigModel):
     vision: ProviderOrFactory[OpenAIVisionConfig] | None = None
     speech: ProviderOrFactory[SpeechProviderConfig] | None = None
     face: ProviderOrFactory[OpenCVFaceConfig] | None = None
+    device_profile: DeviceProfile | None = None
     settings: MemorySettings = Field(default_factory=MemorySettings)
 
 
@@ -470,7 +472,25 @@ def build_memory_composition(
             reranker=reranker,
         )
         cleanup.pop_all()
-    return MemoryComposition(config.data_dir, plugins, config.settings)
+    resolved_settings = (
+        MemorySettings(
+            index_quantization=config.settings.index_quantization,
+            retrieval_mode=config.settings.retrieval_mode,
+            minimum_relevance=config.settings.minimum_relevance,
+            ambiguity_margin=config.settings.ambiguity_margin,
+            evidence_budget_chars=config.settings.evidence_budget_chars,
+            decay_half_life_days=config.settings.decay_half_life_days,
+            writeback=config.settings.writeback,
+            access_reinforcement=config.settings.access_reinforcement,
+            progressive_zoom=config.settings.progressive_zoom,
+            device_profile=config.device_profile,
+            enable_default_plugins=config.settings.enable_default_plugins,
+            auto_span_segmentation=config.settings.auto_span_segmentation,
+        )
+        if config.device_profile is not None
+        else config.settings
+    )
+    return MemoryComposition(config.data_dir, plugins, resolved_settings)
 
 
 def _track(plugin: _CapabilityT, resources: list[Closable]) -> _CapabilityT:

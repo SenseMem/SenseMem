@@ -271,6 +271,23 @@ def _claim_filter_clause(
     return where_sql, params
 
 
+def _temporal_overlap_clause(
+    mono_from_ns: int | None,
+    mono_until_ns: int | None,
+) -> tuple[str, list[object]]:
+    clauses: list[str] = []
+    params: list[object] = []
+    if mono_from_ns is not None:
+        clauses.append("(valid_until_ns IS NULL OR valid_until_ns >= ?)")
+        params.append(mono_from_ns)
+    if mono_until_ns is not None:
+        clauses.append("valid_from_ns <= ?")
+        params.append(mono_until_ns)
+    if not clauses:
+        return "", []
+    return " AND " + " AND ".join(clauses), params
+
+
 class ClaimGraphStore:
     """Transactional SQLite store for claims, dependency edges, status log, and views."""
 
@@ -642,6 +659,82 @@ class ClaimGraphStore:
             results.extend(_claim_from_row(row) for row in rows)
         results.sort(key=lambda item: item.claim_id)
         return tuple(results)
+
+    def fetch_active_claims_for_recall(
+        self,
+        *,
+        mono_from_ns: int | None = None,
+        mono_until_ns: int | None = None,
+        subjects: Sequence[str] = (),
+        kinds: Sequence[str] = (),
+        fts_claim_ids: Sequence[str] = (),
+        connection: sqlite3.Connection | None = None,
+    ) -> tuple[ClaimView, ...]:
+        """Fetch active claims matching recall cues via indexed SQL lookups."""
+        if connection is not None:
+            return self._fetch_active_claims_for_recall_conn(
+                connection,
+                mono_from_ns=mono_from_ns,
+                mono_until_ns=mono_until_ns,
+                subjects=subjects,
+                kinds=kinds,
+                fts_claim_ids=fts_claim_ids,
+            )
+        with self._connections.read_transaction() as conn:
+            return self._fetch_active_claims_for_recall_conn(
+                conn,
+                mono_from_ns=mono_from_ns,
+                mono_until_ns=mono_until_ns,
+                subjects=subjects,
+                kinds=kinds,
+                fts_claim_ids=fts_claim_ids,
+            )
+
+    @staticmethod
+    def _fetch_active_claims_for_recall_conn(
+        connection: sqlite3.Connection,
+        *,
+        mono_from_ns: int | None,
+        mono_until_ns: int | None,
+        subjects: Sequence[str],
+        kinds: Sequence[str],
+        fts_claim_ids: Sequence[str],
+    ) -> tuple[ClaimView, ...]:
+        unique_claim_ids = sorted(set(fts_claim_ids))
+        unique_subjects = sorted(set(subjects))
+        unique_kinds = sorted(set(kinds))
+        temp_sql, temp_params = _temporal_overlap_clause(mono_from_ns, mono_until_ns)
+        by_id: dict[str, ClaimView] = {}
+
+        def _collect(sql: str, params: Sequence[object]) -> None:
+            for row in connection.execute(sql, tuple(params)).fetchall():
+                claim = _claim_from_row(row)
+                by_id.setdefault(claim.claim_id, claim)
+
+        for batch, marks in batched_ids(unique_claim_ids):
+            _collect(
+                f"SELECT {_CLAIM_COLUMNS} FROM claims "
+                f"WHERE claim_id IN ({marks}) AND status = 'active'{temp_sql}",
+                [*batch, *temp_params],
+            )
+        for batch, marks in batched_ids(unique_subjects):
+            _collect(
+                f"SELECT {_CLAIM_COLUMNS} FROM claims "
+                f"WHERE subject_id IN ({marks}) AND status = 'active'{temp_sql}",
+                [*batch, *temp_params],
+            )
+        for batch, marks in batched_ids(unique_kinds):
+            _collect(
+                f"SELECT {_CLAIM_COLUMNS} FROM claims "
+                f"WHERE kind IN ({marks}) AND status = 'active'{temp_sql}",
+                [*batch, *temp_params],
+            )
+        if not unique_claim_ids and not unique_subjects and not unique_kinds and temp_sql:
+            _collect(
+                f"SELECT {_CLAIM_COLUMNS} FROM claims WHERE status = 'active'{temp_sql}",
+                temp_params,
+            )
+        return tuple(by_id[cid] for cid in sorted(by_id))
 
     def fetch_children_edges(
         self,

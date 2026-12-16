@@ -15,6 +15,7 @@ from sensemem._validation import (
     unit_interval,
 )
 from sensemem.exceptions import ValidationError
+from sensemem.plugin_abi import DEFAULT_DEVICE_PROFILE, DeviceProfile
 from sensemem.types import IndexQuantization, RetrievalMode
 
 ProgressiveZoomMode: TypeAlias = Literal["reactive", "plan"]
@@ -22,6 +23,7 @@ _StrictBool = Annotated[bool, Field(strict=True)]
 _UnitInterval = Annotated[float, Field(strict=True, ge=0, le=1)]
 _PositiveFloat = Annotated[float, Field(strict=True, gt=0)]
 _PositiveInt = Annotated[int, Field(strict=True, gt=0)]
+_DEVICE_PROFILES = frozenset({"glasses", "mobile", "edge_host"})
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -37,6 +39,9 @@ class MemorySettings:
     writeback: _StrictBool = True
     access_reinforcement: _StrictBool = True
     progressive_zoom: ProgressiveZoomMode = "reactive"
+    device_profile: DeviceProfile = DEFAULT_DEVICE_PROFILE
+    enable_default_plugins: _StrictBool = True
+    auto_span_segmentation: _StrictBool = True
 
     def __post_init__(self) -> None:
         if not isinstance(self.index_quantization, IndexQuantization):
@@ -45,7 +50,14 @@ class MemorySettings:
             raise ValidationError("retrieval_mode must be a RetrievalMode")
         if self.progressive_zoom not in {"reactive", "plan"}:
             raise ValidationError("progressive_zoom must be 'reactive' or 'plan'")
-        for name in ("writeback", "access_reinforcement"):
+        if self.device_profile not in _DEVICE_PROFILES:
+            raise ValidationError("device_profile must be glasses, mobile, or edge_host")
+        for name in (
+            "writeback",
+            "access_reinforcement",
+            "enable_default_plugins",
+            "auto_span_segmentation",
+        ):
             strict_bool(getattr(self, name), name)
         for name in ("minimum_relevance", "ambiguity_margin"):
             object.__setattr__(self, name, unit_interval(getattr(self, name), name))

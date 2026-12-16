@@ -10,7 +10,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from sensemem._validation import non_negative_int, nonempty_text, optional_text
 from sensemem.exceptions import ValidationError
@@ -27,6 +27,7 @@ from sensemem.plugin_abi import (
     ClaimDraft,
     ClaimStatus,
     ClaimView,
+    ConflictPolicyTier,
     RecallHit,
     ReduceStats,
     RevocationReport,
@@ -188,8 +189,96 @@ def _make_claim_id(
     return f"clm_{digest}"
 
 
+_CONSERVATIVE_IDENTITY_KINDS = frozenset({"entity_label", "identity_binding"})
+_CONSERVATIVE_IDENTITY_PREDICATES = frozenset({"label", "name", "same_as", "observed_as"})
+_EVOLVABLE_SINGLE_KINDS = frozenset({"fact", "state", "skill_plan", "preference"})
+_EVOLVABLE_SINGLE_PREDICATES = frozenset(
+    {
+        "lives_in",
+        "location",
+        "meeting_room",
+        "crystallized_mapping",
+        "current_place",
+        "status",
+        "preference",
+    }
+)
+
+
+def classify_conflict_policy(kind: str, predicate: str) -> ConflictPolicyTier:
+    """Classify a claim `(kind, predicate)` into its Option C conflict convergence tier."""
+    norm_pred = predicate.strip().casefold()
+    if kind in _CONSERVATIVE_IDENTITY_KINDS or norm_pred in _CONSERVATIVE_IDENTITY_PREDICATES:
+        return "conservative_identity"
+    if (
+        kind in _EVOLVABLE_SINGLE_KINDS
+        or norm_pred in _EVOLVABLE_SINGLE_PREDICATES
+        or norm_pred.startswith("current_")
+    ):
+        return "evolvable_single"
+    return "multi_valued"
+
+
 def _reduction_sort_key(claim: ClaimView) -> tuple[int, float, int, str]:
     return (STATUS_RANK[claim.status], -claim.confidence, -claim.known_at_ns, claim.claim_id)
+
+
+def _evolvable_reduction_sort_key(claim: ClaimView) -> tuple[int, int, int, float, str]:
+    return (
+        STATUS_RANK[claim.status],
+        -claim.valid_from_ns,
+        -claim.known_at_ns,
+        -claim.confidence,
+        claim.claim_id,
+    )
+
+
+def _is_superseded_by_any(
+    *,
+    obj_key: str,
+    recency: tuple[int, int],
+    incoming_items: Sequence[PendingClaim],
+    pending_obj_keys: Mapping[str, str],
+) -> bool:
+    return any(
+        pending_obj_keys[item.claim_id] != obj_key
+        and (item.valid_from_ns, item.known_at_ns) > recency
+        for item in incoming_items
+    )
+
+
+def _find_superseded_evolvable_claims(
+    *,
+    pending: Sequence[PendingClaim],
+    pending_obj_keys: Mapping[str, str],
+    existing_active_by_key: Mapping[tuple[str, str], Sequence[ClaimView]],
+) -> tuple[dict[str, ClaimView], set[str]]:
+    by_key: dict[tuple[str, str], list[PendingClaim]] = {}
+    for item in pending:
+        if classify_conflict_policy(item.kind, item.predicate) == "evolvable_single":
+            by_key.setdefault((item.subject_id, item.predicate), []).append(item)
+
+    superseded_existing: dict[str, ClaimView] = {}
+    superseded_pending_ids: set[str] = set()
+    for key, incoming_items in by_key.items():
+        for existing in existing_active_by_key.get(key, ()):
+            if _is_superseded_by_any(
+                obj_key=_canonical_object_key(existing.object_value),
+                recency=(existing.valid_from_ns, existing.known_at_ns),
+                incoming_items=incoming_items,
+                pending_obj_keys=pending_obj_keys,
+            ):
+                superseded_existing[existing.claim_id] = existing
+        if len(incoming_items) > 1:
+            for candidate in incoming_items:
+                if _is_superseded_by_any(
+                    obj_key=pending_obj_keys[candidate.claim_id],
+                    recency=(candidate.valid_from_ns, candidate.known_at_ns),
+                    incoming_items=incoming_items,
+                    pending_obj_keys=pending_obj_keys,
+                ):
+                    superseded_pending_ids.add(candidate.claim_id)
+    return superseded_existing, superseded_pending_ids
 
 
 def _union_find_components(
@@ -936,13 +1025,45 @@ class ClaimGraph:
             )
             if use_fts_only:
                 matched_ids = [cid for cid, _sid, _score in fts_hits]
-                active_claims = tuple(
-                    claim
-                    for claim in self._store.fetch_claims(matched_ids, connection=conn)
-                    if claim.status == "active"
+                active_claims = self._store.fetch_active_claims_for_recall(
+                    fts_claim_ids=matched_ids,
+                    connection=conn,
                 )
             else:
-                active_claims = self._store.list_active_claims(connection=conn)
+                fts_claim_ids = [cid for cid, _sid, _score in fts_hits]
+                subjects: set[str] = {sid for _cid, sid, _score in fts_hits}
+                if expanded_entities:
+                    for entity in query.entity_ids | query.co_present_entities:
+                        subjects.add(entity)
+                        subjects.update(expanded_entities[entity])
+                        cluster_id = self._member_cluster_id.get(entity)
+                        if (
+                            cluster_id is not None
+                            and (cluster := self._clusters_by_id.get(cluster_id)) is not None
+                        ):
+                            subjects.update(cluster.members)
+                        else:
+                            folded = recall_fold(entity)
+                            for cluster in self._clusters_by_id.values():
+                                if any(recall_fold(member) == folded for member in cluster.members):
+                                    subjects.update(cluster.members)
+                kinds: set[str] = set()
+                if (
+                    query.place is not None
+                    or query.trajectory is not None
+                    or query.activity is not None
+                    or query.entity_ids
+                    or query.co_present_entities
+                ):
+                    kinds.add("context_primitive")
+                active_claims = self._store.fetch_active_claims_for_recall(
+                    mono_from_ns=query.mono_from_ns,
+                    mono_until_ns=query.mono_until_ns,
+                    subjects=sorted(subjects),
+                    kinds=sorted(kinds),
+                    fts_claim_ids=fts_claim_ids,
+                    connection=conn,
+                )
         fts_scores_by_span: dict[str, float] = {}
         for _cid, fts_span_id, fts_score in fts_hits:
             if fts_score > fts_scores_by_span.get(fts_span_id, 0.0):
@@ -1054,14 +1175,88 @@ class ClaimGraph:
         reason: str,
     ) -> tuple[tuple[ClaimView, ...], set[tuple[str, str]], set[str]]:
         keys = {(draft.subject_id, draft.predicate) for draft in drafts}
-        existing_refs_by_key_val = self._active_refs_by_key_value_conn(conn, keys)
+        existing_refs_by_key_val, existing_active_by_key = self._index_existing_active_conn(
+            conn, keys
+        )
+        pending, pending_obj_keys, edges, batch_ids, external_deps = self._build_pending_claims(
+            drafts=drafts,
+            existing_refs_by_key_val=existing_refs_by_key_val,
+            plugin_id=plugin_id,
+            plugin_version=plugin_version,
+            known_at_ns=known_at_ns,
+            epoch=epoch,
+        )
+        if not pending:
+            return (), set(), set()
+
+        self._validate_dependencies_conn(conn, external_deps, set(batch_ids))
+        superseded_existing, superseded_pending_ids = _find_superseded_evolvable_claims(
+            pending=pending,
+            pending_obj_keys=pending_obj_keys,
+            existing_active_by_key=existing_active_by_key,
+        )
+        inserted = self._store.insert_claims(
+            pending, edges=edges, reason=reason, epoch=epoch, connection=conn
+        )
+        affected_keys, affected_handles = self._apply_temporal_supersede_conn(
+            conn,
+            inserted=inserted,
+            superseded_existing=superseded_existing,
+            superseded_pending_ids=superseded_pending_ids,
+            epoch=epoch,
+        )
+        final_inserted = self._register_inserted_claims(
+            inserted=inserted,
+            superseded_pending_ids=superseded_pending_ids,
+            affected_keys=affected_keys,
+            affected_handles=affected_handles,
+        )
+        return final_inserted, affected_keys, affected_handles
+
+    def _index_existing_active_conn(
+        self,
+        conn: sqlite3.Connection,
+        keys: set[tuple[str, str]],
+    ) -> tuple[dict[tuple[str, str, str], set[str]], dict[tuple[str, str], list[ClaimView]]]:
+        existing = self._store.fetch_claims_for_keys(sorted(keys), connection=conn)
+        refs_by_key_val: dict[tuple[str, str, str], set[str]] = {}
+        active_by_key: dict[tuple[str, str], list[ClaimView]] = {}
+        for claim in existing:
+            if claim.status != "active":
+                continue
+            active_by_key.setdefault((claim.subject_id, claim.predicate), []).append(claim)
+            key_val = (
+                claim.subject_id,
+                claim.predicate,
+                _canonical_object_key(claim.object_value),
+            )
+            refs_by_key_val.setdefault(key_val, set()).update(claim.evidence_refs)
+        return refs_by_key_val, active_by_key
+
+    @staticmethod
+    def _build_pending_claims(
+        *,
+        drafts: Sequence[ClaimDraft],
+        existing_refs_by_key_val: dict[tuple[str, str, str], set[str]],
+        plugin_id: str,
+        plugin_version: str,
+        known_at_ns: int,
+        epoch: int,
+    ) -> tuple[
+        list[PendingClaim],
+        dict[str, str],
+        list[tuple[str, str]],
+        list[str],
+        set[str],
+    ]:
         pending: list[PendingClaim] = []
+        pending_obj_keys: dict[str, str] = {}
         edges: list[tuple[str, str]] = []
         batch_ids: list[str] = []
         external_deps: set[str] = set()
-
         for index, draft in enumerate(drafts):
-            key_val = (draft.subject_id, draft.predicate, _canonical_object_key(draft.object_value))
+            obj_key = _canonical_object_key(draft.object_value)
+            key_val = (draft.subject_id, draft.predicate, obj_key)
             incoming_refs = frozenset(draft.evidence_refs)
             existing_refs = existing_refs_by_key_val.get(key_val)
             if existing_refs is not None and incoming_refs <= existing_refs:
@@ -1092,47 +1287,86 @@ class ClaimGraph:
                     known_at_ns=known_at_ns,
                 )
             )
+            pending_obj_keys[claim_id] = obj_key
             for dep in draft.depends_on:
                 edges.append((dep, claim_id))
                 external_deps.add(dep)
+        return pending, pending_obj_keys, edges, batch_ids, external_deps
 
-        if not pending:
-            return (), set(), set()
-
-        self._validate_dependencies_conn(conn, external_deps, set(batch_ids))
-        inserted = self._store.insert_claims(
-            pending, edges=edges, reason=reason, epoch=epoch, connection=conn
-        )
-        affected_keys: set[tuple[str, str]] = set()
-        affected_handles: set[str] = set()
-        for claim in inserted:
-            affected_keys.add((claim.subject_id, claim.predicate))
-            if _is_atomic_identity_claim(claim.kind, claim.predicate):
-                self._register_atomic_identity_claim(claim.claim_id, claim.subject_id)
-                affected_handles.add(claim.subject_id)
-            elif _is_identity_claim(claim.kind, claim.predicate):
-                target = _extract_identity_target(claim.object_value)
-                if target is not None and target != claim.subject_id:
-                    self._register_identity_edge(claim.claim_id, claim.subject_id, target)
-                    affected_handles.add(claim.subject_id)
-                    affected_handles.add(target)
-            elif _is_label_claim(claim.kind, claim.predicate):
-                affected_handles.add(claim.subject_id)
-        return inserted, affected_keys, affected_handles
-
-    def _active_refs_by_key_value_conn(
+    def _apply_temporal_supersede_conn(
         self,
         conn: sqlite3.Connection,
-        keys: set[tuple[str, str]],
-    ) -> dict[tuple[str, str, str], set[str]]:
-        existing = self._store.fetch_claims_for_keys(sorted(keys), connection=conn)
-        refs_map: dict[tuple[str, str, str], set[str]] = {}
-        for claim in existing:
-            if claim.status != "active":
+        *,
+        inserted: Sequence[ClaimView],
+        superseded_existing: Mapping[str, ClaimView],
+        superseded_pending_ids: set[str],
+        epoch: int,
+    ) -> tuple[set[tuple[str, str]], set[str]]:
+        all_superseded_ids = set(superseded_existing) | superseded_pending_ids
+        if not all_superseded_ids:
+            return set(), set()
+        changed_superseded = self._store.update_statuses(
+            dict.fromkeys(all_superseded_ids, "retracted"),
+            reason="temporal_supersede",
+            epoch=epoch,
+            connection=conn,
+        )
+        retracted_root_ids = tuple(cid for cid, _ in changed_superseded)
+        dep_contested, dep_retracted = self._bfs_propagate_conn(
+            conn,
+            retracted_root_ids,
+            epoch=epoch,
+            reason="dependent:temporal_supersede",
+        )
+        superseded_roots = list(superseded_existing.values())
+        superseded_roots.extend(
+            replace(claim, status="retracted")
+            for claim in inserted
+            if claim.claim_id in superseded_pending_ids
+        )
+        affected_dep_claims = self._collect_affected_claims_conn(
+            conn, superseded_roots, dep_contested, dep_retracted
+        )
+        return self._drop_invalidated_identity_edges(affected_dep_claims)
+
+    def _register_inserted_claims(
+        self,
+        *,
+        inserted: Sequence[ClaimView],
+        superseded_pending_ids: set[str],
+        affected_keys: set[tuple[str, str]],
+        affected_handles: set[str],
+    ) -> tuple[ClaimView, ...]:
+        final_inserted: list[ClaimView] = []
+        for claim in inserted:
+            final_claim = (
+                replace(claim, status="retracted")
+                if claim.claim_id in superseded_pending_ids
+                else claim
+            )
+            final_inserted.append(final_claim)
+            affected_keys.add((final_claim.subject_id, final_claim.predicate))
+            if final_claim.status != "active":
                 continue
-            key_val = (claim.subject_id, claim.predicate, _canonical_object_key(claim.object_value))
-            refs_map.setdefault(key_val, set()).update(claim.evidence_refs)
-        return refs_map
+            self._register_active_identity_handle(final_claim, affected_handles)
+        return tuple(final_inserted)
+
+    def _register_active_identity_handle(
+        self,
+        claim: ClaimView,
+        affected_handles: set[str],
+    ) -> None:
+        if _is_atomic_identity_claim(claim.kind, claim.predicate):
+            self._register_atomic_identity_claim(claim.claim_id, claim.subject_id)
+            affected_handles.add(claim.subject_id)
+        elif _is_identity_claim(claim.kind, claim.predicate):
+            target = _extract_identity_target(claim.object_value)
+            if target is not None and target != claim.subject_id:
+                self._register_identity_edge(claim.claim_id, claim.subject_id, target)
+                affected_handles.add(claim.subject_id)
+                affected_handles.add(target)
+        elif _is_label_claim(claim.kind, claim.predicate):
+            affected_handles.add(claim.subject_id)
 
     def _validate_dependencies_conn(
         self,
@@ -1279,11 +1513,26 @@ class ClaimGraph:
             grouped.setdefault((claim.subject_id, claim.predicate), []).append(claim)
         views: list[StoredClaimView] = []
         for key in sorted(grouped):
-            ordered = sorted(grouped[key], key=_reduction_sort_key)
+            claims_for_key = grouped[key]
+            tiers = {classify_conflict_policy(claim.kind, key[1]) for claim in claims_for_key}
+            if "conservative_identity" in tiers:
+                tier: ConflictPolicyTier = "conservative_identity"
+            elif "evolvable_single" in tiers:
+                tier = "evolvable_single"
+            else:
+                tier = "multi_valued"
+            ordered = sorted(
+                claims_for_key,
+                key=(
+                    _evolvable_reduction_sort_key
+                    if tier == "evolvable_single"
+                    else _reduction_sort_key
+                ),
+            )
             winner = ordered[0]
             status = winner.status
             if (
-                key[1] in _LABEL_PREDICATES or winner.kind == "entity_label"
+                key[1].strip().casefold() in _LABEL_PREDICATES or winner.kind == "entity_label"
             ) and status == "active":
                 active_values = {
                     _canonical_object_key(claim.object_value)

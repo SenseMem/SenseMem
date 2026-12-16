@@ -31,7 +31,6 @@ from sensemem.content import (
 from sensemem.exceptions import (
     MemoryNotFoundError,
     ModelError,
-    SenseMemError,
     StorageError,
     ValidationError,
 )
@@ -455,7 +454,7 @@ class MemoryBridge(Traced):
             batch_size=len(inputs),
             modalities=supported,
         ):
-            vectors = embedder.embed(inputs, task=EmbedTask.DOCUMENT)
+            vectors = self._invoke_embed_runtime(inputs, task=EmbedTask.DOCUMENT)
         if len(vectors) != len(inputs):
             raise ModelError("embedding backend returned unexpected vector count", stage="embed")
         docs: list[IndexDocument] = []
@@ -485,15 +484,38 @@ class MemoryBridge(Traced):
             with translate_index_errors("index memory embeddings"):
                 self._index.upsert(docs)
 
+    def _invoke_embed_runtime(
+        self, inputs: Sequence[ModelInput], *, task: EmbedTask
+    ) -> tuple[tuple[float, ...], ...]:
+        emb_plugins = self._plugin_runtime.plugins_by_role("embedding")
+        if emb_plugins:
+            ok, out, res = self._plugin_runtime.invoke_embedding(
+                emb_plugins[0].plugin_id,
+                inputs,
+                task=task.value,
+                tier="hot_path" if task is EmbedTask.QUERY else "seal_time",
+            )
+            if ok and out is not None:
+                return out
+            raise ModelError(
+                res.error_detail or "embedding plugin failed",
+                reason="model_failed",
+                stage="embed",
+            )
+        embedder = self._backends.embedder
+        assert embedder is not None
+        return tuple(tuple(float(v) for v in vec) for vec in embedder.embed(inputs, task=task))
+
     def _trigger_seal_plugins(self, span_id: str, media_types: Sequence[str]) -> None:
         if self._run_plugin_on_span is None:
             return
-        seal_plugins = self._plugin_runtime.plugins_for("seal_time")
-        if not seal_plugins:
-            return
-        for manifest in seal_plugins:
-            if any(manifest.accepts_media_type(mt) for mt in media_types):
+        media_set = frozenset(media_types)
+        waves = self._plugin_runtime.execution_waves("seal_time", media_set, role="stream")
+        for wave in waves:
+            for manifest in wave:
                 self._run_plugin_on_span(manifest.plugin_id, span_id, "seal_time")
+        for manifest in self._plugin_runtime.plugins_for("idle_backfill", media_set, role="stream"):
+            self._salience.enqueue_backfill((span_id,), manifest.plugin_id, manifest.version)
 
     def add(
         self,
@@ -923,7 +945,7 @@ class MemoryBridge(Traced):
             batch_size=1,
             modalities=supported,
         ):
-            vectors = embedder.embed(
+            vectors = self._invoke_embed_runtime(
                 (ModelInput(text=use_text, assets=supported_assets),),
                 task=EmbedTask.QUERY,
             )
@@ -1012,92 +1034,66 @@ class MemoryBridge(Traced):
                 explain_flag=explain_flag,
             )
 
-    def _filter_candidates(
+    def _span_matches_filters(
         self,
-        recall_hits: Sequence[RecallHit],
+        span_id: str,
+        matched_axes: tuple[str, ...],
         *,
         norm_type: MemoryCategory | None,
         occ_from: datetime | None,
         occ_until: datetime | None,
         norm_scope: RetrievalScope | None,
-    ) -> builtins.list[tuple[RecallHit, MemoryRecord | None]]:
-        candidates: builtins.list[tuple[RecallHit, MemoryRecord | None]] = []
-        for rhit in recall_hits:
-            rec = self._get_optional(rhit.span_id)
-            if rec is None:
-                if norm_type is None and occ_from is None and occ_until is None:
-                    candidates.append((rhit, None))
-                continue
-            if norm_type is not None and rec.memory_type is not norm_type:
-                continue
-            if not occurrence_overlaps(rec.occurred_at, rec.occurred_end, occ_from, occ_until):
-                continue
-            if norm_scope is not None:
-                if norm_scope.place_id is not None and rec.place_id != norm_scope.place_id:
-                    continue
-                if norm_scope.identity_id is not None and "entity" not in rhit.matched_axes:
-                    continue
-                if not _spatial_matches(norm_scope, rec.spatial):
-                    continue
-            candidates.append((rhit, rec))
-        return candidates
+    ) -> bool:
+        if norm_type is not None:
+            return False
+        if norm_scope is not None:
+            if norm_scope.near is not None and norm_scope.radius_m is not None:
+                return False
+            if norm_scope.identity_id is not None and "entity" not in matched_axes:
+                return False
+            if norm_scope.place_id is not None and "spatiotemporal" not in matched_axes:
+                return False
+        if occ_from is not None or occ_until is not None:
+            span = self._evidence_axis.get_span(span_id)
+            if span is None:
+                return False
+            span_start = _UNIX_EPOCH + timedelta(microseconds=span.wall_start_ns // 1_000)
+            span_end = _UNIX_EPOCH + timedelta(microseconds=span.wall_end_ns // 1_000)
+            return occurrence_overlaps(span_start, span_end, occ_from, occ_until)
+        return True
 
-    def _rerank_candidates(
+    def _record_matches_filters(
         self,
-        query_text: str,
-        candidates: builtins.list[tuple[RecallHit, MemoryRecord | None]],
-    ) -> builtins.list[tuple[RecallHit, MemoryRecord | None]]:
-        reranker = self._backends.reranker
-        if (
-            reranker is None
-            or not query_text.strip()
-            or len(candidates) <= 1
-            or Modality.TEXT not in self._backends.reranking_capabilities
-        ):
-            return candidates
-        doc_inputs: list[ModelInput] = []
-        valid_indices: list[int] = []
-        for idx, (rhit, rec) in enumerate(candidates):
-            doc_text = (
-                rec.content if rec is not None and rec.content.strip() else rhit.summary.strip()
+        span_id: str,
+        matched_axes: tuple[str, ...],
+        rec: MemoryRecord | None,
+        *,
+        norm_type: MemoryCategory | None,
+        occ_from: datetime | None,
+        occ_until: datetime | None,
+        norm_scope: RetrievalScope | None,
+    ) -> bool:
+        if rec is None:
+            return self._span_matches_filters(
+                span_id,
+                matched_axes,
+                norm_type=norm_type,
+                occ_from=occ_from,
+                occ_until=occ_until,
+                norm_scope=norm_scope,
             )
-            if doc_text:
-                doc_inputs.append(ModelInput(text=doc_text))
-                valid_indices.append(idx)
-        if not doc_inputs:
-            return candidates
-        with self._model_trace(
-            "reranking",
-            "reranks",
-            model=self._backends.capabilities.reranking_model,
-            batch_size=len(doc_inputs),
-            modalities=frozenset({Modality.TEXT}),
-        ):
-            try:
-                rerank_scores = reranker.rerank(ModelInput(text=query_text), doc_inputs)
-            except SenseMemError:
-                raise
-            except Exception as error:
-                raise ModelError(
-                    "reranking model failed",
-                    reason="model_failed",
-                    stage="reranking",
-                ) from error
-        if len(rerank_scores) != len(valid_indices) or not all(
-            math.isfinite(float(score)) for score in rerank_scores
-        ):
-            raise ModelError(
-                "reranking model returned invalid scores",
-                reason="response_invalid",
-                stage="reranking",
-            )
-        score_by_idx = dict(zip(valid_indices, rerank_scores, strict=True))
-        reranked = [
-            (replace(rhit, score=float(score_by_idx.get(idx, rhit.score))), rec)
-            for idx, (rhit, rec) in enumerate(candidates)
-        ]
-        reranked.sort(key=lambda item: (-item[0].score, item[0].span_id))
-        return reranked
+        if norm_type is not None and rec.memory_type is not norm_type:
+            return False
+        if not occurrence_overlaps(rec.occurred_at, rec.occurred_end, occ_from, occ_until):
+            return False
+        if norm_scope is not None:
+            if norm_scope.place_id is not None and rec.place_id != norm_scope.place_id:
+                return False
+            if norm_scope.identity_id is not None and "entity" not in matched_axes:
+                return False
+            if not _spatial_matches(norm_scope, rec.spatial):
+                return False
+        return True
 
     def _search_prepared(
         self,
@@ -1137,18 +1133,51 @@ class MemoryBridge(Traced):
             entity_ids=identity_filter,
             limit=recall_limit,
         )
+        record_cache: dict[str, MemoryRecord | None] = {}
+
+        def _get_cached(span_id: str) -> MemoryRecord | None:
+            if span_id not in record_cache:
+                record_cache[span_id] = self._get_optional(span_id)
+            return record_cache[span_id]
+
+        def _candidate_filter(hit: RecallHit) -> bool:
+            return self._record_matches_filters(
+                hit.span_id,
+                hit.matched_axes,
+                _get_cached(hit.span_id),
+                norm_type=norm_type,
+                occ_from=occ_from,
+                occ_until=occ_until,
+                norm_scope=norm_scope,
+            )
+
+        def _summary_resolver(span_id: str) -> str | None:
+            rec = _get_cached(span_id)
+            return None if rec is None else rec.content
+
+        rerank_span = (
+            (
+                lambda batch_size: self._model_trace(
+                    "reranking",
+                    "reranks",
+                    model=self._backends.capabilities.reranking_model,
+                    batch_size=batch_size,
+                    modalities=frozenset({Modality.TEXT}),
+                )
+            )
+            if self._backends.reranker is not None
+            and Modality.TEXT in self._backends.reranking_capabilities
+            else None
+        )
         recall_hits = self._unified_recall.search(
             assoc_query,
             query_embedding=query_embedding,
+            candidate_filter=_candidate_filter,
+            summary_resolver=_summary_resolver,
+            raise_reranker_errors=True,
+            rerank_span_factory=rerank_span,
         )
-        candidates = self._filter_candidates(
-            recall_hits,
-            norm_type=norm_type,
-            occ_from=occ_from,
-            occ_until=occ_until,
-            norm_scope=norm_scope,
-        )
-        candidates = self._rerank_candidates(query_text, candidates)
+        candidates = [(rhit, _get_cached(rhit.span_id)) for rhit in recall_hits]
         max_score = max((rhit.score for rhit, _ in candidates), default=0.0)
         divisor = max_score if max_score > 1.0 else 1.0
         hits: list[SearchHit] = []
@@ -1232,10 +1261,58 @@ class MemoryBridge(Traced):
                         yield AnswerChunk(text=delta)
                 except StopIteration as complete:
                     return cast(AnswerResult, complete.value)
+        gen_plugins = self._plugin_runtime.plugins_by_role("generation")
+        if gen_plugins:
+            ok, out, res = self._plugin_runtime.invoke_generation(
+                gen_plugins[0].plugin_id,
+                q_input,
+                hits,
+                answer_policy=answer_policy,
+            )
+            if ok and isinstance(out, AnswerResult):
+                if out.answer:
+                    yield AnswerChunk(text=out.answer)
+                return out
+            if not ok and res.error_code != "circuit_open":
+                raise ModelError(
+                    res.error_detail or "generation plugin failed",
+                    reason="model_failed",
+                    stage="generate",
+                )
         result = routed.answer(q_input, hits, answer_policy=answer_policy)
         if result.answer:
             yield AnswerChunk(text=result.answer)
         return result
+
+    def _run_progressive_zoom(
+        self,
+        *,
+        effective_zoom: ProgressiveZoomMode,
+        hits: tuple[SearchHit, ...],
+        limit: int,
+    ) -> bool:
+        if self._run_plugin_on_span is None:
+            return False
+        lazy_waves = self._plugin_runtime.execution_waves("lazy_read_time", role="stream")
+        if not lazy_waves:
+            return False
+        target_spans: list[str] = []
+        if effective_zoom == "plan":
+            target_spans.extend(hit.id for hit in hits[:limit])
+        elif not hits:
+            recent = self._evidence_axis.list_spans(limit=max(limit, 5))
+            target_spans.extend(sp.span_id for sp in recent if not sp.consolidated)
+        if not target_spans:
+            return False
+        ran = False
+        for span_id in target_spans:
+            for wave in lazy_waves:
+                for manifest in wave:
+                    res = self._run_plugin_on_span(manifest.plugin_id, span_id, "lazy_read_time")
+                    if res.ok and res.output is not None and not res.output.is_empty:
+                        ran = True
+            self._salience.record_access(span_id)
+        return ran
 
     def ask_stream(
         self,
@@ -1284,6 +1361,17 @@ class MemoryBridge(Traced):
                 norm_scope=norm_scope,
                 explain_flag=False,
             ).hits
+            if self._run_progressive_zoom(effective_zoom=effective_zoom, hits=hits, limit=limit):
+                hits = self._search_prepared(
+                    query_text=q_text,
+                    query_assets=q_assets,
+                    limit=limit,
+                    norm_type=norm_type,
+                    occ_from=None,
+                    occ_until=None,
+                    norm_scope=norm_scope,
+                    explain_flag=False,
+                ).hits
             if not hits and answer_policy == "strict":
                 result = AnswerResult(
                     answer=UNKNOWN_ANSWER,

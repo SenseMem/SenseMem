@@ -314,6 +314,7 @@ class VisualSurprisePlugin:
             max_concurrency=max_concurrency,
             cost_units=cost_units,
             max_standby=max_standby,
+            produces_predicates=frozenset({"surprise_signal"}),
         )
 
     @property

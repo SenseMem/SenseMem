@@ -4,24 +4,35 @@ from __future__ import annotations
 
 import hashlib
 import heapq
+import math
 import threading
 from bisect import bisect_left, bisect_right
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
+from typing import TypeAlias
 
 import numpy as np
 from numpy.typing import NDArray
 
-from sensemem._validation import non_negative_int, nonempty_text, positive_finite, positive_int
-from sensemem.exceptions import ValidationError
+from sensemem._validation import (
+    non_negative_int,
+    nonempty_text,
+    positive_finite,
+    positive_int,
+    strict_bool,
+)
+from sensemem.exceptions import StorageError, ValidationError
 from sensemem.infrastructure.local.store.evidence_axis import (
     ChannelRollupRow,
     EvidenceAxisStore,
     PendingSensorChunk,
     SpanBlobLink,
+    StoredEvidenceBlob,
     StoredSensorChunk,
 )
 from sensemem.plugin_abi import (
+    BackpressurePolicy,
     ChannelSlice,
     ClockReport,
     EventSpan,
@@ -29,6 +40,17 @@ from sensemem.plugin_abi import (
     StreamFrame,
 )
 from sensemem.types import RetentionTier
+
+_VISUAL_EXACT_TYPES: frozenset[str] = frozenset(
+    {"sensor/visual_patch", "sensor/patch", "application/x-patch"}
+)
+_KEYFRAME_FRAME_TYPES: frozenset[str] = frozenset(
+    {"i", "i-frame", "iframe", "key", "keyframe", "idr"}
+)
+_MAD_NORMAL_SCALE = 1.4826
+_NOISE_FLOOR_FRACTION = 0.05
+_GAIN_MIN = 0.25
+_GAIN_MAX = 4.0
 
 
 @dataclass(slots=True)
@@ -43,7 +65,6 @@ class _StreamClock:
     late_frames: int = 0
     last_arrival_wall_ns: int = 0
     last_drained_wall_ns: int = 0
-    durable_mono_ns: int = -1
 
 
 @dataclass(slots=True)
@@ -55,6 +76,45 @@ class _PendingBlobRef:
     mono_end_ns: int
     wall_start_ns: int
     wall_end_ns: int
+
+
+@dataclass(frozen=True, slots=True)
+class _WalBlobItem:
+    stream_id: str
+    channel_id: str
+    media_type: str
+    payload: bytes
+    mono_start_ns: int
+    mono_end_ns: int
+    wall_corrected: int
+    backpressure_policy: BackpressurePolicy
+    is_keyframe: bool
+    is_visual: bool
+    frame_count: int = 1
+
+
+@dataclass(frozen=True, slots=True)
+class _WalChunkItem:
+    stream_id: str
+    channel_id: str
+    media_type: str
+    sample_rate_hz: float | None
+    axis_count: int
+    chunk: PendingSensorChunk
+    backpressure_policy: BackpressurePolicy
+    is_keyframe: bool
+    is_visual: bool
+    frame_count: int = 1
+
+
+@dataclass(frozen=True, slots=True)
+class _WalClockOffsetItem:
+    stream_id: str
+    mono_ns: int
+    offset_ns: int
+
+
+_WalDataItem: TypeAlias = _WalBlobItem | _WalChunkItem
 
 
 @dataclass(slots=True)
@@ -76,6 +136,49 @@ class _ChannelBuffer:
     def last_mono_ns(self) -> int:
         frame, _, _ = self.frames[-1]
         return frame.mono_ns if frame.mono_end_ns is None else frame.mono_end_ns
+
+
+def _validate_backpressure_policy(policy: object) -> BackpressurePolicy:
+    if policy == "drop_oldest":
+        return "drop_oldest"
+    if policy == "drop_non_keyframe":
+        return "drop_non_keyframe"
+    if policy == "spill_wal":
+        return "spill_wal"
+    if policy == "reject":
+        return "reject"
+    raise ValidationError(
+        "backpressure policy must be drop_oldest, drop_non_keyframe, spill_wal, or reject"
+    )
+
+
+def _is_visual_media(media_type: str) -> bool:
+    normalized = media_type.strip().lower()
+    return normalized.startswith(("image/", "video/")) or normalized in _VISUAL_EXACT_TYPES
+
+
+def _default_backpressure_policy(media_type: str, channel_id: str) -> BackpressurePolicy:
+    del channel_id
+    normalized = media_type.strip().lower()
+    if normalized == "sensor/imu":
+        return "drop_oldest"
+    if _is_visual_media(normalized):
+        return "drop_non_keyframe"
+    return "spill_wal"
+
+
+def _frame_is_keyframe(frame: StreamFrame) -> bool:
+    for key in ("keyframe", "is_keyframe"):
+        if key in frame.metadata:
+            raw = frame.metadata[key]
+            if isinstance(raw, bool):
+                return raw
+            if isinstance(raw, int) and raw in (0, 1):
+                return bool(raw)
+    frame_type = frame.metadata.get("frame_type")
+    if isinstance(frame_type, str):
+        return frame_type.strip().lower() in _KEYFRAME_FRAME_TYPES
+    return False
 
 
 def _step_wall_ns(frame: StreamFrame, rate_hz: float) -> NDArray[np.int64]:
@@ -211,35 +314,347 @@ class EvidenceAxis:
         max_buffered_samples: int = 4_096,
         slew_rate: float = 0.1,
         jump_threshold_ns: int = 500_000_000,
+        async_wal: bool = True,
+        max_pending_writes: int = 1024,
     ) -> None:
         non_negative_int(allowed_lateness_ns, "allowed_lateness_ns")
         positive_int(batch_window_ns, "batch_window_ns")
         positive_int(max_buffered_samples, "max_buffered_samples")
         positive_finite(slew_rate, "slew_rate")
         positive_int(jump_threshold_ns, "jump_threshold_ns")
+        strict_bool(async_wal, "async_wal")
+        positive_int(max_pending_writes, "max_pending_writes")
         self._store = store
         self._allowed_lateness_ns = allowed_lateness_ns
         self._batch_window_ns = batch_window_ns
         self._max_buffered_samples = max_buffered_samples
         self._slew_rate = min(1.0, slew_rate)
         self._jump_threshold_ns = jump_threshold_ns
+        self._async_wal = async_wal
+        self._max_pending_writes = max_pending_writes
         self._lock = threading.RLock()
         self._clocks: dict[str, _StreamClock] = {}
         self._heaps: dict[str, list[tuple[int, int, StreamFrame]]] = {}
         self._seq_counter = 0
         self._sensor_buffers: dict[tuple[str, str], _ChannelBuffer] = {}
         self._pending_blobs: dict[str, list[_PendingBlobRef]] = {}
+        self._channel_policies: dict[tuple[str, str], BackpressurePolicy] = {}
+        self._ensured_channels: set[tuple[str, str]] = set()
+        self._wal_cond = threading.Condition()
+        self._wal_queue: deque[_WalDataItem] = deque()
+        self._control_queue: deque[_WalClockOffsetItem] = deque()
+        self._in_flight_writes = 0
+        self._worker_stopping = False
+        self._closed = False
+        self._wal_error: Exception | None = None
+        self._dropped_frames = 0
+        self._spilled_frames = 0
+        self._committed_blobs_total = 0
+        self._committed_chunks_total = 0
+        self._durable_watermarks: dict[str, int] = {}
+        self._worker_thread: threading.Thread | None = None
+        if self._async_wal:
+            self._worker_thread = threading.Thread(
+                target=self._wal_worker_loop,
+                name="sensemem-evidence-wal",
+                daemon=True,
+            )
+            self._worker_thread.start()
+
+    def configure_channel_backpressure(
+        self, stream_id: str, channel_id: str, policy: BackpressurePolicy
+    ) -> None:
+        """Configure the backpressure policy enforced for `(stream_id, channel_id)`."""
+        sid = nonempty_text(stream_id, "stream_id")
+        cid = nonempty_text(channel_id, "channel_id")
+        validated = _validate_backpressure_policy(policy)
+        with self._lock:
+            self._channel_policies[(sid, cid)] = validated
+
+    def backpressure_stats(self) -> dict[str, int]:
+        """Return backpressure drop, spill, and pending async WAL write counts."""
+        with self._wal_cond:
+            return {
+                "dropped_frames": self._dropped_frames,
+                "spilled_frames": self._spilled_frames,
+                "pending_writes": len(self._wal_queue) + self._in_flight_writes,
+            }
+
+    def _resolve_policy(
+        self, stream_id: str, channel_id: str, media_type: str
+    ) -> BackpressurePolicy:
+        configured = self._channel_policies.get((stream_id, channel_id))
+        if configured is not None:
+            return configured
+        return _default_backpressure_policy(media_type, channel_id)
+
+    def _execute_wal_item(
+        self, item: _WalDataItem | _WalClockOffsetItem
+    ) -> tuple[_PendingBlobRef | None, str | None, int, bool, bool]:
+        if isinstance(item, _WalClockOffsetItem):
+            self._store.record_clock_offset(item.stream_id, item.mono_ns, item.offset_ns)
+            return None, None, -1, False, False
+        if isinstance(item, _WalBlobItem):
+            blob_ref = self._write_blob_item(item)
+            return blob_ref, item.stream_id, item.mono_end_ns, True, False
+        self._write_chunk_item(item)
+        return None, item.stream_id, item.chunk.mono_end_ns, False, True
+
+    def _record_commit_locked(
+        self,
+        *,
+        blob_ref: _PendingBlobRef | None,
+        stream_id: str | None,
+        mono_end_ns: int,
+        is_blob: bool,
+        is_chunk: bool,
+    ) -> None:
+        if blob_ref is not None and stream_id is not None:
+            self._pending_blobs.setdefault(stream_id, []).append(blob_ref)
+        if stream_id is not None and mono_end_ns >= 0:
+            prev = self._durable_watermarks.get(stream_id, -1)
+            if mono_end_ns > prev:
+                self._durable_watermarks[stream_id] = mono_end_ns
+        if is_blob:
+            self._committed_blobs_total += 1
+        elif is_chunk:
+            self._committed_chunks_total += 1
+
+    def _wal_worker_loop(self) -> None:
+        while True:
+            item: _WalDataItem | _WalClockOffsetItem
+            with self._wal_cond:
+                while not self._control_queue and not self._wal_queue and not self._worker_stopping:
+                    self._wal_cond.wait()
+                if self._control_queue:
+                    item = self._control_queue.popleft()
+                elif self._wal_queue:
+                    item = self._wal_queue.popleft()
+                else:
+                    return
+                self._in_flight_writes += 1
+
+            error: Exception | None = None
+            outcome: tuple[_PendingBlobRef | None, str | None, int, bool, bool] = (
+                None,
+                None,
+                -1,
+                False,
+                False,
+            )
+            try:
+                outcome = self._execute_wal_item(item)
+            except Exception as exc:
+                error = exc
+            finally:
+                with self._wal_cond:
+                    if error is not None and self._wal_error is None:
+                        self._wal_error = error
+                    if error is None:
+                        blob_ref, stream_id, mono_end_ns, is_blob, is_chunk = outcome
+                        self._record_commit_locked(
+                            blob_ref=blob_ref,
+                            stream_id=stream_id,
+                            mono_end_ns=mono_end_ns,
+                            is_blob=is_blob,
+                            is_chunk=is_chunk,
+                        )
+                    self._in_flight_writes -= 1
+                    self._wal_cond.notify_all()
+
+    def _write_blob_item(self, item: _WalBlobItem) -> _PendingBlobRef:
+        self._store.ensure_channel(
+            channel_id=item.channel_id,
+            stream_id=item.stream_id,
+            media_type=item.media_type,
+            backpressure_policy=item.backpressure_policy,
+        )
+        stored: StoredEvidenceBlob = self._store.store_blob(
+            item.payload,
+            media_type=item.media_type,
+            created_at_ns=item.wall_corrected,
+        )
+        return _PendingBlobRef(
+            blob_id=stored.blob_id,
+            channel_id=item.channel_id,
+            media_type=item.media_type,
+            mono_start_ns=item.mono_start_ns,
+            mono_end_ns=item.mono_end_ns,
+            wall_start_ns=item.wall_corrected,
+            wall_end_ns=item.wall_corrected,
+        )
+
+    def _write_chunk_item(self, item: _WalChunkItem) -> None:
+        key = (item.stream_id, item.channel_id)
+        with self._wal_cond:
+            ensured = key in self._ensured_channels
+        if not ensured:
+            self._store.ensure_channel(
+                channel_id=item.channel_id,
+                stream_id=item.stream_id,
+                media_type=item.media_type,
+                sample_rate_hz=item.sample_rate_hz,
+                axis_count=item.axis_count,
+                dtype="float32",
+                backpressure_policy=item.backpressure_policy,
+            )
+            with self._wal_cond:
+                self._ensured_channels.add(key)
+        self._store.append_sensor_chunks_batch(
+            (item.chunk,),
+            channels_meta={
+                key: (
+                    item.media_type,
+                    item.sample_rate_hz,
+                    item.axis_count,
+                    "float32",
+                )
+            },
+        )
+
+    def _commit_data_item_sync(self, item: _WalDataItem) -> None:
+        blob_ref, stream_id, mono_end_ns, is_blob, is_chunk = self._execute_wal_item(item)
+        with self._wal_cond:
+            self._record_commit_locked(
+                blob_ref=blob_ref,
+                stream_id=stream_id,
+                mono_end_ns=mono_end_ns,
+                is_blob=is_blob,
+                is_chunk=is_chunk,
+            )
+
+    def _enqueue_clock_offset(self, stream_id: str, mono_ns: int, offset_ns: int) -> None:
+        if not self._async_wal:
+            self._store.record_clock_offset(stream_id, mono_ns, offset_ns)
+            return
+        with self._wal_cond:
+            self._control_queue.append(
+                _WalClockOffsetItem(stream_id=stream_id, mono_ns=mono_ns, offset_ns=offset_ns)
+            )
+            self._wal_cond.notify_all()
+
+    def _drop_oldest_for_channel_locked(self, stream_id: str, channel_id: str) -> int:
+        for idx, queued in enumerate(self._wal_queue):
+            if queued.stream_id == stream_id and queued.channel_id == channel_id:
+                del self._wal_queue[idx]
+                return queued.frame_count
+        return 0
+
+    def _drop_non_keyframe_locked(self, item: _WalDataItem) -> int:
+        for idx, queued in enumerate(self._wal_queue):
+            if (
+                queued.stream_id == item.stream_id
+                and queued.channel_id == item.channel_id
+                and (queued.is_visual or queued.backpressure_policy == "drop_non_keyframe")
+                and not queued.is_keyframe
+            ):
+                del self._wal_queue[idx]
+                return queued.frame_count
+        if item.is_keyframe:
+            for idx, queued in enumerate(self._wal_queue):
+                if (
+                    queued.is_visual or queued.backpressure_policy == "drop_non_keyframe"
+                ) and not queued.is_keyframe:
+                    del self._wal_queue[idx]
+                    return queued.frame_count
+        return 0
+
+    def _pop_channel_items_locked(self, stream_id: str, channel_id: str) -> list[_WalDataItem]:
+        matched: list[_WalDataItem] = []
+        kept: deque[_WalDataItem] = deque()
+        for queued in self._wal_queue:
+            if queued.stream_id == stream_id and queued.channel_id == channel_id:
+                matched.append(queued)
+            else:
+                kept.append(queued)
+        self._wal_queue = kept
+        return matched
+
+    def _raise_pending_wal_error_locked(self) -> None:
+        if self._wal_error is not None:
+            err = self._wal_error
+            self._wal_error = None
+            raise err
+
+    def _apply_backpressure_locked(self, item: _WalDataItem) -> list[_WalDataItem] | None:
+        policy = item.backpressure_policy
+        if policy == "reject":
+            raise StorageError(
+                f"evidence WAL queue full for ({item.stream_id}, {item.channel_id})",
+                reason="capacity_exceeded",
+                stage="admission",
+                subject=f"{item.stream_id}:{item.channel_id}",
+            )
+        if policy == "drop_oldest":
+            dropped = self._drop_oldest_for_channel_locked(item.stream_id, item.channel_id)
+            if dropped > 0:
+                self._wal_queue.append(item)
+                self._wal_cond.notify_all()
+                self._dropped_frames += dropped
+            else:
+                self._dropped_frames += item.frame_count
+            return None
+        if policy == "drop_non_keyframe":
+            dropped = self._drop_non_keyframe_locked(item)
+            if dropped > 0:
+                self._wal_queue.append(item)
+                self._wal_cond.notify_all()
+                self._dropped_frames += dropped
+                return None
+            if not item.is_keyframe:
+                self._dropped_frames += item.frame_count
+                return None
+        spill_batch = self._pop_channel_items_locked(item.stream_id, item.channel_id)
+        spill_batch.append(item)
+        self._spilled_frames += item.frame_count
+        return spill_batch
+
+    def _enqueue_or_commit(self, item: _WalDataItem, *, enforce_backpressure: bool) -> None:
+        if not self._async_wal:
+            self._commit_data_item_sync(item)
+            return
+        if not enforce_backpressure:
+            with self._wal_cond:
+                while len(self._wal_queue) >= self._max_pending_writes:
+                    self._raise_pending_wal_error_locked()
+                    self._wal_cond.wait()
+                self._raise_pending_wal_error_locked()
+                self._wal_queue.append(item)
+                self._wal_cond.notify_all()
+            return
+
+        with self._wal_cond:
+            self._raise_pending_wal_error_locked()
+            if len(self._wal_queue) < self._max_pending_writes:
+                self._wal_queue.append(item)
+                self._wal_cond.notify_all()
+                return
+            spill_batch = self._apply_backpressure_locked(item)
+
+        if spill_batch is not None:
+            for pending in spill_batch:
+                self._commit_data_item_sync(pending)
+
+    def _wait_wal_drained(self) -> None:
+        if not self._async_wal:
+            return
+        with self._wal_cond:
+            while self._control_queue or self._wal_queue or self._in_flight_writes > 0:
+                self._wal_cond.wait()
+            self._raise_pending_wal_error_locked()
 
     def ingest(self, frame: StreamFrame) -> None:
         """Accept one dual-clock StreamFrame and buffer or commit under watermark rules."""
         if not isinstance(frame, StreamFrame):
             raise ValidationError("frame must be a StreamFrame instance")
         with self._lock:
+            if self._closed:
+                raise StorageError("evidence axis is closed", reason="closed", stage="admission")
             clock = self._clocks.setdefault(frame.stream_id, _StreamClock())
             if frame.mono_ns < clock.watermark_ns and clock.max_mono_ns >= 0:
                 clock.late_frames += 1
                 late_wall = self._estimate_late_wall(clock, frame)
-                self._commit_single_frame(frame, late_wall, late=True)
+                self._commit_single_frame(frame, late_wall, late=True, enforce_backpressure=True)
                 return
             self._update_clock(clock, frame)
             if frame.mono_ns > clock.max_mono_ns:
@@ -248,7 +663,7 @@ class EvidenceAxis:
             heap = self._heaps.setdefault(frame.stream_id, [])
             self._seq_counter += 1
             heapq.heappush(heap, (frame.mono_ns, self._seq_counter, frame))
-            self._drain_heap(frame.stream_id, clock.watermark_ns)
+            self._drain_heap(frame.stream_id, clock.watermark_ns, enforce_backpressure=True)
 
     def _estimate_late_wall(self, clock: _StreamClock, frame: StreamFrame) -> int:
         if not clock.offset_history:
@@ -269,7 +684,7 @@ class EvidenceAxis:
             clock.offset_target_ns = observed_offset
             _record_offset_point(clock.offset_history, frame.mono_ns, observed_offset)
             _record_offset_point(clock.slew_history, frame.mono_ns, clock.offset_cur_ns)
-            self._store.record_clock_offset(frame.stream_id, frame.mono_ns, observed_offset)
+            self._enqueue_clock_offset(frame.stream_id, frame.mono_ns, observed_offset)
         elif frame.mono_ns >= clock.max_mono_ns:
             target = (
                 clock.offset_target_ns if clock.offset_target_ns is not None else observed_offset
@@ -278,7 +693,7 @@ class EvidenceAxis:
                 clock.clock_jumps += 1
                 clock.offset_target_ns = observed_offset
                 _record_offset_point(clock.offset_history, frame.mono_ns, observed_offset)
-                self._store.record_clock_offset(frame.stream_id, frame.mono_ns, observed_offset)
+                self._enqueue_clock_offset(frame.stream_id, frame.mono_ns, observed_offset)
             target_now = (
                 clock.offset_target_ns if clock.offset_target_ns is not None else observed_offset
             )
@@ -289,58 +704,67 @@ class EvidenceAxis:
         clock.last_arrival_wall_ns = max(clock.last_arrival_wall_ns, wall_estimate)
         return wall_estimate
 
-    def _drain_heap(self, stream_id: str, upto_mono_ns: int) -> int:
+    def _drain_heap(self, stream_id: str, upto_mono_ns: int, *, enforce_backpressure: bool) -> int:
         heap = self._heaps.get(stream_id)
         if not heap:
             return 0
         clock = self._clocks[stream_id]
-        blobs_committed = 0
+        blobs_enqueued = 0
         while heap and heap[0][0] <= upto_mono_ns:
             _, _, frame = heapq.heappop(heap)
             offset = self._estimate_offset_at(clock, frame.mono_ns)
             wall_corrected = max(clock.last_drained_wall_ns, max(0, frame.mono_ns + offset))
             clock.last_drained_wall_ns = wall_corrected
-            blobs_committed += self._enqueue_released_frame(frame, wall_corrected, late=False)
+            blobs_enqueued += self._enqueue_released_frame(
+                frame, wall_corrected, late=False, enforce_backpressure=enforce_backpressure
+            )
         prune_idx = bisect_right(clock.slew_history, clock.watermark_ns, key=lambda item: item[0])
         if prune_idx > 1:
             del clock.slew_history[: prune_idx - 1]
-        return blobs_committed
+        return blobs_enqueued
 
     def _enqueue_released_frame(
-        self, frame: StreamFrame, wall_corrected: int, *, late: bool
+        self,
+        frame: StreamFrame,
+        wall_corrected: int,
+        *,
+        late: bool,
+        enforce_backpressure: bool,
     ) -> int:
         if frame.sample_count > 0:
-            self._buffer_sensor_frame(frame, wall_corrected, late=late)
-            return 0
-        self._store.ensure_channel(
-            channel_id=frame.channel_id,
-            stream_id=frame.stream_id,
-            media_type=frame.media_type,
-        )
-        stored = self._store.store_blob(
-            frame.payload,
-            media_type=frame.media_type,
-            created_at_ns=wall_corrected,
-        )
-        end_ns = frame.mono_ns if frame.mono_end_ns is None else frame.mono_end_ns
-        self._pending_blobs.setdefault(frame.stream_id, []).append(
-            _PendingBlobRef(
-                blob_id=stored.blob_id,
-                channel_id=frame.channel_id,
-                media_type=frame.media_type,
-                mono_start_ns=frame.mono_ns,
-                mono_end_ns=end_ns,
-                wall_start_ns=wall_corrected,
-                wall_end_ns=wall_corrected,
+            self._buffer_sensor_frame(
+                frame, wall_corrected, late=late, enforce_backpressure=enforce_backpressure
             )
+            return 0
+        end_ns = frame.mono_ns if frame.mono_end_ns is None else frame.mono_end_ns
+        policy = self._resolve_policy(frame.stream_id, frame.channel_id, frame.media_type)
+        item = _WalBlobItem(
+            stream_id=frame.stream_id,
+            channel_id=frame.channel_id,
+            media_type=frame.media_type,
+            payload=frame.payload,
+            mono_start_ns=frame.mono_ns,
+            mono_end_ns=end_ns,
+            wall_corrected=wall_corrected,
+            backpressure_policy=policy,
+            is_keyframe=_frame_is_keyframe(frame),
+            is_visual=_is_visual_media(frame.media_type),
         )
-        clock = self._clocks[frame.stream_id]
-        clock.durable_mono_ns = max(clock.durable_mono_ns, end_ns)
+        self._enqueue_or_commit(item, enforce_backpressure=enforce_backpressure)
         return 1
 
-    def _commit_single_frame(self, frame: StreamFrame, wall_corrected: int, *, late: bool) -> None:
+    def _commit_single_frame(
+        self,
+        frame: StreamFrame,
+        wall_corrected: int,
+        *,
+        late: bool,
+        enforce_backpressure: bool,
+    ) -> None:
         if frame.sample_count == 0:
-            self._enqueue_released_frame(frame, wall_corrected, late=late)
+            self._enqueue_released_frame(
+                frame, wall_corrected, late=late, enforce_backpressure=enforce_backpressure
+            )
             return
         rate = 1.0 if frame.sample_rate_hz is None else frame.sample_rate_hz
         wall_arr = wall_corrected + _step_wall_ns(frame, rate)
@@ -357,21 +781,28 @@ class EvidenceAxis:
             payload_blob=frame.payload,
             wall_blob=np.ascontiguousarray(wall_arr, dtype="<i8").tobytes(),
         )
-        self._store.append_sensor_chunks_batch(
-            (chunk,),
-            channels_meta={
-                (frame.stream_id, frame.channel_id): (
-                    frame.media_type,
-                    frame.sample_rate_hz,
-                    frame.axis_count,
-                    "float32",
-                )
-            },
+        policy = self._resolve_policy(frame.stream_id, frame.channel_id, frame.media_type)
+        item = _WalChunkItem(
+            stream_id=frame.stream_id,
+            channel_id=frame.channel_id,
+            media_type=frame.media_type,
+            sample_rate_hz=frame.sample_rate_hz,
+            axis_count=frame.axis_count,
+            chunk=chunk,
+            backpressure_policy=policy,
+            is_keyframe=_frame_is_keyframe(frame),
+            is_visual=_is_visual_media(frame.media_type),
         )
-        clock = self._clocks[frame.stream_id]
-        clock.durable_mono_ns = max(clock.durable_mono_ns, end_ns)
+        self._enqueue_or_commit(item, enforce_backpressure=enforce_backpressure)
 
-    def _buffer_sensor_frame(self, frame: StreamFrame, wall_corrected: int, *, late: bool) -> None:
+    def _buffer_sensor_frame(
+        self,
+        frame: StreamFrame,
+        wall_corrected: int,
+        *,
+        late: bool,
+        enforce_backpressure: bool,
+    ) -> None:
         key = (frame.stream_id, frame.channel_id)
         buf = self._sensor_buffers.get(key)
         rate = 1.0 if frame.sample_rate_hz is None else frame.sample_rate_hz
@@ -391,15 +822,16 @@ class EvidenceAxis:
             end_ns - buf.first_mono_ns >= self._batch_window_ns
             or buf.sample_count >= self._max_buffered_samples
         ):
-            self._flush_channel_buffer(buf)
+            self._flush_channel_buffer(buf, enforce_backpressure=enforce_backpressure)
 
-    def _flush_channel_buffer(self, buf: _ChannelBuffer) -> int:
+    def _flush_channel_buffer(self, buf: _ChannelBuffer, *, enforce_backpressure: bool) -> int:
         if not buf.frames:
             return 0
         payloads: list[bytes] = []
         wall_parts: list[NDArray[np.int64]] = []
         prev_wall = buf.last_wall_ns
         any_late = False
+        any_keyframe = False
         for frame, wall_corrected, late in buf.frames:
             payloads.append(frame.payload)
             raw_walls = wall_corrected + _step_wall_ns(frame, buf.sample_rate_hz)
@@ -409,10 +841,12 @@ class EvidenceAxis:
             prev_wall = int(clamped[-1])
             wall_parts.append(clamped)
             any_late = any_late or late
+            any_keyframe = any_keyframe or _frame_is_keyframe(frame)
         buf.last_wall_ns = prev_wall
         merged_walls = np.ascontiguousarray(np.concatenate(wall_parts), dtype="<i8")
         first_frame = buf.frames[0][0]
         last_mono = buf.last_mono_ns
+        frame_count = len(buf.frames)
         chunk = PendingSensorChunk(
             stream_id=buf.stream_id,
             channel_id=buf.channel_id,
@@ -424,22 +858,63 @@ class EvidenceAxis:
             payload_blob=b"".join(payloads),
             wall_blob=merged_walls.tobytes(),
         )
-        self._store.append_sensor_chunks_batch(
-            (chunk,),
-            channels_meta={
-                (buf.stream_id, buf.channel_id): (
-                    buf.media_type,
-                    buf.sample_rate_hz,
-                    buf.axis_count,
-                    "float32",
-                )
-            },
+        policy = self._resolve_policy(buf.stream_id, buf.channel_id, buf.media_type)
+        item = _WalChunkItem(
+            stream_id=buf.stream_id,
+            channel_id=buf.channel_id,
+            media_type=buf.media_type,
+            sample_rate_hz=buf.sample_rate_hz,
+            axis_count=buf.axis_count,
+            chunk=chunk,
+            backpressure_policy=policy,
+            is_keyframe=any_keyframe,
+            is_visual=_is_visual_media(buf.media_type),
+            frame_count=frame_count,
         )
-        clock = self._clocks[buf.stream_id]
-        clock.durable_mono_ns = max(clock.durable_mono_ns, last_mono)
         buf.frames.clear()
         buf.sample_count = 0
+        self._enqueue_or_commit(item, enforce_backpressure=enforce_backpressure)
         return 1
+
+    def _flush_locked(
+        self,
+        stream_id: str | None = None,
+        *,
+        before_mono_ns: int | None = None,
+    ) -> EvidenceFlushReport:
+        target_streams = (
+            (nonempty_text(stream_id, "stream_id"),)
+            if stream_id is not None
+            else tuple(self._clocks)
+        )
+        with self._wal_cond:
+            blobs_before = self._committed_blobs_total
+            chunks_before = self._committed_chunks_total
+        for sid in target_streams:
+            if sid not in self._clocks:
+                continue
+            upto = self._clocks[sid].max_mono_ns if before_mono_ns is None else before_mono_ns
+            if upto >= 0:
+                self._drain_heap(sid, upto, enforce_backpressure=False)
+        for (sid, _cid), buf in list(self._sensor_buffers.items()):
+            if sid not in target_streams or not buf.frames:
+                continue
+            if before_mono_ns is None or buf.first_mono_ns <= before_mono_ns:
+                self._flush_channel_buffer(buf, enforce_backpressure=False)
+        self._wait_wal_drained()
+        with self._wal_cond:
+            blobs_after = self._committed_blobs_total
+            chunks_after = self._committed_chunks_total
+            watermarks = {
+                sid: self._durable_watermarks[sid]
+                for sid in target_streams
+                if sid in self._durable_watermarks and self._durable_watermarks[sid] >= 0
+            }
+        return EvidenceFlushReport(
+            sensor_chunks_committed=chunks_after - chunks_before,
+            blobs_committed=blobs_after - blobs_before,
+            durable_watermarks_ns=watermarks,
+        )
 
     def flush(
         self,
@@ -447,36 +922,11 @@ class EvidenceAxis:
         *,
         before_mono_ns: int | None = None,
     ) -> EvidenceFlushReport:
-        """Drain reorder heaps and flush buffered sensor chunks to SQLite WAL."""
+        """Drain reorder heaps, flush buffered sensor chunks, and drain async WAL writes."""
         with self._lock:
-            target_streams = (
-                (nonempty_text(stream_id, "stream_id"),)
-                if stream_id is not None
-                else tuple(self._clocks)
-            )
-            committed_chunks = 0
-            committed_blobs = 0
-            for sid in target_streams:
-                if sid not in self._clocks:
-                    continue
-                upto = self._clocks[sid].max_mono_ns if before_mono_ns is None else before_mono_ns
-                if upto >= 0:
-                    committed_blobs += self._drain_heap(sid, upto)
-            for (sid, _cid), buf in list(self._sensor_buffers.items()):
-                if sid not in target_streams or not buf.frames:
-                    continue
-                if before_mono_ns is None or buf.first_mono_ns <= before_mono_ns:
-                    committed_chunks += self._flush_channel_buffer(buf)
-            watermarks = {
-                sid: self._clocks[sid].durable_mono_ns
-                for sid in target_streams
-                if sid in self._clocks and self._clocks[sid].durable_mono_ns >= 0
-            }
-            return EvidenceFlushReport(
-                sensor_chunks_committed=committed_chunks,
-                blobs_committed=committed_blobs,
-                durable_watermarks_ns=watermarks,
-            )
+            if self._closed:
+                raise StorageError("evidence axis is closed", reason="closed", stage="flush")
+            return self._flush_locked(stream_id, before_mono_ns=before_mono_ns)
 
     def seal_span(
         self,
@@ -498,8 +948,11 @@ class EvidenceAxis:
             else f"span_{hashlib.sha256(f'{sid}:{mono_start_ns}:{mono_end_ns}'.encode()).hexdigest()[:16]}"
         )
         with self._lock:
-            self.flush(sid, before_mono_ns=mono_end_ns)
-            pending = self._pending_blobs.get(sid, [])
+            if self._closed:
+                raise StorageError("evidence axis is closed", reason="closed", stage="seal")
+            self._flush_locked(sid, before_mono_ns=mono_end_ns)
+            with self._wal_cond:
+                pending = list(self._pending_blobs.get(sid, ()))
             kept: list[_PendingBlobRef] = []
             matched: list[_PendingBlobRef] = []
             for ref in pending:
@@ -507,6 +960,7 @@ class EvidenceAxis:
                     matched.append(ref)
                 else:
                     kept.append(ref)
+            matched.sort(key=lambda item: (item.mono_start_ns, item.mono_end_ns, item.channel_id))
 
             window = self.load_window(sid, mono_start_ns, mono_end_ns)
             wall_starts = [item.wall_start_ns for item in matched] + [
@@ -548,8 +1002,9 @@ class EvidenceAxis:
                 blob_ids=tuple(item.blob_id for item in matched),
             )
             written = self._store.write_span(span, blob_links=blob_links, rollups=rollups)
-            if sid in self._pending_blobs:
-                self._pending_blobs[sid] = kept
+            with self._wal_cond:
+                if sid in self._pending_blobs:
+                    self._pending_blobs[sid] = kept
             return written
 
     def load_window(
@@ -562,6 +1017,7 @@ class EvidenceAxis:
     ) -> dict[str, ChannelSlice]:
         """Load aligned sensor slices, blob references, and rollups for a monotonic window."""
         sid = nonempty_text(stream_id, "stream_id")
+        self._wait_wal_drained()
         channel_meta = self._store.load_channel_metadata(sid)
         chunks = self._store.load_sensor_chunks(sid, mono_start_ns, mono_end_ns, channels=channels)
         rollups = self._store.load_rollups_for_window(sid, mono_start_ns, mono_end_ns)
@@ -645,6 +1101,7 @@ class EvidenceAxis:
 
     def raw_digest(self) -> tuple[int, int, str]:
         """Return `(blob_count, sensor_chunk_count, sha256_digest)` over immutable raw tables."""
+        self._wait_wal_drained()
         return self._store.raw_digest()
 
     def clock_report(self) -> dict[str, ClockReport]:
@@ -662,5 +1119,185 @@ class EvidenceAxis:
             }
 
     def close(self) -> None:
-        """Flush all pending buffered frames before closing the store."""
-        self.flush()
+        """Flush all pending buffered frames and stop the async WAL writer thread."""
+        flush_error: Exception | None = None
+        with self._lock:
+            if self._closed:
+                return
+            try:
+                self._flush_locked()
+            except Exception as exc:
+                flush_error = exc
+            finally:
+                self._closed = True
+        with self._wal_cond:
+            self._worker_stopping = True
+            self._wal_cond.notify_all()
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            self._worker_thread.join()
+        if flush_error is not None:
+            raise flush_error
+
+
+def _compute_visual_z_score(
+    prev_patch: NDArray[np.float32], curr_patch: NDArray[np.float32]
+) -> float:
+    prev_centered = prev_patch - float(np.mean(prev_patch))
+    curr_centered = curr_patch - float(np.mean(curr_patch))
+    prev_energy = float(np.sum(prev_centered * prev_centered))
+    if prev_energy > 1e-12:
+        raw_gain = float(np.sum(prev_centered * curr_centered)) / prev_energy
+        gain = float(np.clip(raw_gain, _GAIN_MIN, _GAIN_MAX))
+    else:
+        gain = 1.0
+    residual = np.abs(curr_centered - gain * prev_centered)
+    spatial = np.mean(residual, axis=-1) if residual.ndim == 3 else residual
+    med = float(np.median(spatial))
+    mad = float(np.median(np.abs(spatial - med)))
+    peak = float(np.max(spatial))
+    value_scale = max(float(np.max(np.abs(prev_patch))), float(np.max(np.abs(curr_patch))), 1.0)
+    scale = max(_MAD_NORMAL_SCALE * mad, _NOISE_FLOOR_FRACTION * value_scale)
+    return max(0.0, (peak - med) / scale)
+
+
+def _extract_visual_patch(frame: StreamFrame) -> NDArray[np.float32] | None:
+    if not _is_visual_media(frame.media_type):
+        return None
+    if frame.sample_count > 0 and frame.axis_count > 0:
+        arr = np.frombuffer(frame.payload, dtype="<f4").reshape(
+            frame.sample_count, frame.axis_count
+        )
+        return arr[0].copy() if frame.sample_count == 1 else arr.copy()
+    if (
+        frame.media_type in _VISUAL_EXACT_TYPES
+        and len(frame.payload) >= 16
+        and len(frame.payload) % 4 == 0
+    ):
+        arr = np.frombuffer(frame.payload, dtype="<f4")
+        if bool(np.all(np.isfinite(arr))):
+            return arr.copy()
+    return None
+
+
+def _classify_imu_mode(arr: NDArray[np.float32]) -> str | None:
+    if arr.shape[0] < 2 or arr.shape[1] < 3:
+        return None
+    acc = arr[:, :3].astype(np.float64, copy=False)
+    gyro = arr[:, 3:6].astype(np.float64, copy=False) if arr.shape[1] >= 6 else np.zeros_like(acc)
+    acc_mag = np.linalg.norm(acc, axis=1)
+    acc_std = float(np.std(acc_mag - float(np.mean(acc_mag))))
+    acc_z_bias = float(np.mean(acc[:, 2]) - 9.81)
+    gyro_peak = float(np.max(np.linalg.norm(gyro, axis=1)))
+    if gyro_peak >= 2.5:
+        return None
+    if acc_std < 0.35:
+        return "still"
+    if acc_z_bias > 0.3 or acc_std > 1.6:
+        return "stairs"
+    return "walking"
+
+
+@dataclass(slots=True)
+class _AdaptiveCutState:
+    open_mono_ns: int | None = None
+    last_end_ns: int = 0
+    current_mode: str | None = None
+    pending_mode_change: bool = False
+    prev_visual_patches: dict[str, NDArray[np.float32]] = field(default_factory=dict)
+
+
+class AdaptiveSpanCutter:
+    """Adaptive window cutter driven by visual surprise, IMU mode shifts, and max duration."""
+
+    def __init__(
+        self,
+        min_window_ns: int = 2_000_000_000,
+        max_window_ns: int = 15_000_000_000,
+        soft_cut_min_ns: int = 5_000_000_000,
+        visual_z_threshold: float = 8.0,
+    ) -> None:
+        non_negative_int(min_window_ns, "min_window_ns")
+        positive_int(max_window_ns, "max_window_ns")
+        non_negative_int(soft_cut_min_ns, "soft_cut_min_ns")
+        if max_window_ns < min_window_ns:
+            raise ValidationError("max_window_ns must be >= min_window_ns")
+        self._min_window_ns = min_window_ns
+        self._max_window_ns = max_window_ns
+        self._soft_cut_min_ns = soft_cut_min_ns
+        self._visual_z_threshold = positive_finite(visual_z_threshold, "visual_z_threshold")
+        self._lock = threading.Lock()
+        self._streams: dict[str, _AdaptiveCutState] = {}
+
+    def _detect_hard_spike(
+        self,
+        state: _AdaptiveCutState,
+        frame: StreamFrame,
+        surprise_signal: float | None,
+    ) -> bool:
+        if surprise_signal is not None and surprise_signal > 5.0:
+            return True
+        patch = _extract_visual_patch(frame)
+        if patch is None:
+            return False
+        prev_patch = state.prev_visual_patches.get(frame.channel_id)
+        state.prev_visual_patches[frame.channel_id] = patch
+        if prev_patch is None or prev_patch.shape != patch.shape:
+            return False
+        return _compute_visual_z_score(prev_patch, patch) > self._visual_z_threshold
+
+    def _update_imu_mode(self, state: _AdaptiveCutState, frame: StreamFrame) -> None:
+        if frame.media_type != "sensor/imu" or frame.sample_count < 2 or frame.axis_count < 3:
+            return
+        arr = np.frombuffer(frame.payload, dtype="<f4").reshape(
+            frame.sample_count, frame.axis_count
+        )
+        mode = _classify_imu_mode(arr)
+        if mode is None:
+            return
+        if state.current_mode is None:
+            state.current_mode = mode
+        elif mode != state.current_mode:
+            state.pending_mode_change = True
+            state.current_mode = mode
+
+    def observe(
+        self, frame: StreamFrame, *, surprise_signal: float | None = None
+    ) -> tuple[int, int] | None:
+        """Observe one StreamFrame and return `(mono_start_ns, mono_end_ns)` when ready to cut."""
+        if not isinstance(frame, StreamFrame):
+            raise ValidationError("frame must be a StreamFrame instance")
+        validated_surprise: float | None = None
+        if surprise_signal is not None:
+            if (
+                isinstance(surprise_signal, bool)
+                or not isinstance(surprise_signal, int | float)
+                or not math.isfinite(surprise_signal)
+            ):
+                raise ValidationError("surprise_signal must be a finite number")
+            validated_surprise = float(surprise_signal)
+
+        end_ns = frame.mono_ns if frame.mono_end_ns is None else frame.mono_end_ns
+        with self._lock:
+            state = self._streams.setdefault(frame.stream_id, _AdaptiveCutState())
+            if state.open_mono_ns is None:
+                state.open_mono_ns = frame.mono_ns
+                state.last_end_ns = end_ns
+            else:
+                state.last_end_ns = max(state.last_end_ns, end_ns)
+            dt = state.last_end_ns - state.open_mono_ns
+
+            hard_spike = self._detect_hard_spike(state, frame, validated_surprise)
+            self._update_imu_mode(state, frame)
+
+            soft_min = min(self._soft_cut_min_ns, self._max_window_ns)
+            should_cut = (
+                dt >= self._max_window_ns
+                or (hard_spike and dt >= self._min_window_ns)
+                or (state.pending_mode_change and dt >= soft_min)
+            )
+            if not should_cut:
+                return None
+            window = (state.open_mono_ns, state.last_end_ns)
+            state.open_mono_ns = None
+            state.pending_mode_change = False
+            return window

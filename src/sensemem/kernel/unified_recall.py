@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 
 from sensemem._validation import nonempty_text, optional_text
-from sensemem.exceptions import ValidationError
+from sensemem.exceptions import ModelError, ValidationError
 from sensemem.infrastructure.local.zvec_index import IndexHit
 from sensemem.kernel.claim_graph import ClaimGraph
 from sensemem.kernel.evidence_axis import EvidenceAxis
@@ -200,6 +201,10 @@ class UnifiedRecall:
         *,
         query_embedding: Sequence[float] | None = None,
         read_policy_id: str | None = None,
+        candidate_filter: Callable[[RecallHit], bool] | None = None,
+        summary_resolver: Callable[[str], str | None] | None = None,
+        raise_reranker_errors: bool = False,
+        rerank_span_factory: Callable[[int], AbstractContextManager[object]] | None = None,
     ) -> tuple[RecallHit, ...]:
         """Combine ClaimGraph 4-axis/FTS5 recall, dense ZvecIndex hits, salience, and ReadPolicyPlugin."""
         if not isinstance(query, AssociativeQuery):
@@ -213,6 +218,24 @@ class UnifiedRecall:
             effective_embedding=effective_embedding,
             recall_limit=recall_limit,
         )
+        if candidate_filter is not None:
+            filtered: dict[str, _MergedCandidate] = {}
+            for sid, cand in candidates.items():
+                probe = RecallHit(
+                    span_id=cand.span_id,
+                    score=cand.base_score,
+                    matched_axes=cand.matched_axes,
+                    evidence_refs=cand.evidence_refs,
+                    summary=cand.summary,
+                )
+                if candidate_filter(probe):
+                    filtered[sid] = cand
+            candidates = filtered
+        if summary_resolver is not None:
+            for cand in candidates.values():
+                resolved_summary = summary_resolver(cand.span_id)
+                if resolved_summary is not None:
+                    cand.summary = resolved_summary
         ordered = self._sort_candidates(candidates.values())
 
         manifests = {m.plugin_id: m for m in self._plugin_runtime.list_plugins()}
@@ -230,6 +253,10 @@ class UnifiedRecall:
                 manifests=manifests,
                 effective_embedding=effective_embedding,
                 recall_limit=recall_limit,
+                candidate_filter=candidate_filter,
+                summary_resolver=summary_resolver,
+                raise_reranker_errors=raise_reranker_errors,
+                rerank_span_factory=rerank_span_factory,
             )
 
         return tuple(
@@ -242,6 +269,53 @@ class UnifiedRecall:
             )
             for cand in ordered[: query.limit]
         )
+
+    def _collect_grounded_claims(
+        self, hits: Sequence[RecallHit]
+    ) -> tuple[list[RecallHit], dict[str, tuple[ClaimView, ...]]]:
+        grounded_hits: list[RecallHit] = []
+        claims_by_span: dict[str, tuple[ClaimView, ...]] = {}
+        identity_claims: tuple[ClaimView, ...] | None = None
+        for hit in hits:
+            active_claims = self._claim_graph.query_claims(subject_id=hit.span_id, status="active")
+            if not active_claims:
+                if identity_claims is None:
+                    identity_claims = self._claim_graph.query_claims(
+                        kind="identity_binding", status="active"
+                    )
+                active_claims = tuple(
+                    claim
+                    for claim in identity_claims
+                    if self._claim_references_span(claim, hit.span_id)
+                )
+            if not active_claims:
+                continue
+            grounded_hits.append(hit)
+            claims_by_span[hit.span_id] = active_claims
+        return grounded_hits, claims_by_span
+
+    def _generate_answer_text(
+        self,
+        question: str,
+        final_hits: tuple[RecallHit, ...],
+        claims_by_span: Mapping[str, tuple[ClaimView, ...]],
+        answer_fn: Callable[[str, tuple[RecallHit, ...]], str] | None,
+    ) -> str:
+        effective_answer_fn = answer_fn if answer_fn is not None else self._answer_fn
+        if effective_answer_fn is not None:
+            raw = effective_answer_fn(question, final_hits)
+            return raw.strip() if isinstance(raw, str) else ""
+        gen_plugins = self._plugin_runtime.plugins_by_role("generation")
+        if gen_plugins:
+            ok, gen_out, _res = self._plugin_runtime.invoke_generation(
+                gen_plugins[0].plugin_id,
+                question,
+                final_hits,
+            )
+            if ok and gen_out is not None:
+                raw_ans = getattr(gen_out, "answer", gen_out)
+                return raw_ans.strip() if isinstance(raw_ans, str) else ""
+        return _synthesize_grounded_answer(final_hits, claims_by_span)
 
     def ask(
         self,
@@ -264,45 +338,16 @@ class UnifiedRecall:
         )
         if not hits:
             return {"abstained": True, "answer": "", "hits": ()}
-
-        grounded_hits: list[RecallHit] = []
-        claims_by_span: dict[str, tuple[ClaimView, ...]] = {}
-        identity_claims: tuple[ClaimView, ...] | None = None
-        for hit in hits:
-            active_claims = self._claim_graph.query_claims(subject_id=hit.span_id, status="active")
-            if not active_claims:
-                if identity_claims is None:
-                    identity_claims = self._claim_graph.query_claims(
-                        kind="identity_binding", status="active"
-                    )
-                active_claims = tuple(
-                    claim
-                    for claim in identity_claims
-                    if self._claim_references_span(claim, hit.span_id)
-                )
-            if not active_claims:
-                continue
-            grounded_hits.append(hit)
-            claims_by_span[hit.span_id] = active_claims
-
+        grounded_hits, claims_by_span = self._collect_grounded_claims(hits)
         if not grounded_hits:
             return {"abstained": True, "answer": "", "hits": ()}
-
         final_hits = tuple(grounded_hits)
-        effective_answer_fn = answer_fn if answer_fn is not None else self._answer_fn
-        if effective_answer_fn is not None:
-            raw = effective_answer_fn(clean_question, final_hits)
-            answer_text = raw.strip() if isinstance(raw, str) else ""
-        else:
-            answer_text = _synthesize_grounded_answer(final_hits, claims_by_span)
-
+        answer_text = self._generate_answer_text(
+            clean_question, final_hits, claims_by_span, answer_fn
+        )
         if not answer_text:
             return {"abstained": True, "answer": "", "hits": ()}
-        return {
-            "abstained": False,
-            "answer": answer_text,
-            "hits": final_hits,
-        }
+        return {"abstained": False, "answer": answer_text, "hits": final_hits}
 
     def _resolve_query_embedding(
         self,
@@ -319,6 +364,31 @@ class UnifiedRecall:
                 return _validate_embedding(raw, "embed_fn output")
         return None
 
+    def _merge_dense_hits(
+        self,
+        candidates: dict[str, _MergedCandidate],
+        query: AssociativeQuery,
+        effective_embedding: tuple[float, ...],
+        recall_limit: int,
+    ) -> None:
+        dense_hits = self._search_dense(effective_embedding, limit=recall_limit)
+        structured = _has_structured_filters(query)
+        for dense_hit in dense_hits:
+            span_id = self._resolve_dense_span_id(dense_hit.id, candidates)
+            if span_id is None:
+                continue
+            score = max(0.0, float(dense_hit.relevance))
+            if score <= 0.0:
+                continue
+            existing = candidates.get(span_id)
+            if existing is not None:
+                existing.dense_score = max(existing.dense_score, score)
+                existing.matched_axes = _merge_axes(existing.matched_axes, "semantic")
+            elif not structured:
+                dense_candidate = self._build_dense_candidate(span_id, score)
+                if dense_candidate is not None:
+                    candidates[span_id] = dense_candidate
+
     def _gather_candidates(
         self,
         query: AssociativeQuery,
@@ -327,8 +397,7 @@ class UnifiedRecall:
         recall_limit: int,
     ) -> dict[str, _MergedCandidate]:
         candidates: dict[str, _MergedCandidate] = {}
-        graph_query = replace(query, limit=recall_limit)
-        graph_hits = self._claim_graph.recall(graph_query)
+        graph_hits = self._claim_graph.recall(replace(query, limit=recall_limit))
         for hit in graph_hits:
             candidates[hit.span_id] = _MergedCandidate(
                 span_id=hit.span_id,
@@ -339,22 +408,7 @@ class UnifiedRecall:
             )
 
         if self._zvec_index is not None and effective_embedding is not None:
-            dense_hits = self._search_dense(effective_embedding, limit=recall_limit)
-            structured = _has_structured_filters(query)
-            for dense_hit in dense_hits:
-                span_id = self._resolve_dense_span_id(dense_hit.id, candidates)
-                if span_id is None:
-                    continue
-                score = max(0.0, float(dense_hit.relevance))
-                existing = candidates.get(span_id)
-                if existing is not None:
-                    if score > existing.dense_score:
-                        existing.dense_score = score
-                    existing.matched_axes = _merge_axes(existing.matched_axes, "semantic")
-                elif not structured:
-                    dense_candidate = self._build_dense_candidate(span_id, score)
-                    if dense_candidate is not None:
-                        candidates[span_id] = dense_candidate
+            self._merge_dense_hits(candidates, query, effective_embedding, recall_limit)
 
         for span_id, cand in candidates.items():
             snap = self._salience.get_salience(span_id)
@@ -415,6 +469,33 @@ class UnifiedRecall:
             summary=_summarize_claims(active_claims),
         )
 
+    def _merge_expanded_candidates(
+        self,
+        candidates: dict[str, _MergedCandidate],
+        expanded: Mapping[str, _MergedCandidate],
+        *,
+        candidate_filter: Callable[[RecallHit], bool] | None,
+        summary_resolver: Callable[[str], str | None] | None,
+    ) -> None:
+        for sid, cand in expanded.items():
+            if sid in candidates:
+                continue
+            if candidate_filter is not None:
+                probe = RecallHit(
+                    span_id=cand.span_id,
+                    score=cand.base_score,
+                    matched_axes=cand.matched_axes,
+                    evidence_refs=cand.evidence_refs,
+                    summary=cand.summary,
+                )
+                if not candidate_filter(probe):
+                    continue
+            if summary_resolver is not None:
+                resolved_summary = summary_resolver(cand.span_id)
+                if resolved_summary is not None:
+                    cand.summary = resolved_summary
+            candidates[sid] = cand
+
     def _apply_read_policies(
         self,
         *,
@@ -425,6 +506,10 @@ class UnifiedRecall:
         manifests: Mapping[str, PluginManifest],
         effective_embedding: tuple[float, ...] | None,
         recall_limit: int,
+        candidate_filter: Callable[[RecallHit], bool] | None = None,
+        summary_resolver: Callable[[str], str | None] | None = None,
+        raise_reranker_errors: bool = False,
+        rerank_span_factory: Callable[[int], AbstractContextManager[object]] | None = None,
     ) -> list[_MergedCandidate]:
         current_order = ordered
         for pid in policy_ids:
@@ -433,8 +518,31 @@ class UnifiedRecall:
                 _select_policy_tier(manifest) if manifest is not None else "lazy_read_time"
             )
             context = _build_read_context(query, current_order)
-            ok, proposal, _res = self._plugin_runtime.invoke_read_policy(pid, context, tier=tier)
+            span_ctx: AbstractContextManager[object] = nullcontext()
+            if pid == "sensemem.model.reranker" and rerank_span_factory is not None:
+                batch_count = sum(1 for cand in current_order if cand.summary.strip())
+                if batch_count > 1 and query.text.strip():
+                    span_ctx = rerank_span_factory(batch_count)
+            with span_ctx:
+                ok, proposal, res = self._plugin_runtime.invoke_read_policy(pid, context, tier=tier)
             if not ok or proposal is None:
+                if (
+                    raise_reranker_errors
+                    and pid == "sensemem.model.reranker"
+                    and res.error_code in {"execution_failed", "invalid_output", "timeout"}
+                ):
+                    detail = res.error_detail or ""
+                    reason = (
+                        "response_invalid"
+                        if "returned invalid scores" in detail
+                        else "model_failed"
+                    )
+                    msg = (
+                        "reranking model returned invalid scores"
+                        if reason == "response_invalid"
+                        else "reranking model failed"
+                    )
+                    raise ModelError(msg, reason=reason, stage="reranking")
                 continue
             if (
                 proposal.expanded_query is not None
@@ -446,9 +554,12 @@ class UnifiedRecall:
                     effective_embedding=effective_embedding,
                     recall_limit=recall_limit,
                 )
-                for sid, cand in expanded.items():
-                    if sid not in candidates:
-                        candidates[sid] = cand
+                self._merge_expanded_candidates(
+                    candidates,
+                    expanded,
+                    candidate_filter=candidate_filter,
+                    summary_resolver=summary_resolver,
+                )
                 current_order = self._sort_candidates(candidates.values())
                 continue
             if proposal.ranked_scores:
@@ -475,7 +586,6 @@ class UnifiedRecall:
         candidates_list = list(items)
         candidates_list.sort(
             key=lambda c: (
-                0 if c.policy_score is not None else 1,
                 -(c.policy_score if c.policy_score is not None else c.base_score),
                 -c.base_score,
                 c.span_id,
