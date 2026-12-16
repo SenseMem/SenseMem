@@ -76,7 +76,7 @@ def _probe_product_cli() -> None:
 
     The script is declared whether or not its module imports, and every composition path except
     `--url` needs an extra, so the cheapest honest end-to-end check is a resolution that touches
-    argparse, `sensemem.recipes`, and the JSON writer without constructing a backend.
+    argparse, `sensemem.cli`, and the JSON writer without constructing a backend.
     """
     from sensemem.cli import main
 
@@ -108,7 +108,7 @@ def _probe_telemetry_export() -> None:
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     _probe_memory_round_trip(provider.get_tracer(TRACER_NAME))
     provider.shutdown()
-    assert {"sensemem.add", "sensemem.search"} <= {
+    assert {"sensemem.add_many", "sensemem.search"} <= {
         span.name for span in exporter.get_finished_spans()
     }
 
@@ -193,29 +193,40 @@ def _probe_server_surface() -> None:
         "/healthz",
         "/v1/ask",
         "/v1/ask/stream",
-        "/v1/entities",
-        "/v1/entities/{entity_id}",
-        "/v1/events/compact",
-        "/v1/events/search",
-        "/v1/events/{event_id}/zoom",
-        "/v1/live-window",
+        "/v1/backfill/step",
+        "/v1/claims",
+        "/v1/claims/counter-evidence",
+        "/v1/claims/view",
+        "/v1/context/ask",
+        "/v1/context/search",
+        "/v1/entities/clusters",
         "/v1/memories",
+        "/v1/memories/batch",
         "/v1/memories/capture",
-        "/v1/memories/settle",
         "/v1/memories/{memory_id}",
         "/v1/memories/{memory_id}/assets/{asset_id}",
-        "/v1/operate",
+        "/v1/optimize",
+        "/v1/plugins",
+        "/v1/plugins/{plugin_id}/breaker",
+        "/v1/plugins/{plugin_id}/revoke",
+        "/v1/plugins/{plugin_id}/spans/{span_id}/run",
+        "/v1/recall/associative",
+        "/v1/reindex",
         "/v1/retention/apply",
         "/v1/search",
+        "/v1/spans/seal",
+        "/v1/spans/{span_id}/salience",
+        "/v1/spans/{span_id}/zoom",
         "/v1/stats",
-        "/v1/streams/chunk",
-        "/v1/streams/{stream_id}/flush",
-        "/v1/timeline",
+        "/v1/streams/clocks",
+        "/v1/streams/flush",
+        "/v1/streams/frames",
+        "/v1/streams/{stream_id}/window",
     }
 
 
 def _probe_mcp_tools() -> None:
-    """Build the real MCP server and resolve the thirteen supported tool schemas."""
+    """Build the real MCP server and resolve the nineteen supported tool schemas."""
     import asyncio
 
     from sensemem import Memory
@@ -228,19 +239,25 @@ def _probe_mcp_tools() -> None:
         server = build_mcp_server(memory)
     tools = asyncio.run(server.list_tools())
     assert {tool.name for tool in tools} == {
-        "apply_retention",
+        "apply_evidence_retention",
         "ask",
-        "browse_timeline",
+        "ask_context",
+        "associative_recall",
+        "boost_span_salience",
         "capture",
-        "compact_events",
+        "claim_view",
         "delete_memory",
+        "entity_clusters",
         "get_memory",
         "list_memories",
-        "live_window",
-        "operate",
+        "list_plugins",
+        "query_claims",
         "remember",
-        "search_events",
-        "zoom_in",
+        "search",
+        "search_context",
+        "stats",
+        "step_backfill",
+        "zoom_evidence_span",
     }
 
 
@@ -259,7 +276,6 @@ MODULES: dict[str, tuple[str, ...]] = {
         "sensemem.models.openai_completion",
         "sensemem.models.openai_embedding",
         "sensemem.models.openai_speech",
-        "sensemem.recipes",
         "sensemem.types",
     ),
     "benchmarks": (

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import math
+import threading
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
@@ -26,6 +28,8 @@ from sensemem.models.base import (
 )
 from sensemem.plugin_abi import (
     ClaimDraft,
+    EmbeddingPlugin,
+    GenerationPlugin,
     OmniPlugin,
     PluginDerivedView,
     PluginInput,
@@ -34,11 +38,13 @@ from sensemem.plugin_abi import (
     ReadContext,
     ReadPolicyPlugin,
     ReadProposal,
+    RecallHit,
     RuntimePlugin,
     TriggerTier,
 )
-from sensemem.records import SearchHit
-from sensemem.types import AnswerPolicy, Modality
+from sensemem.prompts.generation import UNKNOWN_ANSWER
+from sensemem.records import AnswerResult, SearchHit
+from sensemem.types import AbstentionReason, AnswerPolicy, Modality
 
 EMBEDDING_PLUGIN_ID = "sensemem.model.embedding"
 GENERATION_PLUGIN_ID = "sensemem.model.generation"
@@ -52,12 +58,13 @@ class EmbeddingBackendPlugin:
     def __init__(self, backend: EmbeddingBackend, *, owns_backend: bool = False) -> None:
         self._backend = backend
         self._owns_backend = bool(owns_backend)
+        self._tls = threading.local()
         self._manifest = PluginManifest(
             plugin_id=EMBEDDING_PLUGIN_ID,
             version="1.0.0",
             capabilities=frozenset({"embedding.encode"}),
             accepted_media_types=frozenset({"*/*"}),
-            trigger_tiers=frozenset({"hot_path", "seal_time", "lazy_read_time"}),
+            trigger_tiers=frozenset({"hot_path", "seal_time", "idle_backfill", "lazy_read_time"}),
             isolation="inline",
             timeout_ms=60_000,
             max_concurrency=4,
@@ -81,9 +88,15 @@ class EmbeddingBackendPlugin:
     def embedding_space_id(self) -> str:
         return self._backend.embedding_space
 
+    def pop_last_error(self) -> SenseMemError | None:
+        err = getattr(self._tls, "last_error", None)
+        self._tls.last_error = None
+        return err if isinstance(err, SenseMemError) else None
+
     def embed(
         self, items: Sequence[object], *, task: str = "document"
     ) -> tuple[tuple[float, ...], ...]:
+        self._tls.last_error = None
         embed_task = (
             EmbedTask.QUERY if task in {"query", EmbedTask.QUERY.value} else EmbedTask.DOCUMENT
         )
@@ -95,7 +108,11 @@ class EmbeddingBackendPlugin:
                 inputs.append(ModelInput(text=item))
             else:
                 raise ValidationError("embedding plugin inputs must be ModelInput or str")
-        vectors = self._backend.embed(inputs, task=embed_task)
+        try:
+            vectors = self._backend.embed(inputs, task=embed_task)
+        except SenseMemError as error:
+            self._tls.last_error = error
+            raise RuntimeError(f"embed_failed:{error.reason or error.code}") from None
         return tuple(tuple(float(v) for v in vec) for vec in vectors)
 
     def close(self) -> None:
@@ -109,6 +126,7 @@ class GenerationBackendPlugin:
     def __init__(self, backend: GenerationBackend, *, owns_backend: bool = False) -> None:
         self._backend = backend
         self._owns_backend = bool(owns_backend)
+        self._tls = threading.local()
         self._manifest = PluginManifest(
             plugin_id=GENERATION_PLUGIN_ID,
             version="1.0.0",
@@ -129,18 +147,80 @@ class GenerationBackendPlugin:
     def backend(self) -> GenerationBackend:
         return self._backend
 
+    def pop_last_error(self) -> SenseMemError | None:
+        err = getattr(self._tls, "last_error", None)
+        self._tls.last_error = None
+        return err if isinstance(err, SenseMemError) else None
+
     def generate(
-        self, prompt: object, hits: Sequence[object], *, answer_policy: str = "strict"
+        self,
+        prompt: object,
+        hits: Sequence[object],
+        *,
+        answer_policy: str = "strict",
+        redact_biometrics: bool = False,
     ) -> object:
+        self._tls.last_error = None
         q_input = prompt if isinstance(prompt, ModelInput) else ModelInput(text=str(prompt))
-        typed_hits = tuple(item for item in hits if isinstance(item, SearchHit))
+        now_utc = datetime.now(UTC)
+        converted: list[SearchHit] = []
+        for item in hits:
+            if isinstance(item, SearchHit):
+                converted.append(item)
+            elif isinstance(item, RecallHit):
+                raw_score = float(item.score)
+                clamped_score = (
+                    0.0 if not math.isfinite(raw_score) else max(0.0, min(1.0, raw_score))
+                )
+                text = item.summary.strip() or item.span_id
+                refs = tuple(
+                    ref for ref in item.evidence_refs if isinstance(ref, str) and ref.strip()
+                )
+                converted.append(
+                    SearchHit(
+                        id=item.span_id,
+                        content=text,
+                        score=clamped_score,
+                        created_at=now_utc,
+                        source_event_ids=refs,
+                    )
+                )
+        if redact_biometrics:
+            biometric_keys = frozenset(
+                {
+                    "face_embedding",
+                    "voice_embedding",
+                    "speaker_embedding",
+                    "embedding",
+                    "f0_hz",
+                    "pitch",
+                    "biometrics",
+                    "face_id",
+                    "voice_id",
+                    "identity_id",
+                }
+            )
+            converted = [
+                replace(
+                    hit,
+                    metadata={k: v for k, v in hit.metadata.items() if k not in biometric_keys},
+                )
+                if any(k in hit.metadata for k in biometric_keys)
+                else hit
+                for hit in converted
+            ]
+        typed_hits = tuple(converted)
         policy = cast(AnswerPolicy, answer_policy)
         routed = (
             self._backend.select(q_input, typed_hits)
             if isinstance(self._backend, GenerationRoutingBackend)
             else self._backend
         )
-        return routed.answer(q_input, typed_hits, answer_policy=policy)
+        try:
+            return routed.answer(q_input, typed_hits, answer_policy=policy)
+        except SenseMemError as error:
+            self._tls.last_error = error
+            raise RuntimeError(f"generation_failed:{error.reason or error.code}") from None
 
     def close(self) -> None:
         if self._owns_backend:
@@ -351,6 +431,118 @@ class VisionCaptionPlugin:
             self._backend.close()
 
 
+def _modalities_from_media_types(accepted: frozenset[str]) -> frozenset[Modality]:
+    modalities: set[Modality] = set()
+    for pattern in accepted:
+        if pattern == "*/*" or pattern.startswith("text/"):
+            modalities.add(Modality.TEXT)
+        elif pattern.startswith("image/"):
+            modalities.add(Modality.IMAGE)
+        elif pattern.startswith("video/"):
+            modalities.add(Modality.VIDEO)
+        elif pattern.startswith("audio/"):
+            modalities.add(Modality.AUDIO)
+    return frozenset(modalities) if modalities else frozenset({Modality.TEXT})
+
+
+class _PluginEmbeddingBackend:
+    """Adapt a standalone EmbeddingPlugin to the EmbeddingBackend contract."""
+
+    def __init__(self, plugin: EmbeddingPlugin, *, owns_plugin: bool = False) -> None:
+        self._plugin = plugin
+        self._owns_plugin = owns_plugin
+        self._capabilities = _modalities_from_media_types(plugin.manifest.accepted_media_types)
+
+    @property
+    def embedding_capabilities(self) -> frozenset[Modality]:
+        return self._capabilities
+
+    @property
+    def embedding_model(self) -> str:
+        model_name = getattr(self._plugin, "embedding_model", None)
+        return (
+            model_name
+            if isinstance(model_name, str) and model_name.strip()
+            else self._plugin.manifest.plugin_id
+        )
+
+    @property
+    def embedding_space(self) -> str:
+        return self._plugin.embedding_space_id
+
+    @property
+    def embedding_dimension(self) -> int:
+        return self._plugin.embedding_dimension
+
+    def embed(
+        self,
+        inputs: Sequence[ModelInput],
+        task: EmbedTask = EmbedTask.DOCUMENT,
+    ) -> tuple[tuple[float, ...], ...]:
+        vectors = self._plugin.embed(inputs, task=task.value)
+        return tuple(tuple(float(v) for v in vec) for vec in vectors)
+
+    def close(self) -> None:
+        if self._owns_plugin:
+            self._plugin.close()
+
+
+class _PluginGenerationBackend:
+    """Adapt a standalone GenerationPlugin to the GenerationBackend contract."""
+
+    def __init__(self, plugin: GenerationPlugin, *, owns_plugin: bool = False) -> None:
+        self._plugin = plugin
+        self._owns_plugin = owns_plugin
+        self._capabilities = _modalities_from_media_types(plugin.manifest.accepted_media_types)
+
+    @property
+    def generation_capabilities(self) -> frozenset[Modality]:
+        return self._capabilities
+
+    @property
+    def generation_model(self) -> str:
+        model_name = getattr(self._plugin, "generation_model", None)
+        return (
+            model_name
+            if isinstance(model_name, str) and model_name.strip()
+            else self._plugin.manifest.plugin_id
+        )
+
+    def answer(
+        self,
+        question: ModelInput,
+        hits: Sequence[SearchHit],
+        *,
+        answer_policy: AnswerPolicy = "strict",
+        exhaustive: bool = False,
+    ) -> AnswerResult:
+        del exhaustive
+        raw = self._plugin.generate(question, tuple(hits), answer_policy=answer_policy)
+        if isinstance(raw, AnswerResult):
+            return raw
+        if isinstance(raw, str):
+            text = raw.strip()
+            return AnswerResult(
+                answer=text or UNKNOWN_ANSWER,
+                hits=tuple(hits) if text else (),
+                abstained=not bool(text),
+                abstention_reason=None if text else AbstentionReason.INSUFFICIENT_EVIDENCE,
+            )
+        raw_ans = getattr(raw, "answer", str(raw))
+        text = raw_ans.strip() if isinstance(raw_ans, str) else str(raw_ans).strip()
+        abstained = bool(getattr(raw, "abstained", not bool(text)))
+        return AnswerResult(
+            answer=text or UNKNOWN_ANSWER,
+            hits=tuple(hits) if not abstained else (),
+            abstained=abstained,
+            abstention_reason=AbstentionReason.INSUFFICIENT_EVIDENCE if abstained else None,
+        )
+
+    def close(self) -> None:
+        if self._owns_plugin:
+            self._plugin.close()
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class MemoryPlugins:
     """Capability objects, validated at assembly and owned and closed by Memory."""
@@ -378,6 +570,24 @@ class MemoryPlugins:
             self.reranker,
             self.embedder,
         )
+
+    def effective_embedder(self) -> EmbeddingBackend | None:
+        """Return the explicit embedder or a bridge over a standalone EmbeddingPlugin."""
+        if self.embedder is not None:
+            return self.embedder
+        for item in self.plugins:
+            if isinstance(item, EmbeddingPlugin):
+                return _PluginEmbeddingBackend(item, owns_plugin=False)
+        return None
+
+    def effective_answerer(self) -> GenerationBackend | None:
+        """Return the explicit answerer or a bridge over a standalone GenerationPlugin."""
+        if self.answerer is not None:
+            return self.answerer
+        for item in self.plugins:
+            if isinstance(item, GenerationPlugin):
+                return _PluginGenerationBackend(item, owns_plugin=False)
+        return None
 
     def _perception_runtime_plugins(self) -> tuple[RuntimePlugin, ...]:
         if self.face_analyzer is None and self.transcriber is None:

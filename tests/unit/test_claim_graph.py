@@ -1303,7 +1303,8 @@ def test_option_c_evolvable_single_auto_supersedes_higher_confidence_stale_fact(
         assert store.fetch_claims([newer.claim_id])[0].status == "active"
         assert store.fetch_claims([corroborating.claim_id])[0].status == "active"
 
-        # Older incoming draft must NOT retract already-active newer Tokyo claims.
+        # Older incoming draft must NOT retract already-active newer Tokyo claims,
+        # and is marked retracted on arrival so it never leaks into active/FTS recall.
         (late_old,) = graph.append_claims(
             "backfill_plugin",
             "1.0.0",
@@ -1321,7 +1322,15 @@ def test_option_c_evolvable_single_auto_supersedes_higher_confidence_stale_fact(
             ],
             known_at_ns=3_000,
         )
-        assert late_old.status == "active"
+        assert late_old.status == "retracted"
+        assert (
+            store.list_status_log(claim_id=late_old.claim_id)[-1].reason
+            == "temporal_superseded_on_arrival"
+        )
+        assert store.search_fts("Berlin") == []
+        assert late_old.claim_id not in {
+            claim.claim_id for claim in graph.query_claims(subject_id="alice", status="active")
+        }
         assert store.fetch_claims([newer.claim_id])[0].status == "active"
         assert store.fetch_claims([corroborating.claim_id])[0].status == "active"
         assert graph.view("alice", "lives_in") == "Tokyo"
@@ -1608,7 +1617,7 @@ def test_indexed_recall_avoids_full_table_scan_with_500_unrelated_claims(
             subjects=("taro", "obs_taro"),
             kinds=("context_primitive",),
         )
-        assert len(fetched) == 4
+        assert len(fetched) == 5
 
         with connections.read_transaction() as conn:
             kind_plan = [
@@ -1629,7 +1638,7 @@ def test_indexed_recall_avoids_full_table_scan_with_500_unrelated_claims(
                 for row in conn.execute(
                     """
                     EXPLAIN QUERY PLAN
-                    SELECT claim_id FROM claims
+                    SELECT claim_id FROM claims INDEXED BY claims_key_idx
                     WHERE subject_id IN (?, ?) AND status = 'active'
                     """,
                     ("taro", "obs_taro"),
@@ -1639,3 +1648,374 @@ def test_indexed_recall_avoids_full_table_scan_with_500_unrelated_claims(
         assert not any("SCAN claims" in detail for detail in kind_plan)
         assert any("claims_key_idx" in detail for detail in subj_plan)
         assert not any("SCAN claims" in detail for detail in subj_plan)
+
+
+def test_temporal_and_predicate_window_queries_use_indexes_not_scan(tmp_path: Path) -> None:
+    with _open_graph(tmp_path) as (connections, store, graph):
+        (c_place, c_cand_1, c_cand_2, c_cand_retract) = graph.append_claims(
+            "indexer_test",
+            "1.0.0",
+            [
+                _draft(
+                    kind="state",
+                    subject_id="span_1",
+                    predicate="place",
+                    object_value={"place": "cafe"},
+                    evidence_refs=("span_1:gps",),
+                    valid_from_ns=1_000,
+                    valid_until_ns=2_000,
+                ),
+                _draft(
+                    kind="candidate_link",
+                    subject_id="face_1",
+                    predicate="candidate_same_as",
+                    object_value={"target": "voice_1", "span_id": "span_1"},
+                    evidence_refs=("span_1",),
+                    valid_from_ns=1_000,
+                    valid_until_ns=2_000,
+                ),
+                _draft(
+                    kind="identity_binding",
+                    subject_id="face_2",
+                    predicate="candidate_link",
+                    object_value="voice_2",
+                    evidence_refs=("span_2",),
+                    valid_from_ns=3_000,
+                    valid_until_ns=4_000,
+                ),
+                _draft(
+                    kind="candidate_link",
+                    subject_id="face_1",
+                    predicate="candidate_same_as",
+                    object_value={"target": "voice_old", "span_id": "span_0"},
+                    evidence_refs=("span_0",),
+                    valid_from_ns=500,
+                    valid_until_ns=600,
+                ),
+            ],
+            known_at_ns=1_000,
+        )
+        graph.retire_claims([c_cand_retract.claim_id], reason="stale_candidate")
+
+        pred_window = store.fetch_claims_by_predicate_window(
+            ("place",), mono_from_ns=1_500, mono_until_ns=2_500
+        )
+        assert [claim.claim_id for claim in pred_window] == [c_place.claim_id]
+        assert (
+            store.fetch_claims_by_predicate_window(
+                ("place",), mono_from_ns=5_000, mono_until_ns=6_000
+            )
+            == ()
+        )
+
+        # list_active_candidate_links matches either subject_id or target in object_value.
+        for_voice_1 = store.list_active_candidate_links(["voice_1"])
+        assert [claim.claim_id for claim in for_voice_1] == [c_cand_1.claim_id]
+        for_face_2 = store.list_active_candidate_links(["face_2"])
+        assert [claim.claim_id for claim in for_face_2] == [c_cand_2.claim_id]
+        assert store.list_active_candidate_links(["voice_old"]) == ()
+
+        with connections.read_transaction() as conn:
+            temporal_plan = [
+                str(row["detail"])
+                for row in conn.execute(
+                    """
+                    EXPLAIN QUERY PLAN
+                    SELECT claim_id FROM claims
+                    WHERE status = 'active'
+                      AND (valid_until_ns IS NULL OR valid_until_ns >= ?)
+                      AND valid_from_ns <= ?
+                    """,
+                    (1_500, 2_500),
+                ).fetchall()
+            ]
+            predicate_plan = [
+                str(row["detail"])
+                for row in conn.execute(
+                    """
+                    EXPLAIN QUERY PLAN
+                    SELECT claim_id FROM claims
+                    WHERE predicate IN (?, ?) AND status = 'active'
+                      AND (valid_until_ns IS NULL OR valid_until_ns >= ?)
+                      AND valid_from_ns <= ?
+                    """,
+                    ("place", "candidate_same_as", 1_500, 2_500),
+                ).fetchall()
+            ]
+            cand_plan = [
+                str(row["detail"])
+                for row in conn.execute(
+                    """
+                    EXPLAIN QUERY PLAN
+                    SELECT claim_id FROM claims
+                    WHERE predicate IN ('candidate_link', 'candidate_same_as')
+                      AND status = 'active'
+                    """
+                ).fetchall()
+            ]
+
+        assert any("claims_status_valid_idx" in detail for detail in temporal_plan)
+        assert not any("SCAN claims" in detail for detail in temporal_plan)
+        assert any("claims_predicate_status_valid_idx" in detail for detail in predicate_plan)
+        assert not any("SCAN claims" in detail for detail in predicate_plan)
+        assert any("claims_predicate_status_valid_idx" in detail for detail in cand_plan)
+        assert not any("SCAN claims" in detail for detail in cand_plan)
+
+
+def test_mixed_text_temporal_entity_and_embedding_only_recall(tmp_path: Path) -> None:
+    with _open_graph(tmp_path) as (_conns, _store, graph):
+        graph.append_claims(
+            "recall_fixtures",
+            "1.0.0",
+            [
+                _draft(
+                    kind="observation",
+                    subject_id="span_old_text",
+                    predicate="speech_transcript",
+                    object_value={"text": "espresso machine calibration"},
+                    evidence_refs=("span_old_text:audio",),
+                    valid_from_ns=100,
+                    valid_until_ns=200,
+                ),
+                _draft(
+                    kind="state",
+                    subject_id="span_win_only",
+                    predicate="place",
+                    object_value={"place": "library"},
+                    evidence_refs=("span_win_only:gps",),
+                    valid_from_ns=5_000,
+                    valid_until_ns=6_000,
+                ),
+                _draft(
+                    kind="observation",
+                    subject_id="span_both",
+                    predicate="activity",
+                    object_value={"label": "studying", "note": "espresso break"},
+                    evidence_refs=("span_both:imu",),
+                    valid_from_ns=5_000,
+                    valid_until_ns=6_000,
+                ),
+                _draft(
+                    kind="observation",
+                    subject_id="alice",
+                    predicate="face_obs",
+                    object_value={"entity_id": "alice"},
+                    evidence_refs=("span_old_text:cam",),
+                    valid_from_ns=100,
+                    valid_until_ns=200,
+                ),
+            ],
+            known_at_ns=1_000,
+        )
+
+        # Mixed text + temporal merges both semantic-only and temporal-only matches.
+        mixed_text_temp = graph.recall(
+            AssociativeQuery(
+                text="espresso",
+                mono_from_ns=5_100,
+                mono_until_ns=5_500,
+                limit=5,
+            )
+        )
+        by_span = {hit.span_id: hit for hit in mixed_text_temp}
+        assert set(by_span) == {"span_both", "span_old_text", "span_win_only"}
+        assert mixed_text_temp[0].span_id == "span_both"
+        assert mixed_text_temp[0].matched_axes == ("semantic", "temporal")
+        assert by_span["span_old_text"].matched_axes == ("semantic",)
+        assert by_span["span_old_text"].evidence_refs == ("span_old_text:audio",)
+        assert "espresso" in by_span["span_old_text"].summary
+        assert by_span["span_win_only"].matched_axes == ("temporal",)
+
+        # Mixed entity + temporal merges entity-only and temporal-only matches.
+        mixed_ent_temp = graph.recall(
+            AssociativeQuery(
+                entity_ids=frozenset({"alice"}),
+                mono_from_ns=5_100,
+                mono_until_ns=5_500,
+                limit=5,
+            )
+        )
+        ent_spans = {hit.span_id: hit for hit in mixed_ent_temp}
+        assert "span_old_text" in ent_spans
+        assert "span_win_only" in ent_spans
+        assert "span_both" in ent_spans
+        assert "entity" in ent_spans["span_old_text"].matched_axes
+
+        # Spatiotemporal recall includes state & observation kinds, not just context_primitive.
+        spatio_hits = graph.recall(AssociativeQuery(place="library", activity="studying", limit=5))
+        assert {hit.span_id for hit in spatio_hits} == {"span_win_only", "span_both"}
+
+        # Embedding-only recall populates evidence_refs and summary from span_embeddings keys.
+        emb_hits = graph.recall(
+            AssociativeQuery(embedding=(1.0, 0.0), limit=5),
+            span_embeddings={"span_old_text": (1.0, 0.0), "span_win_only": (0.0, 1.0)},
+        )
+        assert len(emb_hits) == 1
+        assert emb_hits[0].span_id == "span_old_text"
+        assert emb_hits[0].matched_axes == ("semantic",)
+        assert emb_hits[0].evidence_refs == ("span_old_text:audio",)
+        assert "espresso machine calibration" in emb_hits[0].summary
+
+
+def test_duplicate_span_entity_label_stays_active_and_identity_conflict_contests(
+    tmp_path: Path,
+) -> None:
+    with _open_graph(tmp_path) as (_conns, store, graph):
+        # Confirming the same semantic label across two different spans must stay active.
+        graph.append_claims(
+            "identity_linker",
+            "1.0.0",
+            [
+                _draft(
+                    kind="entity_label",
+                    subject_id="ent_alice",
+                    predicate="label",
+                    object_value={"name": "Alice", "span_id": "span_1", "role": "self_intro"},
+                    confidence=0.85,
+                    evidence_refs=("span_1",),
+                ),
+                _draft(
+                    kind="entity_label",
+                    subject_id="ent_alice",
+                    predicate="label",
+                    object_value={"name": "Alice", "span_id": "span_2", "role": "direct_address"},
+                    confidence=0.90,
+                    evidence_refs=("span_2",),
+                ),
+            ],
+            known_at_ns=1_000,
+        )
+        alice_view = store.read_claim_view("ent_alice", "label")
+        assert alice_view is not None
+        assert alice_view.status == "active"
+        assert graph.view("ent_alice", "label") is not None
+
+        # Different label ("Bob") on the same key marks claim_views contested.
+        graph.append_claims(
+            "identity_linker",
+            "1.0.0",
+            [
+                _draft(
+                    kind="entity_label",
+                    subject_id="ent_alice",
+                    predicate="label",
+                    object_value={"name": "Bob", "span_id": "span_3"},
+                    confidence=0.95,
+                    evidence_refs=("span_3",),
+                )
+            ],
+            known_at_ns=2_000,
+        )
+        contested_label = store.read_claim_view("ent_alice", "label")
+        assert contested_label is not None
+        assert contested_label.status == "contested"
+        assert graph.view("ent_alice", "label") is None
+
+        # Disagreeing active target IDs on same_as or identity_binding contest; agreeing ones stay active.
+        graph.append_claims(
+            "identity_linker",
+            "1.0.0",
+            [
+                _draft(
+                    kind="identity_binding",
+                    subject_id="obs_agree",
+                    predicate="same_as",
+                    object_value={"target": "alice", "span_id": "span_1"},
+                    evidence_refs=("span_1",),
+                ),
+                _draft(
+                    kind="identity_binding",
+                    subject_id="obs_agree",
+                    predicate="same_as",
+                    object_value={"target": "alice", "span_id": "span_2"},
+                    evidence_refs=("span_2",),
+                ),
+                _draft(
+                    kind="identity_binding",
+                    subject_id="obs_conflict_same",
+                    predicate="same_as",
+                    object_value={"target": "alice", "span_id": "span_1"},
+                    evidence_refs=("span_1",),
+                ),
+                _draft(
+                    kind="identity_binding",
+                    subject_id="obs_conflict_same",
+                    predicate="same_as",
+                    object_value={"target": "bob", "span_id": "span_2"},
+                    evidence_refs=("span_2",),
+                ),
+                _draft(
+                    kind="observation",
+                    subject_id="obs_conflict_bind",
+                    predicate="identity_binding",
+                    object_value={"target_id": "alice"},
+                    evidence_refs=("span_1",),
+                ),
+                _draft(
+                    kind="observation",
+                    subject_id="obs_conflict_bind",
+                    predicate="identity_binding",
+                    object_value={"target_id": "bob"},
+                    evidence_refs=("span_2",),
+                ),
+            ],
+            known_at_ns=3_000,
+        )
+        agree_view = store.read_claim_view("obs_agree", "same_as")
+        assert agree_view is not None and agree_view.status == "active"
+        conflict_same_view = store.read_claim_view("obs_conflict_same", "same_as")
+        assert conflict_same_view is not None and conflict_same_view.status == "contested"
+        conflict_bind_view = store.read_claim_view("obs_conflict_bind", "identity_binding")
+        assert conflict_bind_view is not None and conflict_bind_view.status == "contested"
+
+
+def test_late_older_evolvable_single_does_not_leak_into_fts_or_active_claims(
+    tmp_path: Path,
+) -> None:
+    with _open_graph(tmp_path) as (_conns, store, graph):
+        (newer,) = graph.append_claims(
+            "fact_extractor",
+            "1.0.0",
+            [
+                _draft(
+                    kind="fact",
+                    subject_id="bob",
+                    predicate="lives_in",
+                    object_value="Osaka",
+                    confidence=0.80,
+                    evidence_refs=("span_new",),
+                    valid_from_ns=2_000,
+                    valid_until_ns=None,
+                )
+            ],
+            known_at_ns=2_000,
+        )
+        (late_old,) = graph.append_claims(
+            "backfill_extractor",
+            "1.0.0",
+            [
+                _draft(
+                    kind="fact",
+                    subject_id="bob",
+                    predicate="lives_in",
+                    object_value="Reykjavik",
+                    confidence=0.99,
+                    evidence_refs=("span_old",),
+                    valid_from_ns=500,
+                    valid_until_ns=None,
+                )
+            ],
+            known_at_ns=5_000,
+        )
+
+        assert newer.status == "active"
+        assert late_old.status == "retracted"
+        assert (
+            store.list_status_log(claim_id=late_old.claim_id)[-1].reason
+            == "temporal_superseded_on_arrival"
+        )
+        assert store.search_fts("Reykjavik") == []
+        assert graph.recall(AssociativeQuery(text="Reykjavik", limit=5)) == ()
+        active_bob = graph.query_claims(subject_id="bob", status="active")
+        assert [claim.claim_id for claim in active_bob] == [newer.claim_id]
+        assert graph.view("bob", "lives_in") == "Osaka"

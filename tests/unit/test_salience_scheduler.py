@@ -224,7 +224,7 @@ def test_visual_surprise_plugin_omni_abi_with_imu_gating() -> None:
 
     # Optional patch_reader hook
     custom_plugin = VisualSurprisePlugin(patch_reader=lambda _in: (prev, curr))
-    custom_out = custom_plugin.process("boundary", empty_input)
+    custom_out = custom_plugin.process("seal_time", empty_input)
     assert custom_out.surprise_signal is not None
     assert custom_out.surprise_signal > 3.0
     plugin.close()

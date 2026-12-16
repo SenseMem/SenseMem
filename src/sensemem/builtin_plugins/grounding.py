@@ -21,9 +21,7 @@ from sensemem.plugin_abi import (
     TriggerTier,
 )
 
-_DEFAULT_TIERS: frozenset[TriggerTier] = frozenset(
-    {"boundary", "seal_time", "idle_backfill", "lazy_read_time"}
-)
+_DEFAULT_TIERS: frozenset[TriggerTier] = frozenset({"seal_time", "idle_backfill", "lazy_read_time"})
 _EARTH_RADIUS_M = 6_371_000.0
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
@@ -145,6 +146,52 @@ class EmbeddingProjectionStore:
             if deleted_ids:
                 connection.execute("DELETE FROM embeddings WHERE span_id = ?", (span_id,))
         return deleted_ids
+
+    def delete_for_plugin_derived_views(self, plugin_id: str) -> tuple[str, ...]:
+        """Delete derived-view embeddings authored by `plugin_id` and return deleted IDs."""
+        require_identifier(plugin_id, "plugin_id")
+        escaped = plugin_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        id_pattern = f"%:dv:{escaped}:%"
+        meta_pattern = f"%{escaped}%"
+        with self._connections.transaction() as connection:
+            rows = connection.execute(
+                """
+                SELECT embedding_id, metadata_json
+                FROM embeddings
+                WHERE span_id || '' != ''
+                  AND (
+                    embedding_id LIKE ? ESCAPE '\\'
+                    OR metadata_json LIKE ? ESCAPE '\\'
+                  )
+                ORDER BY embedding_id ASC
+                """,
+                (id_pattern, meta_pattern),
+            ).fetchall()
+            matched_ids: list[str] = []
+            for row in rows:
+                emb_id = row_text(row, "embedding_id")
+                raw_meta = row_text(row, "metadata_json")
+                is_match = False
+                if ":dv:" in emb_id:
+                    tail = emb_id.split(":dv:", 1)[1]
+                    if ":" in tail and tail.rsplit(":", 1)[0] == plugin_id:
+                        is_match = True
+                if not is_match and raw_meta:
+                    try:
+                        decoded = json.loads(raw_meta)
+                    except ValueError:
+                        decoded = None
+                    if isinstance(decoded, dict) and decoded.get("plugin_id") == plugin_id:
+                        is_match = True
+                if is_match:
+                    matched_ids.append(emb_id)
+            if matched_ids:
+                for batch, placeholders in batched_ids(matched_ids):
+                    connection.execute(
+                        f"DELETE FROM embeddings WHERE embedding_id IN ({placeholders})",
+                        tuple(batch),
+                    )
+        return tuple(matched_ids)
 
     def delete_by_ids(self, embedding_ids: Sequence[str]) -> int:
         """Delete embeddings matching `embedding_ids` and return the deleted row count."""

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import threading
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 
 import numpy as np
@@ -21,7 +23,7 @@ from sensemem.plugin_abi import (
 PatchPair = tuple[NDArray[np.float32], NDArray[np.float32]]
 PatchReader = Callable[[PluginInput], PatchPair | None]
 
-_DEFAULT_TIERS: frozenset[TriggerTier] = frozenset({"hot_path", "boundary", "seal_time"})
+_DEFAULT_TIERS: frozenset[TriggerTier] = frozenset({"hot_path", "seal_time"})
 _GAIN_MIN = 0.25
 _GAIN_MAX = 4.0
 _MAD_NORMAL_SCALE = 1.4826
@@ -226,43 +228,76 @@ def _patch_shape_from_rollup(
     return None
 
 
-def _extract_rollup_patch_pairs(rollup: Mapping[str, object] | None) -> list[PatchPair]:
+def _extract_rollup_patch_pairs(
+    rollup: Mapping[str, object] | None,
+) -> tuple[list[PatchPair], NDArray[np.float32] | None]:
     for container in _rollup_containers(rollup):
         if "prev_patch" in container and "curr_patch" in container:
             prev = _coerce_patch(container["prev_patch"])
             curr = _coerce_patch(container["curr_patch"])
             if prev is not None and curr is not None:
-                return [(prev, curr)]
+                return [(prev, curr)], curr
         raw_patches = container.get("patches")
         if isinstance(raw_patches, Sequence) and not isinstance(
             raw_patches, str | bytes | bytearray
         ):
             coerced = [p for item in raw_patches if (p := _coerce_patch(item)) is not None]
             if len(coerced) >= 2:
-                return [(coerced[idx], coerced[idx + 1]) for idx in range(len(coerced) - 1)]
-    return []
+                return (
+                    [(coerced[idx], coerced[idx + 1]) for idx in range(len(coerced) - 1)],
+                    coerced[-1],
+                )
+            if len(coerced) == 1:
+                return [], coerced[0]
+        for single_key in ("curr_patch", "patch"):
+            if single_key in container:
+                single = _coerce_patch(container[single_key])
+                if single is not None:
+                    return [], single
+    return [], None
 
 
 def _extract_slice_patch_pairs(
     channel_id: str,
     sl: ChannelSlice,
-) -> tuple[list[PatchPair], tuple[int, str, NDArray[np.float32]] | None]:
-    rollup_pairs = _extract_rollup_patch_pairs(sl.rollup)
+) -> tuple[
+    list[PatchPair],
+    tuple[int, str, NDArray[np.float32]] | None,
+    NDArray[np.float32] | None,
+]:
+    rollup_pairs, rollup_last = _extract_rollup_patch_pairs(sl.rollup)
     if rollup_pairs:
-        return rollup_pairs, None
+        return rollup_pairs, None, rollup_last
     arr = sl.samples_array()
     if arr.shape[0] == 0 or arr.shape[1] < 1:
-        return [], None
+        if rollup_last is not None:
+            return [], (sl.mono_start_ns, channel_id, rollup_last), rollup_last
+        return [], None, None
     shape = _patch_shape_from_rollup(sl.rollup, arr.shape[1])
     if arr.shape[0] == 1:
         patch = arr[0].reshape(shape) if shape is not None else arr[0]
-        return [], (sl.mono_start_ns, channel_id, patch)
+        return [], (sl.mono_start_ns, channel_id, patch), patch
     pairs: list[PatchPair] = []
     for idx in range(arr.shape[0] - 1):
         prev = arr[idx].reshape(shape) if shape is not None else arr[idx]
         curr = arr[idx + 1].reshape(shape) if shape is not None else arr[idx + 1]
         pairs.append((prev, curr))
-    return pairs, None
+    last_patch = arr[-1].reshape(shape) if shape is not None else arr[-1]
+    return pairs, None, last_patch
+
+
+def _resolve_stream_id(plugin_input: PluginInput, sl: ChannelSlice) -> str:
+    for container in _rollup_containers(sl.rollup):
+        raw = container.get("stream_id")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    if plugin_input.span_id.startswith("hot:"):
+        parts = plugin_input.span_id.split(":")
+        if len(parts) >= 3 and parts[1].strip():
+            return ":".join(parts[1:-1]).strip()
+        if len(parts) == 2 and parts[1].strip():
+            return parts[1].strip()
+    return "default"
 
 
 def _extract_patch_pairs(plugin_input: PluginInput) -> list[PatchPair]:
@@ -271,7 +306,7 @@ def _extract_patch_pairs(plugin_input: PluginInput) -> list[PatchPair]:
     for channel_id, sl in plugin_input.channel_slices.items():
         if not _is_visual_slice(channel_id, sl):
             continue
-        slice_pairs, single = _extract_slice_patch_pairs(channel_id, sl)
+        slice_pairs, single, _last = _extract_slice_patch_pairs(channel_id, sl)
         pairs.extend(slice_pairs)
         if single is not None:
             single_frames.append(single)
@@ -293,6 +328,7 @@ class VisualSurprisePlugin:
         *,
         gyro_gate_rad_s: float = 2.8,
         patch_reader: PatchReader | None = None,
+        max_cached_channels: int = 128,
         version: str = "1.0.0",
         trigger_tiers: frozenset[TriggerTier] = _DEFAULT_TIERS,
         isolation: IsolationMode = "thread",
@@ -301,8 +337,17 @@ class VisualSurprisePlugin:
         cost_units: float = 0.5,
         max_standby: int = 0,
     ) -> None:
+        if (
+            isinstance(max_cached_channels, bool)
+            or not isinstance(max_cached_channels, int)
+            or max_cached_channels < 1
+        ):
+            raise ValidationError("max_cached_channels must be an integer >= 1")
         self._gyro_gate_rad_s = _positive_finite(gyro_gate_rad_s, "gyro_gate_rad_s")
         self._patch_reader = patch_reader
+        self._max_cached_channels = int(max_cached_channels)
+        self._lock = threading.RLock()
+        self._prev_patches: OrderedDict[tuple[str, str], NDArray[np.float32]] = OrderedDict()
         self._manifest = PluginManifest(
             plugin_id="sensemem.builtin.visual_surprise",
             version=version,
@@ -317,6 +362,29 @@ class VisualSurprisePlugin:
             produces_predicates=frozenset({"surprise_signal"}),
         )
 
+    def __getstate__(self) -> dict[str, object]:
+        return {
+            "gyro_gate_rad_s": self._gyro_gate_rad_s,
+            "patch_reader": self._patch_reader,
+            "max_cached_channels": self._max_cached_channels,
+            "manifest": self._manifest,
+        }
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        gyro_val = state["gyro_gate_rad_s"]
+        max_cached_val = state["max_cached_channels"]
+        manifest_val = state["manifest"]
+        patch_reader_val = state["patch_reader"]
+        assert isinstance(gyro_val, int | float)
+        assert isinstance(max_cached_val, int)
+        assert isinstance(manifest_val, PluginManifest)
+        self._gyro_gate_rad_s = float(gyro_val)
+        self._patch_reader = patch_reader_val if callable(patch_reader_val) else None
+        self._max_cached_channels = max_cached_val
+        self._manifest = manifest_val
+        self._lock = threading.RLock()
+        self._prev_patches = OrderedDict()
+
     @property
     def manifest(self) -> PluginManifest:
         return self._manifest
@@ -326,8 +394,41 @@ class VisualSurprisePlugin:
         """Configured gyro angular velocity gate (rad/s) for camera shake suppression."""
         return self._gyro_gate_rad_s
 
+    def _hot_path_pairs(self, plugin_input: PluginInput) -> list[PatchPair]:
+        pairs: list[PatchPair] = []
+        single_frames: list[tuple[int, str, NDArray[np.float32]]] = []
+        with self._lock:
+            for channel_id, sl in plugin_input.channel_slices.items():
+                if not _is_visual_slice(channel_id, sl):
+                    continue
+                slice_pairs, single, last_patch = _extract_slice_patch_pairs(channel_id, sl)
+                pairs.extend(slice_pairs)
+                stream_id = _resolve_stream_id(plugin_input, sl)
+                cache_key = (stream_id, channel_id)
+                if not slice_pairs and single is not None:
+                    curr_patch = single[2]
+                    prev_patch = self._prev_patches.get(cache_key)
+                    if prev_patch is not None and prev_patch.shape == curr_patch.shape:
+                        pairs.append((prev_patch, curr_patch))
+                    else:
+                        single_frames.append(single)
+                if last_patch is not None:
+                    self._prev_patches[cache_key] = np.array(
+                        last_patch, dtype=np.float32, copy=True
+                    )
+                    self._prev_patches.move_to_end(cache_key)
+                    while len(self._prev_patches) > self._max_cached_channels:
+                        self._prev_patches.popitem(last=False)
+        if not pairs and len(single_frames) >= 2:
+            single_frames.sort(key=lambda item: (item[0], item[1]))
+            for idx in range(len(single_frames) - 1):
+                prev = single_frames[idx][2]
+                curr = single_frames[idx + 1][2]
+                if prev.shape == curr.shape:
+                    pairs.append((prev, curr))
+        return pairs
+
     def process(self, tier: TriggerTier, plugin_input: PluginInput) -> PluginOutput:
-        del tier
         gyro_norm = _extract_gyro_norm(plugin_input)
         pairs: list[PatchPair] = []
         if self._patch_reader is not None:
@@ -335,7 +436,11 @@ class VisualSurprisePlugin:
             if pair is not None:
                 pairs.append(pair)
         if not pairs:
-            pairs = _extract_patch_pairs(plugin_input)
+            pairs = (
+                self._hot_path_pairs(plugin_input)
+                if tier == "hot_path"
+                else _extract_patch_pairs(plugin_input)
+            )
         if not pairs:
             return PluginOutput()
         surprise = max(
@@ -350,7 +455,8 @@ class VisualSurprisePlugin:
         return PluginOutput(surprise_signal=surprise)
 
     def close(self) -> None:
-        return None
+        with self._lock:
+            self._prev_patches.clear()
 
 
 __all__ = ["PatchPair", "PatchReader", "VisualSurprisePlugin", "compute_visual_surprise"]

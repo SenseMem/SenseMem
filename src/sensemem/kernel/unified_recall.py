@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
@@ -28,6 +29,219 @@ from sensemem.plugin_abi import (
 
 _AXIS_ORDER: tuple[str, ...] = ("semantic", "temporal", "spatiotemporal", "entity")
 _SALIENCE_WEIGHT = 0.1
+_BIOMETRIC_KINDS = frozenset({"identity_binding", "candidate_link", "entity_label"})
+_BIOMETRIC_PREDICATES = frozenset(
+    {
+        "face_observed",
+        "face_obs",
+        "voice_observed",
+        "voice_obs",
+        "same_as",
+        "observed_as",
+        "candidate_same_as",
+        "candidate_link",
+        "label",
+        "name",
+    }
+)
+_BIOMETRIC_OBJECT_KEYS = frozenset(
+    {
+        "face_embedding",
+        "voice_embedding",
+        "speaker_embedding",
+        "embedding",
+        "f0_hz",
+        "pitch",
+        "biometrics",
+        "face_id",
+        "voice_id",
+        "identity_id",
+        "descriptor",
+    }
+)
+_BIOMETRIC_METADATA_KEYS = _BIOMETRIC_OBJECT_KEYS | frozenset(
+    {"label", "name", "speaker_name", "person_name"}
+)
+_BIOMETRIC_TEXT_RE = re.compile(
+    r"\b(?:f0_hz|f0|pitch|face_embedding|voice_embedding|speaker_embedding|embedding)\s*[=:]\s*\[?[^;,\]]+\]?",
+    re.IGNORECASE,
+)
+_BIOMETRIC_ENTITY_RE = re.compile(r"\b(?:face|voice|speaker|person)_[A-Za-z0-9_-]+\b")
+_REDACTED_PERSON = "[person_redacted]"
+
+
+def _is_remote_instance(current: object) -> bool:
+    cls = type(current)
+    if cls.__module__.startswith("sensemem.models.openai_") or cls.__name__.startswith("OpenAI"):
+        return True
+    if getattr(current, "is_remote", False) is True:
+        return True
+    base_url = getattr(current, "base_url", None)
+    if isinstance(base_url, str) and base_url.strip():
+        return True
+    sdk = getattr(current, "_sdk", None)
+    sdk_url = getattr(sdk, "base_url", None) if sdk is not None else None
+    return sdk_url is not None and bool(str(sdk_url).strip())
+
+
+def _wrapped_backends(current: object) -> list[object]:
+    children: list[object] = []
+    for attr in ("_backend", "_answerer", "backend", "_plugin"):
+        inner = getattr(current, attr, None)
+        if inner is not None:
+            children.append(inner)
+    for attr in ("_backends", "backends"):
+        inner_routes = getattr(current, attr, None)
+        if isinstance(inner_routes, Sequence) and not isinstance(inner_routes, str | bytes):
+            children.extend(inner_routes)
+    return children
+
+
+def _looks_remote_backend(backend: object) -> bool:
+    if backend is None:
+        return False
+    seen: set[int] = set()
+    stack: list[object] = [backend]
+    while stack:
+        current = stack.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if _is_remote_instance(current):
+            return True
+        stack.extend(_wrapped_backends(current))
+    return False
+
+
+def _is_biometric_claim(claim: ClaimView) -> bool:
+    if claim.kind in _BIOMETRIC_KINDS or claim.predicate in _BIOMETRIC_PREDICATES:
+        return True
+    if claim.subject_id.startswith(("face_", "voice_", "speaker_", "person_")):
+        return True
+    if isinstance(claim.object_value, Mapping):
+        return any(k in _BIOMETRIC_OBJECT_KEYS for k in claim.object_value)
+    return False
+
+
+def _extract_alias_from_claim(claim: ClaimView) -> str | None:
+    if claim.kind != "entity_label" and claim.predicate not in {"label", "name"}:
+        return None
+    val = claim.object_value
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    if isinstance(val, Mapping):
+        for key in ("name", "label", "alias", "value"):
+            raw = val.get(key)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+    return None
+
+
+def _redact_biometric_text(text: str, aliases: Sequence[str]) -> str:
+    redacted = _BIOMETRIC_TEXT_RE.sub(_REDACTED_PERSON, text)
+    redacted = _BIOMETRIC_ENTITY_RE.sub(_REDACTED_PERSON, redacted)
+    for alias in sorted((a for a in aliases if len(a) >= 2), key=len, reverse=True):
+        pattern = re.compile(rf"(?<!\w){re.escape(alias)}(?!\w)")
+        redacted = pattern.sub(_REDACTED_PERSON, redacted)
+    # Collapse repeated semicolon/whitespace artifacts left after stripping.
+    cleaned = re.sub(r"\s{2,}", " ", redacted).strip()
+    return cleaned or _REDACTED_PERSON
+
+
+def _claim_entity_targets(claim: ClaimView) -> tuple[str, ...]:
+    if not isinstance(claim.object_value, Mapping):
+        return ()
+    targets: list[str] = []
+    for key in ("same_as", "target_id", "entity_id", "target", "object_id", "id"):
+        val = claim.object_value.get(key)
+        if isinstance(val, str) and val.strip():
+            targets.append(val.strip())
+    return tuple(targets)
+
+
+def _claim_mentions_span(claim: ClaimView, span_id: str) -> bool:
+    span_prefix = f"{span_id}:"
+    return claim.subject_id == span_id or any(
+        ref in (span_id, f"span:{span_id}") or ref.startswith(span_prefix)
+        for ref in claim.evidence_refs
+    )
+
+
+def _collect_linked_biometrics(
+    claim_graph: ClaimGraph,
+    span_id: str,
+    entity_ids: set[str],
+) -> bool:
+    found = False
+    obs_preds = {"face_observed", "face_obs", "voice_observed", "voice_obs"}
+    obs_claims = [c for c in claim_graph.query_claims(status="active") if c.predicate in obs_preds]
+    for obs_claim in obs_claims:
+        if _claim_mentions_span(obs_claim, span_id) or obs_claim.subject_id in entity_ids:
+            found = True
+            entity_ids.add(obs_claim.subject_id)
+
+    link_claims = [
+        *claim_graph.query_claims(kind="identity_binding", status="active"),
+        *claim_graph.query_claims(kind="candidate_link", status="active"),
+    ]
+    changed = True
+    while changed:
+        changed = False
+        for link_claim in link_claims:
+            targets = _claim_entity_targets(link_claim)
+            if (
+                _claim_mentions_span(link_claim, span_id)
+                or link_claim.subject_id in entity_ids
+                or any(target in entity_ids for target in targets)
+            ):
+                found = True
+                for candidate in (link_claim.subject_id, *targets):
+                    if candidate not in entity_ids:
+                        entity_ids.add(candidate)
+                        changed = True
+
+    for obs_claim in obs_claims:
+        if obs_claim.subject_id in entity_ids:
+            found = True
+    return found
+
+
+def _collect_span_biometric_context(
+    claim_graph: ClaimGraph,
+    span_id: str,
+    span_claims: Sequence[ClaimView] = (),
+) -> tuple[bool, tuple[str, ...]]:
+    direct_claims = (
+        list(span_claims)
+        if span_claims
+        else list(claim_graph.query_claims(subject_id=span_id, status="active"))
+    )
+    has_biometric = False
+    entity_ids: set[str] = set()
+    aliases: list[str] = []
+    for claim in direct_claims:
+        if not _is_biometric_claim(claim):
+            continue
+        has_biometric = True
+        entity_ids.add(claim.subject_id)
+        entity_ids.update(_claim_entity_targets(claim))
+        if alias := _extract_alias_from_claim(claim):
+            aliases.append(alias)
+    if (
+        not has_biometric
+        and direct_claims
+        and all(c.kind == "memory_record" for c in direct_claims)
+    ):
+        return False, ()
+    if _collect_linked_biometrics(claim_graph, span_id, entity_ids):
+        has_biometric = True
+    if has_biometric:
+        for lbl_claim in claim_graph.query_claims(kind="entity_label", status="active"):
+            if (lbl_claim.subject_id == span_id or lbl_claim.subject_id in entity_ids) and (
+                alias := _extract_alias_from_claim(lbl_claim)
+            ):
+                aliases.append(alias)
+    return has_biometric, tuple(dict.fromkeys(aliases))
 
 
 @dataclass(slots=True)
@@ -185,6 +399,7 @@ class UnifiedRecall:
         *,
         space_id: str | None = None,
         answer_fn: Callable[[str, tuple[RecallHit, ...]], str] | None = None,
+        redact_biometrics_for_remote: bool = True,
     ) -> None:
         self._evidence_axis = evidence_axis
         self._claim_graph = claim_graph
@@ -194,6 +409,7 @@ class UnifiedRecall:
         self._embed_fn = embed_fn
         self._space_id = optional_text(space_id, "space_id")
         self._answer_fn = answer_fn
+        self._redact_biometrics_for_remote = bool(redact_biometrics_for_remote)
 
     def search(
         self,
@@ -294,28 +510,59 @@ class UnifiedRecall:
             claims_by_span[hit.span_id] = active_claims
         return grounded_hits, claims_by_span
 
-    def _generate_answer_text(
+    def _redact_recall_hits_for_remote(
+        self,
+        hits: tuple[RecallHit, ...],
+        claims_by_span: Mapping[str, tuple[ClaimView, ...]],
+    ) -> tuple[RecallHit, ...]:
+        redacted: list[RecallHit] = []
+        for hit in hits:
+            span_claims = claims_by_span.get(hit.span_id, ())
+            has_bio, aliases = _collect_span_biometric_context(
+                self._claim_graph, hit.span_id, span_claims
+            )
+            if not has_bio:
+                redacted.append(hit)
+                continue
+            non_bio_claims = tuple(c for c in span_claims if not _is_biometric_claim(c))
+            base_summary = _summarize_claims(non_bio_claims) or hit.summary
+            clean_summary = _redact_biometric_text(base_summary, aliases)
+            redacted.append(replace(hit, summary=clean_summary))
+        return tuple(redacted)
+
+    def _generate_answer(
         self,
         question: str,
         final_hits: tuple[RecallHit, ...],
         claims_by_span: Mapping[str, tuple[ClaimView, ...]],
         answer_fn: Callable[[str, tuple[RecallHit, ...]], str] | None,
-    ) -> str:
+    ) -> tuple[str, bool]:
         effective_answer_fn = answer_fn if answer_fn is not None else self._answer_fn
         if effective_answer_fn is not None:
             raw = effective_answer_fn(question, final_hits)
-            return raw.strip() if isinstance(raw, str) else ""
+            abstained = bool(getattr(raw, "abstained", False))
+            raw_ans = getattr(raw, "answer", raw)
+            return (raw_ans.strip() if isinstance(raw_ans, str) else ""), abstained
         gen_plugins = self._plugin_runtime.plugins_by_role("generation")
         if gen_plugins:
+            pid = gen_plugins[0].plugin_id
+            gen_plugin = self._plugin_runtime.get_plugin(pid)
+            gen_hits = (
+                self._redact_recall_hits_for_remote(final_hits, claims_by_span)
+                if self._redact_biometrics_for_remote and _looks_remote_backend(gen_plugin)
+                else final_hits
+            )
             ok, gen_out, _res = self._plugin_runtime.invoke_generation(
-                gen_plugins[0].plugin_id,
+                pid,
                 question,
-                final_hits,
+                gen_hits,
             )
             if ok and gen_out is not None:
+                abstained = bool(getattr(gen_out, "abstained", False))
                 raw_ans = getattr(gen_out, "answer", gen_out)
-                return raw_ans.strip() if isinstance(raw_ans, str) else ""
-        return _synthesize_grounded_answer(final_hits, claims_by_span)
+                return (raw_ans.strip() if isinstance(raw_ans, str) else ""), abstained
+        synthesized = _synthesize_grounded_answer(final_hits, claims_by_span)
+        return synthesized, not bool(synthesized)
 
     def ask(
         self,
@@ -342,9 +589,11 @@ class UnifiedRecall:
         if not grounded_hits:
             return {"abstained": True, "answer": "", "hits": ()}
         final_hits = tuple(grounded_hits)
-        answer_text = self._generate_answer_text(
+        answer_text, model_abstained = self._generate_answer(
             clean_question, final_hits, claims_by_span, answer_fn
         )
+        if model_abstained:
+            return {"abstained": True, "answer": answer_text, "hits": final_hits}
         if not answer_text:
             return {"abstained": True, "answer": "", "hits": ()}
         return {"abstained": False, "answer": answer_text, "hits": final_hits}
@@ -440,10 +689,14 @@ class UnifiedRecall:
             return doc_id
         if self._evidence_axis.get_span(doc_id) is not None:
             return doc_id
-        if ":" in doc_id:
-            prefix = doc_id.split(":", 1)[0]
+        if ":dv:" in doc_id:
+            prefix = doc_id.split(":dv:", 1)[0]
             if prefix in candidates or self._evidence_axis.get_span(prefix) is not None:
                 return prefix
+        if ":" in doc_id:
+            for prefix in (doc_id.rsplit(":", 1)[0], doc_id.split(":", 1)[0]):
+                if prefix in candidates or self._evidence_axis.get_span(prefix) is not None:
+                    return prefix
         return None
 
     def _build_dense_candidate(

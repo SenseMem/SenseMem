@@ -99,12 +99,18 @@ REST_TRANSPORT_ROUTES: frozenset[str] = frozenset({"captureMemory"})
 MCP_TRANSPORT_TOOLS: frozenset[str] = frozenset({"capture"})
 # Operations no transport exposes, each with the reason.
 UNEXPOSED_OPERATIONS: dict[str, str] = {
+    "backpressure_stats": "Stream backpressure counters reflect host-local EvidenceAxis queues",
+    "configure_channel_backpressure": "Per-channel backpressure configuration alters in-process ingestion policy",
+    "discover_mcp_plugins": "MCP capability discovery instantiates local plugin callables on the in-process host",
+    "attach_mcp_discovery": "attaching live MCP capability discovery registers local plugin callables on the in-process host",
     "register_plugin": "OmniPlugin code registration grants host callables outside fixed transports",
     "register_read_policy": "ReadPolicyPlugin code registration grants host callables outside fixed transports",
     "unregister_plugin": "OmniPlugin removal stays on the in-process host",
     "run_plugin": "direct OmniPlugin invocation stays on the in-process host",
 }
-NON_OPERATIONS = frozenset({"capabilities", "close", "from_config", "from_plugins"})
+NON_OPERATIONS = frozenset(
+    {"capabilities", "close", "device_profile", "from_config", "from_plugins"}
+)
 CAPABILITIES = MemoryCapabilities(
     embedding=frozenset({Modality.TEXT, Modality.IMAGE}),
     embedding_model="test-omni",

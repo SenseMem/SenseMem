@@ -26,7 +26,6 @@ from sensemem.types import RetentionTier
 
 TriggerTier: TypeAlias = Literal[
     "hot_path",
-    "boundary",
     "seal_time",
     "idle_backfill",
     "lazy_read_time",
@@ -45,7 +44,8 @@ ClaimStatus: TypeAlias = Literal["active", "contested", "retracted", "plugin_rev
 
 DEFAULT_DEVICE_PROFILE: DeviceProfile = "edge_host"
 
-_TRIGGER_TIERS = frozenset({"hot_path", "boundary", "seal_time", "idle_backfill", "lazy_read_time"})
+_TRIGGER_TIERS = frozenset({"hot_path", "seal_time", "idle_backfill", "lazy_read_time"})
+_SUPERSEDABLE_SHARED_KINDS = frozenset({"identity_binding", "candidate_link", "entity_label"})
 _ISOLATION_MODES = frozenset({"inline", "thread", "process"})
 _PLUGIN_ROLES = frozenset({"stream", "read_policy", "embedding", "generation"})
 _DEVICE_PROFILES = frozenset({"glasses", "mobile", "edge_host"})
@@ -536,13 +536,54 @@ class PluginOutput:
         return not self.claims and self.surprise_signal is None and not self.derived_views
 
 
-def validate_plugin_output(output: object, plugin_input: PluginInput) -> PluginOutput:
+def _validate_supersedes_claim_ids(
+    draft: ClaimDraft,
+    active_claims: Mapping[str, ClaimView],
+    expected_plugin_id: str | None,
+) -> None:
+    if (
+        not isinstance(draft.object_value, Mapping)
+        or "supersedes_claim_ids" not in draft.object_value
+    ):
+        return
+    raw_supersedes = draft.object_value["supersedes_claim_ids"]
+    if (
+        isinstance(raw_supersedes, str | bytes | bytearray)
+        or not isinstance(raw_supersedes, Sequence)
+        or not raw_supersedes
+    ):
+        raise ValidationError(
+            "claim supersedes_claim_ids must be a non-empty sequence of claim IDs"
+        )
+    for target_id in raw_supersedes:
+        if not isinstance(target_id, str) or not target_id.strip():
+            raise ValidationError("claim supersedes_claim_ids entries must be non-empty strings")
+        target = active_claims.get(target_id)
+        if target is None:
+            raise ValidationError(
+                f"claim supersedes_claim_ids references non-active or unknown claim: {target_id!r}"
+            )
+        same_author = expected_plugin_id is not None and target.plugin_id == expected_plugin_id
+        if not same_author and target.kind not in _SUPERSEDABLE_SHARED_KINDS:
+            raise ValidationError(
+                f"plugin {expected_plugin_id or '<unknown>'} cannot supersede claim "
+                f"{target_id!r} of kind {target.kind!r} authored by {target.plugin_id!r}"
+            )
+
+
+def validate_plugin_output(
+    output: object,
+    plugin_input: PluginInput,
+    *,
+    plugin_id: str | None = None,
+) -> PluginOutput:
     """Validate untrusted plugin output against input evidence and active dependencies."""
     if not isinstance(output, PluginOutput):
         raise ValidationError("plugin must return a PluginOutput instance")
+    expected_plugin_id = None if plugin_id is None else nonempty_text(plugin_id, "plugin_id")
     allowed = plugin_input.allowed_evidence_refs()
     active_claims = {
-        claim.claim_id for claim in plugin_input.existing_claims if claim.status == "active"
+        claim.claim_id: claim for claim in plugin_input.existing_claims if claim.status == "active"
     }
     for draft in output.claims:
         if not isinstance(draft, ClaimDraft):
@@ -553,6 +594,7 @@ def validate_plugin_output(output: object, plugin_input: PluginInput) -> PluginO
         bad_deps = [dep for dep in draft.depends_on if dep not in active_claims]
         if bad_deps:
             raise ValidationError(f"claim depends_on non-active or unknown claims: {bad_deps}")
+        _validate_supersedes_claim_ids(draft, active_claims, expected_plugin_id)
     for view in output.derived_views:
         if not isinstance(view, PluginDerivedView):
             raise ValidationError("plugin derived_views must be PluginDerivedView instances")

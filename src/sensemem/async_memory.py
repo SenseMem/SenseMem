@@ -249,6 +249,12 @@ class AsyncMemory:
             replace=replace,
         )
 
+    async def attach_mcp_discovery(self, discovery: MCPCapabilityDiscovery | None) -> None:
+        await self._memory._execution.run_in_worker(
+            self._memory.attach_mcp_discovery,
+            discovery,
+        )
+
     async def discover_mcp_plugins(
         self,
         discovery: MCPCapabilityDiscovery,

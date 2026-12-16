@@ -40,7 +40,7 @@ Look up the fields returned by memory and microkernel operations and the values 
 | `SalienceSnapshot` | `span_id`, `initial_surprise`, `boost_score`, `access_count`, `salience`, `pinned`, `updated_at_ns` |
 | `BackfillReport` | `executed`, `succeeded`, `failed`, `preempted`, `remaining`, `budget_exhausted` |
 | `RetentionOutcome` | `kept_hot`, `demoted_warm`, `deferred_unconsolidated`, `hot_bytes_after` |
-| `PluginManifest` | `plugin_id`, `version`, `capabilities`, `accepted_media_types`, `trigger_tiers`, `isolation`, `timeout_ms`, `max_concurrency`, `cost_units`, `embedding_space_id`, `max_standby`, `role` |
+| `PluginManifest` | `plugin_id`, `version`, `capabilities`, `accepted_media_types`, `trigger_tiers`, `isolation`, `timeout_ms`, `max_concurrency`, `cost_units`, `embedding_space_id`, `max_standby`, `role`, `depends_on_capabilities`, `produces_predicates` |
 | `PluginInput` | `span_id`, `mono_window_ns`, `wall_window_ns`, `channel_slices`, `env_bucket`, `existing_claims`; `allowed_evidence_refs()` |
 | `PluginDerivedView` | `kind`, `text`, `evidence_refs`, `metadata` |
 | `PluginOutput` | `claims`, `surprise_signal`, `derived_views`; `is_empty` property |
@@ -68,6 +68,8 @@ Look up the fields returned by memory and microkernel operations and the values 
 | Value | Fields |
 | --- | --- |
 | `EmbeddingRoute` | exact `modalities`, `max_assets_per_modality=None` |
+| `MemorySettings` | `index_quantization`, `retrieval_mode`, `minimum_relevance`, `ambiguity_margin`, `evidence_budget_chars`, `decay_half_life_days`, `writeback`, `access_reinforcement`, `progressive_zoom`, `device_profile` (`DeviceProfile \| DeviceProfileConfig`, default `"edge_host"`), `enable_default_plugins`, `auto_span_segmentation`, `redact_biometrics_for_remote` (default `True`) |
+| `MemorySpec` | `data_dir`, `embedding`, `embedding_routes`, `generation`, `reranking`, `vision`, `speech`, `face`, `stream_plugins`, `read_policies`, `plugins`, `device_profile` (`DeviceProfile \| DeviceProfileConfig \| None`), `settings` |
 | `MemoryCapabilities` | `embedding`, `embedding_model`, `embedding_space`, `embedding_dimension`, `embedding_routes`, `embedding_spaces`, `generation`, `generation_routes`, `transcription`, `vision`, `face`, `reranking`, `reranking_model`, `generation_model`, `transcription_space`, `vision_model`, `face_model`, `speaker_recognition`, `dynamic_capabilities`; `operations` property, `supports_embedding(modalities, assets_per_modality=1)`, `supports_generation(modalities)` and `document()` |
 
 ## Abstention signal
@@ -92,10 +94,12 @@ Look up the fields returned by memory and microkernel operations and the values 
 | `StreamBackpressurePolicy` | `drop_oldest`, `drop_non_keyframe`, `spill_wal`, `reject` |
 | `EmbedTask` | `retrieval.query`, `retrieval.document` |
 | `SpatialAnchor` | `observer`, `subject` |
-| `TriggerTier` (literal alias) | `hot_path`, `boundary`, `seal_time`, `idle_backfill`, `lazy_read_time` |
+| `TriggerTier` (literal alias) | `hot_path`, `seal_time`, `idle_backfill`, `lazy_read_time` |
 | `IsolationMode` (literal alias) | `inline`, `thread`, `process` |
-| `PluginRole` (literal alias) | `stream`, `read_policy` |
-| `DeviceProfile` (literal alias) | `glasses`, `mobile`, `edge_host` |
+| `PluginRole` (literal alias) | `stream`, `read_policy`, `embedding`, `generation` |
+| `DeviceProfile` (literal alias) | `glasses`, `mobile`, `edge_host` (`DEFAULT_DEVICE_PROFILE = "edge_host"`) |
+| `BackpressurePolicy` (literal alias) | `drop_oldest`, `drop_non_keyframe`, `spill_wal`, `reject` |
+| `ConflictPolicyTier` (literal alias) | `evolvable_single`, `multi_valued`, `conservative_identity` |
 | `BreakerStatus` (literal alias) | `closed`, `open`, `half_open` |
 | `ClaimStatus` (literal alias) | `active`, `contested`, `retracted`, `plugin_revoked` |
 
@@ -123,8 +127,8 @@ The supported names exported by `sensemem` (`sensemem.__all__`) are:
 | --- | --- |
 | `Memory` | `Memory`, `AsyncMemory` |
 | Composition | `MemorySpec`, `MemoryComposition`, `MemorySettings`, `MemoryPlugins`, `PluginConfig`, `PluginFactory`, `build_memory_composition` |
-| Microkernel ABI | `AssociativeQuery`, `BackfillReport`, `BreakerSnapshot`, `BreakerStatus`, `ChannelSlice`, `Claim`, `ClaimDraft`, `ClaimStatus`, `ClaimView`, `ClockReport`, `DeviceProfile`, `DeviceProfileConfig`, `EventSpan`, `EvidenceFlushReport`, `IsolationMode`, `OmniPlugin`, `PluginDerivedView`, `PluginExecutionResult`, `PluginInput`, `PluginManifest`, `PluginOutput`, `PluginRole`, `ReadCandidate`, `ReadContext`, `ReadPolicyPlugin`, `ReadProposal`, `RecallHit`, `ReduceStats`, `RetentionOutcome`, `RevocationReport`, `SalienceSnapshot`, `StreamFrame`, `TriggerTier`, `validate_plugin_output` |
-| Built-in plugins | `ASRPlugin`, `CrossModalIdentityPlugin`, `FacePlugin`, `GroundingPlugin`, `MCPPluginAdapter`, `OCRPlugin`, `VisualSurprisePlugin`, `VoiceprintPlugin`, `default_builtin_plugins` |
+| Microkernel ABI | `DEFAULT_DEVICE_PROFILE`, `AssociativeQuery`, `BackfillReport`, `BackpressurePolicy`, `BreakerSnapshot`, `BreakerStatus`, `ChannelSlice`, `Claim`, `ClaimDraft`, `ClaimStatus`, `ClaimView`, `ClockReport`, `ConflictPolicyTier`, `DeviceProfile`, `DeviceProfileConfig`, `EmbeddingPlugin`, `EventSpan`, `EvidenceFlushReport`, `GenerationPlugin`, `IsolationMode`, `OmniPlugin`, `PluginDerivedView`, `PluginExecutionResult`, `PluginInput`, `PluginManifest`, `PluginOutput`, `PluginRole`, `ReadCandidate`, `ReadContext`, `ReadPolicyPlugin`, `ReadProposal`, `RecallHit`, `ReduceStats`, `RetentionOutcome`, `RevocationReport`, `RuntimePlugin`, `SalienceSnapshot`, `StreamFrame`, `TriggerTier`, `validate_plugin_output` |
+| Built-in & backend plugins | `ASRPlugin`, `CrossModalIdentityPlugin`, `EmbeddingBackendPlugin`, `FacePlugin`, `GenerationBackendPlugin`, `GroundingPlugin`, `MCPCapabilityDiscovery`, `MCPPluginAdapter`, `MCPToolDescriptor`, `OCRPlugin`, `RerankerReadPolicyPlugin`, `VisionCaptionPlugin`, `VisualSurprisePlugin`, `VoiceprintPlugin`, `default_builtin_plugins` |
 | Tools and agents | `Tool`, `RegisteredTool`, `ToolDefinition`, `ToolCall`, `ToolResult`, `ToolError`, `ToolRegistry`, `AgentBackend`, `AgentStep`, `AgentTurn`, `AgentResult`, `AgentRunner`, `OpenAIAgent` |
 | Content and records | `ContentAtom`, `ContentInput`, `ContentPart`, `DerivedView`, `Blob`, `AssetRef`, `MemoryRecord`, `SearchHit`, `AnswerResult`, `AnswerChunk`, `Page`, `ObservationContext`, `RetrievalScope`, `SpatialContext`, `SpeakerSegment`, `SpeakerName`, `FaceObservation`, `VisualDescription`, `SpeechTurn`, `SpeakerEmbedding`, `SpeechAnalysis`, `FaceEmbedding`, `FaceAnalysis`, `MemoryCapabilities`, `PendingCapture`, `SearchResult`, `RetrievalTrace`, `RetrievalCandidateTrace`, `VisualRetrievalMatch`, `TimelineEntry`, `LiveWindowSnapshot`, `ZoomResult`, `EntityState`, `EntityMergeRecord`, `EntityMergeResult`, `EntityRelation`, `IdentityMatch`, `BoundaryDecision`, `CompactionReport`, `EventChunk`, `EventObservation`, `EventSegment`, `RetentionPolicy`, `RetentionReport`, `EvidenceOperationOutcome`, `operate_over_hits`, `ProceduralSkill`, `BeliefRevision`, `EvolutionReport`, `SpeculativeRecallSnapshot` |
 | Enums and literal aliases | `AnswerPolicy`, `Modality`, `MemoryCategory`, `EventLevel`, `RetentionTier`, `ZoomResolution`, `SpatialAnchor`, `AbstentionReason`, `IndexQuantization`, `RetrievalMode`, `RetrievalRejection`, `EmbedTask`, `CapabilityKind`, `StreamBackpressurePolicy` |

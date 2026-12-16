@@ -45,6 +45,7 @@ Memory(
     reranker: RerankingBackend | None = None,
     stream_plugins: tuple[OmniPlugin, ...] = (),
     read_policies: tuple[ReadPolicyPlugin, ...] = (),
+    plugins: tuple[RuntimePlugin, ...] = (),
     settings: MemorySettings | None = None,
     tracer: opentelemetry.trace.Tracer | None = None,
 ) -> None
@@ -72,9 +73,9 @@ build_memory_composition(
 ) -> MemoryComposition
 ```
 
-Every backend and plugin slot is optional (`embedder` is required only when computing dense vector embeddings or opening `ZvecIndex`). `stream_plugins` and `read_policies` attach `OmniPlugin` and `ReadPolicyPlugin` extensions at startup; additional plugins can also be registered dynamically after open. An omitted slot does not inherit another slot's capability. `MemorySettings` carries value-only policies; `tracer` is a separate dependency.
+Every backend and plugin slot is optional (`embedder` is required only when computing dense vector embeddings or opening `ZvecIndex`). `stream_plugins`, `read_policies`, and `plugins` attach `OmniPlugin`, `ReadPolicyPlugin`, `EmbeddingPlugin`, and `GenerationPlugin` extensions at startup; additional plugins can also be registered dynamically after open. An omitted slot does not inherit another slot's capability. `MemorySettings` carries value-only policies; `tracer` is a separate dependency.
 
-`MemoryPlugins` is a value bundle carrying the same backend slots and declarative `stream_plugins` / `read_policies` sequences. Construction validates protocols and declarations before storage opens. `Memory.from_config` constructs bundled providers or host-registered factories (`AsyncMemory.from_config` returns a `Memory`-backed `AsyncMemory` with the same declarative shape). `build_memory_composition` validates the specification and constructs the adapters, returning a `MemoryComposition(data_dir, plugins, settings)` without opening storage. Construction may load models and allocate clients; close the composition unless its plugins have been transferred to an owner.
+`MemoryPlugins` is a value bundle carrying the same backend slots and declarative `stream_plugins`, `read_policies`, and `plugins` sequences. Construction validates protocols and declarations before storage opens. `Memory.from_config` constructs bundled providers or host-registered factories (`AsyncMemory.from_config` returns a `Memory`-backed `AsyncMemory` with the same declarative shape). `build_memory_composition` validates the specification and constructs the adapters, returning a `MemoryComposition(data_dir, plugins, settings)` without opening storage. Construction may load models and allocate clients; close the composition unless its plugins have been transferred to an owner.
 
 See [runtime settings](../configuration/settings.md) for defaults and [Architecture](../architecture.md) for the converged plugin runtime. Answer evidence budgets and grounding rules are defined with [ask](python-memory.md#answer-grounding).
 

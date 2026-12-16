@@ -114,7 +114,7 @@ immediately and that different directories work concurrently.
 ## Public contracts
 
 The supported Python imports come from `sensemem`; the supported HTTP surface is under `/v1`,
-and the supported MCP surface is the thirteen tools in `sensemem.api.mcp`. Changing a
+and the supported MCP surface is the nineteen tools in `sensemem.api.mcp`. Changing a
 signature, response type, exception, endpoint, tool schema, error code, on-disk schema, or console entry point
 is a breaking change and needs tests and documentation in the same patch.
 

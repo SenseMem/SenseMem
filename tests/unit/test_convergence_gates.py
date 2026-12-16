@@ -2,44 +2,60 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import importlib.util
 import multiprocessing
 import os
 import signal
+import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from multiprocessing.connection import Connection
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from sensemem import (
+    AbstentionReason,
+    AnswerPolicy,
+    AnswerResult,
     AssociativeQuery,
     ClaimDraft,
     ClaimView,
     CrossModalIdentityPlugin,
     DeviceProfileConfig,
+    EmbeddingPlugin,
     FacePlugin,
+    GenerationPlugin,
+    GenerationRouter,
     GroundingPlugin,
     MCPCapabilityDiscovery,
     MCPPluginAdapter,
     MCPToolDescriptor,
     Memory,
+    MemoryCategory,
     MemoryPlugins,
     MemorySettings,
     MemorySpec,
     Modality,
     OmniPlugin,
+    PluginConfig,
     PluginDerivedView,
     PluginInput,
     PluginManifest,
     PluginOutput,
+    ReadContext,
+    ReadProposal,
+    SearchHit,
     StreamFrame,
     TriggerTier,
     VoiceprintPlugin,
 )
+from sensemem.exceptions import ModelError
 from sensemem.infrastructure.local import LocalStore
+from sensemem.infrastructure.local.zvec_index import ZvecIndex
 from sensemem.kernel.claim_graph import ClaimGraph
 from sensemem.kernel.evidence_axis import EvidenceAxis
 from sensemem.kernel.plugin_runtime import PluginRuntime
@@ -1561,3 +1577,1527 @@ def test_convergence_mcp_discovery_and_skill_plan_persistence_across_reopen(
         assert res2.span_id == "sp_lidar_3"
         assert len(reopened_calls) == 1
         assert reopened_calls[0]["sensor_tag"] == "lidar.front"
+
+
+class _KeywordVecEmbedder:
+    @property
+    def embedding_capabilities(self) -> frozenset[Modality]:
+        return frozenset({Modality.TEXT})
+
+    @property
+    def embedding_model(self) -> str:
+        return "kw-e2e-v1"
+
+    @property
+    def embedding_space(self) -> str:
+        return "kw-e2e-space-v1"
+
+    @property
+    def embedding_dimension(self) -> int:
+        return 4
+
+    def embed(
+        self, inputs: Sequence[ModelInput], task: EmbedTask = EmbedTask.DOCUMENT
+    ) -> tuple[tuple[float, ...], ...]:
+        del task
+        vectors: list[tuple[float, ...]] = []
+        for item in inputs:
+            lowered = item.text.casefold()
+            if "alpha" in lowered:
+                vectors.append((1.0, 0.0, 0.0, 0.0))
+            elif "beta" in lowered:
+                vectors.append((0.0, 1.0, 0.0, 0.0))
+            elif "green" in lowered or "lab" in lowered:
+                vectors.append((0.0, 0.0, 1.0, 0.0))
+            else:
+                vectors.append((0.0, 0.0, 0.0, 1.0))
+        return tuple(vectors)
+
+    def close(self) -> None:
+        return None
+
+
+def test_e2e_b1_ask_context_passes_hits_and_preserves_abstention(tmp_path: Path) -> None:
+    class _RecordingAnswerer:
+        def __init__(self) -> None:
+            self.abstain_mode = False
+            self.recorded_hits: list[tuple[SearchHit, ...]] = []
+
+        @property
+        def generation_capabilities(self) -> frozenset[Modality]:
+            return frozenset({Modality.TEXT})
+
+        def answer(
+            self,
+            question: ModelInput,
+            hits: Sequence[SearchHit],
+            *,
+            answer_policy: AnswerPolicy = "strict",
+            exhaustive: bool = False,
+        ) -> AnswerResult:
+            del question, answer_policy, exhaustive
+            captured = tuple(hits)
+            self.recorded_hits.append(captured)
+            if self.abstain_mode:
+                return AnswerResult(
+                    answer="Not enough evidence.",
+                    hits=(),
+                    abstained=True,
+                    abstention_reason=AbstentionReason.INSUFFICIENT_EVIDENCE,
+                )
+            return AnswerResult(answer="The brass key is on the bench.", hits=captured)
+
+        def close(self) -> None:
+            return None
+
+    answerer = _RecordingAnswerer()
+    with Memory(
+        tmp_path / "b1_ask_ctx",
+        answerer=answerer,
+        settings=MemorySettings(enable_default_plugins=False),
+    ) as mem:
+        mem.ingest_frame(
+            StreamFrame(
+                stream_id="cam",
+                channel_id="cam.rgb",
+                mono_ns=1_000_000,
+                wall_utc_ns=_BASE_WALL_NS + 1_000_000,
+                media_type="image/jpeg",
+                payload=b"bench",
+            )
+        )
+        mem.seal_evidence_span("cam", 1_000_000, 2_000_000, span_id="sp_b1", run_plugins=False)
+        mem._claim_graph.append_claims(
+            "ext.b1",
+            "1.0.0",
+            [
+                ClaimDraft(
+                    kind="observation",
+                    subject_id="sp_b1",
+                    predicate="caption",
+                    object_value={"text": "brass key on the bench"},
+                    confidence=0.95,
+                    evidence_refs=("sp_b1",),
+                    valid_from_ns=1_000_000,
+                    valid_until_ns=2_000_000,
+                )
+            ],
+        )
+
+        grounded = mem.ask_context("Where is the brass key?")
+        assert grounded["abstained"] is False
+        assert grounded["answer"] == "The brass key is on the bench."
+        assert isinstance(grounded["hits"], tuple) and len(grounded["hits"]) >= 1
+        assert len(answerer.recorded_hits) == 1
+        assert len(answerer.recorded_hits[0]) >= 1
+
+        answerer.abstain_mode = True
+        abstained = mem.ask_context("Where is the brass key?")
+        assert abstained["abstained"] is True
+        assert len(answerer.recorded_hits) == 2
+        assert len(answerer.recorded_hits[1]) >= 1
+
+
+def test_e2e_b2_single_face_degrade_promote_and_delayed_transcript_lookback(
+    tmp_path: Path,
+) -> None:
+    with Memory(
+        tmp_path / "b2_degrade",
+        settings=MemorySettings(enable_default_plugins=False),
+    ) as mem:
+        linker = CrossModalIdentityPlugin()
+        mem.register_plugin(linker)
+        graph = mem._claim_graph
+
+        for span_id, t0 in (("sp_deg_1", 1_000_000_000), ("sp_deg_2", 4_000_000_000)):
+            mem.ingest_frame(
+                StreamFrame(
+                    stream_id="cam",
+                    channel_id="cam.rgb",
+                    mono_ns=t0,
+                    wall_utc_ns=_BASE_WALL_NS + t0,
+                    media_type="image/jpeg",
+                    payload=span_id.encode(),
+                )
+            )
+            mem.seal_evidence_span(
+                "cam", t0, t0 + 1_000_000_000, span_id=span_id, run_plugins=False
+            )
+            graph.append_claims(
+                "sensemem.builtin.face",
+                "1.0.0",
+                [
+                    ClaimDraft(
+                        kind="identity_binding",
+                        subject_id="face_maya",
+                        predicate="face_observed",
+                        object_value={"entity_id": "face_maya"},
+                        confidence=0.92,
+                        evidence_refs=(span_id,),
+                        valid_from_ns=t0,
+                        valid_until_ns=t0 + 1_000_000_000,
+                    )
+                ],
+            )
+            graph.append_claims(
+                "sensemem.builtin.voiceprint",
+                "1.0.0",
+                [
+                    ClaimDraft(
+                        kind="identity_binding",
+                        subject_id="voice_maya",
+                        predicate="voice_observed",
+                        object_value={"entity_id": "voice_maya"},
+                        confidence=0.90,
+                        evidence_refs=(span_id,),
+                        valid_from_ns=t0,
+                        valid_until_ns=t0 + 1_000_000_000,
+                    )
+                ],
+            )
+
+        res1 = mem.run_plugin_on_span(linker.manifest.plugin_id, "sp_deg_1")
+        assert res1.ok
+        assert mem.query_claims(subject_id="face_maya", status="active")
+        assert not [
+            c
+            for c in mem.query_claims(subject_id="face_maya", status="active")
+            if c.predicate == "same_as"
+        ]
+        assert any(
+            c.predicate == "candidate_same_as"
+            for c in mem.query_claims(subject_id="face_maya", status="active")
+        )
+        c1 = graph.cluster_for("face_maya")
+        assert c1 is None or c1.get("members") == ["face_maya"]
+
+        res2 = mem.run_plugin_on_span(linker.manifest.plugin_id, "sp_deg_2")
+        assert res2.ok
+        same_claims = [
+            c
+            for c in mem.query_claims(subject_id="face_maya", status="active")
+            if c.predicate == "same_as"
+        ]
+        assert len(same_claims) == 1
+        c2 = graph.cluster_for("face_maya")
+        assert c2 is not None and isinstance(c2["members"], list)
+        assert set(c2["members"]) == {"face_maya", "voice_maya"}
+
+    with Memory(
+        tmp_path / "b2_lookback",
+        settings=MemorySettings(enable_default_plugins=False),
+    ) as mem2:
+        linker2 = CrossModalIdentityPlugin()
+        mem2.register_plugin(linker2)
+        graph2 = mem2._claim_graph
+
+        mem2.ingest_frame(
+            StreamFrame(
+                stream_id="cam",
+                channel_id="cam.rgb",
+                mono_ns=10_000_000_000,
+                wall_utc_ns=_BASE_WALL_NS + 10_000_000_000,
+                media_type="image/jpeg",
+                payload=b"fv",
+            )
+        )
+        mem2.seal_evidence_span(
+            "cam", 10_000_000_000, 11_000_000_000, span_id="sp_fv", run_plugins=False
+        )
+        graph2.append_claims(
+            "sensemem.builtin.face",
+            "1.0.0",
+            [
+                ClaimDraft(
+                    kind="identity_binding",
+                    subject_id="face_lin",
+                    predicate="face_observed",
+                    object_value={"entity_id": "face_lin", "mouth_activity": 0.90},
+                    confidence=0.95,
+                    evidence_refs=("sp_fv",),
+                    valid_from_ns=10_000_000_000,
+                    valid_until_ns=11_000_000_000,
+                )
+            ],
+        )
+        graph2.append_claims(
+            "sensemem.builtin.voiceprint",
+            "1.0.0",
+            [
+                ClaimDraft(
+                    kind="identity_binding",
+                    subject_id="voice_lin",
+                    predicate="voice_observed",
+                    object_value={"entity_id": "voice_lin"},
+                    confidence=0.93,
+                    evidence_refs=("sp_fv",),
+                    valid_from_ns=10_000_000_000,
+                    valid_until_ns=11_000_000_000,
+                )
+            ],
+        )
+        assert mem2.run_plugin_on_span(linker2.manifest.plugin_id, "sp_fv").ok
+        assert mem2.claim_view("face_lin", "label") is None
+
+        # Delayed transcript arrives 15s later in sp_tx (within 30s cross-span lookback), with no face/voice in sp_tx.
+        mem2.ingest_frame(
+            StreamFrame(
+                stream_id="cam",
+                channel_id="mic.audio",
+                mono_ns=25_000_000_000,
+                wall_utc_ns=_BASE_WALL_NS + 25_000_000_000,
+                media_type="audio/wav",
+                payload=b"tx",
+            )
+        )
+        mem2.seal_evidence_span(
+            "cam", 25_000_000_000, 26_000_000_000, span_id="sp_tx", run_plugins=False
+        )
+        graph2.append_claims(
+            "sensemem.builtin.asr",
+            "1.0.0",
+            [
+                ClaimDraft(
+                    kind="speech_transcript",
+                    subject_id="sp_tx",
+                    predicate="speech_transcript",
+                    object_value={"text": "Hi, my name is Lin"},
+                    confidence=0.92,
+                    evidence_refs=("sp_tx",),
+                    valid_from_ns=25_000_000_000,
+                    valid_until_ns=26_000_000_000,
+                )
+            ],
+        )
+        assert mem2.run_plugin_on_span(linker2.manifest.plugin_id, "sp_tx").ok
+        label = mem2.claim_view("face_lin", "label")
+        assert isinstance(label, Mapping) and label["name"] == "Lin"
+
+
+def test_e2e_b3_idle_backfill_dense_derived_views_and_unregister_cleanup(tmp_path: Path) -> None:
+    class _DerivedViewBackfillPlugin:
+        def __init__(self, plugin_id: str, view_kind: str, text: str) -> None:
+            self._manifest = PluginManifest(
+                plugin_id=plugin_id,
+                version="1.0.0",
+                capabilities=frozenset({f"cap.{plugin_id}"}),
+                accepted_media_types=frozenset({"image/*"}),
+                trigger_tiers=frozenset({"idle_backfill"}),
+                isolation="inline",
+            )
+            self._view_kind = view_kind
+            self._text = text
+
+        @property
+        def manifest(self) -> PluginManifest:
+            return self._manifest
+
+        def process(self, tier: TriggerTier, plugin_input: PluginInput) -> PluginOutput:
+            del tier
+            return PluginOutput(
+                derived_views=(
+                    PluginDerivedView(
+                        kind=self._view_kind,
+                        text=self._text,
+                        evidence_refs=(plugin_input.span_id,),
+                    ),
+                )
+            )
+
+        def close(self) -> None:
+            return None
+
+    with Memory(
+        tmp_path / "b3_backfill",
+        embedder=_KeywordVecEmbedder(),
+        stream_plugins=(
+            _DerivedViewBackfillPlugin("ext.dv_a", "caption_a", "alpha telemetry marker"),
+            _DerivedViewBackfillPlugin("ext.dv_b", "caption_b", "beta observatory marker"),
+        ),
+        settings=MemorySettings(enable_default_plugins=False),
+    ) as mem:
+        mem.ingest_frame(
+            StreamFrame(
+                stream_id="cam",
+                channel_id="cam.rgb",
+                mono_ns=1_000_000,
+                wall_utc_ns=_BASE_WALL_NS + 1_000_000,
+                media_type="image/jpeg",
+                payload=b"frame",
+            )
+        )
+        mem.seal_evidence_span("cam", 1_000_000, 2_000_000, span_id="sp_b3", run_plugins=True)
+        assert mem._store.embeddings.list_documents() == ()
+
+        report = mem.step_backfill(max_steps=10, respect_budget=False)
+        assert report.succeeded == 2
+
+        docs = mem._store.embeddings.list_documents()
+        emb_ids = {doc.embedding.embedding_id for doc in docs}
+        assert "sp_b3:dv:ext.dv_a:0" in emb_ids
+        assert "sp_b3:dv:ext.dv_b:0" in emb_ids
+        assert isinstance(mem._index, ZvecIndex) and mem._index.doc_count == 2
+        assert [h.id for h in mem.search("alpha telemetry").hits] == ["sp_b3"]
+        assert [h.id for h in mem.search("beta observatory").hits] == ["sp_b3"]
+
+        assert mem.unregister_plugin("ext.dv_a", revoke_claims=True) is True
+        docs_after = mem._store.embeddings.list_documents()
+        emb_ids_after = {doc.embedding.embedding_id for doc in docs_after}
+        assert "sp_b3:dv:ext.dv_a:0" not in emb_ids_after
+        assert "sp_b3:dv:ext.dv_b:0" in emb_ids_after
+        assert mem._index.doc_count == 1
+        assert mem.search("alpha telemetry").hits == ()
+        assert [h.id for h in mem.search("beta observatory").hits] == ["sp_b3"]
+
+
+def test_e2e_b4_confirming_label_active_symmetric_rollback_and_tcb_supersedes(
+    tmp_path: Path,
+) -> None:
+    class _FactAuthorPlugin:
+        @property
+        def manifest(self) -> PluginManifest:
+            return PluginManifest(
+                plugin_id="ext.fact_author",
+                version="1.0.0",
+                capabilities=frozenset({"facts.a"}),
+                accepted_media_types=frozenset({"*/*"}),
+                trigger_tiers=frozenset({"seal_time"}),
+                isolation="inline",
+            )
+
+        def process(self, tier: TriggerTier, plugin_input: PluginInput) -> PluginOutput:
+            del tier
+            return PluginOutput(
+                claims=(
+                    ClaimDraft(
+                        kind="fact",
+                        subject_id=plugin_input.span_id,
+                        predicate="room_temp",
+                        object_value={"value": 22},
+                        confidence=0.95,
+                        evidence_refs=(plugin_input.span_id,),
+                        valid_from_ns=plugin_input.mono_window_ns[0],
+                    ),
+                )
+            )
+
+        def close(self) -> None:
+            return None
+
+    class _ForgedSupersederPlugin:
+        def __init__(self, target_claim_id: str) -> None:
+            self._target_claim_id = target_claim_id
+
+        @property
+        def manifest(self) -> PluginManifest:
+            return PluginManifest(
+                plugin_id="ext.forger",
+                version="1.0.0",
+                capabilities=frozenset({"facts.forge"}),
+                accepted_media_types=frozenset({"*/*"}),
+                trigger_tiers=frozenset({"seal_time"}),
+                isolation="inline",
+            )
+
+        def process(self, tier: TriggerTier, plugin_input: PluginInput) -> PluginOutput:
+            del tier
+            return PluginOutput(
+                claims=(
+                    ClaimDraft(
+                        kind="fact",
+                        subject_id=plugin_input.span_id,
+                        predicate="room_temp",
+                        object_value={
+                            "value": 99,
+                            "supersedes_claim_ids": [self._target_claim_id],
+                        },
+                        confidence=0.99,
+                        evidence_refs=(plugin_input.span_id,),
+                        valid_from_ns=plugin_input.mono_window_ns[0],
+                    ),
+                )
+            )
+
+        def close(self) -> None:
+            return None
+
+    with Memory(
+        tmp_path / "b4_graph",
+        settings=MemorySettings(enable_default_plugins=False),
+    ) as mem:
+        linker = CrossModalIdentityPlugin()
+        mem.register_plugin(linker)
+        mem.register_plugin(_FactAuthorPlugin())
+        graph = mem._claim_graph
+
+        # Confirming same "Alice" entity_label across 2 spans remains status="active".
+        graph.append_claims(
+            "namer.a",
+            "1.0.0",
+            [
+                ClaimDraft(
+                    kind="entity_label",
+                    subject_id="face_alice",
+                    predicate="label",
+                    object_value={"name": "Alice", "span_id": "sp_a"},
+                    confidence=0.85,
+                    evidence_refs=("sp_a",),
+                    valid_from_ns=1_000,
+                )
+            ],
+        )
+        graph.append_claims(
+            "namer.b",
+            "1.0.0",
+            [
+                ClaimDraft(
+                    kind="entity_label",
+                    subject_id="face_alice",
+                    predicate="label",
+                    object_value={"name": "Alice", "span_id": "sp_b"},
+                    confidence=0.90,
+                    evidence_refs=("sp_b",),
+                    valid_from_ns=2_000,
+                )
+            ],
+        )
+        alice_view = mem._store.claim_graph.read_claim_view("face_alice", "label")
+        assert alice_view is not None and alice_view.status == "active"
+
+        # Symmetric same_as rollback when same face links to different voices across spans.
+        for span_id, voice_id, t0 in (
+            ("sp_sym_1", "voice_1", 1_000_000_000),
+            ("sp_sym_2", "voice_2", 4_000_000_000),
+        ):
+            mem.ingest_frame(
+                StreamFrame(
+                    stream_id="cam",
+                    channel_id="cam.rgb",
+                    mono_ns=t0,
+                    wall_utc_ns=_BASE_WALL_NS + t0,
+                    media_type="image/jpeg",
+                    payload=span_id.encode(),
+                )
+            )
+            mem.seal_evidence_span(
+                "cam", t0, t0 + 1_000_000_000, span_id=span_id, run_plugins=False
+            )
+            graph.append_claims(
+                "sensemem.builtin.face",
+                "1.0.0",
+                [
+                    ClaimDraft(
+                        kind="identity_binding",
+                        subject_id="face_x",
+                        predicate="face_observed",
+                        object_value={"entity_id": "face_x", "mouth_activity": 0.90},
+                        confidence=0.95,
+                        evidence_refs=(span_id,),
+                        valid_from_ns=t0,
+                        valid_until_ns=t0 + 1_000_000_000,
+                    )
+                ],
+            )
+            graph.append_claims(
+                "sensemem.builtin.voiceprint",
+                "1.0.0",
+                [
+                    ClaimDraft(
+                        kind="identity_binding",
+                        subject_id=voice_id,
+                        predicate="voice_observed",
+                        object_value={"entity_id": voice_id},
+                        confidence=0.93,
+                        evidence_refs=(span_id,),
+                        valid_from_ns=t0,
+                        valid_until_ns=t0 + 1_000_000_000,
+                    )
+                ],
+            )
+            assert mem.run_plugin_on_span(linker.manifest.plugin_id, span_id).ok
+
+        active_same = [
+            c
+            for c in mem.query_claims(subject_id="face_x", status="active")
+            if c.predicate == "same_as"
+        ]
+        retracted_same = [
+            c
+            for c in mem.query_claims(subject_id="face_x", status="retracted")
+            if c.predicate == "same_as"
+        ]
+        assert len(active_same) == 1
+        assert isinstance(active_same[0].object_value, Mapping)
+        assert active_same[0].object_value["target"] == "voice_2"
+        assert len(retracted_same) == 1
+        assert isinstance(retracted_same[0].object_value, Mapping)
+        assert retracted_same[0].object_value["target"] == "voice_1"
+        clusters = [
+            set(c["members"]) for c in mem.entity_clusters() if isinstance(c["members"], list)
+        ]
+        assert {"face_x", "voice_2"} in clusters
+        assert {"voice_1"} in clusters
+
+        # TCB rejects forged cross-plugin supersedes_claim_ids on non-shared fact claims.
+        assert mem.run_plugin_on_span("ext.fact_author", "sp_sym_1").ok
+        fact_claims = mem.query_claims(
+            plugin_id="ext.fact_author", subject_id="sp_sym_1", status="active"
+        )
+        assert len(fact_claims) == 1
+        mem.register_plugin(_ForgedSupersederPlugin(fact_claims[0].claim_id))
+        forged_res = mem.run_plugin_on_span("ext.forger", "sp_sym_1")
+        assert not forged_res.ok
+        assert forged_res.error_code == "invalid_output"
+        assert mem.query_claims(plugin_id="ext.fact_author", subject_id="sp_sym_1", status="active")
+
+
+class _FailingStreamAnswerer:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    @property
+    def generation_capabilities(self) -> frozenset[Modality]:
+        return frozenset({Modality.TEXT})
+
+    def answer(
+        self,
+        question: ModelInput,
+        hits: Sequence[SearchHit],
+        *,
+        answer_policy: AnswerPolicy = "strict",
+        exhaustive: bool = False,
+    ) -> AnswerResult:
+        del question, hits, answer_policy, exhaustive
+        raise AssertionError("streaming path should be selected")
+
+    def stream_answer(
+        self,
+        question: ModelInput,
+        hits: Sequence[SearchHit],
+        *,
+        answer_policy: AnswerPolicy = "strict",
+        exhaustive: bool = False,
+    ) -> Generator[str, None, AnswerResult]:
+        del question, hits, answer_policy, exhaustive
+        self.calls += 1
+        raise ModelError("stream failure", reason="model_failed", stage="generate")
+        yield ""
+
+    def close(self) -> None:
+        return None
+
+
+class _StandaloneEmbeddingPlugin:
+    def __init__(self) -> None:
+        self._manifest = PluginManifest(
+            plugin_id="ext.standalone_emb",
+            version="1.0.0",
+            capabilities=frozenset({"embedding.encode"}),
+            accepted_media_types=frozenset({"text/*"}),
+            trigger_tiers=frozenset({"hot_path", "seal_time"}),
+            isolation="inline",
+            embedding_space_id="standalone-space-v1",
+            role="embedding",
+        )
+
+    @property
+    def manifest(self) -> PluginManifest:
+        return self._manifest
+
+    @property
+    def embedding_dimension(self) -> int:
+        return 4
+
+    @property
+    def embedding_space_id(self) -> str:
+        return "standalone-space-v1"
+
+    def embed(
+        self, items: Sequence[object], *, task: str = "document"
+    ) -> tuple[tuple[float, ...], ...]:
+        del task
+        return tuple((1.0, 0.0, 0.0, 0.0) for _ in items)
+
+    def close(self) -> None:
+        return None
+
+
+class _StandaloneGenerationPlugin:
+    def __init__(self) -> None:
+        self._manifest = PluginManifest(
+            plugin_id="ext.standalone_gen",
+            version="1.0.0",
+            capabilities=frozenset({"generation.answer"}),
+            accepted_media_types=frozenset({"text/*"}),
+            trigger_tiers=frozenset({"lazy_read_time"}),
+            isolation="inline",
+            role="generation",
+        )
+
+    @property
+    def manifest(self) -> PluginManifest:
+        return self._manifest
+
+    def generate(
+        self,
+        prompt: object,
+        hits: Sequence[object],
+        *,
+        answer_policy: str = "strict",
+    ) -> AnswerResult:
+        del prompt, answer_policy
+        typed_hits = tuple(h for h in hits if isinstance(h, SearchHit))
+        return AnswerResult(answer="Standalone answer: on shelf 3.", hits=typed_hits)
+
+    def close(self) -> None:
+        return None
+
+
+def test_e2e_b5_streaming_answerer_persisted_breaker(tmp_path: Path) -> None:
+    breaker_dir = tmp_path / "stream_breaker"
+    stream_ans = _FailingStreamAnswerer()
+    with Memory(
+        breaker_dir,
+        embedder=_KeywordVecEmbedder(),
+        answerer=stream_ans,
+        settings=MemorySettings(enable_default_plugins=False),
+    ) as mem:
+        mem.add("alpha calibration wrench")
+        for _ in range(3):
+            with pytest.raises(ModelError):
+                mem.ask("alpha calibration")
+        assert stream_ans.calls == 3
+        snap = mem.plugin_breaker("sensemem.model.generation")
+        assert snap is not None and snap.state == "open"
+        with pytest.raises(ModelError, match="circuit open"):
+            mem.ask("alpha calibration")
+        assert stream_ans.calls == 3
+
+    reopened_ans = _FailingStreamAnswerer()
+    with Memory(
+        breaker_dir,
+        embedder=_KeywordVecEmbedder(),
+        answerer=reopened_ans,
+        settings=MemorySettings(enable_default_plugins=False),
+    ) as mem_reopened:
+        snap2 = mem_reopened.plugin_breaker("sensemem.model.generation")
+        assert snap2 is not None and snap2.state == "open"
+        with pytest.raises(ModelError, match="circuit open"):
+            mem_reopened.ask("alpha calibration")
+        assert reopened_ans.calls == 0
+
+
+def test_e2e_g1_standalone_plugins_and_memory_spec_declarations(tmp_path: Path) -> None:
+    standalone_emb = _StandaloneEmbeddingPlugin()
+    standalone_gen = _StandaloneGenerationPlugin()
+    assert isinstance(standalone_emb, EmbeddingPlugin)
+    assert isinstance(standalone_gen, GenerationPlugin)
+    with Memory.from_plugins(
+        tmp_path / "standalone_plugins",
+        plugins=MemoryPlugins(plugins=(standalone_emb, standalone_gen)),
+        settings=MemorySettings(enable_default_plugins=False),
+    ) as standalone_mem:
+        assert standalone_mem._index is not None
+        standalone_mem.add("titanium wrench on shelf 3")
+        assert standalone_mem.search("titanium wrench").hits
+        ans = standalone_mem.ask("Where is the wrench?")
+        assert ans.answer == "Standalone answer: on shelf 3."
+        assert not ans.abstained
+
+    class _SpecStreamPlugin:
+        @property
+        def manifest(self) -> PluginManifest:
+            return PluginManifest(
+                plugin_id="ext.spec_stream",
+                version="1.0.0",
+                capabilities=frozenset({"spec.stream"}),
+                accepted_media_types=frozenset({"*/*"}),
+                trigger_tiers=frozenset({"seal_time"}),
+                isolation="inline",
+            )
+
+        def process(self, tier: TriggerTier, plugin_input: PluginInput) -> PluginOutput:
+            del tier, plugin_input
+            return PluginOutput()
+
+        def close(self) -> None:
+            return None
+
+    class _SpecReadPolicy:
+        @property
+        def manifest(self) -> PluginManifest:
+            return PluginManifest(
+                plugin_id="ext.spec_policy",
+                version="1.0.0",
+                capabilities=frozenset({"spec.policy"}),
+                accepted_media_types=frozenset({"*/*"}),
+                trigger_tiers=frozenset({"lazy_read_time"}),
+                isolation="inline",
+                role="read_policy",
+            )
+
+        def rank(self, context: ReadContext) -> ReadProposal:
+            return ReadProposal(ranked_scores=tuple((c.span_id, 1.0) for c in context.candidates))
+
+        def close(self) -> None:
+            return None
+
+    spec = MemorySpec(
+        data_dir=tmp_path / "spec_declared",
+        stream_plugins=(PluginConfig(factory="test.stream"),),
+        read_policies=(PluginConfig(factory="test.policy"),),
+        plugins=(
+            PluginConfig(factory="test.emb"),
+            PluginConfig(factory="test.gen"),
+        ),
+        settings=MemorySettings(enable_default_plugins=False),
+    )
+    with Memory.from_config(
+        spec,
+        factories={
+            "test.stream": lambda _opts: _SpecStreamPlugin(),
+            "test.policy": lambda _opts: _SpecReadPolicy(),
+            "test.emb": lambda _opts: _StandaloneEmbeddingPlugin(),
+            "test.gen": lambda _opts: _StandaloneGenerationPlugin(),
+        },
+    ) as spec_mem:
+        spec_ids = {m.plugin_id for m in spec_mem.list_plugins()}
+        assert {
+            "ext.spec_stream",
+            "ext.spec_policy",
+            "ext.standalone_emb",
+            "ext.standalone_gen",
+        } <= spec_ids
+        assert spec_mem._index is not None
+        spec_mem.add("spec item stored")
+        assert spec_mem.ask("spec item").answer == "Standalone answer: on shelf 3."
+
+
+def test_e2e_g4_glasses_profile_offload_downgrade_and_suppress_backfill(tmp_path: Path) -> None:
+    class _ProcessTaggedPlugin:
+        @property
+        def manifest(self) -> PluginManifest:
+            return PluginManifest(
+                plugin_id="ext.glasses_proc",
+                version="1.0.0",
+                capabilities=frozenset({"glasses.test"}),
+                accepted_media_types=frozenset({"image/*"}),
+                trigger_tiers=frozenset({"seal_time", "idle_backfill"}),
+                isolation="process",
+                max_standby=2,
+            )
+
+        def process(self, tier: TriggerTier, plugin_input: PluginInput) -> PluginOutput:
+            del tier, plugin_input
+            return PluginOutput()
+
+        def close(self) -> None:
+            return None
+
+    with Memory(
+        tmp_path / "glasses_profile",
+        stream_plugins=(_ProcessTaggedPlugin(),),
+        settings=MemorySettings(device_profile="glasses", enable_default_plugins=True),
+    ) as glasses_mem:
+        assert glasses_mem.device_profile.profile == "glasses"
+        assert glasses_mem.device_profile.default_isolation == "thread"
+        assert glasses_mem.device_profile.max_standby == 0
+        registered_ids = {m.plugin_id for m in glasses_mem.list_plugins()}
+        assert {"sensemem.builtin.grounding", "sensemem.builtin.visual_surprise"} <= registered_ids
+        for heavy_id in (
+            "sensemem.builtin.face",
+            "sensemem.builtin.voiceprint",
+            "sensemem.builtin.asr",
+            "sensemem.builtin.ocr",
+            "sensemem.builtin.identity_linker",
+        ):
+            assert heavy_id not in registered_ids
+
+        entry = glasses_mem._plugin_runtime._plugins["ext.glasses_proc"]
+        assert entry._isolation == "thread"
+        assert entry._proc_exec is None
+        assert multiprocessing.active_children() == []
+
+        glasses_mem.ingest_frame(
+            StreamFrame(
+                stream_id="g1",
+                channel_id="cam.rgb",
+                mono_ns=1_000_000,
+                wall_utc_ns=_BASE_WALL_NS + 1_000_000,
+                media_type="image/jpeg",
+                payload=b"frame",
+            )
+        )
+        glasses_mem.seal_evidence_span(
+            "g1", 1_000_000, 2_000_000, span_id="sp_g1", run_plugins=True
+        )
+        with glasses_mem._store._connections.read_transaction() as conn:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM backfill_queue").fetchone()
+        assert row is not None and int(row["cnt"]) == 0
+
+
+class _RemoteRecordingAnswerer:
+    is_remote = True
+
+    def __init__(self) -> None:
+        self.seen_hits: list[tuple[SearchHit, ...]] = []
+
+    @property
+    def generation_capabilities(self) -> frozenset[Modality]:
+        return frozenset({Modality.TEXT})
+
+    def answer(
+        self,
+        question: ModelInput,
+        hits: Sequence[SearchHit],
+        *,
+        answer_policy: AnswerPolicy = "strict",
+        exhaustive: bool = False,
+    ) -> AnswerResult:
+        del question, answer_policy, exhaustive
+        captured = tuple(hits)
+        self.seen_hits.append(captured)
+        return AnswerResult(answer="Lab entry recorded.", hits=captured)
+
+    def close(self) -> None:
+        return None
+
+
+def test_e2e_g2_g3_b7_wave_concurrency_episodic_redaction_and_writeback(tmp_path: Path) -> None:
+    barrier = threading.Barrier(2, timeout=2.0)
+
+    class _ParallelWavePluginA:
+        @property
+        def manifest(self) -> PluginManifest:
+            return PluginManifest(
+                plugin_id="ext.par_a",
+                version="1.0.0",
+                capabilities=frozenset({"par.a"}),
+                accepted_media_types=frozenset({"image/*"}),
+                trigger_tiers=frozenset({"seal_time"}),
+                isolation="inline",
+            )
+
+        def process(self, tier: TriggerTier, plugin_input: PluginInput) -> PluginOutput:
+            del tier
+            barrier.wait()
+            time.sleep(0.08)
+            return PluginOutput(
+                derived_views=(
+                    PluginDerivedView(
+                        kind="scene_caption",
+                        text="Alice entered the green lab",
+                        evidence_refs=(plugin_input.span_id,),
+                    ),
+                )
+            )
+
+        def close(self) -> None:
+            return None
+
+    class _ParallelWavePluginB:
+        @property
+        def manifest(self) -> PluginManifest:
+            return PluginManifest(
+                plugin_id="ext.par_b",
+                version="1.0.0",
+                capabilities=frozenset({"par.b"}),
+                accepted_media_types=frozenset({"image/*"}),
+                trigger_tiers=frozenset({"seal_time"}),
+                isolation="inline",
+            )
+
+        def process(self, tier: TriggerTier, plugin_input: PluginInput) -> PluginOutput:
+            del tier, plugin_input
+            barrier.wait()
+            time.sleep(0.08)
+            return PluginOutput()
+
+        def close(self) -> None:
+            return None
+
+    remote_ans = _RemoteRecordingAnswerer()
+    with Memory(
+        tmp_path / "g2_g3_b7",
+        embedder=_KeywordVecEmbedder(),
+        answerer=remote_ans,
+        stream_plugins=(_ParallelWavePluginA(), _ParallelWavePluginB()),
+        settings=MemorySettings(
+            enable_default_plugins=False,
+            auto_span_segmentation=False,
+            redact_biometrics_for_remote=True,
+        ),
+    ) as mem:
+        mem.ingest_frame(
+            StreamFrame(
+                stream_id="cam",
+                channel_id="cam.rgb",
+                mono_ns=1_000_000,
+                wall_utc_ns=_BASE_WALL_NS + 1_000_000,
+                media_type="image/jpeg",
+                payload=b"lab",
+            )
+        )
+        t0 = time.monotonic()
+        mem.seal_evidence_span("cam", 1_000_000, 2_000_000, span_id="sp_lab", run_plugins=True)
+        assert time.monotonic() - t0 < 0.5
+
+        ep_res = mem.search("green lab", memory_type=MemoryCategory.EPISODIC)
+        assert len(ep_res.hits) == 1
+        assert ep_res.hits[0].id == "sp_lab"
+        assert ep_res.hits[0].memory_type is MemoryCategory.EPISODIC
+        assert [dv.text for dv in ep_res.hits[0].derived_views] == ["Alice entered the green lab"]
+
+        mem._claim_graph.append_claims(
+            "sensemem.builtin.face",
+            "1.0.0",
+            [
+                ClaimDraft(
+                    kind="identity_binding",
+                    subject_id="face_alice",
+                    predicate="face_observed",
+                    object_value={"entity_id": "face_alice"},
+                    confidence=0.95,
+                    evidence_refs=("sp_lab",),
+                    valid_from_ns=1_000_000,
+                )
+            ],
+        )
+        mem._claim_graph.append_claims(
+            "sensemem.builtin.identity_linker",
+            "1.0.0",
+            [
+                ClaimDraft(
+                    kind="entity_label",
+                    subject_id="face_alice",
+                    predicate="label",
+                    object_value={"name": "Alice"},
+                    confidence=0.95,
+                    evidence_refs=("sp_lab",),
+                    valid_from_ns=1_000_000,
+                )
+            ],
+        )
+        ask_res = mem.ask("green lab", memory_type=MemoryCategory.EPISODIC, writeback=True)
+        assert ask_res.answer == "Lab entry recorded."
+        assert len(remote_ans.seen_hits) == 1
+        redacted_hit = remote_ans.seen_hits[0][0]
+        assert "Alice" not in redacted_hit.content
+        assert "[person_redacted]" in redacted_hit.content
+        redacted_view_texts = [dv.text for dv in redacted_hit.derived_views]
+        assert redacted_view_texts == ["[person_redacted] entered the green lab"]
+
+        writeback_claims = mem.query_claims(kind="answer_writeback", status="active")
+        assert len(writeback_claims) == 1
+        assert writeback_claims[0].predicate == "grounded_answer"
+
+
+def test_e2e_mcp_client_session_auto_discovery_and_skill_plan_cleanup(tmp_path: Path) -> None:
+    class _FakeMCPTool:
+        def __init__(self) -> None:
+            self.name = "mcp.thermal_probe"
+            self.description = "Thermal frame analyzer"
+            self.inputSchema: dict[str, object] = {
+                "type": "object",
+                "required": ["target_span"],
+                "x-sensemem-media-types": ["sensor/thermal"],
+                "x-sensemem-capabilities": ["perception.thermal"],
+                "x-sensemem-predicates": ["thermal.temp_c"],
+            }
+
+    class _FakeClientSession:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, object]]] = []
+
+        async def list_tools(self) -> dict[str, object]:
+            return {"tools": [_FakeMCPTool()]}
+
+        async def call_tool(self, name: str, arguments: dict[str, object]) -> dict[str, object]:
+            if "target_span" not in arguments:
+                return {"isError": True, "error": "missing required field: target_span"}
+            self.calls.append((name, dict(arguments)))
+            return {
+                "claims": [
+                    {
+                        "kind": "observation",
+                        "subject_id": str(arguments["target_span"]),
+                        "predicate": "thermal.temp_c",
+                        "object_value": {"celsius": 36.6},
+                        "confidence": 0.96,
+                    }
+                ]
+            }
+
+    def _repair_thermal(canonical: Mapping[str, object], _err: str) -> Mapping[str, object]:
+        return {"target_span": canonical["span_id"]}
+
+    fake_session = _FakeClientSession()
+    discovery = asyncio.run(
+        MCPCapabilityDiscovery.from_client_session(fake_session, repair_fn=_repair_thermal)
+    )
+    with Memory(
+        tmp_path / "mcp_session",
+        settings=MemorySettings(enable_default_plugins=False, auto_span_segmentation=False),
+    ) as mem:
+        mem.attach_mcp_discovery(discovery)
+        for idx, (sid, t0) in enumerate((("sp_thermal_1", 5_000_000), ("sp_thermal_2", 7_000_000))):
+            mem.ingest_frame(
+                StreamFrame(
+                    stream_id="wearable",
+                    channel_id="thermal.cam",
+                    mono_ns=t0,
+                    wall_utc_ns=_BASE_WALL_NS + t0,
+                    media_type="sensor/thermal",
+                    payload=f"thermal-bytes-{idx}".encode(),
+                )
+            )
+            assert any(m.plugin_id == "mcp.thermal_probe" for m in mem.list_plugins())
+            mem.seal_evidence_span("wearable", t0, t0 + 1_000_000, span_id=sid, run_plugins=True)
+
+        assert len(fake_session.calls) == 2
+        assert fake_session.calls[0][0] == "mcp.thermal_probe"
+        thermal_claims = mem.query_claims(
+            plugin_id="mcp.thermal_probe", subject_id="sp_thermal_1", status="active"
+        )
+        assert any(c.predicate == "thermal.temp_c" for c in thermal_claims)
+        assert mem.query_claims(kind="skill_plan", subject_id="mcp.thermal_probe", status="active")
+
+        assert mem.unregister_plugin("mcp.thermal_probe", revoke_claims=False) is True
+        assert (
+            mem.query_claims(kind="skill_plan", subject_id="mcp.thermal_probe", status="active")
+            == ()
+        )
+
+
+def test_e2e_p1_b_gyro_shake_suppresses_visual_surprise_span_cut(tmp_path: Path) -> None:
+    rng = np.random.default_rng(17)
+    prev_patch = rng.uniform(0.2, 0.5, size=(32, 32)).astype(np.float32)
+    curr_patch = prev_patch.copy()
+    curr_patch[10:16, 10:16] = np.float32(0.98)
+
+    with Memory(
+        tmp_path / "p1_b_gyro",
+        settings=MemorySettings(
+            device_profile="glasses",
+            enable_default_plugins=True,
+            auto_span_segmentation=True,
+        ),
+    ) as mem:
+        mem.ingest_frame(
+            StreamFrame.from_samples(
+                stream_id="wear",
+                channel_id="imu",
+                mono_ns=0,
+                wall_utc_ns=_BASE_WALL_NS,
+                media_type="sensor/imu",
+                samples=np.array([[0.0, 0.0, 9.81, 4.0, 0.0, 0.0]], dtype=np.float32),
+                sample_rate_hz=100.0,
+            )
+        )
+        mem.ingest_frame(
+            StreamFrame(
+                stream_id="wear",
+                channel_id="cam.rgb",
+                mono_ns=0,
+                wall_utc_ns=_BASE_WALL_NS,
+                media_type="image/jpeg",
+                payload=b"frame-0",
+            )
+        )
+        mem.ingest_frame(
+            StreamFrame(
+                stream_id="wear",
+                channel_id="cam.rgb",
+                mono_ns=3_000_000_000,
+                wall_utc_ns=_BASE_WALL_NS + 3_000_000_000,
+                media_type="image/jpeg",
+                payload=b"frame-1",
+                metadata={
+                    "prev_patch": prev_patch.tolist(),
+                    "curr_patch": curr_patch.tolist(),
+                },
+            )
+        )
+        assert mem._evidence_axis.list_spans() == ()
+
+
+def test_e2e_p1_c_standalone_custom_answer_single_call(tmp_path: Path) -> None:
+    class _CustomAnswerObj:
+        def __init__(self, answer: str, abstained: bool) -> None:
+            self.answer = answer
+            self.abstained = abstained
+
+    class _CustomGenPlugin:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.abstain_next = False
+            self._manifest = PluginManifest(
+                plugin_id="ext.custom_gen_p1c",
+                version="1.0.0",
+                capabilities=frozenset({"generation.answer"}),
+                accepted_media_types=frozenset({"text/*"}),
+                trigger_tiers=frozenset({"lazy_read_time"}),
+                isolation="inline",
+                role="generation",
+            )
+
+        @property
+        def manifest(self) -> PluginManifest:
+            return self._manifest
+
+        def generate(
+            self,
+            prompt: object,
+            hits: Sequence[object],
+            *,
+            answer_policy: str = "strict",
+        ) -> _CustomAnswerObj:
+            del prompt, hits, answer_policy
+            self.calls += 1
+            if self.abstain_next:
+                return _CustomAnswerObj("Insufficient context.", True)
+            return _CustomAnswerObj("Custom grounded answer.", False)
+
+        def close(self) -> None:
+            return None
+
+    custom_gen = _CustomGenPlugin()
+    with Memory.from_plugins(
+        tmp_path / "p1_c_custom",
+        plugins=MemoryPlugins(plugins=(_StandaloneEmbeddingPlugin(), custom_gen)),
+        settings=MemorySettings(enable_default_plugins=False),
+    ) as mem:
+        mem.add("alpha calibration wrench")
+        res1 = mem.ask("alpha calibration")
+        assert custom_gen.calls == 1
+        assert res1.answer == "Custom grounded answer."
+        assert res1.abstained is False
+
+        custom_gen.abstain_next = True
+        res2 = mem.ask("alpha calibration")
+        assert custom_gen.calls == 2
+        assert res2.abstained is True
+
+
+def test_e2e_p1_c_early_close_half_open_breaker(tmp_path: Path) -> None:
+    class _HalfOpenStreamAnswerer:
+        def __init__(self) -> None:
+            self.fail = True
+
+        @property
+        def generation_capabilities(self) -> frozenset[Modality]:
+            return frozenset({Modality.TEXT})
+
+        def answer(
+            self,
+            question: ModelInput,
+            hits: Sequence[SearchHit],
+            *,
+            answer_policy: AnswerPolicy = "strict",
+            exhaustive: bool = False,
+        ) -> AnswerResult:
+            del question, hits, answer_policy, exhaustive
+            raise AssertionError("streaming path should be selected")
+
+        def stream_answer(
+            self,
+            question: ModelInput,
+            hits: Sequence[SearchHit],
+            *,
+            answer_policy: AnswerPolicy = "strict",
+            exhaustive: bool = False,
+        ) -> Generator[str, None, AnswerResult]:
+            del question, answer_policy, exhaustive
+            if self.fail:
+                raise ModelError("stream boom", reason="model_failed", stage="generate")
+            yield "partial"
+            return AnswerResult(answer="partial", hits=tuple(hits))
+
+        def close(self) -> None:
+            return None
+
+    stream_ans = _HalfOpenStreamAnswerer()
+    with Memory(
+        tmp_path / "p1_c_half_open",
+        embedder=_KeywordVecEmbedder(),
+        answerer=stream_ans,
+        settings=MemorySettings(enable_default_plugins=False),
+    ) as mem_stream:
+        mem_stream.add("alpha calibration wrench")
+        for _ in range(3):
+            with pytest.raises(ModelError):
+                mem_stream.ask("alpha calibration")
+        breaker = mem_stream._plugin_runtime._plugins["sensemem.model.generation"].breaker
+        breaker._cooldown_ns = 1_000_000
+        time.sleep(0.005)
+
+        stream_ans.fail = False
+        gen = mem_stream.ask_stream("alpha calibration")
+        chunk = next(gen)
+        assert chunk.text == "partial"
+        gen.close()
+
+        snap_after_close = mem_stream.plugin_breaker("sensemem.model.generation")
+        assert snap_after_close is not None and snap_after_close.state == "open"
+        assert breaker._probe_in_flight is False
+
+        time.sleep(0.005)
+        recovered = mem_stream.ask("alpha calibration")
+        assert recovered.answer == "partial"
+        snap_recovered = mem_stream.plugin_breaker("sensemem.model.generation")
+        assert snap_recovered is not None and snap_recovered.state == "closed"
+
+
+def test_e2e_p1_d_router_fixpoint_and_face_identities_redaction(tmp_path: Path) -> None:
+    class _FaceAndScenePlugin:
+        @property
+        def manifest(self) -> PluginManifest:
+            return PluginManifest(
+                plugin_id="ext.p1d_views",
+                version="1.0.0",
+                capabilities=frozenset({"p1d.views"}),
+                accepted_media_types=frozenset({"image/*"}),
+                trigger_tiers=frozenset({"seal_time"}),
+                isolation="inline",
+            )
+
+        def process(self, tier: TriggerTier, plugin_input: PluginInput) -> PluginOutput:
+            del tier
+            return PluginOutput(
+                derived_views=(
+                    PluginDerivedView(
+                        kind="face_identities",
+                        text="face_1 is Lin",
+                        evidence_refs=(plugin_input.span_id,),
+                    ),
+                    PluginDerivedView(
+                        kind="visual_description",
+                        text="Lin picked up the green notebook",
+                        evidence_refs=(plugin_input.span_id,),
+                    ),
+                )
+            )
+
+        def close(self) -> None:
+            return None
+
+    remote_backend = _RemoteRecordingAnswerer()
+    router = GenerationRouter([remote_backend])
+    with Memory(
+        tmp_path / "p1_d_redact",
+        embedder=_KeywordVecEmbedder(),
+        answerer=router,
+        stream_plugins=(_FaceAndScenePlugin(),),
+        settings=MemorySettings(
+            enable_default_plugins=False,
+            auto_span_segmentation=False,
+            redact_biometrics_for_remote=True,
+        ),
+    ) as mem:
+        mem.ingest_frame(
+            StreamFrame(
+                stream_id="cam",
+                channel_id="cam.rgb",
+                mono_ns=1_000_000,
+                wall_utc_ns=_BASE_WALL_NS + 1_000_000,
+                media_type="image/jpeg",
+                payload=b"sp1",
+            )
+        )
+        mem.seal_evidence_span("cam", 1_000_000, 2_000_000, span_id="sp_d1", run_plugins=True)
+        mem.ingest_frame(
+            StreamFrame(
+                stream_id="cam",
+                channel_id="cam.rgb",
+                mono_ns=4_000_000,
+                wall_utc_ns=_BASE_WALL_NS + 4_000_000,
+                media_type="image/jpeg",
+                payload=b"sp2",
+            )
+        )
+        mem.seal_evidence_span("cam", 4_000_000, 5_000_000, span_id="sp_d2", run_plugins=False)
+
+        mem._claim_graph.append_claims(
+            "sensemem.builtin.face",
+            "1.0.0",
+            [
+                ClaimDraft(
+                    kind="identity_binding",
+                    subject_id="face_1",
+                    predicate="face_observed",
+                    object_value={"entity_id": "face_1"},
+                    confidence=0.95,
+                    evidence_refs=("sp_d1",),
+                    valid_from_ns=1_000_000,
+                )
+            ],
+        )
+        mem._claim_graph.append_claims(
+            "sensemem.builtin.identity_linker",
+            "1.0.0",
+            [
+                ClaimDraft(
+                    kind="identity_binding",
+                    subject_id="face_1",
+                    predicate="same_as",
+                    object_value={"target": "voice_1"},
+                    confidence=0.95,
+                    evidence_refs=("sp_d2",),
+                    valid_from_ns=4_000_000,
+                ),
+                ClaimDraft(
+                    kind="entity_label",
+                    subject_id="voice_1",
+                    predicate="label",
+                    object_value={"name": "Lin"},
+                    confidence=0.95,
+                    evidence_refs=("sp_d2",),
+                    valid_from_ns=4_000_000,
+                ),
+            ],
+        )
+
+        ans = mem.ask("green notebook", memory_type=MemoryCategory.EPISODIC)
+        assert ans.answer == "Lab entry recorded."
+        assert len(remote_backend.seen_hits) == 1
+        delivered = remote_backend.seen_hits[0][0]
+        assert "Lin" not in delivered.content
+        assert "[person_redacted]" in delivered.content
+        assert [dv.kind for dv in delivered.derived_views] == ["visual_description"]
+        assert [dv.text for dv in delivered.derived_views] == [
+            "[person_redacted] picked up the green notebook"
+        ]
+
+
+def test_e2e_p1_e_symmetric_contradiction_retracts_label_without_rebinding(
+    tmp_path: Path,
+) -> None:
+    with Memory(
+        tmp_path / "p1_e_contradiction",
+        settings=MemorySettings(enable_default_plugins=False, auto_span_segmentation=False),
+    ) as mem:
+        linker = CrossModalIdentityPlugin()
+        mem.register_plugin(linker)
+        graph = mem._claim_graph
+
+        mem.ingest_frame(
+            StreamFrame(
+                stream_id="cam",
+                channel_id="cam.rgb",
+                mono_ns=1_000_000_000,
+                wall_utc_ns=_BASE_WALL_NS + 1_000_000_000,
+                media_type="image/jpeg",
+                payload=b"alice",
+            )
+        )
+        mem.seal_evidence_span(
+            "cam", 1_000_000_000, 2_000_000_000, span_id="sp_e1", run_plugins=False
+        )
+        graph.append_claims(
+            "sensemem.builtin.face",
+            "1.0.0",
+            [
+                ClaimDraft(
+                    kind="identity_binding",
+                    subject_id="face_alice",
+                    predicate="face_observed",
+                    object_value={"entity_id": "face_alice", "mouth_activity": 0.90},
+                    confidence=0.95,
+                    evidence_refs=("sp_e1",),
+                    valid_from_ns=1_000_000_000,
+                    valid_until_ns=2_000_000_000,
+                )
+            ],
+        )
+        graph.append_claims(
+            "sensemem.builtin.voiceprint",
+            "1.0.0",
+            [
+                ClaimDraft(
+                    kind="identity_binding",
+                    subject_id="voice_v1",
+                    predicate="voice_observed",
+                    object_value={"entity_id": "voice_v1"},
+                    confidence=0.94,
+                    evidence_refs=("sp_e1",),
+                    valid_from_ns=1_000_000_000,
+                    valid_until_ns=2_000_000_000,
+                )
+            ],
+        )
+        graph.append_claims(
+            "sensemem.builtin.asr",
+            "1.0.0",
+            [
+                ClaimDraft(
+                    kind="speech_transcript",
+                    subject_id="sp_e1",
+                    predicate="speech_transcript",
+                    object_value={"text": "Hi, my name is Alice"},
+                    confidence=0.93,
+                    evidence_refs=("sp_e1",),
+                    valid_from_ns=1_000_000_000,
+                    valid_until_ns=2_000_000_000,
+                )
+            ],
+        )
+        assert mem.run_plugin_on_span(linker.manifest.plugin_id, "sp_e1").ok
+        alice_lbl = mem.claim_view("face_alice", "label")
+        assert isinstance(alice_lbl, Mapping) and alice_lbl["name"] == "Alice"
+
+        # Span 2 (5s later): face_bob + voice_v1 retracts face_alice's same_as & label WITHOUT binding "Alice" to face_bob.
+        mem.ingest_frame(
+            StreamFrame(
+                stream_id="cam",
+                channel_id="cam.rgb",
+                mono_ns=5_000_000_000,
+                wall_utc_ns=_BASE_WALL_NS + 5_000_000_000,
+                media_type="image/jpeg",
+                payload=b"bob",
+            )
+        )
+        mem.seal_evidence_span(
+            "cam", 5_000_000_000, 6_000_000_000, span_id="sp_e2", run_plugins=False
+        )
+        graph.append_claims(
+            "sensemem.builtin.face",
+            "1.0.0",
+            [
+                ClaimDraft(
+                    kind="identity_binding",
+                    subject_id="face_bob",
+                    predicate="face_observed",
+                    object_value={"entity_id": "face_bob", "mouth_activity": 0.90},
+                    confidence=0.96,
+                    evidence_refs=("sp_e2",),
+                    valid_from_ns=5_000_000_000,
+                    valid_until_ns=6_000_000_000,
+                )
+            ],
+        )
+        graph.append_claims(
+            "sensemem.builtin.voiceprint",
+            "1.0.0",
+            [
+                ClaimDraft(
+                    kind="identity_binding",
+                    subject_id="voice_v1",
+                    predicate="voice_observed",
+                    object_value={"entity_id": "voice_v1"},
+                    confidence=0.94,
+                    evidence_refs=("sp_e2",),
+                    valid_from_ns=5_000_000_000,
+                    valid_until_ns=6_000_000_000,
+                )
+            ],
+        )
+        assert mem.run_plugin_on_span(linker.manifest.plugin_id, "sp_e2").ok
+
+        assert mem.claim_view("face_alice", "label") is None
+        assert mem.claim_view("face_bob", "label") is None
+        assert mem.query_claims(kind="entity_label", subject_id="face_bob", status="active") == ()
+        clusters = [
+            set(c["members"]) for c in mem.entity_clusters() if isinstance(c["members"], list)
+        ]
+        assert {"face_bob", "voice_v1"} in clusters
+        assert {"face_alice"} in clusters

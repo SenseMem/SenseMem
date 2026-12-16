@@ -166,7 +166,8 @@ The remaining Python operations use the SDK, CLI, or REST routes:
 | `add_many` | Call `remember` per observation, or use SDK `add_many`, CLI `add-many`, or REST `POST /v1/memories/batch`. |
 | `ingest_frame`, `flush_evidence`, `seal_evidence_span`, `load_evidence_window`, `evidence_clock_report` | Dual-clock stream ingestion and window reads stay on SDK, CLI, or REST `/v1/streams/*` and `/v1/spans/seal`. |
 | `inject_counter_evidence`, `revoke_plugin_claims`, `plugin_breaker`, `run_plugin_on_span` | Claim revocation and explicit breaker/span execution stay on SDK, CLI, or REST. |
-| `register_plugin`, `register_read_policy`, `unregister_plugin`, `run_plugin` | Host-process Python plugin registration stays on the Python SDK. |
+| `register_plugin`, `register_read_policy`, `unregister_plugin`, `run_plugin`, `discover_mcp_plugins`, `attach_mcp_discovery` | Host-process Python plugin registration and MCP capability discovery stay on the Python SDK. |
+| `configure_channel_backpressure`, `backpressure_stats` | Host-local `EvidenceAxis` backpressure policy and queue telemetry stay on the Python SDK. |
 | `ask_stream` | Use `ask` for a completed answer or SDK/REST `/v1/ask/stream` for incremental delivery. |
 | `reindex`, `optimize` | Run index maintenance through the SDK, CLI, or REST `/v1/reindex` and `/v1/optimize`. |
 

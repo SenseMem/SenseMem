@@ -112,7 +112,6 @@ _TUNING: tuple[str, ...] = (
 _STDIN = "-"
 _TRIGGER_TIERS: tuple[TriggerTier, ...] = (
     "hot_path",
-    "boundary",
     "seal_time",
     "idle_backfill",
     "lazy_read_time",

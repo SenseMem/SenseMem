@@ -305,6 +305,8 @@ class PluginManifestResponse(_ResponseModel):
     embedding_space_id: str | None = None
     max_standby: int = 0
     role: PluginRole = "stream"
+    depends_on_capabilities: tuple[str, ...] = ()
+    produces_predicates: tuple[str, ...] = ()
 
 
 class PluginManifestListResponse(_ResponseModel):
@@ -475,6 +477,8 @@ def plugin_manifest_response(manifest: PluginManifest) -> PluginManifestResponse
         embedding_space_id=manifest.embedding_space_id,
         max_standby=manifest.max_standby,
         role=manifest.role,
+        depends_on_capabilities=tuple(sorted(manifest.depends_on_capabilities)),
+        produces_predicates=tuple(sorted(manifest.produces_predicates)),
     )
 
 

@@ -155,6 +155,8 @@ CREATE TABLE claims (
 CREATE INDEX claims_plugin_idx ON claims (plugin_id, plugin_version, status);
 CREATE INDEX claims_key_idx ON claims (subject_id, predicate, status, valid_from_ns);
 CREATE INDEX claims_kind_valid_idx ON claims (kind, status, valid_from_ns, valid_until_ns);
+CREATE INDEX claims_status_valid_idx ON claims (status, valid_from_ns, valid_until_ns);
+CREATE INDEX claims_predicate_status_valid_idx ON claims (predicate, status, valid_from_ns, valid_until_ns);
 CREATE INDEX claims_epoch_idx ON claims (epoch);
 
 CREATE TABLE claim_edges (

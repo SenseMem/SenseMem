@@ -8,9 +8,11 @@ import os
 import signal
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import suppress
+from contextvars import copy_context
 from multiprocessing.connection import Connection
 from multiprocessing.context import SpawnProcess
 from typing import TypeVar, cast
@@ -25,6 +27,7 @@ from sensemem.plugin_abi import (
     DeviceProfileConfig,
     EmbeddingPlugin,
     GenerationPlugin,
+    IsolationMode,
     OmniPlugin,
     PluginExecutionResult,
     PluginInput,
@@ -41,7 +44,27 @@ from sensemem.plugin_abi import (
 
 _MP_CTX = multiprocessing.get_context("spawn")
 _PLUGIN_ROLES = frozenset({"stream", "read_policy", "embedding", "generation"})
+_ItemT = TypeVar("_ItemT")
 _T = TypeVar("_T")
+
+
+def run_wave_tasks(
+    items: Sequence[_ItemT],
+    task: Callable[[_ItemT], _T],
+    *,
+    max_workers: int | None = None,
+) -> tuple[_T, ...]:
+    """Execute independent wave tasks concurrently while preserving deterministic item order."""
+    if max_workers is not None:
+        positive_int(max_workers, "max_workers")
+    if not items:
+        return ()
+    workers = len(items) if max_workers is None else min(len(items), max_workers)
+    if workers <= 1:
+        return tuple(task(item) for item in items)
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="sensemem-wave") as pool:
+        futures = [pool.submit(copy_context().run, task, item) for item in items]
+        return tuple(future.result() for future in futures)
 
 
 def _plugin_worker_loop(conn: Connection, plugin: RuntimePlugin) -> None:
@@ -276,8 +299,19 @@ class _ProcessExecutor:
         self._lock = threading.Lock()
         self._closed = False
         self._replenish_scheduled = False
-        self._primary: _WorkerHandle | None = _WorkerHandle(plugin)
-        self._standby: _WorkerHandle | None = _WorkerHandle(plugin) if max_standby > 0 else None
+        self._primary: _WorkerHandle | None = None
+        self._standby: deque[_WorkerHandle] = deque()
+        try:
+            self._primary = _WorkerHandle(plugin)
+            for _ in range(max_standby):
+                self._standby.append(_WorkerHandle(plugin))
+        except Exception:
+            if self._primary is not None:
+                self._primary.close()
+                self._primary = None
+            while self._standby:
+                self._standby.popleft().close()
+            raise
         self._replenish_pool: ThreadPoolExecutor | None = (
             ThreadPoolExecutor(max_workers=1, thread_name_prefix="sensemem-standby")
             if max_standby > 0
@@ -288,10 +322,12 @@ class _ProcessExecutor:
         if self._closed or self._max_standby <= 0:
             self._replenish_scheduled = False
             return None
-        if self._primary is not None and self._standby is not None:
-            self._replenish_scheduled = False
-            return None
-        return "primary" if self._primary is None else "standby"
+        if self._primary is None:
+            return "primary"
+        if len(self._standby) < self._max_standby:
+            return "standby"
+        self._replenish_scheduled = False
+        return None
 
     def _install_handle_locked(self, target: str, handle: _WorkerHandle) -> _WorkerHandle | None:
         if self._closed:
@@ -300,8 +336,8 @@ class _ProcessExecutor:
         if target == "primary" and self._primary is None:
             self._primary = handle
             return None
-        if self._standby is None and self._max_standby > 0:
-            self._standby = handle
+        if len(self._standby) < self._max_standby:
+            self._standby.append(handle)
             return None
         self._replenish_scheduled = False
         return handle
@@ -335,19 +371,18 @@ class _ProcessExecutor:
             or self._max_standby <= 0
             or self._replenish_pool is None
             or self._replenish_scheduled
-            or (self._primary is not None and self._standby is not None)
+            or (self._primary is not None and len(self._standby) >= self._max_standby)
         ):
             return None
         self._replenish_scheduled = True
         return self._replenish_pool
 
     def _promote_standby_locked(self) -> None:
-        self._primary = self._standby
-        self._standby = None
+        self._primary = self._standby.popleft() if self._standby else None
 
     def _ensure_primary_locked(self) -> _WorkerHandle:
         if self._primary is None:
-            if self._standby is not None:
+            if self._standby:
                 self._promote_standby_locked()
             else:
                 self._primary = _WorkerHandle(self._plugin)
@@ -388,12 +423,12 @@ class _ProcessExecutor:
             pool = self._replenish_pool
             self._replenish_pool = None
             primary = self._primary
-            standby = self._standby
+            standbys = tuple(self._standby)
             self._primary = None
-            self._standby = None
+            self._standby.clear()
         if primary is not None:
             primary.close()
-        if standby is not None:
+        for standby in standbys:
             standby.close()
         if pool is not None:
             pool.shutdown(wait=True)
@@ -493,22 +528,24 @@ class _RegisteredPlugin:
         *,
         plugin: RuntimePlugin,
         breaker: _CircuitBreaker,
+        isolation: IsolationMode,
         max_standby: int,
     ) -> None:
         self.plugin = plugin
         self.manifest = plugin.manifest
         self.breaker = breaker
+        self._isolation: IsolationMode = isolation
         self._pool: ThreadPoolExecutor | None = (
             ThreadPoolExecutor(
                 max_workers=self.manifest.max_concurrency,
                 thread_name_prefix=f"sensemem-{self.manifest.plugin_id}",
             )
-            if self.manifest.isolation == "thread"
+            if self._isolation == "thread"
             else None
         )
         self._proc_exec: _ProcessExecutor | None = (
             _ProcessExecutor(plugin, max_standby=max_standby)
-            if self.manifest.isolation == "process"
+            if self._isolation == "process"
             else None
         )
         self._lifecycle_lock = threading.Lock()
@@ -524,7 +561,9 @@ class _RegisteredPlugin:
             tier=tier,
             inline_fn=lambda: stream_plugin.process(tier, plugin_input),
             worker_msg=("stream", tier, plugin_input),
-            validator=lambda payload: validate_plugin_output(payload, plugin_input),
+            validator=lambda payload: validate_plugin_output(
+                payload, plugin_input, plugin_id=self.manifest.plugin_id
+            ),
         )
         return result
 
@@ -639,14 +678,14 @@ class _RegisteredPlugin:
         self, *, inline_fn: Callable[[], object], worker_msg: object
     ) -> tuple[str, object, bool]:
         timeout_s = self.manifest.timeout_ms / 1_000.0
-        if self.manifest.isolation == "inline":
+        if self._isolation == "inline":
             if self._is_closed():
                 return "unregistered", "plugin was unregistered", False
             try:
                 return "ok", inline_fn(), False
             except Exception as error:
                 return "error", f"{type(error).__name__}: {error}", False
-        if self.manifest.isolation == "thread":
+        if self._isolation == "thread":
             with self._lifecycle_lock:
                 if self._closed or self._pool is None:
                     return "unregistered", "plugin was unregistered", False
@@ -834,11 +873,22 @@ class PluginRuntime:
                 cooldown_ns=self._cooldown_ns,
             )
             standby = (
-                manifest.max_standby if manifest.max_standby > 0 else self._profile.max_standby
+                min(manifest.max_standby, self._profile.max_standby)
+                if manifest.max_standby > 0
+                else self._profile.max_standby
             )
+            effective_isolation: IsolationMode = manifest.isolation
+            if (
+                self._profile.profile == "glasses"
+                and self._profile.default_isolation == "thread"
+                and self._profile.max_standby == 0
+                and manifest.isolation == "process"
+            ):
+                effective_isolation = self._profile.default_isolation
             new_entry = _RegisteredPlugin(
                 plugin=plugin,
                 breaker=breaker,
+                isolation=effective_isolation,
                 max_standby=standby,
             )
             previous = self._plugins.pop(manifest.plugin_id, None)
@@ -945,6 +995,58 @@ class PluginRuntime:
             return entry.breaker.snapshot()
         return self._store.load_breaker(pid)
 
+    def check_breaker(
+        self, plugin_id: str, *, tier: TriggerTier = "lazy_read_time"
+    ) -> PluginExecutionResult | None:
+        """Return a circuit_open failure result when blocked, or None when allowed."""
+        pid = nonempty_text(plugin_id, "plugin_id")
+        with self._lock:
+            entry = self._plugins.get(pid)
+        if entry is None:
+            return None
+        allowed, status = entry.breaker.allow(time.time_ns())
+        if allowed:
+            return None
+        return PluginExecutionResult(
+            plugin_id=entry.manifest.plugin_id,
+            version=entry.manifest.version,
+            tier=tier,
+            ok=False,
+            output=None,
+            error_code="circuit_open",
+            error_detail="plugin circuit breaker is open",
+            elapsed_ms=0.0,
+            breaker_state=status,
+        )
+
+    def record_breaker_outcome(
+        self,
+        plugin_id: str,
+        *,
+        ok: bool,
+        timed_out: bool = False,
+        elapsed_ms: float = 0.0,
+    ) -> BreakerSnapshot | None:
+        """Record an external/streaming execution outcome in the persisted CircuitBreaker."""
+        pid = nonempty_text(plugin_id, "plugin_id")
+        if (
+            isinstance(elapsed_ms, bool)
+            or not isinstance(elapsed_ms, int | float)
+            or not math.isfinite(elapsed_ms)
+            or elapsed_ms < 0.0
+        ):
+            raise ValidationError("elapsed_ms must be a non-negative finite number")
+        with self._lock:
+            entry = self._plugins.get(pid)
+        if entry is None:
+            return None
+        return entry.breaker.record(
+            ok=bool(ok),
+            timed_out=bool(timed_out),
+            elapsed_ms=float(elapsed_ms),
+            now_ns=time.time_ns(),
+        )
+
     def _lookup_for_invoke(
         self,
         plugin_id: str,
@@ -1001,6 +1103,23 @@ class PluginRuntime:
             return error_result
         assert entry is not None
         return entry.invoke(tier, plugin_input)
+
+    def invoke_wave(
+        self,
+        manifests: Sequence[PluginManifest],
+        tier: TriggerTier,
+        input_factory: Callable[[PluginManifest], PluginInput],
+        *,
+        max_workers: int | None = None,
+    ) -> tuple[PluginExecutionResult, ...]:
+        """Invoke a dependency-independent wave concurrently while preserving manifest order."""
+        if isinstance(manifests, str | bytes) or not isinstance(manifests, Sequence):
+            raise ValidationError("manifests must be a sequence of PluginManifest")
+        return run_wave_tasks(
+            manifests,
+            lambda manifest: self.invoke(manifest.plugin_id, tier, input_factory(manifest)),
+            max_workers=max_workers,
+        )
 
     def invoke_read_policy(
         self,

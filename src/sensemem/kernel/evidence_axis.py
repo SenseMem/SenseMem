@@ -51,6 +51,23 @@ _MAD_NORMAL_SCALE = 1.4826
 _NOISE_FLOOR_FRACTION = 0.05
 _GAIN_MIN = 0.25
 _GAIN_MAX = 4.0
+_WAL_BATCH_LIMIT = 64
+_AUDIO_SILENCE_CUT_NS = 800_000_000
+_AUDIO_RMS_THRESHOLD = 0.01
+_GYRO_GATE_RAD_S = 2.5
+_HARD_SURPRISE_THRESHOLD = 5.0
+_PCM16_MEDIA_TYPES: frozenset[str] = frozenset(
+    {
+        "audio/pcm",
+        "audio/pcm16",
+        "audio/l16",
+        "audio/raw",
+        "audio/x-raw",
+        "audio/wav",
+        "audio/x-wav",
+        "audio/wave",
+    }
+)
 
 
 @dataclass(slots=True)
@@ -338,12 +355,22 @@ class EvidenceAxis:
         self._seq_counter = 0
         self._sensor_buffers: dict[tuple[str, str], _ChannelBuffer] = {}
         self._pending_blobs: dict[str, list[_PendingBlobRef]] = {}
-        self._channel_policies: dict[tuple[str, str], BackpressurePolicy] = {}
-        self._ensured_channels: set[tuple[str, str]] = set()
+        self._channel_policies: dict[tuple[str, str], BackpressurePolicy] = {
+            key: _validate_backpressure_policy(policy)
+            for key, policy in store.load_channel_policies().items()
+        }
+        self._configured_policies_wal: dict[tuple[str, str], BackpressurePolicy] = dict(
+            self._channel_policies
+        )
+        self._ensured_channels: dict[tuple[str, str], BackpressurePolicy] = {}
         self._wal_cond = threading.Condition()
         self._wal_queue: deque[_WalDataItem] = deque()
         self._control_queue: deque[_WalClockOffsetItem] = deque()
         self._in_flight_writes = 0
+        self._in_flight_control = 0
+        self._pending_spill_waiters = 0
+        self._next_spill_ticket = 0
+        self._spill_tickets: deque[int] = deque()
         self._worker_stopping = False
         self._closed = False
         self._wal_error: Exception | None = None
@@ -370,6 +397,10 @@ class EvidenceAxis:
         validated = _validate_backpressure_policy(policy)
         with self._lock:
             self._channel_policies[(sid, cid)] = validated
+            with self._wal_cond:
+                self._configured_policies_wal[(sid, cid)] = validated
+                self._ensured_channels.pop((sid, cid), None)
+            self._store.update_channel_backpressure(sid, cid, validated)
 
     def backpressure_stats(self) -> dict[str, int]:
         """Return backpressure drop, spill, and pending async WAL write counts."""
@@ -388,17 +419,41 @@ class EvidenceAxis:
             return configured
         return _default_backpressure_policy(media_type, channel_id)
 
-    def _execute_wal_item(
-        self, item: _WalDataItem | _WalClockOffsetItem
-    ) -> tuple[_PendingBlobRef | None, str | None, int, bool, bool]:
-        if isinstance(item, _WalClockOffsetItem):
-            self._store.record_clock_offset(item.stream_id, item.mono_ns, item.offset_ns)
-            return None, None, -1, False, False
-        if isinstance(item, _WalBlobItem):
-            blob_ref = self._write_blob_item(item)
-            return blob_ref, item.stream_id, item.mono_end_ns, True, False
-        self._write_chunk_item(item)
-        return None, item.stream_id, item.chunk.mono_end_ns, False, True
+    def _commit_wal_batch(
+        self,
+        batch: Sequence[_WalDataItem | _WalClockOffsetItem],
+    ) -> tuple[list[tuple[_PendingBlobRef | None, str | None, int, bool, bool]], Exception | None]:
+        outcomes: list[tuple[_PendingBlobRef | None, str | None, int, bool, bool]] = []
+        idx = 0
+        count = len(batch)
+        try:
+            while idx < count:
+                item = batch[idx]
+                if isinstance(item, _WalClockOffsetItem):
+                    self._store.record_clock_offset(item.stream_id, item.mono_ns, item.offset_ns)
+                    outcomes.append((None, None, -1, False, False))
+                    idx += 1
+                    continue
+                if isinstance(item, _WalBlobItem):
+                    blob_ref = self._write_blob_item(item)
+                    outcomes.append((blob_ref, item.stream_id, item.mono_end_ns, True, False))
+                    idx += 1
+                    continue
+                chunk_run: list[_WalChunkItem] = []
+                while idx < count:
+                    candidate = batch[idx]
+                    if not isinstance(candidate, _WalChunkItem):
+                        break
+                    chunk_run.append(candidate)
+                    idx += 1
+                self._write_chunk_batch(chunk_run)
+                for chunk_item in chunk_run:
+                    outcomes.append(
+                        (None, chunk_item.stream_id, chunk_item.chunk.mono_end_ns, False, True)
+                    )
+        except Exception as exc:
+            return outcomes, exc
+        return outcomes, None
 
     def _record_commit_locked(
         self,
@@ -422,53 +477,51 @@ class EvidenceAxis:
 
     def _wal_worker_loop(self) -> None:
         while True:
-            item: _WalDataItem | _WalClockOffsetItem
+            batch: list[_WalDataItem | _WalClockOffsetItem] = []
             with self._wal_cond:
                 while not self._control_queue and not self._wal_queue and not self._worker_stopping:
                     self._wal_cond.wait()
-                if self._control_queue:
-                    item = self._control_queue.popleft()
-                elif self._wal_queue:
-                    item = self._wal_queue.popleft()
-                else:
+                while len(batch) < _WAL_BATCH_LIMIT and self._control_queue:
+                    batch.append(self._control_queue.popleft())
+                while len(batch) < _WAL_BATCH_LIMIT and self._wal_queue:
+                    batch.append(self._wal_queue.popleft())
+                if not batch:
                     return
-                self._in_flight_writes += 1
+                data_count = sum(1 for item in batch if not isinstance(item, _WalClockOffsetItem))
+                control_count = len(batch) - data_count
+                self._in_flight_writes += data_count
+                self._in_flight_control += control_count
 
-            error: Exception | None = None
-            outcome: tuple[_PendingBlobRef | None, str | None, int, bool, bool] = (
-                None,
-                None,
-                -1,
-                False,
-                False,
-            )
-            try:
-                outcome = self._execute_wal_item(item)
-            except Exception as exc:
-                error = exc
-            finally:
-                with self._wal_cond:
-                    if error is not None and self._wal_error is None:
-                        self._wal_error = error
-                    if error is None:
-                        blob_ref, stream_id, mono_end_ns, is_blob, is_chunk = outcome
-                        self._record_commit_locked(
-                            blob_ref=blob_ref,
-                            stream_id=stream_id,
-                            mono_end_ns=mono_end_ns,
-                            is_blob=is_blob,
-                            is_chunk=is_chunk,
-                        )
-                    self._in_flight_writes -= 1
-                    self._wal_cond.notify_all()
+            outcomes, error = self._commit_wal_batch(batch)
+            with self._wal_cond:
+                for blob_ref, stream_id, mono_end_ns, is_blob, is_chunk in outcomes:
+                    self._record_commit_locked(
+                        blob_ref=blob_ref,
+                        stream_id=stream_id,
+                        mono_end_ns=mono_end_ns,
+                        is_blob=is_blob,
+                        is_chunk=is_chunk,
+                    )
+                if error is not None and self._wal_error is None:
+                    self._wal_error = error
+                self._in_flight_writes -= data_count
+                self._in_flight_control -= control_count
+                self._wal_cond.notify_all()
 
     def _write_blob_item(self, item: _WalBlobItem) -> _PendingBlobRef:
-        self._store.ensure_channel(
-            channel_id=item.channel_id,
-            stream_id=item.stream_id,
-            media_type=item.media_type,
-            backpressure_policy=item.backpressure_policy,
-        )
+        key = (item.stream_id, item.channel_id)
+        with self._wal_cond:
+            policy = self._configured_policies_wal.get(key, item.backpressure_policy)
+            need_ensure = self._ensured_channels.get(key) != policy
+        if need_ensure:
+            self._store.ensure_channel(
+                channel_id=item.channel_id,
+                stream_id=item.stream_id,
+                media_type=item.media_type,
+                backpressure_policy=policy,
+            )
+            with self._wal_cond:
+                self._ensured_channels[key] = policy
         stored: StoredEvidenceBlob = self._store.store_blob(
             item.payload,
             media_type=item.media_type,
@@ -484,44 +537,45 @@ class EvidenceAxis:
             wall_end_ns=item.wall_corrected,
         )
 
-    def _write_chunk_item(self, item: _WalChunkItem) -> None:
-        key = (item.stream_id, item.channel_id)
+    def _write_chunk_batch(self, items: Sequence[_WalChunkItem]) -> None:
+        channels_meta: dict[
+            tuple[str, str], tuple[str, float | None, int | None, str | None, str]
+        ] = {}
+        ensured_updates: dict[tuple[str, str], BackpressurePolicy] = {}
         with self._wal_cond:
-            ensured = key in self._ensured_channels
-        if not ensured:
-            self._store.ensure_channel(
-                channel_id=item.channel_id,
-                stream_id=item.stream_id,
-                media_type=item.media_type,
-                sample_rate_hz=item.sample_rate_hz,
-                axis_count=item.axis_count,
-                dtype="float32",
-                backpressure_policy=item.backpressure_policy,
-            )
-            with self._wal_cond:
-                self._ensured_channels.add(key)
+            for item in items:
+                key = (item.stream_id, item.channel_id)
+                policy = self._configured_policies_wal.get(key, item.backpressure_policy)
+                if self._ensured_channels.get(key) != policy:
+                    channels_meta[key] = (
+                        item.media_type,
+                        item.sample_rate_hz,
+                        item.axis_count,
+                        "float32",
+                        policy,
+                    )
+                    ensured_updates[key] = policy
         self._store.append_sensor_chunks_batch(
-            (item.chunk,),
-            channels_meta={
-                key: (
-                    item.media_type,
-                    item.sample_rate_hz,
-                    item.axis_count,
-                    "float32",
-                )
-            },
+            tuple(item.chunk for item in items),
+            channels_meta=channels_meta or None,
         )
+        if ensured_updates:
+            with self._wal_cond:
+                self._ensured_channels.update(ensured_updates)
 
     def _commit_data_item_sync(self, item: _WalDataItem) -> None:
-        blob_ref, stream_id, mono_end_ns, is_blob, is_chunk = self._execute_wal_item(item)
+        outcomes, error = self._commit_wal_batch((item,))
         with self._wal_cond:
-            self._record_commit_locked(
-                blob_ref=blob_ref,
-                stream_id=stream_id,
-                mono_end_ns=mono_end_ns,
-                is_blob=is_blob,
-                is_chunk=is_chunk,
-            )
+            for blob_ref, stream_id, mono_end_ns, is_blob, is_chunk in outcomes:
+                self._record_commit_locked(
+                    blob_ref=blob_ref,
+                    stream_id=stream_id,
+                    mono_end_ns=mono_end_ns,
+                    is_blob=is_blob,
+                    is_chunk=is_chunk,
+                )
+        if error is not None:
+            raise error
 
     def _enqueue_clock_offset(self, stream_id: str, mono_ns: int, offset_ns: int) -> None:
         if not self._async_wal:
@@ -559,24 +613,13 @@ class EvidenceAxis:
                     return queued.frame_count
         return 0
 
-    def _pop_channel_items_locked(self, stream_id: str, channel_id: str) -> list[_WalDataItem]:
-        matched: list[_WalDataItem] = []
-        kept: deque[_WalDataItem] = deque()
-        for queued in self._wal_queue:
-            if queued.stream_id == stream_id and queued.channel_id == channel_id:
-                matched.append(queued)
-            else:
-                kept.append(queued)
-        self._wal_queue = kept
-        return matched
-
     def _raise_pending_wal_error_locked(self) -> None:
         if self._wal_error is not None:
             err = self._wal_error
             self._wal_error = None
             raise err
 
-    def _apply_backpressure_locked(self, item: _WalDataItem) -> list[_WalDataItem] | None:
+    def _try_backpressure_drop_locked(self, item: _WalDataItem) -> bool:
         policy = item.backpressure_policy
         if policy == "reject":
             raise StorageError(
@@ -593,53 +636,102 @@ class EvidenceAxis:
                 self._dropped_frames += dropped
             else:
                 self._dropped_frames += item.frame_count
-            return None
+            return True
         if policy == "drop_non_keyframe":
             dropped = self._drop_non_keyframe_locked(item)
             if dropped > 0:
                 self._wal_queue.append(item)
                 self._wal_cond.notify_all()
                 self._dropped_frames += dropped
-                return None
+                return True
             if not item.is_keyframe:
                 self._dropped_frames += item.frame_count
-                return None
-        spill_batch = self._pop_channel_items_locked(item.stream_id, item.channel_id)
-        spill_batch.append(item)
-        self._spilled_frames += item.frame_count
-        return spill_batch
+                return True
+        return False
+
+    def _wait_and_enqueue_wal_locked(
+        self, item: _WalDataItem, *, ticket: int | None = None
+    ) -> None:
+        while (
+            len(self._wal_queue) >= self._max_pending_writes
+            or (ticket is not None and self._spill_tickets[0] != ticket)
+            or (ticket is None and self._pending_spill_waiters > 0)
+        ):
+            self._raise_pending_wal_error_locked()
+            if self._closed or self._worker_stopping:
+                raise StorageError(
+                    "evidence axis is closed",
+                    reason="closed",
+                    stage="admission",
+                )
+            self._wal_cond.wait()
+        self._raise_pending_wal_error_locked()
+        if self._closed or self._worker_stopping:
+            raise StorageError(
+                "evidence axis is closed",
+                reason="closed",
+                stage="admission",
+            )
+        self._wal_queue.append(item)
+        self._wal_cond.notify_all()
 
     def _enqueue_or_commit(self, item: _WalDataItem, *, enforce_backpressure: bool) -> None:
         if not self._async_wal:
             self._commit_data_item_sync(item)
             return
-        if not enforce_backpressure:
-            with self._wal_cond:
-                while len(self._wal_queue) >= self._max_pending_writes:
-                    self._raise_pending_wal_error_locked()
-                    self._wal_cond.wait()
-                self._raise_pending_wal_error_locked()
-                self._wal_queue.append(item)
-                self._wal_cond.notify_all()
-            return
-
         with self._wal_cond:
             self._raise_pending_wal_error_locked()
-            if len(self._wal_queue) < self._max_pending_writes:
+            if self._closed or self._worker_stopping:
+                raise StorageError(
+                    "evidence axis is closed",
+                    reason="closed",
+                    stage="admission",
+                )
+            if len(self._wal_queue) + self._pending_spill_waiters < self._max_pending_writes:
                 self._wal_queue.append(item)
                 self._wal_cond.notify_all()
                 return
-            spill_batch = self._apply_backpressure_locked(item)
+            if not enforce_backpressure:
+                self._wait_and_enqueue_wal_locked(item)
+                return
+            if (
+                len(self._wal_queue) >= self._max_pending_writes
+                or item.backpressure_policy in ("drop_oldest", "reject")
+                or (item.backpressure_policy == "drop_non_keyframe" and not item.is_keyframe)
+            ) and self._try_backpressure_drop_locked(item):
+                return
+            self._spilled_frames += item.frame_count
+            ticket = self._next_spill_ticket
+            self._next_spill_ticket += 1
+            self._spill_tickets.append(ticket)
+            self._pending_spill_waiters += 1
 
-        if spill_batch is not None:
-            for pending in spill_batch:
-                self._commit_data_item_sync(pending)
+        # Release self._lock before waiting so flush/close/clock_report/other channels do not block.
+        self._lock.release()
+        try:
+            with self._wal_cond:
+                try:
+                    self._wait_and_enqueue_wal_locked(item, ticket=ticket)
+                finally:
+                    self._spill_tickets.remove(ticket)
+                    self._pending_spill_waiters -= 1
+                    self._wal_cond.notify_all()
+        finally:
+            self._lock.acquire()
+        if self._closed:
+            raise StorageError("evidence axis is closed", reason="closed", stage="admission")
 
     def _wait_wal_drained(self) -> None:
         if not self._async_wal:
             return
         with self._wal_cond:
-            while self._control_queue or self._wal_queue or self._in_flight_writes > 0:
+            while (
+                self._control_queue
+                or self._wal_queue
+                or self._in_flight_writes > 0
+                or self._in_flight_control > 0
+                or self._pending_spill_waiters > 0
+            ):
                 self._wal_cond.wait()
             self._raise_pending_wal_error_locked()
 
@@ -1082,10 +1174,19 @@ class EvidenceAxis:
         return self._store.get_span(span_id)
 
     def list_spans(
-        self, *, stream_id: str | None = None, limit: int = 1000
+        self,
+        *,
+        stream_id: str | None = None,
+        limit: int = 1000,
+        newest_first: bool = False,
     ) -> tuple[EventSpan, ...]:
-        """List sealed EventSpans in monotonic order."""
-        return self._store.list_spans(stream_id=stream_id, limit=limit)
+        """List sealed EventSpans in monotonic order (or newest-first when requested)."""
+        strict_bool(newest_first, "newest_first")
+        return self._store.list_spans(
+            stream_id=stream_id,
+            limit=limit,
+            newest_first=newest_first,
+        )
 
     def mark_span_consolidated(self, span_id: str) -> None:
         """Mark one sealed EventSpan as consolidated."""
@@ -1130,9 +1231,9 @@ class EvidenceAxis:
                 flush_error = exc
             finally:
                 self._closed = True
-        with self._wal_cond:
-            self._worker_stopping = True
-            self._wal_cond.notify_all()
+                with self._wal_cond:
+                    self._worker_stopping = True
+                    self._wal_cond.notify_all()
         if self._worker_thread is not None and self._worker_thread.is_alive():
             self._worker_thread.join()
         if flush_error is not None:
@@ -1179,6 +1280,96 @@ def _extract_visual_patch(frame: StreamFrame) -> NDArray[np.float32] | None:
     return None
 
 
+def _byte_histogram(payload: bytes) -> NDArray[np.float32]:
+    raw = np.frombuffer(payload, dtype=np.uint8)
+    counts = np.bincount(raw, minlength=256).astype(np.float32)
+    total = float(raw.size)
+    if total > 0.0:
+        counts /= total
+    return counts
+
+
+def _extract_imu_gyro_norm(frame: StreamFrame) -> float | None:
+    for key in ("gyro_norm_rad_s", "gyro_norm"):
+        raw = frame.metadata.get(key)
+        if (
+            not isinstance(raw, bool)
+            and isinstance(raw, int | float)
+            and math.isfinite(raw)
+            and raw >= 0.0
+        ):
+            return float(raw)
+    if frame.media_type != "sensor/imu" or frame.sample_count <= 0 or frame.axis_count <= 0:
+        return None
+    arr = np.frombuffer(frame.payload, dtype="<f4").reshape(frame.sample_count, frame.axis_count)
+    cid = frame.channel_id.lower()
+    if frame.axis_count >= 6:
+        norms = np.linalg.norm(arr[:, 3:6].astype(np.float64, copy=False), axis=1)
+    elif frame.axis_count == 3 and "gyro" in cid:
+        norms = np.linalg.norm(arr[:, :3].astype(np.float64, copy=False), axis=1)
+    elif frame.axis_count == 1 and "gyro" in cid:
+        norms = np.abs(arr[:, 0].astype(np.float64, copy=False))
+    else:
+        return None
+    finite = norms[np.isfinite(norms)]
+    return float(np.max(finite)) if finite.size > 0 else None
+
+
+def _pcm16_payload_slice(media_type: str, payload: bytes) -> bytes | None:
+    if media_type not in _PCM16_MEDIA_TYPES:
+        return None
+    if len(payload) >= 44 and payload[:4] == b"RIFF" and payload[8:12] == b"WAVE":
+        offset = 12
+        limit = len(payload)
+        while offset + 8 <= limit:
+            chunk_id = payload[offset : offset + 4]
+            chunk_size = int.from_bytes(payload[offset + 4 : offset + 8], "little")
+            data_start = offset + 8
+            if chunk_id == b"data":
+                pcm = payload[data_start : min(limit, data_start + chunk_size)]
+                usable = len(pcm) - (len(pcm) % 2)
+                return pcm[:usable] if usable >= 2 else None
+            offset = data_start + chunk_size + (chunk_size % 2)
+        pcm = payload[44:]
+        usable = len(pcm) - (len(pcm) % 2)
+        return pcm[:usable] if usable >= 2 else None
+    if len(payload) >= 2 and len(payload) % 2 == 0:
+        return payload
+    return None
+
+
+def _extract_audio_vad_active(frame: StreamFrame) -> bool | None:
+    if not frame.media_type.startswith("audio/"):
+        return None
+    if "vad_active" in frame.metadata:
+        raw_vad = frame.metadata["vad_active"]
+        if isinstance(raw_vad, bool):
+            return raw_vad
+        if isinstance(raw_vad, int) and raw_vad in (0, 1):
+            return bool(raw_vad)
+    if "audio_rms" in frame.metadata:
+        raw_rms = frame.metadata["audio_rms"]
+        if (
+            not isinstance(raw_rms, bool)
+            and isinstance(raw_rms, int | float)
+            and math.isfinite(raw_rms)
+            and raw_rms >= 0.0
+        ):
+            return float(raw_rms) >= _AUDIO_RMS_THRESHOLD
+    if frame.sample_count > 0:
+        arr = np.frombuffer(frame.payload, dtype="<f4").astype(np.float64, copy=False)
+        if arr.size == 0 or not bool(np.all(np.isfinite(arr))):
+            return None
+        rms = float(np.sqrt(np.mean(arr * arr)))
+        return rms >= _AUDIO_RMS_THRESHOLD
+    pcm = _pcm16_payload_slice(frame.media_type, frame.payload)
+    if pcm is not None:
+        samples = np.frombuffer(pcm, dtype="<i2").astype(np.float64) / 32768.0
+        rms = float(np.sqrt(np.mean(samples * samples)))
+        return rms >= _AUDIO_RMS_THRESHOLD
+    return None
+
+
 def _classify_imu_mode(arr: NDArray[np.float32]) -> str | None:
     if arr.shape[0] < 2 or arr.shape[1] < 3:
         return None
@@ -1188,7 +1379,7 @@ def _classify_imu_mode(arr: NDArray[np.float32]) -> str | None:
     acc_std = float(np.std(acc_mag - float(np.mean(acc_mag))))
     acc_z_bias = float(np.mean(acc[:, 2]) - 9.81)
     gyro_peak = float(np.max(np.linalg.norm(gyro, axis=1)))
-    if gyro_peak >= 2.5:
+    if gyro_peak >= _GYRO_GATE_RAD_S:
         return None
     if acc_std < 0.35:
         return "still"
@@ -1203,11 +1394,16 @@ class _AdaptiveCutState:
     last_end_ns: int = 0
     current_mode: str | None = None
     pending_mode_change: bool = False
+    latest_gyro_norm: float = 0.0
     prev_visual_patches: dict[str, NDArray[np.float32]] = field(default_factory=dict)
+    prev_visual_hists: dict[str, NDArray[np.float32]] = field(default_factory=dict)
+    audio_was_active: bool = False
+    audio_silence_start_ns: int | None = None
+    pending_audio_silence_cut: bool = False
 
 
 class AdaptiveSpanCutter:
-    """Adaptive window cutter driven by visual surprise, IMU mode shifts, and max duration."""
+    """Adaptive window cutter driven by visual surprise, IMU mode shifts, audio VAD, and max duration."""
 
     def __init__(
         self,
@@ -1228,22 +1424,43 @@ class AdaptiveSpanCutter:
         self._lock = threading.Lock()
         self._streams: dict[str, _AdaptiveCutState] = {}
 
+    def is_gyro_shaking(self, stream_id: str) -> bool:
+        """Return whether the stream's latest IMU gyro norm meets or exceeds the shake gate."""
+        sid = nonempty_text(stream_id, "stream_id")
+        with self._lock:
+            state = self._streams.get(sid)
+            return state is not None and state.latest_gyro_norm >= _GYRO_GATE_RAD_S
+
     def _detect_hard_spike(
         self,
         state: _AdaptiveCutState,
         frame: StreamFrame,
         surprise_signal: float | None,
     ) -> bool:
-        if surprise_signal is not None and surprise_signal > 5.0:
-            return True
         patch = _extract_visual_patch(frame)
-        if patch is None:
+        prev_patch: NDArray[np.float32] | None = None
+        prev_hist: NDArray[np.float32] | None = None
+        hist: NDArray[np.float32] | None = None
+        if patch is not None:
+            prev_patch = state.prev_visual_patches.get(frame.channel_id)
+            state.prev_visual_patches[frame.channel_id] = patch
+        elif frame.media_type.startswith("image/") and frame.sample_count == 0:
+            hist = _byte_histogram(frame.payload)
+            prev_hist = state.prev_visual_hists.get(frame.channel_id)
+            state.prev_visual_hists[frame.channel_id] = hist
+
+        if state.latest_gyro_norm >= _GYRO_GATE_RAD_S:
             return False
-        prev_patch = state.prev_visual_patches.get(frame.channel_id)
-        state.prev_visual_patches[frame.channel_id] = patch
-        if prev_patch is None or prev_patch.shape != patch.shape:
+        if surprise_signal is not None and surprise_signal > _HARD_SURPRISE_THRESHOLD:
+            return True
+        if patch is not None:
+            if prev_patch is not None and prev_patch.shape == patch.shape:
+                return _compute_visual_z_score(prev_patch, patch) > self._visual_z_threshold
             return False
-        return _compute_visual_z_score(prev_patch, patch) > self._visual_z_threshold
+        if hist is not None and prev_hist is not None:
+            l1_diff = float(np.sum(np.abs(hist - prev_hist)))
+            return (l1_diff * 16.0) > self._visual_z_threshold
+        return False
 
     def _update_imu_mode(self, state: _AdaptiveCutState, frame: StreamFrame) -> None:
         if frame.media_type != "sensor/imu" or frame.sample_count < 2 or frame.axis_count < 3:
@@ -1259,6 +1476,22 @@ class AdaptiveSpanCutter:
         elif mode != state.current_mode:
             state.pending_mode_change = True
             state.current_mode = mode
+
+    def _update_audio_vad(self, state: _AdaptiveCutState, frame: StreamFrame, end_ns: int) -> None:
+        active = _extract_audio_vad_active(frame)
+        if active is None:
+            return
+        if active:
+            state.audio_was_active = True
+            state.audio_silence_start_ns = None
+            state.pending_audio_silence_cut = False
+            return
+        if not state.audio_was_active:
+            return
+        if state.audio_silence_start_ns is None:
+            state.audio_silence_start_ns = frame.mono_ns
+        if end_ns - state.audio_silence_start_ns >= _AUDIO_SILENCE_CUT_NS:
+            state.pending_audio_silence_cut = True
 
     def observe(
         self, frame: StreamFrame, *, surprise_signal: float | None = None
@@ -1277,6 +1510,7 @@ class AdaptiveSpanCutter:
             validated_surprise = float(surprise_signal)
 
         end_ns = frame.mono_ns if frame.mono_end_ns is None else frame.mono_end_ns
+        gyro_norm = _extract_imu_gyro_norm(frame)
         with self._lock:
             state = self._streams.setdefault(frame.stream_id, _AdaptiveCutState())
             if state.open_mono_ns is None:
@@ -1284,20 +1518,29 @@ class AdaptiveSpanCutter:
                 state.last_end_ns = end_ns
             else:
                 state.last_end_ns = max(state.last_end_ns, end_ns)
+            if gyro_norm is not None:
+                state.latest_gyro_norm = gyro_norm
             dt = state.last_end_ns - state.open_mono_ns
 
             hard_spike = self._detect_hard_spike(state, frame, validated_surprise)
             self._update_imu_mode(state, frame)
+            self._update_audio_vad(state, frame, end_ns)
 
             soft_min = min(self._soft_cut_min_ns, self._max_window_ns)
             should_cut = (
                 dt >= self._max_window_ns
                 or (hard_spike and dt >= self._min_window_ns)
-                or (state.pending_mode_change and dt >= soft_min)
+                or (
+                    (state.pending_mode_change or state.pending_audio_silence_cut)
+                    and dt >= soft_min
+                )
             )
             if not should_cut:
                 return None
             window = (state.open_mono_ns, state.last_end_ns)
             state.open_mono_ns = None
             state.pending_mode_change = False
+            state.pending_audio_silence_cut = False
+            state.audio_was_active = False
+            state.audio_silence_start_ns = None
             return window

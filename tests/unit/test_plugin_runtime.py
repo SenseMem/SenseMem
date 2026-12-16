@@ -36,9 +36,9 @@ from sensemem import (
 from sensemem.builtin_plugins.mcp_adapter import MCPPluginAdapter
 from sensemem.exceptions import ValidationError
 from sensemem.infrastructure.local import LocalStore
-from sensemem.kernel.plugin_runtime import PluginRuntime
+from sensemem.kernel.plugin_runtime import PluginRuntime, run_wave_tasks
 from sensemem.models.base import EmbedTask, ModelInput
-from sensemem.plugin_abi import IsolationMode, PluginRole
+from sensemem.plugin_abi import IsolationMode, PluginRole, validate_plugin_output
 
 
 class _StubEmbedder:
@@ -992,10 +992,10 @@ def test_async_standby_sigkill_and_crash_recovery_sla(tmp_path: Path) -> None:
             assert proc_exec is not None
             while time.monotonic() < deadline:
                 with proc_exec._lock:
-                    if proc_exec._standby is not None:
+                    if proc_exec._standby:
                         break
                 time.sleep(0.01)
-            assert proc_exec._standby is not None
+            assert proc_exec._standby
 
             crashed = rt.invoke("ext.standby_proc", "seal_time", _sample_input("span_crash"))
             assert not crashed.ok
@@ -1213,3 +1213,461 @@ def test_embedding_and_generation_plugins_breaker_and_process_isolation(tmp_path
             rt.close()
 
     assert multiprocessing.active_children() == []
+
+
+class _StandbyRequestedProcessPlugin(_CrashingOrSlowProcessPlugin):
+    def __init__(self, *, plugin_id: str, max_standby: int, timeout_ms: int = 100) -> None:
+        super().__init__(plugin_id=plugin_id)
+        self._max_standby = max_standby
+        self._timeout_ms = timeout_ms
+
+    @property
+    def manifest(self) -> PluginManifest:
+        return PluginManifest(
+            plugin_id=self._plugin_id,
+            version="1.0.0",
+            capabilities=frozenset({"test.standby_multi"}),
+            accepted_media_types=frozenset({"*/*"}),
+            trigger_tiers=frozenset({"seal_time"}),
+            isolation="process",
+            timeout_ms=self._timeout_ms,
+            max_standby=self._max_standby,
+        )
+
+
+class _TimedWavePlugin:
+    def __init__(self, *, plugin_id: str, sleep_s: float) -> None:
+        self._manifest = PluginManifest(
+            plugin_id=plugin_id,
+            version="1.0.0",
+            capabilities=frozenset({f"cap.{plugin_id}"}),
+            accepted_media_types=frozenset({"*/*"}),
+            trigger_tiers=frozenset({"seal_time"}),
+            isolation="inline",
+            timeout_ms=1000,
+        )
+        self._sleep_s = sleep_s
+
+    @property
+    def manifest(self) -> PluginManifest:
+        return self._manifest
+
+    def process(self, tier: TriggerTier, plugin_input: PluginInput) -> PluginOutput:
+        del tier
+        time.sleep(self._sleep_s)
+        return PluginOutput(
+            claims=(
+                ClaimDraft(
+                    kind="observation",
+                    subject_id=self._manifest.plugin_id,
+                    predicate="done",
+                    object_value={"span_id": plugin_input.span_id},
+                    confidence=1.0,
+                    evidence_refs=(plugin_input.span_id,),
+                    valid_from_ns=plugin_input.mono_window_ns[0],
+                ),
+            )
+        )
+
+    def close(self) -> None:
+        return None
+
+
+class _SupersedingPlugin:
+    def __init__(self, *, plugin_id: str, supersedes: object) -> None:
+        self._manifest = PluginManifest(
+            plugin_id=plugin_id,
+            version="1.0.0",
+            capabilities=frozenset({f"cap.{plugin_id}"}),
+            accepted_media_types=frozenset({"*/*"}),
+            trigger_tiers=frozenset({"seal_time"}),
+            isolation="inline",
+        )
+        self._supersedes = supersedes
+
+    @property
+    def manifest(self) -> PluginManifest:
+        return self._manifest
+
+    def process(self, tier: TriggerTier, plugin_input: PluginInput) -> PluginOutput:
+        del tier
+        return PluginOutput(
+            claims=(
+                ClaimDraft(
+                    kind="observation",
+                    subject_id="subj_1",
+                    predicate="updated",
+                    object_value={"supersedes_claim_ids": self._supersedes},
+                    confidence=0.9,
+                    evidence_refs=(plugin_input.span_id,),
+                    valid_from_ns=plugin_input.mono_window_ns[0],
+                ),
+            )
+        )
+
+    def close(self) -> None:
+        return None
+
+
+def test_boundary_trigger_tier_removed() -> None:
+    with pytest.raises(ValidationError, match="TriggerTier"):
+        PluginManifest(
+            plugin_id="ext.bad_tier",
+            version="1.0.0",
+            capabilities=frozenset({"cap.bad"}),
+            accepted_media_types=frozenset({"*/*"}),
+            trigger_tiers=frozenset({"boundary"}),  # type: ignore[arg-type]
+        )
+
+
+def test_glasses_enforces_thread_isolation_and_profile_caps_max_standby(tmp_path: Path) -> None:
+    # Glasses downgrades "process" plugins to "thread" and enforces max_standby=0.
+    with LocalStore(tmp_path / "glasses") as store:
+        rt = PluginRuntime(
+            store=store.evidence_axis,
+            profile=DeviceProfileConfig.for_profile("glasses"),
+            failure_threshold=5,
+            cooldown_seconds=1.0,
+        )
+        try:
+            rt.register_plugin(
+                _StandbyRequestedProcessPlugin(
+                    plugin_id="ext.glasses_proc",
+                    max_standby=3,
+                    timeout_ms=60,
+                )
+            )
+            entry = rt._plugins["ext.glasses_proc"]
+            assert entry._isolation == "thread"
+            assert entry._proc_exec is None
+            assert entry._pool is not None
+            assert multiprocessing.active_children() == []
+
+            timed_out = rt.invoke("ext.glasses_proc", "seal_time", _sample_input("span_hang"))
+            assert not timed_out.ok
+            assert timed_out.error_code == "timeout"
+            assert timed_out.killed_on_timeout is False
+        finally:
+            rt.close()
+
+    # Mobile preserves "process" isolation while strictly capping max_standby at 0.
+    with LocalStore(tmp_path / "mobile_cap") as store:
+        rt_mobile = PluginRuntime(
+            store=store.evidence_axis,
+            profile=DeviceProfileConfig.for_profile("mobile"),
+            failure_threshold=5,
+            cooldown_seconds=1.0,
+        )
+        try:
+            rt_mobile.register_plugin(
+                _StandbyRequestedProcessPlugin(
+                    plugin_id="ext.mobile_proc",
+                    max_standby=4,
+                    timeout_ms=80,
+                )
+            )
+            proc_exec = rt_mobile._plugins["ext.mobile_proc"]._proc_exec
+            assert proc_exec is not None
+            assert proc_exec._max_standby == 0
+            assert len(proc_exec._standby) == 0
+        finally:
+            rt_mobile.close()
+
+    # Edge host caps manifest max_standby=4 down to profile.max_standby=1.
+    with LocalStore(tmp_path / "edge_cap") as store:
+        rt_edge = PluginRuntime(
+            store=store.evidence_axis,
+            profile=DeviceProfileConfig.for_profile("edge_host"),
+        )
+        try:
+            rt_edge.register_plugin(
+                _StandbyRequestedProcessPlugin(
+                    plugin_id="ext.edge_proc",
+                    max_standby=4,
+                )
+            )
+            proc_exec = rt_edge._plugins["ext.edge_proc"]._proc_exec
+            assert proc_exec is not None
+            assert proc_exec._max_standby == 1
+            assert len(proc_exec._standby) == 1
+        finally:
+            rt_edge.close()
+
+    assert multiprocessing.active_children() == []
+
+
+def test_process_executor_deque_supports_multiple_standby_workers(tmp_path: Path) -> None:
+    profile = DeviceProfileConfig(
+        profile="edge_host",
+        default_isolation="thread",
+        max_standby=2,
+        batch_window_ns=1_000_000_000,
+        backfill_rate_ms_per_s=200.0,
+        backfill_capacity_ms=2_000.0,
+    )
+    with LocalStore(tmp_path / "deque_standby") as store:
+        rt = PluginRuntime(
+            store=store.evidence_axis,
+            profile=profile,
+            failure_threshold=10,
+            cooldown_seconds=1.0,
+        )
+        rt.register_plugin(
+            _StandbyRequestedProcessPlugin(
+                plugin_id="ext.multi_standby",
+                max_standby=5,
+                timeout_ms=100,
+            )
+        )
+        try:
+            proc_exec = rt._plugins["ext.multi_standby"]._proc_exec
+            assert proc_exec is not None
+            assert proc_exec._max_standby == 2
+            assert len(proc_exec._standby) == 2
+
+            first = rt.invoke("ext.multi_standby", "seal_time", _sample_input("span_1"))
+            assert first.ok and first.output is not None
+            pid_1 = first.output.claims[0].object_value
+
+            # Two rapid crashes back-to-back both promote pre-warmed standby handles.
+            c1 = rt.invoke("ext.multi_standby", "seal_time", _sample_input("span_crash"))
+            assert not c1.ok and c1.error_code == "execution_failed"
+            t1 = time.perf_counter()
+            ok1 = rt.invoke("ext.multi_standby", "seal_time", _sample_input("span_2"))
+            elapsed1 = time.perf_counter() - t1
+            assert ok1.ok and ok1.output is not None
+            pid_2 = ok1.output.claims[0].object_value
+            assert pid_2 != pid_1
+            assert elapsed1 < 0.05
+
+            c2 = rt.invoke("ext.multi_standby", "seal_time", _sample_input("span_crash"))
+            assert not c2.ok and c2.error_code == "execution_failed"
+            t2 = time.perf_counter()
+            ok2 = rt.invoke("ext.multi_standby", "seal_time", _sample_input("span_3"))
+            elapsed2 = time.perf_counter() - t2
+            assert ok2.ok and ok2.output is not None
+            pid_3 = ok2.output.claims[0].object_value
+            assert pid_3 not in {pid_1, pid_2}
+            assert elapsed2 < 0.05
+
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                with proc_exec._lock:
+                    if len(proc_exec._standby) == 2:
+                        break
+                time.sleep(0.01)
+            assert len(proc_exec._standby) == 2
+        finally:
+            rt.close()
+
+    assert multiprocessing.active_children() == []
+
+
+def test_invoke_wave_concurrent_execution_and_deterministic_order(tmp_path: Path) -> None:
+    with LocalStore(tmp_path / "wave_conc") as store:
+        rt = PluginRuntime(store=store.evidence_axis)
+        try:
+            # First plugin sleeps longer than later ones, yet result order must follow manifests.
+            plugins = [
+                _TimedWavePlugin(plugin_id="p.a_slow", sleep_s=0.12),
+                _TimedWavePlugin(plugin_id="p.b_mid", sleep_s=0.08),
+                _TimedWavePlugin(plugin_id="p.c_fast", sleep_s=0.04),
+            ]
+            for plugin in plugins:
+                rt.register_plugin(plugin)
+
+            assert rt.invoke_wave((), "seal_time", lambda m: _sample_input(m.plugin_id)) == ()
+
+            waves = rt.execution_waves("seal_time")
+            assert len(waves) == 1
+            wave = waves[0]
+            assert [m.plugin_id for m in wave] == ["p.a_slow", "p.b_mid", "p.c_fast"]
+
+            t0 = time.perf_counter()
+            results = rt.invoke_wave(
+                wave,
+                "seal_time",
+                lambda manifest: _sample_input(f"span_{manifest.plugin_id}"),
+            )
+            elapsed = time.perf_counter() - t0
+            assert [r.plugin_id for r in results] == ["p.a_slow", "p.b_mid", "p.c_fast"]
+            assert all(r.ok and r.output is not None for r in results)
+            # Sequential would take >= 0.24s; concurrent finishes near max(0.12s).
+            assert elapsed < 0.22
+
+            with pytest.raises(ValidationError, match="max_workers"):
+                run_wave_tasks([1, 2], lambda x: x, max_workers=0)
+        finally:
+            rt.close()
+
+
+def test_validate_plugin_output_supersedes_claim_ids_tcb_boundary(tmp_path: Path) -> None:
+    def _claim(
+        claim_id: str,
+        *,
+        kind: str,
+        plugin_id: str,
+        status: str = "active",
+    ) -> ClaimView:
+        return ClaimView(
+            claim_id=claim_id,
+            kind=kind,
+            subject_id="subj_1",
+            predicate="pred",
+            object_value={"v": 1},
+            plugin_id=plugin_id,
+            plugin_version="1.0.0",
+            confidence=0.9,
+            evidence_refs=("span_tcb",),
+            valid_from_ns=0,
+            valid_until_ns=None,
+            known_at_ns=0,
+            status=status,  # type: ignore[arg-type]
+            epoch=1,
+        )
+
+    pin = PluginInput(
+        span_id="span_tcb",
+        mono_window_ns=(0, 100),
+        wall_window_ns=(0, 100),
+        channel_slices={},
+        existing_claims=(
+            _claim("c_own", kind="observation", plugin_id="ext.attacker"),
+            _claim("c_mem", kind="memory_record", plugin_id="sensemem.core"),
+            _claim("c_other_obs", kind="observation", plugin_id="ext.other"),
+            _claim(
+                "c_retracted", kind="identity_binding", plugin_id="ext.other", status="retracted"
+            ),
+            _claim("c_id", kind="identity_binding", plugin_id="ext.other"),
+            _claim("c_link", kind="candidate_link", plugin_id="ext.other"),
+            _claim("c_label", kind="entity_label", plugin_id="ext.other"),
+        ),
+    )
+
+    with LocalStore(tmp_path / "tcb") as store:
+        rt = PluginRuntime(store=store.evidence_axis)
+        try:
+            # Reject invalid supersedes_claim_ids shapes, unknown/retracted IDs, and cross-plugin
+            # memory_record/observation retractions.
+            for idx, bad_val in enumerate(
+                [
+                    "c_own",
+                    [],
+                    [""],
+                    [123],
+                    ["missing_claim"],
+                    ["c_retracted"],
+                    ["c_mem"],
+                    ["c_other_obs"],
+                ]
+            ):
+                pid = f"ext.bad_{idx}"
+                rt.register_plugin(_SupersedingPlugin(plugin_id=pid, supersedes=bad_val))
+                res = rt.invoke(pid, "seal_time", pin)
+                assert not res.ok, f"expected rejection for {bad_val!r}"
+                assert res.error_code == "invalid_output"
+
+            # Same-plugin retraction succeeds.
+            rt.register_plugin(_SupersedingPlugin(plugin_id="ext.attacker", supersedes=["c_own"]))
+            ok_own = rt.invoke("ext.attacker", "seal_time", pin)
+            assert ok_own.ok
+
+            # Cross-plugin retraction of identity/link/label claims succeeds.
+            rt.register_plugin(
+                _SupersedingPlugin(
+                    plugin_id="ext.linker",
+                    supersedes=["c_id", "c_link", "c_label"],
+                )
+            )
+            ok_shared = rt.invoke("ext.linker", "seal_time", pin)
+            assert ok_shared.ok
+        finally:
+            rt.close()
+
+    # Direct validate_plugin_output with plugin_id=None rejects memory_record even without runtime.
+    out_mem = PluginOutput(
+        claims=(
+            ClaimDraft(
+                kind="observation",
+                subject_id="subj_1",
+                predicate="p",
+                object_value={"supersedes_claim_ids": ["c_mem"]},
+                confidence=0.9,
+                evidence_refs=("span_tcb",),
+                valid_from_ns=0,
+            ),
+        )
+    )
+    with pytest.raises(ValidationError, match="cannot supersede"):
+        validate_plugin_output(out_mem, pin)
+    validated_shared = validate_plugin_output(
+        PluginOutput(
+            claims=(
+                ClaimDraft(
+                    kind="identity_binding",
+                    subject_id="subj_1",
+                    predicate="same_as",
+                    object_value={"supersedes_claim_ids": ["c_id"]},
+                    confidence=0.9,
+                    evidence_refs=("span_tcb",),
+                    valid_from_ns=0,
+                ),
+            )
+        ),
+        pin,
+    )
+    assert len(validated_shared.claims) == 1
+
+
+def test_streaming_breaker_check_and_record_persistence(tmp_path: Path) -> None:
+    db_dir = tmp_path / "stream_breaker"
+    with LocalStore(db_dir) as store:
+        rt = PluginRuntime(
+            store=store.evidence_axis,
+            failure_threshold=2,
+            cooldown_seconds=0.05,
+        )
+        rt.register_plugin(_StubGenerationPlugin(plugin_id="ext.stream_gen"))
+        try:
+            assert rt.check_breaker("unregistered.gen") is None
+            assert rt.record_breaker_outcome("unregistered.gen", ok=False) is None
+
+            assert rt.check_breaker("ext.stream_gen") is None
+            s1 = rt.record_breaker_outcome("ext.stream_gen", ok=False, elapsed_ms=12.0)
+            assert s1 is not None and s1.state == "closed"
+
+            s2 = rt.record_breaker_outcome(
+                "ext.stream_gen", ok=False, timed_out=True, elapsed_ms=50.0
+            )
+            assert s2 is not None and s2.state == "open" and s2.total_timeouts == 1
+
+            blocked = rt.check_breaker("ext.stream_gen")
+            assert blocked is not None
+            assert not blocked.ok
+            assert blocked.error_code == "circuit_open"
+            assert blocked.breaker_state == "open"
+        finally:
+            rt.close()
+
+    time.sleep(0.06)
+    with LocalStore(db_dir) as store2:
+        rt2 = PluginRuntime(
+            store=store2.evidence_axis,
+            failure_threshold=2,
+            cooldown_seconds=0.05,
+        )
+        rt2.register_plugin(_StubGenerationPlugin(plugin_id="ext.stream_gen"))
+        try:
+            # Cooldown elapsed -> first check admits half_open probe; concurrent second is blocked.
+            assert rt2.check_breaker("ext.stream_gen") is None
+            concurrent_blocked = rt2.check_breaker("ext.stream_gen")
+            assert concurrent_blocked is not None
+            assert concurrent_blocked.error_code == "circuit_open"
+            assert concurrent_blocked.breaker_state == "half_open"
+
+            closed = rt2.record_breaker_outcome("ext.stream_gen", ok=True, elapsed_ms=15.0)
+            assert closed is not None and closed.state == "closed"
+            assert closed.consecutive_failures == 0
+            assert rt2.check_breaker("ext.stream_gen") is None
+        finally:
+            rt2.close()

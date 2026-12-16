@@ -63,7 +63,15 @@ from sensemem.models.sentence_transformers import (
     SentenceTransformersReranker,
 )
 from sensemem.models.vllm_reranking import VLLMReranker
-from sensemem.plugin_abi import DeviceProfile
+from sensemem.plugin_abi import (
+    DeviceProfile,
+    DeviceProfileConfig,
+    EmbeddingPlugin,
+    GenerationPlugin,
+    OmniPlugin,
+    ReadPolicyPlugin,
+    RuntimePlugin,
+)
 from sensemem.plugins import MemoryPlugins
 from sensemem.settings import MemorySettings
 from sensemem.types import Modality
@@ -362,7 +370,10 @@ class MemorySpec(_ConfigModel):
     vision: ProviderOrFactory[OpenAIVisionConfig] | None = None
     speech: ProviderOrFactory[SpeechProviderConfig] | None = None
     face: ProviderOrFactory[OpenCVFaceConfig] | None = None
-    device_profile: DeviceProfile | None = None
+    stream_plugins: tuple[PluginConfig, ...] = ()
+    read_policies: tuple[PluginConfig, ...] = ()
+    plugins: tuple[PluginConfig, ...] = ()
+    device_profile: DeviceProfile | DeviceProfileConfig | None = None
     settings: MemorySettings = Field(default_factory=MemorySettings)
 
 
@@ -463,6 +474,32 @@ def build_memory_composition(
             if isinstance(config.reranking, PluginConfig)
             else _track(_build_reranking(config.reranking), resources)
         )
+        stream_plugins = tuple(
+            cast(
+                OmniPlugin,
+                _registered_plugin(item, catalog, (OmniPlugin,), resources),
+            )
+            for item in config.stream_plugins
+        )
+        read_policies = tuple(
+            cast(
+                ReadPolicyPlugin,
+                _registered_plugin(item, catalog, (ReadPolicyPlugin,), resources),
+            )
+            for item in config.read_policies
+        )
+        runtime_plugins = tuple(
+            cast(
+                RuntimePlugin,
+                _registered_plugin(
+                    item,
+                    catalog,
+                    (OmniPlugin, ReadPolicyPlugin, EmbeddingPlugin, GenerationPlugin),
+                    resources,
+                ),
+            )
+            for item in config.plugins
+        )
         plugins = MemoryPlugins(
             embedder=embedder,
             answerer=answerer,
@@ -470,6 +507,9 @@ def build_memory_composition(
             vision_describer=vision,
             face_analyzer=face,
             reranker=reranker,
+            stream_plugins=stream_plugins,
+            read_policies=read_policies,
+            plugins=runtime_plugins,
         )
         cleanup.pop_all()
     resolved_settings = (
@@ -486,6 +526,7 @@ def build_memory_composition(
             device_profile=config.device_profile,
             enable_default_plugins=config.settings.enable_default_plugins,
             auto_span_segmentation=config.settings.auto_span_segmentation,
+            redact_biometrics_for_remote=config.settings.redact_biometrics_for_remote,
         )
         if config.device_profile is not None
         else config.settings

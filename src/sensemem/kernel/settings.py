@@ -8,7 +8,7 @@ from typing import Literal
 
 from sensemem.exceptions import ValidationError
 from sensemem.infrastructure.local.zvec_index import index_recipe_for
-from sensemem.plugin_abi import DeviceProfile
+from sensemem.plugin_abi import DeviceProfileConfig
 from sensemem.settings import MemorySettings
 from sensemem.types import IndexQuantization, RetrievalMode
 
@@ -27,9 +27,10 @@ class ResolvedSettings:
     writeback: bool
     access_reinforcement: bool
     progressive_zoom: Literal["reactive", "plan"]
-    device_profile: DeviceProfile
+    device_profile: DeviceProfileConfig
     enable_default_plugins: bool
     auto_span_segmentation: bool
+    redact_biometrics_for_remote: bool
 
 
 def resolve_settings(config: MemorySettings | None) -> ResolvedSettings:
@@ -38,6 +39,11 @@ def resolve_settings(config: MemorySettings | None) -> ResolvedSettings:
         config = MemorySettings()
     elif not isinstance(config, MemorySettings):
         raise ValidationError("settings must be a MemorySettings value")
+    device_profile = (
+        config.device_profile
+        if isinstance(config.device_profile, DeviceProfileConfig)
+        else DeviceProfileConfig.for_profile(config.device_profile)
+    )
     return ResolvedSettings(
         index_quantization=config.index_quantization,
         index_recipe=index_recipe_for(config.index_quantization),
@@ -53,7 +59,8 @@ def resolve_settings(config: MemorySettings | None) -> ResolvedSettings:
         writeback=config.writeback,
         access_reinforcement=config.access_reinforcement,
         progressive_zoom=config.progressive_zoom,
-        device_profile=config.device_profile,
+        device_profile=device_profile,
         enable_default_plugins=config.enable_default_plugins,
         auto_span_segmentation=config.auto_span_segmentation,
+        redact_biometrics_for_remote=config.redact_biometrics_for_remote,
     )

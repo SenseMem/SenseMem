@@ -216,10 +216,16 @@ class EvidenceAxisStore:
         sample_rate_hz: float | None,
         axis_count: int | None,
         dtype: str | None,
-        backpressure_policy: str,
+        backpressure_policy: str | None,
     ) -> None:
+        policy_update = (
+            "backpressure_policy = excluded.backpressure_policy"
+            if backpressure_policy is not None
+            else "backpressure_policy = channels.backpressure_policy"
+        )
+        effective_policy = "drop_oldest" if backpressure_policy is None else backpressure_policy
         connection.execute(
-            """
+            f"""
             INSERT INTO channels (
                 stream_id, channel_id, media_type, sample_rate_hz,
                 axis_count, dtype, backpressure_policy
@@ -228,7 +234,8 @@ class EvidenceAxisStore:
                 media_type = excluded.media_type,
                 sample_rate_hz = COALESCE(excluded.sample_rate_hz, channels.sample_rate_hz),
                 axis_count = COALESCE(excluded.axis_count, channels.axis_count),
-                dtype = COALESCE(excluded.dtype, channels.dtype)
+                dtype = COALESCE(excluded.dtype, channels.dtype),
+                {policy_update}
             """,
             (
                 stream_id,
@@ -237,9 +244,34 @@ class EvidenceAxisStore:
                 sample_rate_hz,
                 axis_count,
                 dtype,
-                backpressure_policy,
+                effective_policy,
             ),
         )
+
+    def load_channel_policies(self) -> dict[tuple[str, str], str]:
+        """Return persisted `(stream_id, channel_id) -> backpressure_policy` mappings."""
+        with self._connections.read_transaction() as connection:
+            rows = connection.execute(
+                "SELECT stream_id, channel_id, backpressure_policy FROM channels"
+            ).fetchall()
+        return {
+            (row_text(row, "stream_id"), row_text(row, "channel_id")): row_text(
+                row, "backpressure_policy"
+            )
+            for row in rows
+        }
+
+    def update_channel_backpressure(self, stream_id: str, channel_id: str, policy: str) -> None:
+        """Persist an updated backpressure_policy for an existing channel row."""
+        with self._connections.transaction() as connection:
+            connection.execute(
+                """
+                UPDATE channels
+                SET backpressure_policy = ?
+                WHERE stream_id = ? AND channel_id = ?
+                """,
+                (policy, stream_id, channel_id),
+            )
 
     def _materialize_cas_file(self, payload: bytes) -> tuple[str, str]:
         digest = hashlib.sha256(payload).hexdigest()
@@ -337,7 +369,11 @@ class EvidenceAxisStore:
         self,
         chunks: Sequence[PendingSensorChunk],
         *,
-        channels_meta: Mapping[tuple[str, str], tuple[str, float | None, int | None, str | None]]
+        channels_meta: Mapping[
+            tuple[str, str],
+            tuple[str, float | None, int | None, str | None]
+            | tuple[str, float | None, int | None, str | None, str],
+        ]
         | None = None,
     ) -> tuple[int, ...]:
         """Commit packed sensor chunks in one WAL transaction and return chunk IDs."""
@@ -345,7 +381,13 @@ class EvidenceAxisStore:
             return ()
         with self._connections.transaction() as connection:
             if channels_meta:
-                for (s_id, ch_id), (mtype, rate, axes, dtype) in channels_meta.items():
+                for (s_id, ch_id), meta in channels_meta.items():
+                    policy: str | None
+                    if len(meta) == 5:
+                        mtype, rate, axes, dtype, policy = meta
+                    else:
+                        mtype, rate, axes, dtype = meta
+                        policy = None
                     self._upsert_channel(
                         connection,
                         channel_id=ch_id,
@@ -354,7 +396,7 @@ class EvidenceAxisStore:
                         sample_rate_hz=rate,
                         axis_count=axes,
                         dtype=dtype,
-                        backpressure_policy="drop_oldest",
+                        backpressure_policy=policy,
                     )
             chunk_ids: list[int] = []
             for item in chunks:
@@ -504,15 +546,22 @@ class EvidenceAxisStore:
         )
 
     def list_spans(
-        self, *, stream_id: str | None = None, limit: int = 1000
+        self,
+        *,
+        stream_id: str | None = None,
+        limit: int = 1000,
+        newest_first: bool = False,
     ) -> tuple[EventSpan, ...]:
-        """List sealed EventSpans in monotonic order."""
+        """List sealed EventSpans in monotonic order (or newest-first when requested)."""
         clauses = ["1 = 1"]
         params: list[object] = []
         if stream_id is not None:
             clauses.append("stream_id = ?")
             params.append(stream_id)
         params.append(limit)
+        order_sql = (
+            "mono_start_ns DESC, span_id DESC" if newest_first else "mono_start_ns ASC, span_id ASC"
+        )
         with self._connections.read_transaction() as connection:
             rows = connection.execute(
                 f"""
@@ -520,7 +569,7 @@ class EvidenceAxisStore:
                        wall_start_ns, wall_end_ns, retention_tier, consolidated, created_at_ns
                 FROM event_spans
                 WHERE {" AND ".join(clauses)}
-                ORDER BY mono_start_ns ASC, span_id ASC
+                ORDER BY {order_sql}
                 LIMIT ?
                 """,
                 tuple(params),

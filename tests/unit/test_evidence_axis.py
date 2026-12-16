@@ -680,8 +680,10 @@ def test_evidence_axis_backpressure_spill_wal_and_reject(tmp_path: Path) -> None
         )
         axis.configure_channel_backpressure("s1", "alerts.reject", "reject")
         base_wall = 1_700_000_000_000_000_000
+        spill_errors: list[BaseException] = []
+        spill_done = threading.Event()
         try:
-            for idx in range(4):
+            for idx in range(3):
                 mono = idx * 10_000_000
                 axis.ingest(
                     StreamFrame(
@@ -696,12 +698,47 @@ def test_evidence_axis_backpressure_spill_wal_and_reject(tmp_path: Path) -> None
                 if idx == 0:
                     assert entered.wait(timeout=2.0)
 
+            def _ingest_spilled() -> None:
+                try:
+                    axis.ingest(
+                        StreamFrame(
+                            stream_id="s1",
+                            channel_id="gps.events",
+                            mono_ns=30_000_000,
+                            wall_utc_ns=base_wall + 30_000_000,
+                            media_type="sensor/gps",
+                            payload=b"gps-3",
+                        )
+                    )
+                except BaseException as exc:  # pragma: no cover - asserted empty
+                    spill_errors.append(exc)
+                finally:
+                    spill_done.set()
+
+            spill_thread = threading.Thread(target=_ingest_spilled, daemon=True)
+            spill_thread.start()
+
+            deadline = time.monotonic() + 2.0
+            while axis.backpressure_stats()["spilled_frames"] < 1 and time.monotonic() < deadline:
+                time.sleep(0.005)
+            # Caller waits on _wal_cond with self._lock released, so clock_report remains unblocked.
+            assert axis.clock_report()["s1"].max_mono_ns == 30_000_000
             stats = axis.backpressure_stats()
             assert stats["spilled_frames"] == 1
             assert stats["dropped_frames"] == 0
+            assert not spill_done.is_set()
+        finally:
+            release.set()
 
-            # Refill queue to hit reject on alerts.reject.
-            for idx in range(4, 6):
+        assert spill_done.wait(timeout=2.0)
+        spill_thread.join(timeout=2.0)
+        assert spill_errors == []
+
+        # Re-gate the worker, refill the queue, and verify reject raises capacity_exceeded.
+        axis.flush("s1")
+        entered2, release2 = _gate_worker_blob_writes(store)
+        try:
+            for idx in range(4, 7):
                 mono = idx * 10_000_000
                 axis.ingest(
                     StreamFrame(
@@ -713,13 +750,15 @@ def test_evidence_axis_backpressure_spill_wal_and_reject(tmp_path: Path) -> None
                         payload=f"alert-{idx}".encode(),
                     )
                 )
+                if idx == 4:
+                    assert entered2.wait(timeout=2.0)
             with pytest.raises(StorageError) as exc_info:
                 axis.ingest(
                     StreamFrame(
                         stream_id="s1",
                         channel_id="alerts.reject",
-                        mono_ns=60_000_000,
-                        wall_utc_ns=base_wall + 60_000_000,
+                        mono_ns=70_000_000,
+                        wall_utc_ns=base_wall + 70_000_000,
                         media_type="text/plain",
                         payload=b"alert-overflow",
                     )
@@ -728,10 +767,10 @@ def test_evidence_axis_backpressure_spill_wal_and_reject(tmp_path: Path) -> None
             assert exc_info.value.stage == "admission"
             assert exc_info.value.retryable is True
         finally:
-            release.set()
+            release2.set()
 
         span = axis.seal_span("s1", 0, 100_000_000, span_id="s_spill")
-        assert len(span.blob_ids) == 6
+        assert len(span.blob_ids) == 7
         gps_links = [
             link
             for link in store.evidence_axis.load_span_blobs("s_spill")
@@ -968,3 +1007,775 @@ def test_adaptive_span_cutter_visual_imu_and_max_window() -> None:
         )
     )
     assert max_cut is not None and max_cut[0] == 8_000_000_000 and max_cut[1] >= 23_000_000_000
+
+
+def test_evidence_axis_single_writer_batched_wal_under_load(tmp_path: Path) -> None:
+    with LocalStore(tmp_path / "batched_wal") as store:
+        writer_threads: set[str] = set()
+        ensure_calls = 0
+        chunk_batch_sizes: list[int] = []
+        orig_ensure = store.evidence_axis.ensure_channel
+        orig_store_blob = store.evidence_axis.store_blob
+        orig_append = store.evidence_axis.append_sensor_chunks_batch
+
+        def tracked_ensure(
+            *,
+            channel_id: str,
+            stream_id: str,
+            media_type: str,
+            sample_rate_hz: float | None = None,
+            axis_count: int | None = None,
+            dtype: str | None = None,
+            backpressure_policy: str = "drop_oldest",
+        ) -> None:
+            nonlocal ensure_calls
+            writer_threads.add(threading.current_thread().name)
+            ensure_calls += 1
+            orig_ensure(
+                channel_id=channel_id,
+                stream_id=stream_id,
+                media_type=media_type,
+                sample_rate_hz=sample_rate_hz,
+                axis_count=axis_count,
+                dtype=dtype,
+                backpressure_policy=backpressure_policy,
+            )
+
+        def tracked_blob(
+            payload: bytes,
+            *,
+            media_type: str,
+            created_at_ns: int,
+            retention_tier: RetentionTier = RetentionTier.HOT,
+            parent_blob_id: str | None = None,
+        ) -> StoredEvidenceBlob:
+            writer_threads.add(threading.current_thread().name)
+            return orig_store_blob(
+                payload,
+                media_type=media_type,
+                created_at_ns=created_at_ns,
+                retention_tier=retention_tier,
+                parent_blob_id=parent_blob_id,
+            )
+
+        def tracked_append(
+            chunks: Sequence[object],
+            *,
+            channels_meta: object = None,
+        ) -> tuple[int, ...]:
+            writer_threads.add(threading.current_thread().name)
+            chunk_batch_sizes.append(len(chunks))
+            return orig_append(chunks, channels_meta=channels_meta)  # type: ignore[arg-type]
+
+        store.evidence_axis.ensure_channel = tracked_ensure  # type: ignore[method-assign]
+        store.evidence_axis.store_blob = tracked_blob  # type: ignore[method-assign]
+        store.evidence_axis.append_sensor_chunks_batch = tracked_append  # type: ignore[method-assign]
+
+        axis = EvidenceAxis(
+            store=store.evidence_axis,
+            allowed_lateness_ns=0,
+            batch_window_ns=1_000_000,
+            max_pending_writes=8,
+        )
+        axis.configure_channel_backpressure("s1", "imu.spill", "spill_wal")
+        base_wall = 1_700_000_000_000_000_000
+
+        # Burst 80 blobs across 2 channels (exceeding max_pending_writes=8) + 80 sensor chunks.
+        for idx in range(80):
+            mono = idx * 10_000_000
+            cid = "txt.a" if idx % 2 == 0 else "txt.b"
+            axis.ingest(
+                StreamFrame(
+                    stream_id="s1",
+                    channel_id=cid,
+                    mono_ns=mono,
+                    wall_utc_ns=base_wall + mono,
+                    media_type="text/plain",
+                    payload=f"blob-{idx}".encode(),
+                )
+            )
+        for idx in range(80, 160):
+            mono = idx * 10_000_000
+            axis.ingest(
+                StreamFrame.from_samples(
+                    stream_id="s1",
+                    channel_id="imu.spill",
+                    mono_ns=mono,
+                    wall_utc_ns=base_wall + mono,
+                    media_type="sensor/imu",
+                    samples=np.full((2, 3), float(idx), dtype=np.float32),
+                    sample_rate_hz=100.0,
+                )
+            )
+
+        axis.flush("s1")
+        blob_count, chunk_count, _ = axis.raw_digest()
+        assert blob_count == 80
+        assert chunk_count == 80
+        assert writer_threads == {"sensemem-evidence-wal"}
+        # Channel ensure cache eliminates per-blob ensure_channel transactions (only 2 channels).
+        assert ensure_calls == 2
+        # Contiguous sensor chunks are batched into multi-chunk transactions (<= 64).
+        assert max(chunk_batch_sizes) > 1
+        assert max(chunk_batch_sizes) <= 64
+        axis.close()
+
+
+def test_evidence_axis_keyframe_fallthrough_and_close_unblocks_waiter(tmp_path: Path) -> None:
+    with LocalStore(tmp_path / "kf_fallthrough") as store:
+        entered, release = _gate_worker_blob_writes(store)
+        axis = EvidenceAxis(
+            store=store.evidence_axis,
+            allowed_lateness_ns=0,
+            max_pending_writes=2,
+        )
+        base_wall = 1_700_000_000_000_000_000
+        waiter_errors: list[BaseException] = []
+        waiter_done = threading.Event()
+        try:
+            for idx in range(3):
+                mono = idx * 10_000_000
+                axis.ingest(
+                    StreamFrame(
+                        stream_id="s1",
+                        channel_id="cam0",
+                        mono_ns=mono,
+                        wall_utc_ns=base_wall + mono,
+                        media_type="image/jpeg",
+                        payload=f"kf-{idx}".encode(),
+                        metadata={"keyframe": True},
+                    )
+                )
+                if idx == 0:
+                    assert entered.wait(timeout=2.0)
+
+            def _ingest_extra_keyframe() -> None:
+                try:
+                    axis.ingest(
+                        StreamFrame(
+                            stream_id="s1",
+                            channel_id="cam0",
+                            mono_ns=30_000_000,
+                            wall_utc_ns=base_wall + 30_000_000,
+                            media_type="image/jpeg",
+                            payload=b"kf-3",
+                            metadata={"keyframe": True},
+                        )
+                    )
+                except BaseException as exc:
+                    waiter_errors.append(exc)
+                finally:
+                    waiter_done.set()
+
+            waiter = threading.Thread(target=_ingest_extra_keyframe, daemon=True)
+            waiter.start()
+            deadline = time.monotonic() + 2.0
+            while axis.backpressure_stats()["spilled_frames"] < 1 and time.monotonic() < deadline:
+                time.sleep(0.005)
+            assert not waiter_done.is_set()
+        finally:
+            release.set()
+
+        assert waiter_done.wait(timeout=2.0)
+        waiter.join(timeout=2.0)
+        assert waiter_errors == []
+        span = axis.seal_span("s1", 0, 50_000_000, span_id="s_kf_all")
+        assert len(span.blob_ids) == 4
+        axis.close()
+
+
+def test_evidence_axis_spill_wal_propagates_worker_error_cleanly(tmp_path: Path) -> None:
+    base_wall = 1_700_000_000_000_000_000
+    with LocalStore(tmp_path / "spill_worker_error") as err_store:
+        orig_store_blob = err_store.evidence_axis.store_blob
+        entered_err = threading.Event()
+        release_err = threading.Event()
+
+        def failing_blob(
+            payload: bytes,
+            *,
+            media_type: str,
+            created_at_ns: int,
+            retention_tier: RetentionTier = RetentionTier.HOT,
+            parent_blob_id: str | None = None,
+        ) -> StoredEvidenceBlob:
+            if threading.current_thread().name == "sensemem-evidence-wal" and payload == b"boom-0":
+                entered_err.set()
+                assert release_err.wait(timeout=2.0)
+                raise StorageError("disk failure", reason="io_error", stage="wal")
+            return orig_store_blob(
+                payload,
+                media_type=media_type,
+                created_at_ns=created_at_ns,
+                retention_tier=retention_tier,
+                parent_blob_id=parent_blob_id,
+            )
+
+        err_store.evidence_axis.store_blob = failing_blob  # type: ignore[method-assign]
+        err_axis = EvidenceAxis(
+            store=err_store.evidence_axis,
+            allowed_lateness_ns=0,
+            max_pending_writes=1,
+        )
+        err_axis.ingest(
+            StreamFrame(
+                stream_id="s1",
+                channel_id="gps",
+                mono_ns=0,
+                wall_utc_ns=base_wall,
+                media_type="sensor/gps",
+                payload=b"boom-0",
+            )
+        )
+        assert entered_err.wait(timeout=2.0)
+        err_axis.ingest(
+            StreamFrame(
+                stream_id="s1",
+                channel_id="gps",
+                mono_ns=10_000_000,
+                wall_utc_ns=base_wall + 10_000_000,
+                media_type="sensor/gps",
+                payload=b"queued-1",
+            )
+        )
+        waiter_err: list[BaseException] = []
+        done_err = threading.Event()
+
+        def _blocked_spill() -> None:
+            try:
+                err_axis.ingest(
+                    StreamFrame(
+                        stream_id="s1",
+                        channel_id="gps",
+                        mono_ns=20_000_000,
+                        wall_utc_ns=base_wall + 20_000_000,
+                        media_type="sensor/gps",
+                        payload=b"spill-2",
+                    )
+                )
+            except BaseException as exc:
+                waiter_err.append(exc)
+            finally:
+                done_err.set()
+
+        t_err = threading.Thread(target=_blocked_spill, daemon=True)
+        t_err.start()
+        deadline = time.monotonic() + 2.0
+        while err_axis.backpressure_stats()["spilled_frames"] < 1 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        release_err.set()
+        assert done_err.wait(timeout=2.0)
+        t_err.join(timeout=2.0)
+        assert len(waiter_err) == 1
+        assert isinstance(waiter_err[0], StorageError)
+        assert waiter_err[0].reason == "io_error"
+        err_axis.close()
+
+
+def test_evidence_axis_channel_policy_persists_across_reopen_and_list_spans_newest_first(
+    tmp_path: Path,
+) -> None:
+    db_dir = tmp_path / "policy_reopen"
+    base_wall = 1_700_000_000_000_000_000
+    with LocalStore(db_dir) as store:
+        axis = EvidenceAxis(
+            store=store.evidence_axis, allowed_lateness_ns=0, batch_window_ns=1_000_000
+        )
+        axis.configure_channel_backpressure("s1", "cam.strict", "reject")
+        axis.ingest(
+            StreamFrame(
+                stream_id="s1",
+                channel_id="cam.strict",
+                mono_ns=0,
+                wall_utc_ns=base_wall,
+                media_type="image/jpeg",
+                payload=b"frame-0",
+            )
+        )
+        axis.ingest(
+            StreamFrame.from_samples(
+                stream_id="s1",
+                channel_id="imu.custom",
+                mono_ns=10_000_000,
+                wall_utc_ns=base_wall + 10_000_000,
+                media_type="sensor/imu",
+                samples=np.ones((2, 3), dtype=np.float32),
+                sample_rate_hz=100.0,
+            )
+        )
+        axis.flush("s1")
+        # Update an already-created channel policy after ingest.
+        axis.configure_channel_backpressure("s1", "imu.custom", "spill_wal")
+        assert store.evidence_axis.load_channel_policies() == {
+            ("s1", "cam.strict"): "reject",
+            ("s1", "imu.custom"): "spill_wal",
+        }
+        axis.seal_span("s1", 0, 10_000_000, span_id="span_a")
+        axis.seal_span("s1", 20_000_000, 30_000_000, span_id="span_b")
+        axis.seal_span("s1", 20_000_000, 40_000_000, span_id="span_c")
+        axis.close()
+
+    with LocalStore(db_dir) as reopened:
+        # 4-tuple append_sensor_chunks_batch must NOT clobber persisted policy with drop_oldest.
+        from sensemem.infrastructure.local.store.evidence_axis import PendingSensorChunk
+
+        reopened.evidence_axis.append_sensor_chunks_batch(
+            (
+                PendingSensorChunk(
+                    stream_id="s1",
+                    channel_id="imu.custom",
+                    mono_start_ns=50_000_000,
+                    mono_end_ns=60_000_000,
+                    wall_start_ns=base_wall + 50_000_000,
+                    sample_count=1,
+                    late=False,
+                    payload_blob=np.ones((1, 3), dtype="<f4").tobytes(),
+                    wall_blob=np.array([base_wall + 50_000_000], dtype="<i8").tobytes(),
+                ),
+            ),
+            channels_meta={("s1", "imu.custom"): ("sensor/imu", 100.0, 3, "float32")},
+        )
+        assert reopened.evidence_axis.load_channel_policies()[("s1", "imu.custom")] == "spill_wal"
+
+        entered, release = _gate_worker_blob_writes(reopened)
+        axis2 = EvidenceAxis(
+            store=reopened.evidence_axis,
+            allowed_lateness_ns=0,
+            max_pending_writes=1,
+        )
+        try:
+            # cam.strict hydrated as "reject", so filling queue causes capacity_exceeded.
+            axis2.ingest(
+                StreamFrame(
+                    stream_id="s1",
+                    channel_id="cam.strict",
+                    mono_ns=70_000_000,
+                    wall_utc_ns=base_wall + 70_000_000,
+                    media_type="image/jpeg",
+                    payload=b"frame-1",
+                )
+            )
+            assert entered.wait(timeout=2.0)
+            axis2.ingest(
+                StreamFrame(
+                    stream_id="s1",
+                    channel_id="cam.strict",
+                    mono_ns=80_000_000,
+                    wall_utc_ns=base_wall + 80_000_000,
+                    media_type="image/jpeg",
+                    payload=b"frame-2",
+                )
+            )
+            with pytest.raises(StorageError, match="WAL queue full"):
+                axis2.ingest(
+                    StreamFrame(
+                        stream_id="s1",
+                        channel_id="cam.strict",
+                        mono_ns=90_000_000,
+                        wall_utc_ns=base_wall + 90_000_000,
+                        media_type="image/jpeg",
+                        payload=b"frame-3",
+                    )
+                )
+        finally:
+            release.set()
+
+        asc = [s.span_id for s in axis2.list_spans(stream_id="s1")]
+        desc = [s.span_id for s in axis2.list_spans(stream_id="s1", newest_first=True)]
+        top2 = [s.span_id for s in axis2.list_spans(stream_id="s1", limit=2, newest_first=True)]
+        assert asc == ["span_a", "span_b", "span_c"]
+        assert desc == ["span_c", "span_b", "span_a"]
+        assert top2 == ["span_c", "span_b"]
+        axis2.close()
+
+
+def test_adaptive_span_cutter_audio_vad_silence_and_gyro_gated_encoded_image() -> None:
+    cutter = AdaptiveSpanCutter(
+        min_window_ns=1_000_000_000,
+        max_window_ns=15_000_000_000,
+        soft_cut_min_ns=3_000_000_000,
+        visual_z_threshold=8.0,
+    )
+    base_wall = 1_700_000_000_000_000_000
+
+    # 1) Initial silence must NOT cut; active -> brief silence -> active resets timer;
+    #    active -> sustained >= 800ms silence cuts once dt >= soft_cut_min_ns.
+    silent_pcm16 = (np.zeros(1600, dtype="<i2")).tobytes()
+    active_pcm16 = (np.full(1600, 12_000, dtype="<i2")).tobytes()
+    steps: tuple[tuple[int, int, bytes, dict[str, object], bool], ...] = (
+        (0, 500_000_000, silent_pcm16, {}, False),
+        (1_000_000_000, 1_500_000_000, silent_pcm16, {}, False),
+        (1_600_000_000, 2_000_000_000, active_pcm16, {}, False),
+        (2_100_000_000, 2_500_000_000, silent_pcm16, {}, False),
+        (2_600_000_000, 2_900_000_000, b"encoded", {"vad_active": True}, False),
+        (3_000_000_000, 3_400_000_000, b"encoded", {"audio_rms": 0.001}, False),
+        (3_500_000_000, 3_900_000_000, silent_pcm16, {}, True),
+    )
+    for start_ns, end_ns, payload, meta, expect_cut in steps:
+        res = cutter.observe(
+            StreamFrame(
+                stream_id="s_audio",
+                channel_id="mic0",
+                mono_ns=start_ns,
+                mono_end_ns=end_ns,
+                wall_utc_ns=base_wall + start_ns,
+                media_type="audio/pcm",
+                payload=payload,
+                metadata=meta,
+            )
+        )
+        if expect_cut:
+            assert res == (0, 3_900_000_000)
+        else:
+            assert res is None
+
+    # After cut, continued silence does not re-cut without new speech.
+    assert (
+        cutter.observe(
+            StreamFrame.from_samples(
+                stream_id="s_audio",
+                channel_id="mic0",
+                mono_ns=4_000_000_000,
+                wall_utc_ns=base_wall + 4_000_000_000,
+                media_type="audio/pcm",
+                samples=np.zeros((16, 1), dtype=np.float32),
+                sample_rate_hz=16_000.0,
+            )
+        )
+        is None
+    )
+    assert (
+        cutter.observe(
+            StreamFrame.from_samples(
+                stream_id="s_audio",
+                channel_id="mic0",
+                mono_ns=8_000_000_000,
+                wall_utc_ns=base_wall + 8_000_000_000,
+                media_type="audio/pcm",
+                samples=np.zeros((16, 1), dtype=np.float32),
+                sample_rate_hz=16_000.0,
+            )
+        )
+        is None
+    )
+
+    # 2) Encoded image/* fallback + gyro-gating from IMU stream.
+    img_a = b"\x00" * 512
+    img_b = b"\xff" * 512
+    # Steady baseline frame.
+    assert (
+        cutter.observe(
+            StreamFrame(
+                stream_id="s_vis",
+                channel_id="cam0",
+                mono_ns=0,
+                wall_utc_ns=base_wall,
+                media_type="image/jpeg",
+                payload=img_a,
+            )
+        )
+        is None
+    )
+    # High camera shake on IMU suppresses encoded-image surprise cut.
+    shake = np.zeros((10, 6), dtype=np.float32)
+    shake[:, 2] = 9.81
+    shake[:, 3] = 3.2
+    assert (
+        cutter.observe(
+            StreamFrame.from_samples(
+                stream_id="s_vis",
+                channel_id="imu0",
+                mono_ns=1_000_000_000,
+                wall_utc_ns=base_wall + 1_000_000_000,
+                media_type="sensor/imu",
+                samples=shake,
+                sample_rate_hz=50.0,
+            )
+        )
+        is None
+    )
+    assert (
+        cutter.observe(
+            StreamFrame(
+                stream_id="s_vis",
+                channel_id="cam0",
+                mono_ns=1_500_000_000,
+                wall_utc_ns=base_wall + 1_500_000_000,
+                media_type="image/jpeg",
+                payload=img_b,
+            )
+        )
+        is None
+    )
+    # Steady IMU restores visual surprise cut on next distinct encoded image.
+    steady = np.zeros((10, 6), dtype=np.float32)
+    steady[:, 2] = 9.81
+    steady[:, 3] = 0.1
+    assert (
+        cutter.observe(
+            StreamFrame.from_samples(
+                stream_id="s_vis",
+                channel_id="imu0",
+                mono_ns=2_000_000_000,
+                wall_utc_ns=base_wall + 2_000_000_000,
+                media_type="sensor/imu",
+                samples=steady,
+                sample_rate_hz=50.0,
+            )
+        )
+        is None
+    )
+    encoded_cut = cutter.observe(
+        StreamFrame(
+            stream_id="s_vis",
+            channel_id="cam0",
+            mono_ns=2_500_000_000,
+            wall_utc_ns=base_wall + 2_500_000_000,
+            media_type="image/jpeg",
+            payload=img_a,
+        )
+    )
+    assert encoded_cut == (0, 2_500_000_000)
+
+    # 3) Visual patch z-score is also gyro-gated via metadata["gyro_norm"].
+    bg = np.arange(64, dtype=np.float32).reshape(8, 8) + 10.0
+    spike = bg.copy()
+    spike[3, 3] += 300.0
+    assert (
+        cutter.observe(
+            StreamFrame.from_samples(
+                stream_id="s_patch",
+                channel_id="patch",
+                mono_ns=0,
+                wall_utc_ns=base_wall,
+                media_type="sensor/visual_patch",
+                samples=bg,
+                sample_rate_hz=10.0,
+            )
+        )
+        is None
+    )
+    assert (
+        cutter.observe(
+            StreamFrame.from_samples(
+                stream_id="s_patch",
+                channel_id="patch",
+                mono_ns=1_500_000_000,
+                wall_utc_ns=base_wall + 1_500_000_000,
+                media_type="sensor/visual_patch",
+                samples=spike,
+                sample_rate_hz=10.0,
+                metadata={"gyro_norm": 3.0},
+            )
+        )
+        is None
+    )
+    assert (
+        cutter.observe(
+            StreamFrame.from_samples(
+                stream_id="s_patch",
+                channel_id="patch",
+                mono_ns=2_000_000_000,
+                wall_utc_ns=base_wall + 2_000_000_000,
+                media_type="sensor/visual_patch",
+                samples=bg,
+                sample_rate_hz=10.0,
+                metadata={"gyro_norm": 0.1},
+            )
+        )
+        is None
+    )
+    patch_cut = cutter.observe(
+        StreamFrame.from_samples(
+            stream_id="s_patch",
+            channel_id="patch",
+            mono_ns=2_500_000_000,
+            wall_utc_ns=base_wall + 2_500_000_000,
+            media_type="sensor/visual_patch",
+            samples=spike,
+            sample_rate_hz=10.0,
+            metadata={"gyro_norm": 0.1},
+        )
+    )
+    assert patch_cut is not None and patch_cut[0] == 0 and patch_cut[1] >= 2_500_000_000
+
+
+def test_evidence_axis_concurrent_flush_seal_and_ingest_under_spill_wal(tmp_path: Path) -> None:
+    with LocalStore(tmp_path / "concurrent_spill_seal") as store:
+        entered, release = _gate_worker_blob_writes(store)
+        axis = EvidenceAxis(
+            store=store.evidence_axis,
+            allowed_lateness_ns=0,
+            max_pending_writes=2,
+        )
+        base_wall = 1_700_000_000_000_000_000
+        errors: list[BaseException] = []
+        sealed_spans: list[EventSpan] = []
+
+        try:
+            for idx in range(3):
+                mono = idx * 10_000_000
+                axis.ingest(
+                    StreamFrame(
+                        stream_id="s1",
+                        channel_id="gps",
+                        mono_ns=mono,
+                        wall_utc_ns=base_wall + mono,
+                        media_type="sensor/gps",
+                        payload=f"gps-{idx}".encode(),
+                    )
+                )
+                if idx == 0:
+                    assert entered.wait(timeout=2.0)
+
+            def _ingest_one(idx: int) -> None:
+                try:
+                    mono = idx * 10_000_000
+                    axis.ingest(
+                        StreamFrame(
+                            stream_id="s1",
+                            channel_id="gps",
+                            mono_ns=mono,
+                            wall_utc_ns=base_wall + mono,
+                            media_type="sensor/gps",
+                            payload=f"gps-{idx}".encode(),
+                        )
+                    )
+                except BaseException as exc:  # pragma: no cover - asserted empty
+                    errors.append(exc)
+
+            t3 = threading.Thread(target=_ingest_one, args=(3,), daemon=True)
+            t3.start()
+            deadline = time.monotonic() + 2.0
+            while axis.backpressure_stats()["spilled_frames"] < 1 and time.monotonic() < deadline:
+                time.sleep(0.005)
+
+            t4 = threading.Thread(target=_ingest_one, args=(4,), daemon=True)
+            t4.start()
+            deadline = time.monotonic() + 2.0
+            while axis.backpressure_stats()["spilled_frames"] < 2 and time.monotonic() < deadline:
+                time.sleep(0.005)
+
+            def _seal() -> None:
+                try:
+                    sealed_spans.append(
+                        axis.seal_span("s1", 0, 50_000_000, span_id="concurrent_seal")
+                    )
+                except BaseException as exc:  # pragma: no cover - asserted empty
+                    errors.append(exc)
+
+            t_seal = threading.Thread(target=_seal, daemon=True)
+            t_seal.start()
+            time.sleep(0.02)
+        finally:
+            release.set()
+
+        t3.join(timeout=3.0)
+        t4.join(timeout=3.0)
+        t_seal.join(timeout=3.0)
+        assert not t3.is_alive()
+        assert not t4.is_alive()
+        assert not t_seal.is_alive()
+        assert errors == []
+        assert len(sealed_spans) == 1
+        assert len(sealed_spans[0].blob_ids) == 5
+        links = store.evidence_axis.load_span_blobs("concurrent_seal")
+        assert [link.mono_start_ns for link in links] == [
+            0,
+            10_000_000,
+            20_000_000,
+            30_000_000,
+            40_000_000,
+        ]
+        axis.close()
+
+
+def test_adaptive_span_cutter_external_surprise_signal_is_gyro_gated() -> None:
+    cutter = AdaptiveSpanCutter(
+        min_window_ns=1_000_000_000,
+        max_window_ns=15_000_000_000,
+        soft_cut_min_ns=5_000_000_000,
+        visual_z_threshold=8.0,
+    )
+    base_wall = 1_700_000_000_000_000_000
+    assert cutter.is_gyro_shaking("s_ext") is False
+
+    assert (
+        cutter.observe(
+            StreamFrame(
+                stream_id="s_ext",
+                channel_id="cam0",
+                mono_ns=0,
+                wall_utc_ns=base_wall,
+                media_type="image/jpeg",
+                payload=b"frame-0",
+            )
+        )
+        is None
+    )
+    shake = np.zeros((8, 6), dtype=np.float32)
+    shake[:, 2] = 9.81
+    shake[:, 3] = 4.0  # >= 2.5 rad/s
+    assert (
+        cutter.observe(
+            StreamFrame.from_samples(
+                stream_id="s_ext",
+                channel_id="imu0",
+                mono_ns=1_000_000_000,
+                wall_utc_ns=base_wall + 1_000_000_000,
+                media_type="sensor/imu",
+                samples=shake,
+                sample_rate_hz=50.0,
+            )
+        )
+        is None
+    )
+    assert cutter.is_gyro_shaking("s_ext") is True
+
+    # External surprise_signal > 5.0 must be suppressed while camera is shaking.
+    assert (
+        cutter.observe(
+            StreamFrame(
+                stream_id="s_ext",
+                channel_id="cam0",
+                mono_ns=2_000_000_000,
+                wall_utc_ns=base_wall + 2_000_000_000,
+                media_type="image/jpeg",
+                payload=b"frame-0",
+            ),
+            surprise_signal=9.5,
+        )
+        is None
+    )
+
+    steady = np.zeros((8, 6), dtype=np.float32)
+    steady[:, 2] = 9.81
+    steady[:, 3] = 0.2
+    assert (
+        cutter.observe(
+            StreamFrame.from_samples(
+                stream_id="s_ext",
+                channel_id="imu0",
+                mono_ns=2_500_000_000,
+                wall_utc_ns=base_wall + 2_500_000_000,
+                media_type="sensor/imu",
+                samples=steady,
+                sample_rate_hz=50.0,
+            )
+        )
+        is None
+    )
+    assert cutter.is_gyro_shaking("s_ext") is False
+
+    cut = cutter.observe(
+        StreamFrame(
+            stream_id="s_ext",
+            channel_id="cam0",
+            mono_ns=3_000_000_000,
+            wall_utc_ns=base_wall + 3_000_000_000,
+            media_type="image/jpeg",
+            payload=b"frame-0",
+        ),
+        surprise_signal=9.5,
+    )
+    assert cut == (0, 3_000_000_000)

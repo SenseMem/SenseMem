@@ -8,7 +8,7 @@ Jump to [invocation](#invoke-the-cli), [commands](#commands), [content and JSONL
 
 Each `sensemem` invocation runs one command in one process and emits one JSON result. Local commands dispatch to the corresponding `Memory` method (except `doctor`); remote commands forward to a running owner's `/v1` route. Benchmark commands belong to `sensemem-bench`, documented in [benchmarking](../benchmarking.md).
 
-`read_asset`, `register_plugin`, `register_read_policy`, `unregister_plugin`, and `run_plugin` are Python SDK methods without CLI commands.
+`ask_stream`, `read_asset`, `register_plugin`, `register_read_policy`, `unregister_plugin`, `run_plugin`, `discover_mcp_plugins`, `attach_mcp_discovery`, `configure_channel_backpressure`, and `backpressure_stats` are Python SDK methods without CLI commands.
 
 ## Invoke the CLI
 
@@ -121,7 +121,7 @@ sensemem --app my_application:build_memory search "Where is the mug?" \
 
 ### Operations without a command
 
-`ask_stream` is not a CLI command because each invocation returns one JSON document; use `ask` for completed answers or SDK `ask_stream()` / REST `POST /v1/ask/stream` for streaming. `register_plugin`, `register_read_policy`, `unregister_plugin`, `run_plugin`, and `read_asset` remain Python SDK operations.
+`ask_stream` is not a CLI command because each invocation returns one JSON document; use `ask` for completed answers or SDK `ask_stream()` / REST `POST /v1/ask/stream` for streaming. `register_plugin`, `register_read_policy`, `unregister_plugin`, `run_plugin`, `discover_mcp_plugins`, `attach_mcp_discovery`, `configure_channel_backpressure`, `backpressure_stats`, and `read_asset` remain Python SDK operations.
 
 ### Output
 

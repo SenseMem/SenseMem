@@ -7,6 +7,7 @@ import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import cast
 
 import httpx2 as httpx
 import pytest
@@ -60,6 +61,7 @@ def _asset(tmp_path: Path, modality: Modality) -> AssetRef:
 
 def test_text_requests_batch_all_documents_and_restore_server_indices() -> None:
     sent: list[dict[str, object]] = []
+    sent_lock = threading.Lock()
 
     def respond(request: httpx.Request) -> httpx.Response:
         assert request.method == "POST"
@@ -69,8 +71,9 @@ def test_text_requests_batch_all_documents_and_restore_server_indices() -> None:
             ("connect", "read", "write", "pool"), 7.0
         )
         payload = json.loads(request.content)
-        sent.append(payload)
-        return _reply(0.2, 0.9) if len(sent) == 1 else _reply(-1.5)
+        with sent_lock:
+            sent.append(payload)
+        return _reply(0.2, 0.9) if payload["documents"] == ["0", "1"] else _reply(-1.5)
 
     client = httpx.Client(transport=httpx.MockTransport(respond))
     adapter = VLLMReranker(
@@ -85,7 +88,9 @@ def test_text_requests_batch_all_documents_and_restore_server_indices() -> None:
         assert adapter.rerank(
             ModelInput(text="query"), [ModelInput(text=str(i)) for i in range(3)]
         ) == (0.2, 0.9, -1.5)
-        assert sent == [
+        assert sorted(
+            sent, key=lambda p: len(cast(list[object], p["documents"])), reverse=True
+        ) == [
             {"model": "org/model", "queries": "query", "documents": ["0", "1"]},
             {"model": "org/model", "queries": "query", "documents": ["2"]},
         ]

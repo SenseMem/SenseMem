@@ -131,7 +131,7 @@ Benchmark packages are leaves: no product module may import them. Dataset and be
 
 ## Public contracts
 
-Public Python imports are re-exported from `sensemem`. REST routes are under `/v1`, with one error envelope documented in [the REST reference](docs/api/rest.md). The MCP adapter exposes thirteen tools documented in [the MCP reference](docs/api/mcp.md). Update tests and docs in the same change whenever any surface changes.
+Public Python imports are re-exported from `sensemem`. REST routes are under `/v1`, with one error envelope documented in [the REST reference](docs/api/rest.md). The MCP adapter exposes nineteen tools documented in [the MCP reference](docs/api/mcp.md). Update tests and docs in the same change whenever any surface changes.
 
 Backward compatibility is not required. Remove obsolete interfaces, format readers, and migration paths rather than preserving them with aliases or fallbacks. Applications that need separate memory domains allocate separate directories or separate processes.
 

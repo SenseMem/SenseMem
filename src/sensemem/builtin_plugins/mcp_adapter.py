@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import hashlib
+import inspect
 import json
 import math
 import re
@@ -29,6 +32,13 @@ RepairFn = Callable[[Mapping[str, object], str], Mapping[str, object]]
 
 _Path = tuple[str, ...]
 _MIME_PATTERN_RE = re.compile(r"(?:\*/\*|[!#$&^_.+0-9A-Za-z-]+/(?:\*|[!#$&^_.+0-9A-Za-z-]+))\Z")
+_TEXT_MIME_RE = re.compile(
+    r"(?<![A-Za-z0-9_:/.-])"
+    r"((?:application|audio|chemical|font|image|message|model|multipart|sensor|text|video|x-[a-z0-9-]+)"
+    r"/(?:\*|[a-z0-9][a-z0-9!#$&^_.+-]*))"
+    r"(?![A-Za-z0-9/_+-])",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,7 +108,7 @@ def _is_nontrivial_match_value(value: object) -> bool:
     if isinstance(value, bool) or value is None:
         return False
     if isinstance(value, str):
-        return bool(value)
+        return bool(value) and value != "default"
     if isinstance(value, int | float):
         return float(value) not in (0.0, 1.0)
     if isinstance(value, Mapping | list | tuple):
@@ -142,8 +152,12 @@ def _nested_sources(canonical: Mapping[str, object]) -> list[tuple[_Path, object
         if isinstance(node, Mapping):
             for key in sorted(node):
                 walk((*prefix, str(key)), node[key])
+        elif isinstance(node, Sequence) and not isinstance(node, str | bytes | bytearray):
+            for idx, item in enumerate(node):
+                walk((*prefix, str(idx)), item)
 
     walk((), canonical)
+    paths.sort(key=lambda item: (len(item[0]), item[0]))
     return paths
 
 
@@ -157,13 +171,18 @@ def _match_source_path(
         key = target_path[0]
         if key in canonical and _values_equal(canonical[key], target_val):
             return (key,)
+    if not _is_nontrivial_match_value(target_val):
+        return None
     for canon_key, canon_val in canonical.items():
         if _values_equal(canon_val, target_val):
             return (canon_key,)
-    if not _is_nontrivial_match_value(target_val):
-        return None
     for source_path, source_val in nested:
         if len(source_path) > 1 and _values_equal(source_val, target_val):
+            if len(source_path) >= 3 and source_path[0] == "channels":
+                wildcard_path: _Path = ("channels", "*", *source_path[2:])
+                found, resolved = _lookup_path(canonical, wildcard_path)
+                if found and _values_equal(resolved, target_val):
+                    return wildcard_path
             return source_path
     return None
 
@@ -193,13 +212,37 @@ def _learn_plan(
     return tuple(bindings)
 
 
-def _lookup_path(payload: Mapping[str, object], path: _Path) -> tuple[bool, object]:
-    current: object = payload
-    for segment in path:
-        if not isinstance(current, Mapping) or segment not in current:
+def _lookup_wildcard(candidates: Sequence[object], remaining: _Path) -> tuple[bool, object]:
+    for item in candidates:
+        if not remaining:
+            return True, item
+        found, val = _lookup_node(item, remaining)
+        if found:
+            return True, val
+    return False, None
+
+
+def _lookup_node(current: object, path: _Path) -> tuple[bool, object]:
+    for idx, segment in enumerate(path):
+        if isinstance(current, Mapping):
+            if segment == "*":
+                return _lookup_wildcard([current[k] for k in sorted(current)], path[idx + 1 :])
+            if segment not in current:
+                return False, None
+            current = current[segment]
+        elif isinstance(current, Sequence) and not isinstance(current, str | bytes | bytearray):
+            if segment == "*":
+                return _lookup_wildcard(list(current), path[idx + 1 :])
+            if not segment.isdigit() or not (0 <= int(segment) < len(current)):
+                return False, None
+            current = current[int(segment)]
+        else:
             return False, None
-        current = current[segment]
     return True, current
+
+
+def _lookup_path(payload: Mapping[str, object], path: _Path) -> tuple[bool, object]:
+    return _lookup_node(payload, path)
 
 
 def _thaw_value(value: object, original_template: object | None = None) -> object:
@@ -283,6 +326,25 @@ def _deserialize_plan(raw_bindings: object) -> tuple[_Binding, ...] | None:
     return tuple(bindings)
 
 
+def _is_matching_skill_plan_claim(
+    claim: ClaimView,
+    *,
+    plugin_id: str,
+    expected_hash: str,
+    rejected_claim_ids: frozenset[str] | set[str],
+) -> bool:
+    return (
+        claim.status == "active"
+        and claim.kind == "skill_plan"
+        and claim.predicate == "crystallized_mapping"
+        and claim.plugin_id == plugin_id
+        and claim.subject_id == plugin_id
+        and claim.claim_id not in rejected_claim_ids
+        and isinstance(claim.object_value, Mapping)
+        and claim.object_value.get("schema_hash") == expected_hash
+    )
+
+
 def _hydrate_plan_from_claims(
     existing_claims: Sequence[ClaimView],
     *,
@@ -290,19 +352,17 @@ def _hydrate_plan_from_claims(
     schema_hash: str | None,
     rejected_claim_ids: frozenset[str] | set[str],
 ) -> tuple[str, tuple[_Binding, ...]] | None:
-    candidates: list[ClaimView] = []
-    for claim in existing_claims:
-        if claim.status != "active":
-            continue
-        if claim.kind != "skill_plan" or claim.predicate != "crystallized_mapping":
-            continue
-        if claim.subject_id != plugin_id or claim.claim_id in rejected_claim_ids:
-            continue
-        if not isinstance(claim.object_value, Mapping):
-            continue
-        if schema_hash is not None and claim.object_value.get("schema_hash") != schema_hash:
-            continue
-        candidates.append(claim)
+    expected_hash = schema_hash or "default"
+    candidates = [
+        claim
+        for claim in existing_claims
+        if _is_matching_skill_plan_claim(
+            claim,
+            plugin_id=plugin_id,
+            expected_hash=expected_hash,
+            rejected_claim_ids=rejected_claim_ids,
+        )
+    ]
     candidates.sort(key=lambda c: (c.known_at_ns, c.epoch, c.claim_id), reverse=True)
     for claim in candidates:
         if isinstance(claim.object_value, Mapping):
@@ -548,6 +608,7 @@ class MCPPluginAdapter:
         self._candidate_plan: tuple[_Binding, ...] | None = None
         self._crystallized_plan: tuple[_Binding, ...] | None = None
         self._crystallized = False
+        self._active_plan_claim_id: str | None = None
         self._repair_successes = 0
         self._repair_calls = 0
         self._rejected_plan_claim_ids: set[str] = set()
@@ -607,10 +668,20 @@ class MCPPluginAdapter:
             raise ValidationError(str(detail))
         return result
 
+    def invalidate_cached_plan(self) -> None:
+        """Clear in-memory crystallized and candidate plans immediately."""
+        with self._lock:
+            if self._active_plan_claim_id is not None:
+                self._rejected_plan_claim_ids.add(self._active_plan_claim_id)
+            self._active_plan_claim_id = None
+            self._crystallized = False
+            self._crystallized_plan = None
+            self._candidate_plan = None
+            self._repair_successes = 0
+
     def _prepare_invocation(
         self, existing_claims: Sequence[ClaimView]
-    ) -> tuple[bool, tuple[_Binding, ...] | None, str | None]:
-        hydrated_claim_id: str | None = None
+    ) -> tuple[bool, tuple[_Binding, ...] | None]:
         with self._lock:
             if not self._crystallized:
                 hydrated = _hydrate_plan_from_claims(
@@ -623,7 +694,8 @@ class MCPPluginAdapter:
                     hydrated_claim_id, plan = hydrated
                     self._crystallized_plan = plan
                     self._crystallized = True
-            return self._crystallized, self._crystallized_plan, hydrated_claim_id
+                    self._active_plan_claim_id = hydrated_claim_id
+            return self._crystallized, self._crystallized_plan
 
     def _run_repair_loop(
         self,
@@ -647,6 +719,7 @@ class MCPPluginAdapter:
                 continue
             learned = _learn_plan(canonical, repaired)
             just_crystallized = False
+            superseded_ids: tuple[str, ...] = ()
             with self._lock:
                 if self._candidate_plan == learned:
                     self._repair_successes += 1
@@ -656,19 +729,28 @@ class MCPPluginAdapter:
                 if self._repair_successes >= self._crystallize_after:
                     self._crystallized_plan = self._candidate_plan
                     self._crystallized = True
+                    self._active_plan_claim_id = None
                     just_crystallized = True
+                    if self._rejected_plan_claim_ids:
+                        active_ids = {
+                            c.claim_id for c in plugin_input.existing_claims if c.status == "active"
+                        }
+                        superseded_ids = tuple(sorted(self._rejected_plan_claim_ids & active_ids))
             output = _to_plugin_output(
                 raw_result, plugin_id=self._manifest.plugin_id, plugin_input=plugin_input
             )
             if just_crystallized:
+                skill_obj: dict[str, object] = {
+                    "schema_hash": self._schema_hash or "default",
+                    "bindings": _serialize_plan(learned),
+                }
+                if superseded_ids:
+                    skill_obj["supersedes_claim_ids"] = list(superseded_ids)
                 skill_claim = ClaimDraft(
                     kind="skill_plan",
                     subject_id=self._manifest.plugin_id,
                     predicate="crystallized_mapping",
-                    object_value={
-                        "schema_hash": self._schema_hash or "default",
-                        "bindings": _serialize_plan(learned),
-                    },
+                    object_value=skill_obj,
                     confidence=1.0,
                     evidence_refs=(plugin_input.span_id,),
                     valid_from_ns=plugin_input.mono_window_ns[0],
@@ -684,9 +766,7 @@ class MCPPluginAdapter:
     def process(self, tier: TriggerTier, plugin_input: PluginInput) -> PluginOutput:
         """Invoke the wrapped MCP callable, hydrating or crystallizing persisted skill plans."""
         canonical = _canonical_payload(tier, plugin_input)
-        is_crystallized, crystallized_plan, hydrated_claim_id = self._prepare_invocation(
-            plugin_input.existing_claims
-        )
+        is_crystallized, crystallized_plan = self._prepare_invocation(plugin_input.existing_claims)
         try:
             args = (
                 _apply_plan(canonical, crystallized_plan)
@@ -700,8 +780,9 @@ class MCPPluginAdapter:
         except Exception as initial_error:
             if is_crystallized:
                 with self._lock:
-                    if hydrated_claim_id is not None:
-                        self._rejected_plan_claim_ids.add(hydrated_claim_id)
+                    if self._active_plan_claim_id is not None:
+                        self._rejected_plan_claim_ids.add(self._active_plan_claim_id)
+                        self._active_plan_claim_id = None
                     self._crystallized = False
                     self._crystallized_plan = None
                     self._candidate_plan = None
@@ -765,6 +846,239 @@ class MCPToolDescriptor:
         object.__setattr__(self, "produces_predicates", preds)
 
 
+def _read_tool_attr(obj: object, *names: str) -> object:
+    if isinstance(obj, Mapping):
+        for name in names:
+            if name in obj:
+                return obj[name]
+        return None
+    for name in names:
+        if hasattr(obj, name):
+            return getattr(obj, name)
+    return None
+
+
+def _coerce_tool_schema(raw_schema: object) -> dict[str, object]:
+    if raw_schema is None:
+        return {"type": "object", "properties": {}}
+    if isinstance(raw_schema, Mapping):
+        return {str(k): v for k, v in raw_schema.items()}
+    model_dump = getattr(raw_schema, "model_dump", None)
+    if callable(model_dump):
+        dumped = model_dump()
+        if isinstance(dumped, Mapping):
+            return {str(k): v for k, v in dumped.items()}
+    raise ValidationError("MCP tool inputSchema must be a mapping")
+
+
+def _extract_str_tokens(raw: object) -> list[str]:
+    if isinstance(raw, str):
+        return [tok.strip() for tok in raw.split(",") if tok.strip()]
+    if isinstance(raw, Sequence) and not isinstance(raw, str | bytes | bytearray):
+        return [item.strip() for item in raw if isinstance(item, str) and item.strip()]
+    return []
+
+
+def _collect_tool_metadata_containers(
+    tool: object, input_schema: Mapping[str, object]
+) -> list[object]:
+    containers: list[object] = [tool]
+    for attr in ("annotations", "meta", "_meta"):
+        val = _read_tool_attr(tool, attr)
+        if val is not None:
+            containers.append(val)
+    containers.append(input_schema)
+    return containers
+
+
+def _infer_media_types_from_text(combined: str) -> frozenset[str]:
+    mime_hits = [
+        _normalize_media_type(match.group(1)) for match in _TEXT_MIME_RE.finditer(combined)
+    ]
+    if mime_hits:
+        return frozenset(mime_hits)
+
+    lowered = combined.casefold()
+    inferred: set[str] = set()
+    if any(tok in lowered for tok in ("lidar", "point cloud", "pointcloud")):
+        inferred.update({"sensor/lidar", "application/x-lidar"})
+    if any(tok in lowered for tok in ("imu", "accelerometer", "gyroscope")):
+        inferred.add("sensor/imu")
+    if any(tok in lowered for tok in ("gps", "gnss")):
+        inferred.add("sensor/gps")
+    if any(tok in lowered for tok in ("audio", "speech", "voice", "microphone")):
+        inferred.add("audio/*")
+    if "video" in lowered:
+        inferred.add("video/*")
+    if any(tok in lowered for tok in ("image", "photo", "picture", "camera", "vision")):
+        inferred.add("image/*")
+    return frozenset(inferred) if inferred else frozenset({"*/*"})
+
+
+def _infer_tool_media_types(
+    tool: object,
+    *,
+    tool_name: str,
+    description: str,
+    input_schema: Mapping[str, object],
+    media_types_by_tool: Mapping[str, Sequence[str]] | None,
+) -> frozenset[str]:
+    if media_types_by_tool is not None and tool_name in media_types_by_tool:
+        explicit = frozenset(_normalize_media_type(m) for m in media_types_by_tool[tool_name])
+        if not explicit:
+            raise ValidationError(f"media_types_by_tool[{tool_name!r}] must be non-empty")
+        return explicit
+
+    for container in _collect_tool_metadata_containers(tool, input_schema):
+        for key in (
+            "x-sensemem-media-types",
+            "x_sensemem_media_types",
+            "accepted_media_types",
+            "media_types",
+            "mimeTypes",
+            "mime_types",
+        ):
+            tokens = _extract_str_tokens(_read_tool_attr(container, key))
+            if tokens:
+                return frozenset(_normalize_media_type(tok) for tok in tokens)
+
+    text_parts = [description]
+    title = _read_tool_attr(_read_tool_attr(tool, "annotations"), "title")
+    if isinstance(title, str):
+        text_parts.append(title)
+    text_parts.append(json.dumps(json_ready_value(input_schema), ensure_ascii=False))
+    return _infer_media_types_from_text(" ".join(part for part in text_parts if part))
+
+
+def _infer_tool_capabilities(
+    tool: object,
+    *,
+    tool_name: str,
+    input_schema: Mapping[str, object],
+    capabilities_by_tool: Mapping[str, Sequence[str]] | None,
+) -> frozenset[str]:
+    if capabilities_by_tool is not None and tool_name in capabilities_by_tool:
+        caps = frozenset(
+            c.strip() for c in capabilities_by_tool[tool_name] if isinstance(c, str) and c.strip()
+        )
+        if caps:
+            return caps
+    for container in _collect_tool_metadata_containers(tool, input_schema):
+        for key in ("x-sensemem-capabilities", "x_sensemem_capabilities", "capabilities"):
+            tokens = _extract_str_tokens(_read_tool_attr(container, key))
+            if tokens:
+                return frozenset(tokens)
+    return frozenset({f"mcp.{tool_name}"})
+
+
+def _infer_tool_predicates(tool: object, *, input_schema: Mapping[str, object]) -> frozenset[str]:
+    for container in _collect_tool_metadata_containers(tool, input_schema):
+        for key in ("x-sensemem-predicates", "x_sensemem_predicates", "produces_predicates"):
+            tokens = _extract_str_tokens(_read_tool_attr(container, key))
+            if tokens:
+                return frozenset(tokens)
+    return frozenset()
+
+
+def _make_bound_tool_caller(
+    call_tool: Callable[[str, Mapping[str, object]], Mapping[str, object]],
+    tool_name: str,
+) -> MCPToolCallable:
+    def _call(arguments: Mapping[str, object]) -> Mapping[str, object]:
+        return call_tool(tool_name, arguments)
+
+    return _call
+
+
+def _extract_content_texts(content: object) -> list[str]:
+    if not isinstance(content, Sequence) or isinstance(content, str | bytes | bytearray):
+        return []
+    texts: list[str] = []
+    for item in content:
+        if isinstance(item, Mapping):
+            raw_text = item.get("text")
+            if isinstance(raw_text, str):
+                texts.append(raw_text)
+        else:
+            raw_text = getattr(item, "text", None)
+            if isinstance(raw_text, str):
+                texts.append(raw_text)
+    return texts
+
+
+def _parse_text_result(texts: list[str]) -> Mapping[str, object]:
+    if len(texts) == 1:
+        stripped = texts[0].strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, Mapping):
+                    return dict(parsed)
+            except json.JSONDecodeError:
+                pass
+        return {"text": texts[0]}
+    return {"text": "\n".join(texts), "content": texts}
+
+
+def _normalize_mcp_call_result(raw_result: object) -> Mapping[str, object]:
+    if isinstance(raw_result, Mapping):
+        return raw_result
+    is_error = bool(getattr(raw_result, "isError", getattr(raw_result, "is_error", False)))
+    structured = getattr(
+        raw_result, "structuredContent", getattr(raw_result, "structured_content", None)
+    )
+    texts = _extract_content_texts(getattr(raw_result, "content", None))
+    if is_error:
+        detail = ""
+        if isinstance(structured, Mapping):
+            detail = str(structured.get("error") or structured.get("message") or "")
+        return {
+            "isError": True,
+            "error": detail or "\n".join(texts) or "MCP tool returned isError=True",
+        }
+    if isinstance(structured, Mapping):
+        return dict(structured)
+    return _parse_text_result(texts) if texts else {}
+
+
+def _extract_session_tools(raw_list: object) -> list[object]:
+    if isinstance(raw_list, Sequence) and not isinstance(raw_list, str | bytes | bytearray):
+        return list(raw_list)
+    if isinstance(raw_list, Mapping) and isinstance(raw_list.get("tools"), Sequence):
+        return list(raw_list["tools"])
+    if hasattr(raw_list, "tools") and isinstance(raw_list.tools, Sequence):
+        return list(raw_list.tools)
+    raise ValidationError("session.list_tools() must return a sequence or an object with .tools")
+
+
+def _make_sync_session_caller(
+    call_tool_fn: Callable[[str, dict[str, object]], object],
+    origin_loop: asyncio.AbstractEventLoop,
+) -> Callable[[str, Mapping[str, object]], Mapping[str, object]]:
+    def _sync_call_tool(tool_name: str, arguments: Mapping[str, object]) -> Mapping[str, object]:
+        async def _invoke() -> Mapping[str, object]:
+            res = call_tool_fn(tool_name, dict(arguments))
+            if inspect.isawaitable(res):
+                res = await res
+            return _normalize_mcp_call_result(res)
+
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        if running_loop is None:
+            if origin_loop.is_running():
+                return asyncio.run_coroutine_threadsafe(_invoke(), origin_loop).result()
+            return asyncio.run(_invoke())
+        if origin_loop.is_running() and origin_loop is not running_loop:
+            return asyncio.run_coroutine_threadsafe(_invoke(), origin_loop).result()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(asyncio.run, _invoke()).result()
+
+    return _sync_call_tool
+
+
 class MCPCapabilityDiscovery:
     """Registry matching uncovered open-MIME media types to external MCPToolDescriptors."""
 
@@ -773,6 +1087,100 @@ class MCPCapabilityDiscovery:
         self._by_id: dict[str, int] = {}
         for descriptor in descriptors:
             self.register(descriptor)
+
+    @classmethod
+    def from_mcp_tools(
+        cls,
+        tools: Sequence[object],
+        call_tool: Callable[[str, Mapping[str, object]], Mapping[str, object]],
+        *,
+        repair_fn: RepairFn | None = None,
+        media_types_by_tool: Mapping[str, Sequence[str]] | None = None,
+        capabilities_by_tool: Mapping[str, Sequence[str]] | None = None,
+        trigger_tiers: frozenset[TriggerTier] = frozenset({"seal_time", "idle_backfill"}),
+        isolation: IsolationMode = "thread",
+        timeout_ms: int = 500,
+    ) -> MCPCapabilityDiscovery:
+        """Build an MCPCapabilityDiscovery registry from duck-typed MCP ``tools/list`` entries."""
+        if not callable(call_tool):
+            raise ValidationError("call_tool must be callable")
+        descriptors: list[MCPToolDescriptor] = []
+        for tool in tools:
+            raw_name = _read_tool_attr(tool, "name")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                raise ValidationError("MCP tool entry must have a non-empty string name")
+            tool_name = raw_name.strip()
+            raw_schema = _read_tool_attr(tool, "inputSchema", "input_schema")
+            input_schema = _coerce_tool_schema(raw_schema)
+            raw_desc = _read_tool_attr(tool, "description")
+            description = raw_desc.strip() if isinstance(raw_desc, str) else ""
+            accepted_media = _infer_tool_media_types(
+                tool,
+                tool_name=tool_name,
+                description=description,
+                input_schema=input_schema,
+                media_types_by_tool=media_types_by_tool,
+            )
+            capabilities = _infer_tool_capabilities(
+                tool,
+                tool_name=tool_name,
+                input_schema=input_schema,
+                capabilities_by_tool=capabilities_by_tool,
+            )
+            produces_predicates = _infer_tool_predicates(tool, input_schema=input_schema)
+            descriptors.append(
+                MCPToolDescriptor(
+                    tool_id=tool_name,
+                    accepted_media_types=accepted_media,
+                    capabilities=capabilities,
+                    input_schema=input_schema,
+                    call_fn=_make_bound_tool_caller(call_tool, tool_name),
+                    repair_fn=repair_fn,
+                    trigger_tiers=trigger_tiers,
+                    isolation=isolation,
+                    timeout_ms=timeout_ms,
+                    produces_predicates=produces_predicates,
+                )
+            )
+        return cls(descriptors)
+
+    @classmethod
+    async def from_client_session(
+        cls,
+        session: object,
+        *,
+        repair_fn: RepairFn | None = None,
+        media_types_by_tool: Mapping[str, Sequence[str]] | None = None,
+        capabilities_by_tool: Mapping[str, Sequence[str]] | None = None,
+        trigger_tiers: frozenset[TriggerTier] = frozenset({"seal_time", "idle_backfill"}),
+        isolation: IsolationMode = "thread",
+        timeout_ms: int = 500,
+    ) -> MCPCapabilityDiscovery:
+        """Introspect an async MCP ClientSession via ``list_tools()`` and bridge ``call_tool()``."""
+        list_tools_fn = getattr(session, "list_tools", None)
+        call_tool_fn = getattr(session, "call_tool", None)
+        if not callable(list_tools_fn) or not callable(call_tool_fn):
+            raise ValidationError(
+                "session must provide list_tools() and call_tool(name, arguments)"
+            )
+
+        origin_loop = asyncio.get_running_loop()
+        raw_list = list_tools_fn()
+        if inspect.isawaitable(raw_list):
+            raw_list = await raw_list
+        tools = _extract_session_tools(raw_list)
+        sync_call_tool = _make_sync_session_caller(call_tool_fn, origin_loop)
+
+        return cls.from_mcp_tools(
+            tools,
+            sync_call_tool,
+            repair_fn=repair_fn,
+            media_types_by_tool=media_types_by_tool,
+            capabilities_by_tool=capabilities_by_tool,
+            trigger_tiers=trigger_tiers,
+            isolation=isolation,
+            timeout_ms=timeout_ms,
+        )
 
     @property
     def descriptors(self) -> tuple[MCPToolDescriptor, ...]:

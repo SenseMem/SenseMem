@@ -34,12 +34,247 @@ _SELF_INTRO_ZH_RE = re.compile(
     r"(?:\u6211\u662f|\u6211\u53eb)\s*([A-Za-z][a-zA-Z'-]+(?:\s+[A-Za-z][a-zA-Z'-]+)?|[\u4e00-\u9fff]{1,4})(?=$|[\s\uff0c,\u3002\uff01\uff1f!.?;:])"
 )
 _DIRECT_ADDR_EN_RE = re.compile(
-    r"\b(?:[Hh]ey|[Hh]i|[Hh]ello|[Tt]hanks)\s+([A-Z][a-zA-Z'-]+(?:\s+[A-Z][a-zA-Z'-]+)?)(?=\s*[,!.?;:]|$|\s+[a-z])"
+    r"\b(?:[Hh]ey|[Hh]i|[Hh]ello|[Tt]hanks)(?:\s*,\s*|\s+)([A-Z][a-zA-Z'-]+(?:\s+[A-Z][a-zA-Z'-]+)?)(?=\s*[,!.?;:]|$|\s+[a-z])"
 )
 _DIRECT_ADDR_ZH_RE = re.compile(
     r"\u4f60\u597d[\s\uff0c,]*([A-Za-z][a-zA-Z'-]+|[\u4e00-\u9fff]{1,4})(?=$|[\s\uff0c,\u3002\uff01\uff1f!.?;:])"
 )
-_ZH_NON_NAME_PARTICLES = frozenset({"吗", "啊", "呀", "呢", "吧", "哦", "嘛"})
+_QUOTED_SPEECH_RE = re.compile(
+    r'"[^"\n]*"'
+    r"|\u201c[^\u201d\n]*\u201d"
+    r"|\u300c[^\u300d\n]*\u300d"
+    r"|\u300e[^\u300f\n]*\u300f"
+    r"|(?<![A-Za-z])'(?:[^'\n]|(?<=[A-Za-z])'(?=[A-Za-z]))*'(?![A-Za-z])"
+    r"|(?<![A-Za-z])\u2018(?:[^\u2019\n]|(?<=[A-Za-z])\u2019(?=[A-Za-z]))*\u2019(?![A-Za-z])"
+)
+_SENTENCE_BOUNDARY_RE = re.compile(r"[.!?\n\u3002\uff01\uff1f\uff1b;]")
+_REPORTED_SPEECH_EN_RE = re.compile(r"\b(?:said|told|asked|wrote|says)\b", re.IGNORECASE)
+_REPORTED_SPEECH_ZH_RE = re.compile(r"(?:\u8bf4|\u8bb2|\u95ee|\u5199)")
+_EN_NON_NAME_STOPWORDS = frozenset(
+    {
+        "sorry",
+        "fine",
+        "good",
+        "here",
+        "not",
+        "back",
+        "ready",
+        "okay",
+        "ok",
+        "busy",
+        "well",
+        "great",
+        "happy",
+        "glad",
+        "sure",
+        "welcome",
+        "home",
+        "done",
+        "tired",
+        "hungry",
+        "sick",
+        "late",
+        "early",
+        "new",
+        "lost",
+        "stuck",
+        "safe",
+        "free",
+        "alive",
+        "alone",
+        "afraid",
+        "excited",
+        "confused",
+        "worried",
+        "pleased",
+        "thrilled",
+        "honored",
+        "i",
+        "i'm",
+        "i\u2019m",
+        "im",
+        "there",
+        "everyone",
+        "everybody",
+        "all",
+        "guys",
+        "team",
+        "folks",
+        "friend",
+        "friends",
+        "sir",
+        "ma'am",
+        "man",
+        "dude",
+        "bro",
+        "mate",
+        "just",
+        "still",
+        "already",
+        "almost",
+        "really",
+        "very",
+        "so",
+        "too",
+        "also",
+        "only",
+        "even",
+        "now",
+        "then",
+        "yes",
+        "no",
+        "please",
+        "thanks",
+        "thank",
+        "hello",
+        "hi",
+        "hey",
+        "bye",
+        "goodbye",
+        "morning",
+        "afternoon",
+        "evening",
+        "night",
+        "today",
+        "tomorrow",
+        "yesterday",
+        "calling",
+        "talking",
+        "speaking",
+        "listening",
+        "looking",
+        "waiting",
+        "coming",
+        "going",
+        "leaving",
+        "staying",
+        "working",
+        "trying",
+        "helping",
+        "asking",
+        "telling",
+        "saying",
+        "writing",
+        "reading",
+    }
+)
+_ZH_NON_NAME_STOPWORDS = frozenset(
+    {
+        "吗",
+        "啊",
+        "呀",
+        "呢",
+        "吧",
+        "哦",
+        "嘛",
+        "学生",
+        "工程师",
+        "老师",
+        "医生",
+        "人类",
+        "助手",
+        "朋友",
+        "大家",
+        "各位",
+        "同学",
+        "同事",
+        "先生",
+        "女士",
+        "小姐",
+        "经理",
+        "老板",
+        "教授",
+        "护士",
+        "警察",
+        "司机",
+        "记者",
+        "程序员",
+        "客服",
+        "助理",
+        "机器人",
+        "模型",
+        "系统",
+        "用户",
+        "人",
+        "这里",
+        "那里",
+        "这",
+        "那",
+        "谁",
+        "什么",
+        "哪",
+        "怎么",
+        "你们",
+        "我们",
+        "他们",
+        "她们",
+        "它们",
+        "自己",
+        "别人",
+        "好",
+        "对",
+        "错",
+        "真",
+        "假",
+        "来",
+        "去",
+        "说",
+        "讲",
+        "问",
+        "写",
+        "想",
+        "知道",
+        "觉得",
+        "开心",
+        "高兴",
+        "抱歉",
+        "不好意思",
+        "对不起",
+        "谢谢",
+        "再见",
+        "我",
+        "你",
+        "他",
+        "她",
+        "它",
+        "的",
+        "了",
+        "在",
+        "有",
+        "不",
+        "没",
+        "很",
+        "都",
+        "也",
+        "还",
+        "就",
+        "要",
+        "会",
+        "能",
+        "看",
+        "听",
+        "做",
+        "是",
+    }
+)
+_ZH_NON_NAME_ROLE_SUBSTRINGS = (
+    "学生",
+    "工程师",
+    "老师",
+    "医生",
+    "人类",
+    "助手",
+    "朋友",
+    "同事",
+    "同学",
+    "助理",
+    "机器人",
+    "程序员",
+    "什么",
+    "你们",
+    "我们",
+    "他们",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,22 +439,97 @@ def _extract_target_id(object_value: object) -> str | None:
     return None
 
 
+def _is_contradicting_same_as(claim: ClaimView, face_id: str, voice_id: str) -> bool:
+    if claim.status != "active" or claim.predicate != "same_as":
+        return False
+    target = _extract_target_id(claim.object_value)
+    if target is None:
+        return False
+    return (
+        (target == voice_id and claim.subject_id != face_id)
+        or (claim.subject_id == face_id and target != voice_id)
+        or (claim.subject_id == voice_id and target != face_id)
+        or (target == face_id and claim.subject_id != voice_id)
+    )
+
+
+def _sa_signature(sa: ClaimView) -> tuple[str, set[str], str | None, set[str]]:
+    sa_target = _extract_target_id(sa.object_value)
+    entities = {sa.subject_id}
+    if sa_target is not None:
+        entities.add(sa_target)
+    sa_span = _claim_span_ref(sa)
+    non_span_refs = {
+        ref
+        for ref in sa.evidence_refs
+        if ref != sa_span
+        and not ref.startswith("span:")
+        and not (sa_span is not None and ref.startswith(f"{sa_span}:"))
+    }
+    return sa.claim_id, entities, sa_span, non_span_refs
+
+
+def _label_derived_from_sa(
+    claim: ClaimView, signatures: Sequence[tuple[str, set[str], str | None, set[str]]]
+) -> bool:
+    role = (
+        claim.object_value.get("discourse_role")
+        if isinstance(claim.object_value, Mapping)
+        else None
+    )
+    label_refs = set(claim.evidence_refs)
+    label_span = _claim_span_ref(claim)
+    for sa_id, entities, sa_span, non_span_refs in signatures:
+        if sa_id in label_refs:
+            return True
+        if claim.subject_id in entities and role != "direct_address":
+            same_span = sa_span is not None and label_span == sa_span
+            shared_obs = bool(non_span_refs) and len(label_refs & non_span_refs) >= 2
+            if same_span or shared_obs:
+                return True
+    return False
+
+
 def _find_superseded_same_as(
     existing_claims: Sequence[ClaimView], face_id: str, voice_id: str
 ) -> tuple[str, ...]:
-    superseded: list[str] = []
+    superseded_sa = [c for c in existing_claims if _is_contradicting_same_as(c, face_id, voice_id)]
+    if not superseded_sa:
+        return ()
+    superseded_ids = [c.claim_id for c in superseded_sa]
+    signatures = [_sa_signature(sa) for sa in superseded_sa]
     for claim in existing_claims:
-        if claim.status != "active" or claim.predicate != "same_as":
+        if claim.status != "active":
             continue
-        target = _extract_target_id(claim.object_value)
-        if target == voice_id and claim.subject_id != face_id:
-            superseded.append(claim.claim_id)
-    return tuple(dict.fromkeys(superseded))
+        if claim.kind != "entity_label" and claim.predicate not in _LABEL_PREDICATES:
+            continue
+        if _label_derived_from_sa(claim, signatures):
+            superseded_ids.append(claim.claim_id)
+    return tuple(dict.fromkeys(superseded_ids))
+
+
+def _candidate_span_ref(claim: ClaimView) -> str:
+    if isinstance(claim.object_value, Mapping):
+        raw_span = claim.object_value.get("span_id")
+        if isinstance(raw_span, str) and raw_span.strip():
+            return raw_span.strip()
+    ref = _claim_span_ref(claim)
+    if ref is not None:
+        return ref
+    for ev in claim.evidence_refs:
+        if not ev.startswith("clm_"):
+            return ev
+    return claim.evidence_refs[0] if claim.evidence_refs else claim.claim_id
 
 
 def _find_candidate_accumulation(
-    existing_claims: Sequence[ClaimView], face_id: str, voice_id: str
-) -> tuple[tuple[str, ...], bool]:
+    existing_claims: Sequence[ClaimView],
+    face_id: str,
+    voice_id: str,
+    *,
+    current_span_id: str | None = None,
+) -> tuple[tuple[str, ...], int, bool]:
+    distinct_spans: set[str] = set()
     matching_ids: list[str] = []
     has_conflict = False
     for claim in existing_claims:
@@ -231,10 +541,21 @@ def _find_candidate_accumulation(
         if (claim.subject_id == face_id and target == voice_id) or (
             claim.subject_id == voice_id and target == face_id
         ):
+            reason = (
+                claim.object_value.get("reason")
+                if isinstance(claim.object_value, Mapping)
+                else None
+            )
+            if reason != "missing_mouth_telemetry":
+                continue
+            span_ref = _candidate_span_ref(claim)
+            if current_span_id is not None and span_ref == current_span_id:
+                continue
+            distinct_spans.add(span_ref)
             matching_ids.append(claim.claim_id)
         elif claim.subject_id in {face_id, voice_id} or target in {face_id, voice_id}:
             has_conflict = True
-    return tuple(dict.fromkeys(matching_ids)), has_conflict
+    return tuple(dict.fromkeys(matching_ids)), len(distinct_spans), has_conflict
 
 
 def _extract_transcript_text(claim: ClaimView) -> str | None:
@@ -247,13 +568,39 @@ def _extract_transcript_text(claim: ClaimView) -> str | None:
     return None
 
 
+def _is_non_name_token(clean: str) -> bool:
+    if not clean:
+        return True
+    if clean in _ZH_NON_NAME_STOPWORDS:
+        return True
+    if any(sub in clean for sub in _ZH_NON_NAME_ROLE_SUBSTRINGS):
+        return True
+    if clean.casefold() in _EN_NON_NAME_STOPWORDS:
+        return True
+    tokens = clean.split()
+    return any(tok.casefold() in _EN_NON_NAME_STOPWORDS for tok in tokens)
+
+
+def _in_reported_speech(text: str, match_start: int) -> bool:
+    clause_start = 0
+    for boundary in _SENTENCE_BOUNDARY_RE.finditer(text, 0, match_start):
+        clause_start = boundary.end()
+    clause_prefix = text[clause_start:match_start]
+    return bool(
+        _REPORTED_SPEECH_EN_RE.search(clause_prefix) or _REPORTED_SPEECH_ZH_RE.search(clause_prefix)
+    )
+
+
 def _extract_discourse_names(text: str) -> list[tuple[str, str]]:
+    unquoted = _QUOTED_SPEECH_RE.sub(" ", text)
     found: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
 
-    def add(name: str, role: str) -> None:
+    def add(name: str, role: str, match_start: int) -> None:
         clean = name.strip()
-        if not clean or clean in _ZH_NON_NAME_PARTICLES:
+        if _is_non_name_token(clean):
+            return
+        if _in_reported_speech(unquoted, match_start):
             return
         key = (clean, role)
         if key not in seen:
@@ -261,11 +608,11 @@ def _extract_discourse_names(text: str) -> list[tuple[str, str]]:
             found.append(key)
 
     for pattern in (_SELF_INTRO_EN_IM_RE, _SELF_INTRO_EN_MYNAME_RE, _SELF_INTRO_ZH_RE):
-        for match in pattern.finditer(text):
-            add(match.group(1), "self_intro")
+        for match in pattern.finditer(unquoted):
+            add(match.group(1), "self_intro", match.start())
     for pattern in (_DIRECT_ADDR_EN_RE, _DIRECT_ADDR_ZH_RE):
-        for match in pattern.finditer(text):
-            add(match.group(1), "direct_address")
+        for match in pattern.finditer(unquoted):
+            add(match.group(1), "direct_address", match.start())
     return found
 
 
@@ -325,15 +672,24 @@ def _collect_observations_in_window(
     return faces, voices
 
 
-def _active_same_as_map(existing_claims: Sequence[ClaimView]) -> dict[str, tuple[str, str]]:
-    mapping: dict[str, tuple[str, str]] = {}
+def _active_same_as_map(
+    existing_claims: Sequence[ClaimView],
+) -> dict[str, tuple[str, tuple[str, ...]]]:
+    grouped: dict[str, tuple[str, list[str]]] = {}
     for claim in existing_claims:
         if claim.status != "active" or claim.predicate != "same_as":
             continue
         target = _extract_target_id(claim.object_value)
-        if target is not None and target not in mapping:
-            mapping[target] = (claim.subject_id, claim.claim_id)
-    return mapping
+        if target is None:
+            continue
+        if target not in grouped:
+            grouped[target] = (claim.subject_id, [claim.claim_id])
+        elif grouped[target][0] == claim.subject_id:
+            grouped[target][1].append(claim.claim_id)
+    return {
+        voice_id: (face_id, tuple(dict.fromkeys(claim_ids)))
+        for voice_id, (face_id, claim_ids) in grouped.items()
+    }
 
 
 def _label_already_present(
@@ -517,6 +873,7 @@ class CrossModalIdentityPlugin:
             span_faces=faces,
             span_voices=voices,
             new_same_as=new_same_as,
+            linking_claims=linking_claims,
             rollup_mouth_by_entity=rollup_mouth_by_entity,
         )
         all_claims = (*linking_claims, *name_claims)
@@ -666,10 +1023,10 @@ class CrossModalIdentityPlugin:
                 ),
             )
 
-        prior_hits, has_conflict = _find_candidate_accumulation(
-            existing_claims, face.subject_id, voice.subject_id
+        prior_hits, prior_span_count, has_conflict = _find_candidate_accumulation(
+            existing_claims, face.subject_id, voice.subject_id, current_span_id=span_id
         )
-        if not has_conflict and len(prior_hits) >= self._min_candidate_hits - 1:
+        if not has_conflict and prior_span_count >= self._min_candidate_hits - 1:
             return (
                 self._same_as_claim(
                     span_id=span_id,
@@ -680,7 +1037,7 @@ class CrossModalIdentityPlugin:
                     mono_start=mono_start,
                     mono_end=mono_end,
                     existing_claims=existing_claims,
-                    extra_obj={"candidate_hits": len(prior_hits) + 1},
+                    extra_obj={"candidate_hits": prior_span_count + 1},
                     extra_claim_ids=prior_hits,
                     new_same_as=new_same_as,
                 ),
@@ -709,49 +1066,55 @@ class CrossModalIdentityPlugin:
         ranked = sorted(
             faces,
             key=lambda f: (
-                -(0.0 if f.mouth_activity is None else f.mouth_activity),
+                -(-1.0 if f.mouth_activity is None else f.mouth_activity),
                 -f.confidence,
                 f.subject_id,
             ),
         )
         top = ranked[0]
         second = ranked[1]
-        top_mouth = 0.0 if top.mouth_activity is None else top.mouth_activity
-        second_mouth = 0.0 if second.mouth_activity is None else second.mouth_activity
-        margin = top_mouth - second_mouth
-
-        if (
-            top_mouth >= self._active_speaker_min_mouth
-            and margin >= self._active_speaker_min_margin
-        ):
-            if top.subject_id == voice.subject_id:
-                return ()
-            return (
-                self._same_as_claim(
-                    span_id=span_id,
-                    face=top,
-                    voice=voice,
-                    reason="active_speaker",
-                    confidence=round(min(top.confidence, voice.confidence, top_mouth), 4),
-                    mono_start=mono_start,
-                    mono_end=mono_end,
-                    existing_claims=existing_claims,
-                    extra_obj={
-                        "mouth_activity": round(top_mouth, 4),
-                        "margin": round(margin, 4),
-                    },
-                    new_same_as=new_same_as,
-                ),
-            )
+        all_known = all(f.mouth_activity is not None for f in ranked)
+        if all_known and top.mouth_activity is not None and second.mouth_activity is not None:
+            top_mouth = top.mouth_activity
+            second_mouth = second.mouth_activity
+            margin = top_mouth - second_mouth
+            if (
+                top_mouth >= self._active_speaker_min_mouth
+                and margin >= self._active_speaker_min_margin
+            ):
+                if top.subject_id == voice.subject_id:
+                    return ()
+                return (
+                    self._same_as_claim(
+                        span_id=span_id,
+                        face=top,
+                        voice=voice,
+                        reason="active_speaker",
+                        confidence=round(min(top.confidence, voice.confidence, top_mouth), 4),
+                        mono_start=mono_start,
+                        mono_end=mono_end,
+                        existing_claims=existing_claims,
+                        extra_obj={
+                            "mouth_activity": round(top_mouth, 4),
+                            "margin": round(margin, 4),
+                        },
+                        new_same_as=new_same_as,
+                    ),
+                )
 
         reason = (
-            "off_screen_voice" if top_mouth < self._off_screen_max_mouth else "ambiguous_speaker"
+            "off_screen_voice"
+            if (
+                all_known
+                and top.mouth_activity is not None
+                and top.mouth_activity < self._off_screen_max_mouth
+            )
+            else "ambiguous_speaker"
         )
         drafts: list[ClaimDraft] = []
         for face in ranked:
             if face.subject_id == voice.subject_id:
                 continue
-            mouth_val = 0.0 if face.mouth_activity is None else face.mouth_activity
             drafts.append(
                 self._candidate_claim(
                     span_id=span_id,
@@ -760,7 +1123,7 @@ class CrossModalIdentityPlugin:
                     reason=reason,
                     mono_start=mono_start,
                     mono_end=mono_end,
-                    mouth_activity=mouth_val,
+                    mouth_activity=face.mouth_activity,
                 )
             )
         return tuple(drafts)
@@ -804,7 +1167,7 @@ class CrossModalIdentityPlugin:
         self,
         faces: Sequence[_FaceObs],
         voices: Sequence[_VoiceObs],
-        same_as_existing: Mapping[str, tuple[str, str]],
+        same_as_existing: Mapping[str, tuple[str, tuple[str, ...]]],
         new_same_as: Mapping[str, tuple[str, tuple[str, ...]]],
     ) -> _ResolvedTarget | None:
         if len(voices) == 1:
@@ -820,12 +1183,12 @@ class CrossModalIdentityPlugin:
                     confidence=min(face_conf, voice.confidence),
                 )
             if voice.subject_id in same_as_existing:
-                face_id, sa_claim_id = same_as_existing[voice.subject_id]
+                face_id, sa_claim_ids = same_as_existing[voice.subject_id]
                 matching_face = next((f for f in faces if f.subject_id == face_id), None)
                 cids = (
-                    (matching_face.claim_id, voice.claim_id, sa_claim_id)
+                    (matching_face.claim_id, voice.claim_id, *sa_claim_ids)
                     if matching_face is not None
-                    else (voice.claim_id, sa_claim_id)
+                    else (voice.claim_id, *sa_claim_ids)
                 )
                 conf = (
                     min(matching_face.confidence, voice.confidence)
@@ -856,15 +1219,18 @@ class CrossModalIdentityPlugin:
             ranked = sorted(
                 faces,
                 key=lambda f: (
-                    -(0.0 if f.mouth_activity is None else f.mouth_activity),
+                    -(-1.0 if f.mouth_activity is None else f.mouth_activity),
                     -f.confidence,
                     f.subject_id,
                 ),
             )
+            if not all(f.mouth_activity is not None for f in ranked):
+                return None
             top = ranked[0]
             second = ranked[1]
-            top_mouth = 0.0 if top.mouth_activity is None else top.mouth_activity
-            second_mouth = 0.0 if second.mouth_activity is None else second.mouth_activity
+            assert top.mouth_activity is not None and second.mouth_activity is not None
+            top_mouth = top.mouth_activity
+            second_mouth = second.mouth_activity
             if (
                 top_mouth >= self._active_speaker_min_mouth
                 and (top_mouth - second_mouth) >= self._active_speaker_min_margin
@@ -907,8 +1273,11 @@ class CrossModalIdentityPlugin:
         window_speaker: _ResolvedTarget | None,
         window_addressee: _ResolvedTarget | None,
         existing_claims: Sequence[ClaimView],
-        same_as_existing: Mapping[str, tuple[str, str]],
+        same_as_existing: Mapping[str, tuple[str, tuple[str, ...]]],
         new_same_as: Mapping[str, tuple[str, tuple[str, ...]]],
+        superseded_entities: frozenset[str],
+        superseded_spans: frozenset[str],
+        superseded_tx_ids: frozenset[str],
         rollup_mouth_by_entity: Mapping[str, float],
     ) -> tuple[_ResolvedTarget | None, _ResolvedTarget | None]:
         if in_current_span:
@@ -916,22 +1285,53 @@ class CrossModalIdentityPlugin:
                 span_speaker if span_speaker is not None else window_speaker,
                 span_addressee if span_addressee is not None else window_addressee,
             )
+        tx_span = _claim_span_ref(claim)
+        if claim.claim_id in superseded_tx_ids or (
+            tx_span is not None and tx_span in superseded_spans
+        ):
+            return None, None
         tx_end = claim.valid_until_ns if claim.valid_until_ns is not None else claim.valid_from_ns
         tx_faces, tx_voices = _collect_observations_in_window(
             existing_claims,
             claim.valid_from_ns,
             tx_end,
             rollup_mouth_by_entity=rollup_mouth_by_entity,
-            target_span_id=_claim_span_ref(claim),
+            target_span_id=tx_span,
         )
+        if any(f.subject_id in superseded_entities for f in tx_faces) or any(
+            v.subject_id in superseded_entities for v in tx_voices
+        ):
+            return None, None
+
+        tx_face_ids = {f.subject_id for f in tx_faces}
+        has_prior_cluster = any(v.subject_id in same_as_existing for v in tx_voices)
+        effective_new_same_as = new_same_as if (not tx_faces and not has_prior_cluster) else {}
         tx_speaker = self._resolve_active_speaker(
-            tx_faces, tx_voices, same_as_existing, new_same_as
+            tx_faces, tx_voices, same_as_existing, effective_new_same_as
         )
+        if tx_speaker is not None and tx_speaker.entity_id in new_same_as:
+            new_face_id = new_same_as[tx_speaker.entity_id][0]
+            if tx_face_ids and new_face_id not in tx_face_ids:
+                tx_speaker = None
         tx_addressee = self._resolve_addressee(tx_faces, tx_speaker)
-        return (
-            tx_speaker if tx_speaker is not None else window_speaker,
-            tx_addressee if tx_addressee is not None else window_addressee,
-        )
+
+        resolved_speaker = tx_speaker
+        if resolved_speaker is None and window_speaker is not None:
+            can_use_window = (not tx_faces or window_speaker.entity_id in tx_face_ids) and (
+                window_speaker.entity_id not in superseded_entities
+            )
+            if can_use_window:
+                resolved_speaker = window_speaker
+
+        resolved_addressee = tx_addressee
+        if resolved_addressee is None and window_addressee is not None:
+            can_use_window_addr = (not tx_faces or window_addressee.entity_id in tx_face_ids) and (
+                window_addressee.entity_id not in superseded_entities
+            )
+            if can_use_window_addr:
+                resolved_addressee = window_addressee
+
+        return resolved_speaker, resolved_addressee
 
     def _window_targets(
         self,
@@ -939,7 +1339,7 @@ class CrossModalIdentityPlugin:
         plugin_input: PluginInput,
         span_faces: Sequence[_FaceObs],
         span_voices: Sequence[_VoiceObs],
-        same_as_existing: Mapping[str, tuple[str, str]],
+        same_as_existing: Mapping[str, tuple[str, tuple[str, ...]]],
         new_same_as: Mapping[str, tuple[str, tuple[str, ...]]],
         rollup_mouth_by_entity: Mapping[str, float],
         window_start: int,
@@ -968,6 +1368,50 @@ class CrossModalIdentityPlugin:
         )
         return window_speaker, self._resolve_addressee(merged_faces, window_speaker)
 
+    @staticmethod
+    def _superseded_ids_from_drafts(linking_claims: Sequence[ClaimDraft]) -> set[str]:
+        superseded_ids: set[str] = set()
+        for draft in linking_claims:
+            if not isinstance(draft.object_value, Mapping):
+                continue
+            raw_sup = draft.object_value.get("supersedes_claim_ids")
+            if isinstance(raw_sup, Sequence) and not isinstance(raw_sup, str | bytes | bytearray):
+                superseded_ids.update(cid for cid in raw_sup if isinstance(cid, str))
+        return superseded_ids
+
+    @classmethod
+    def _collect_superseded_context(
+        cls,
+        existing_claims: Sequence[ClaimView],
+        linking_claims: Sequence[ClaimDraft],
+    ) -> tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str]]:
+        superseded_ids = cls._superseded_ids_from_drafts(linking_claims)
+        if not superseded_ids:
+            return frozenset(), frozenset(), frozenset(), frozenset()
+        tx_ids = {
+            c.claim_id
+            for c in existing_claims
+            if c.status == "active" and c.predicate in _TRANSCRIPT_PREDICATES
+        }
+        superseded_entities: set[str] = set()
+        superseded_spans: set[str] = set()
+        superseded_tx_ids: set[str] = set()
+        for claim in existing_claims:
+            if claim.claim_id not in superseded_ids:
+                continue
+            superseded_entities.add(claim.subject_id)
+            if (target := _extract_target_id(claim.object_value)) is not None:
+                superseded_entities.add(target)
+            if (sp := _claim_span_ref(claim)) is not None:
+                superseded_spans.add(sp)
+            superseded_tx_ids.update(ref for ref in claim.evidence_refs if ref in tx_ids)
+        return (
+            frozenset(superseded_ids),
+            frozenset(superseded_entities),
+            frozenset(superseded_spans),
+            frozenset(superseded_tx_ids),
+        )
+
     def _bind_discourse_names(
         self,
         *,
@@ -975,6 +1419,7 @@ class CrossModalIdentityPlugin:
         span_faces: Sequence[_FaceObs],
         span_voices: Sequence[_VoiceObs],
         new_same_as: Mapping[str, tuple[str, tuple[str, ...]]],
+        linking_claims: Sequence[ClaimDraft],
         rollup_mouth_by_entity: Mapping[str, float],
     ) -> list[ClaimDraft]:
         mono_start, mono_end = plugin_input.mono_window_ns
@@ -982,7 +1427,12 @@ class CrossModalIdentityPlugin:
         span_blobs = frozenset(
             bid for sl in plugin_input.channel_slices.values() for bid in sl.blob_ids
         )
-        same_as_existing = _active_same_as_map(plugin_input.existing_claims)
+        superseded_ids, superseded_entities, superseded_spans, superseded_tx_ids = (
+            self._collect_superseded_context(plugin_input.existing_claims, linking_claims)
+        )
+        same_as_existing = _active_same_as_map(
+            [c for c in plugin_input.existing_claims if c.claim_id not in superseded_ids]
+        )
         span_speaker = self._resolve_active_speaker(
             span_faces, span_voices, same_as_existing, new_same_as
         )
@@ -1022,6 +1472,9 @@ class CrossModalIdentityPlugin:
                 existing_claims=plugin_input.existing_claims,
                 same_as_existing=same_as_existing,
                 new_same_as=new_same_as,
+                superseded_entities=superseded_entities,
+                superseded_spans=superseded_spans,
+                superseded_tx_ids=superseded_tx_ids,
                 rollup_mouth_by_entity=rollup_mouth_by_entity,
             )
             for name, role in names:

@@ -9,9 +9,9 @@ See [construction and content](python-sdk.md) for related APIs.
 | Write records | [add](#add), [add_many](#add_many) |
 | Search and answer | [search](#search), [ask](#ask), [ask_stream](#ask_stream) |
 | Unified 4-axis context recall | [search_context](#search_context), [ask_context](#ask_context), [associative_recall](#associative_recall) |
-| EvidenceAxis streaming & windows | [ingest_frame](#ingest_frame), [flush_evidence](#flush_evidence), [seal_evidence_span](#seal_evidence_span), [load_evidence_window](#load_evidence_window), [evidence_clock_report](#evidence_clock_report) |
+| EvidenceAxis streaming & windows | [ingest_frame](#ingest_frame), [flush_evidence](#flush_evidence), [seal_evidence_span](#seal_evidence_span), [load_evidence_window](#load_evidence_window), [evidence_clock_report](#evidence_clock_report), [configure_channel_backpressure](#configure_channel_backpressure), [backpressure_stats](#backpressure_stats) |
 | ClaimGraph beliefs & identity | [query_claims](#query_claims), [claim_view](#claim_view), [entity_clusters](#entity_clusters), [inject_counter_evidence](#inject_counter_evidence), [revoke_plugin_claims](#revoke_plugin_claims) |
-| PluginRuntime & read policies | [register_plugin](#register_plugin), [register_read_policy](#register_read_policy), [unregister_plugin](#unregister_plugin), [list_plugins](#list_plugins), [plugin_breaker](#plugin_breaker), [run_plugin](#run_plugin), [run_plugin_on_span](#run_plugin_on_span) |
+| PluginRuntime & read policies | [register_plugin](#register_plugin), [register_read_policy](#register_read_policy), [unregister_plugin](#unregister_plugin), [discover_mcp_plugins](#discover_mcp_plugins), [attach_mcp_discovery](#attach_mcp_discovery), [list_plugins](#list_plugins), [plugin_breaker](#plugin_breaker), [run_plugin](#run_plugin), [run_plugin_on_span](#run_plugin_on_span) |
 | Salience & retention scheduling | [step_backfill](#step_backfill), [zoom_evidence_span](#zoom_evidence_span), [boost_span_salience](#boost_span_salience), [apply_evidence_retention](#apply_evidence_retention) |
 | Read, stats, or maintain | [get](#get), [read_asset](#read_asset), [list](#list), [stats](#stats), [delete](#delete), [reindex](#reindex), [optimize](#optimize), [close](#close) |
 
@@ -232,6 +232,26 @@ evidence_clock_report() -> dict[str, ClockReport]
 
 Returns per-stream dual-clock telemetry (`max_mono_ns`, `watermark_ns`, `clock_jumps`, `late_frames`).
 
+### configure_channel_backpressure
+
+```text
+configure_channel_backpressure(
+    stream_id: str,
+    channel_id: str,
+    policy: BackpressurePolicy,
+) -> None
+```
+
+Sets and persists the backpressure policy (`"drop_oldest"`, `"drop_non_keyframe"`, `"spill_wal"`, or `"reject"`) for `(stream_id, channel_id)` on `EvidenceAxis`.
+
+### backpressure_stats
+
+```text
+backpressure_stats() -> dict[str, int]
+```
+
+Returns `EvidenceAxis` backpressure telemetry (`dropped_frames`, `spilled_frames`, `pending_writes`).
+
 ### query_claims
 
 ```text
@@ -312,6 +332,27 @@ unregister_plugin(plugin_id: str, *, revoke_claims: bool = False) -> bool
 ```
 
 Unregisters `plugin_id`, drops pending backfill tasks for it, and optionally revokes its claims in `ClaimGraph`.
+
+### discover_mcp_plugins
+
+```text
+discover_mcp_plugins(
+    discovery: MCPCapabilityDiscovery,
+    media_types: Sequence[str],
+    *,
+    enqueue_backfill: bool = True,
+) -> tuple[PluginManifest, ...]
+```
+
+Matches uncovered open-MIME `media_types` against `discovery` and registers discovered `MCPPluginAdapter` instances on this host.
+
+### attach_mcp_discovery
+
+```text
+attach_mcp_discovery(discovery: MCPCapabilityDiscovery | None) -> None
+```
+
+Attaches or clears automatic `MCPCapabilityDiscovery` matching during `ingest_frame()` and `seal_evidence_span()` for uncovered incoming MIME types.
 
 ### list_plugins
 

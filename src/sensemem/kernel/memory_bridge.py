@@ -12,7 +12,7 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import cast
+from typing import NoReturn, Protocol, cast, runtime_checkable
 
 from opentelemetry.trace import Tracer
 
@@ -31,6 +31,7 @@ from sensemem.content import (
 from sensemem.exceptions import (
     MemoryNotFoundError,
     ModelError,
+    SenseMemError,
     StorageError,
     ValidationError,
 )
@@ -50,12 +51,19 @@ from sensemem.kernel.content import (
 from sensemem.kernel.contracts import Backends
 from sensemem.kernel.evidence_axis import EvidenceAxis
 from sensemem.kernel.lifecycle import Lifecycle, OperationLease
-from sensemem.kernel.plugin_runtime import PluginRuntime
+from sensemem.kernel.plugin_runtime import PluginRuntime, run_wave_tasks
 from sensemem.kernel.runtime import Index, Storage, translate_index_errors, translate_storage_errors
 from sensemem.kernel.salience_scheduler import SalienceBudgetScheduler
 from sensemem.kernel.settings import ResolvedSettings
 from sensemem.kernel.tracing import Traced
-from sensemem.kernel.unified_recall import UnifiedRecall
+from sensemem.kernel.unified_recall import (
+    _BIOMETRIC_METADATA_KEYS,
+    _REDACTED_PERSON,
+    UnifiedRecall,
+    _collect_span_biometric_context,
+    _looks_remote_backend,
+    _redact_biometric_text,
+)
 from sensemem.kernel.validation import (
     occurrence_overlaps,
     optional_memory_type,
@@ -81,6 +89,7 @@ from sensemem.plugin_abi import (
     ClaimView,
     EventSpan,
     PluginExecutionResult,
+    PluginManifest,
     RecallHit,
     StreamFrame,
     TriggerTier,
@@ -115,6 +124,16 @@ _MEMORY_RECORD_KIND = "memory_record"
 _MEMORY_RECORD_PREDICATE = "memory.record"
 _UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _MAX_BATCH_INPUTS = 1_024
+_EMBEDDING_PLUGIN_ID = "sensemem.model.embedding"
+_GENERATION_PLUGIN_ID = "sensemem.model.generation"
+_BIOMETRIC_VIEW_KINDS = frozenset(
+    {"speech_identities", "face_identities", "face", "voice", "identity", "biometric"}
+)
+
+
+@runtime_checkable
+class _ErrorCapturingPlugin(Protocol):
+    def pop_last_error(self) -> SenseMemError | None: ...
 
 
 def _datetime_to_ns(value: datetime) -> int:
@@ -186,6 +205,7 @@ class MemoryBridge(Traced):
         unified_recall: UnifiedRecall,
         index: Index | None,
         run_plugin_on_span: Callable[[str, str, TriggerTier], PluginExecutionResult] | None = None,
+        backfill_enabled: bool = True,
     ) -> None:
         super().__init__(tracer)
         self._store = storage.store
@@ -200,6 +220,7 @@ class MemoryBridge(Traced):
         self._unified_recall = unified_recall
         self._index = index
         self._run_plugin_on_span = run_plugin_on_span
+        self._backfill_enabled = bool(backfill_enabled)
         self._mono_lock = threading.Lock()
         self._next_mono_ns: int | None = None
 
@@ -484,21 +505,50 @@ class MemoryBridge(Traced):
             with translate_index_errors("index memory embeddings"):
                 self._index.upsert(docs)
 
+    def _raise_plugin_model_error(
+        self,
+        plugin_id: str,
+        res: PluginExecutionResult,
+        *,
+        stage: str,
+        default_message: str,
+    ) -> NoReturn:
+        plugin = self._plugin_runtime.get_plugin(plugin_id)
+        if isinstance(plugin, _ErrorCapturingPlugin):
+            captured = plugin.pop_last_error()
+            if captured is not None:
+                raise captured
+        reason = "timeout" if res.error_code == "timeout" else "model_failed"
+        raise ModelError(default_message, reason=reason, stage=stage)
+
     def _invoke_embed_runtime(
         self, inputs: Sequence[ModelInput], *, task: EmbedTask
     ) -> tuple[tuple[float, ...], ...]:
         emb_plugins = self._plugin_runtime.plugins_by_role("embedding")
         if emb_plugins:
+            manifest = emb_plugins[0]
+            pid = manifest.plugin_id
+            preferred: TriggerTier = "hot_path" if task is EmbedTask.QUERY else "seal_time"
+            tier: TriggerTier = (
+                preferred
+                if preferred in manifest.trigger_tiers
+                else next(iter(sorted(manifest.trigger_tiers)))
+            )
             ok, out, res = self._plugin_runtime.invoke_embedding(
-                emb_plugins[0].plugin_id,
+                pid,
                 inputs,
                 task=task.value,
-                tier="hot_path" if task is EmbedTask.QUERY else "seal_time",
+                tier=tier,
             )
             if ok and out is not None:
                 return out
+            self._raise_plugin_model_error(
+                pid, res, stage="embed", default_message="embedding plugin failed"
+            )
+        snap = self._plugin_runtime.breaker_snapshot(_EMBEDDING_PLUGIN_ID)
+        if snap is not None and snap.state == "open":
             raise ModelError(
-                res.error_detail or "embedding plugin failed",
+                "embedding circuit open",
                 reason="model_failed",
                 stage="embed",
             )
@@ -507,15 +557,25 @@ class MemoryBridge(Traced):
         return tuple(tuple(float(v) for v in vec) for vec in embedder.embed(inputs, task=task))
 
     def _trigger_seal_plugins(self, span_id: str, media_types: Sequence[str]) -> None:
-        if self._run_plugin_on_span is None:
+        run_plugin = self._run_plugin_on_span
+        if run_plugin is None:
             return
         media_set = frozenset(media_types)
         waves = self._plugin_runtime.execution_waves("seal_time", media_set, role="stream")
         for wave in waves:
-            for manifest in wave:
-                self._run_plugin_on_span(manifest.plugin_id, span_id, "seal_time")
-        for manifest in self._plugin_runtime.plugins_for("idle_backfill", media_set, role="stream"):
-            self._salience.enqueue_backfill((span_id,), manifest.plugin_id, manifest.version)
+            if len(wave) >= 2:
+                run_wave_tasks(
+                    wave,
+                    lambda manifest: run_plugin(manifest.plugin_id, span_id, "seal_time"),
+                )
+            else:
+                for manifest in wave:
+                    run_plugin(manifest.plugin_id, span_id, "seal_time")
+        if self._backfill_enabled:
+            for manifest in self._plugin_runtime.plugins_for(
+                "idle_backfill", media_set, role="stream"
+            ):
+                self._salience.enqueue_backfill((span_id,), manifest.plugin_id, manifest.version)
 
     def add(
         self,
@@ -989,13 +1049,23 @@ class MemoryBridge(Traced):
             if span is not None
             else datetime.now(UTC)
         )
+        occurred_at = created if span is not None else None
+        occurred_end = None
+        if span is not None:
+            end_dt = _UNIX_EPOCH + timedelta(microseconds=span.wall_end_ns // 1_000)
+            if end_dt > created:
+                occurred_end = end_dt
         return SearchHit(
             id=recall_hit.span_id,
             content=text,
             score=normalized_score,
             created_at=created,
+            occurred_at=occurred_at,
+            occurred_end=occurred_end,
+            memory_type=MemoryCategory.EPISODIC,
             stream_id=None if span is None else span.stream_id,
             retention_tier=RetentionTier.HOT if span is None else span.retention_tier,
+            derived_views=self._derived_views_for_span(recall_hit.span_id),
             is_live=False,
         )
 
@@ -1044,7 +1114,7 @@ class MemoryBridge(Traced):
         occ_until: datetime | None,
         norm_scope: RetrievalScope | None,
     ) -> bool:
-        if norm_type is not None:
+        if norm_type is not None and norm_type is not MemoryCategory.EPISODIC:
             return False
         if norm_scope is not None:
             if norm_scope.near is not None and norm_scope.radius_m is not None:
@@ -1177,7 +1247,11 @@ class MemoryBridge(Traced):
             raise_reranker_errors=True,
             rerank_span_factory=rerank_span,
         )
-        candidates = [(rhit, _get_cached(rhit.span_id)) for rhit in recall_hits]
+        candidates = [
+            (rhit, rec)
+            for rhit in recall_hits
+            if (rec := _get_cached(rhit.span_id)) is not None or rhit.summary.strip()
+        ]
         max_score = max((rhit.score for rhit, _ in candidates), default=0.0)
         divisor = max_score if max_score > 1.0 else 1.0
         hits: list[SearchHit] = []
@@ -1238,6 +1312,141 @@ class MemoryBridge(Traced):
                 assert isinstance(complete.value, AnswerResult)
                 return complete.value
 
+    def _redact_search_hits_for_remote(self, hits: tuple[SearchHit, ...]) -> tuple[SearchHit, ...]:
+        redacted: list[SearchHit] = []
+        for hit in hits:
+            has_bio_claims, aliases = _collect_span_biometric_context(self._claim_graph, hit.id)
+            has_bio_meta = any(k in _BIOMETRIC_METADATA_KEYS for k in hit.metadata)
+            has_bio_views = any(v.kind in _BIOMETRIC_VIEW_KINDS for v in hit.derived_views)
+            if not (has_bio_claims or has_bio_meta or has_bio_views):
+                redacted.append(hit)
+                continue
+            clean_meta = (
+                {k: v for k, v in hit.metadata.items() if k not in _BIOMETRIC_METADATA_KEYS}
+                if hit.metadata
+                else {}
+            )
+            clean_views: list[DerivedView] = []
+            for view in hit.derived_views:
+                if view.kind in _BIOMETRIC_VIEW_KINDS:
+                    continue
+                view_text = _redact_biometric_text(view.text, aliases)
+                if view_text:
+                    clean_views.append(replace(view, text=view_text))
+            clean_content = _redact_biometric_text(hit.content, aliases) if hit.content else ""
+            if not clean_content and not hit.assets:
+                clean_content = _REDACTED_PERSON
+            redacted.append(
+                replace(
+                    hit,
+                    content=clean_content,
+                    metadata=clean_meta,
+                    derived_views=tuple(clean_views),
+                )
+            )
+        return tuple(redacted)
+
+    def _finalize_stream_breaker(
+        self,
+        stream: Generator[str, None, AnswerResult] | None,
+        *,
+        start_ns: int,
+        completed: bool,
+        failed: bool,
+        timed_out: bool,
+    ) -> None:
+        if completed or failed:
+            elapsed_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
+            self._plugin_runtime.record_breaker_outcome(
+                _GENERATION_PLUGIN_ID,
+                ok=completed,
+                timed_out=timed_out,
+                elapsed_ms=elapsed_ms,
+            )
+        elif not completed:
+            snap = self._plugin_runtime.breaker_snapshot(_GENERATION_PLUGIN_ID)
+            if snap is not None and snap.state == "half_open":
+                elapsed_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
+                self._plugin_runtime.record_breaker_outcome(
+                    _GENERATION_PLUGIN_ID,
+                    ok=False,
+                    timed_out=False,
+                    elapsed_ms=elapsed_ms,
+                )
+        if not completed and stream is not None:
+            stream.close()
+
+    def _stream_answer_with_breaker(
+        self,
+        routed: StreamingGenerationBackend,
+        *,
+        q_input: ModelInput,
+        hits: tuple[SearchHit, ...],
+        answer_policy: AnswerPolicy,
+    ) -> Generator[AnswerChunk, None, AnswerResult]:
+        if self._plugin_runtime.check_breaker(_GENERATION_PLUGIN_ID) is not None:
+            raise ModelError(
+                "generation circuit open",
+                reason="model_failed",
+                stage="generate",
+            )
+        start_ns = time.perf_counter_ns()
+        stream: Generator[str, None, AnswerResult] | None = None
+        completed = False
+        failed = False
+        timed_out = False
+        try:
+            stream = routed.stream_answer(q_input, hits, answer_policy=answer_policy)
+            while True:
+                try:
+                    delta = next(stream)
+                    if delta:
+                        yield AnswerChunk(text=delta)
+                except StopIteration as complete:
+                    completed = True
+                    return cast(AnswerResult, complete.value)
+        except SenseMemError as err:
+            failed = True
+            timed_out = err.reason == "timeout"
+            raise
+        except TimeoutError:
+            failed = True
+            timed_out = True
+            raise
+        except Exception:
+            failed = True
+            raise
+        finally:
+            self._finalize_stream_breaker(
+                stream,
+                start_ns=start_ns,
+                completed=completed,
+                failed=failed,
+                timed_out=timed_out,
+            )
+
+    @staticmethod
+    def _coerce_plugin_answer_result(out: object, hits: tuple[SearchHit, ...]) -> AnswerResult:
+        if isinstance(out, AnswerResult):
+            return out
+        if isinstance(out, str):
+            ans = out.strip()
+            return AnswerResult(
+                answer=ans or UNKNOWN_ANSWER,
+                hits=hits if ans else (),
+                abstained=not bool(ans),
+                abstention_reason=None if ans else AbstentionReason.INSUFFICIENT_EVIDENCE,
+            )
+        raw_ans = getattr(out, "answer", str(out))
+        ans = raw_ans.strip() if isinstance(raw_ans, str) else str(raw_ans).strip()
+        abstained = bool(getattr(out, "abstained", not bool(ans)))
+        return AnswerResult(
+            answer=ans or UNKNOWN_ANSWER,
+            hits=hits if not abstained else (),
+            abstained=abstained,
+            abstention_reason=AbstentionReason.INSUFFICIENT_EVIDENCE if abstained else None,
+        )
+
     def _run_answer_generation(
         self,
         *,
@@ -1253,36 +1462,98 @@ class MemoryBridge(Traced):
             else answerer
         )
         if isinstance(routed, StreamingGenerationBackend):
-            stream = routed.stream_answer(q_input, hits, answer_policy=answer_policy)
-            while True:
-                try:
-                    delta = next(stream)
-                    if delta:
-                        yield AnswerChunk(text=delta)
-                except StopIteration as complete:
-                    return cast(AnswerResult, complete.value)
+            return (
+                yield from self._stream_answer_with_breaker(
+                    routed, q_input=q_input, hits=hits, answer_policy=answer_policy
+                )
+            )
         gen_plugins = self._plugin_runtime.plugins_by_role("generation")
         if gen_plugins:
+            manifest = gen_plugins[0]
+            pid = manifest.plugin_id
+            tier: TriggerTier = (
+                "lazy_read_time"
+                if "lazy_read_time" in manifest.trigger_tiers
+                else next(iter(sorted(manifest.trigger_tiers)))
+            )
             ok, out, res = self._plugin_runtime.invoke_generation(
-                gen_plugins[0].plugin_id,
+                pid,
                 q_input,
                 hits,
                 answer_policy=answer_policy,
+                tier=tier,
             )
-            if ok and isinstance(out, AnswerResult):
-                if out.answer:
-                    yield AnswerChunk(text=out.answer)
-                return out
-            if not ok and res.error_code != "circuit_open":
-                raise ModelError(
-                    res.error_detail or "generation plugin failed",
-                    reason="model_failed",
-                    stage="generate",
+            if not ok:
+                self._raise_plugin_model_error(
+                    pid, res, stage="generate", default_message="generation plugin failed"
                 )
+            coerced = self._coerce_plugin_answer_result(out, hits)
+            if coerced.answer:
+                yield AnswerChunk(text=coerced.answer)
+            return coerced
+        snap = self._plugin_runtime.breaker_snapshot(_GENERATION_PLUGIN_ID)
+        if snap is not None and snap.state == "open":
+            raise ModelError(
+                "generation circuit open",
+                reason="model_failed",
+                stage="generate",
+            )
         result = routed.answer(q_input, hits, answer_policy=answer_policy)
         if result.answer:
             yield AnswerChunk(text=result.answer)
         return result
+
+    def _zoom_span_waves(
+        self,
+        run_plugin: Callable[[str, str, TriggerTier], PluginExecutionResult],
+        span_id: str,
+    ) -> bool:
+        span = self._evidence_axis.get_span(span_id)
+        if span is None:
+            return False
+        slices = self._evidence_axis.load_window(
+            span.stream_id, span.mono_start_ns, span.mono_end_ns
+        )
+        media_types = frozenset(sl.media_type for sl in slices.values())
+        span_waves = self._plugin_runtime.execution_waves(
+            "lazy_read_time", media_types, role="stream"
+        )
+        ran = False
+
+        def _run_one(manifest: PluginManifest) -> PluginExecutionResult:
+            return run_plugin(manifest.plugin_id, span_id, "lazy_read_time")
+
+        for wave in span_waves:
+            if len(wave) >= 2:
+                results = run_wave_tasks(wave, _run_one)
+            else:
+                results = tuple(_run_one(manifest) for manifest in wave)
+            if any(
+                res.ok and res.output is not None and not res.output.is_empty for res in results
+            ):
+                ran = True
+        self._salience.record_access(span_id)
+        return ran
+
+    def _has_pending_lazy_only_plugin(
+        self,
+        span: EventSpan,
+        lazy_only: Sequence[PluginManifest],
+    ) -> bool:
+        slices = self._evidence_axis.load_window(
+            span.stream_id, span.mono_start_ns, span.mono_end_ns
+        )
+        media_types = tuple(sl.media_type for sl in slices.values())
+        matching_ids = {
+            m.plugin_id
+            for m in lazy_only
+            if not media_types or any(m.accepts_media_type(mt) for mt in media_types)
+        }
+        if not matching_ids:
+            return False
+        existing = self._claim_graph.query_claims(subject_id=span.span_id, status="active")
+        seen_plugins = {c.plugin_id for c in existing}
+        return bool(matching_ids - seen_plugins)
 
     def _run_progressive_zoom(
         self,
@@ -1291,28 +1562,67 @@ class MemoryBridge(Traced):
         hits: tuple[SearchHit, ...],
         limit: int,
     ) -> bool:
-        if self._run_plugin_on_span is None:
-            return False
-        lazy_waves = self._plugin_runtime.execution_waves("lazy_read_time", role="stream")
-        if not lazy_waves:
+        run_plugin = self._run_plugin_on_span
+        if run_plugin is None or not self._plugin_runtime.plugins_for(
+            "lazy_read_time", role="stream"
+        ):
             return False
         target_spans: list[str] = []
         if effective_zoom == "plan":
             target_spans.extend(hit.id for hit in hits[:limit])
         elif not hits:
-            recent = self._evidence_axis.list_spans(limit=max(limit, 5))
-            target_spans.extend(sp.span_id for sp in recent if not sp.consolidated)
-        if not target_spans:
-            return False
+            recent = self._evidence_axis.list_spans(limit=max(limit, 5), newest_first=True)
+            lazy_only = [
+                m
+                for m in self._plugin_runtime.plugins_for("lazy_read_time", role="stream")
+                if "seal_time" not in m.trigger_tiers
+            ]
+            for sp in recent:
+                if not sp.consolidated or (
+                    lazy_only and self._has_pending_lazy_only_plugin(sp, lazy_only)
+                ):
+                    target_spans.append(sp.span_id)
         ran = False
         for span_id in target_spans:
-            for wave in lazy_waves:
-                for manifest in wave:
-                    res = self._run_plugin_on_span(manifest.plugin_id, span_id, "lazy_read_time")
-                    if res.ok and res.output is not None and not res.output.is_empty:
-                        ran = True
-            self._salience.record_access(span_id)
+            if self._zoom_span_waves(run_plugin, span_id):
+                ran = True
         return ran
+
+    def _commit_answer_writeback(self, *, question_text: str, result: AnswerResult) -> None:
+        if self._settings.access_reinforcement:
+            for hit in result.hits:
+                self._salience.record_access(hit.id)
+        cited_spans: list[str] = []
+        first_span: EventSpan | None = None
+        for hit in result.hits:
+            if hit.id in cited_spans:
+                continue
+            span_obj = self._evidence_axis.get_span(hit.id)
+            if span_obj is not None:
+                if first_span is None:
+                    first_span = span_obj
+                cited_spans.append(hit.id)
+        clean_answer = result.answer.strip()
+        if cited_spans and first_span is not None and clean_answer:
+            self._claim_graph.append_claims(
+                _SDK_MEMORY_PLUGIN_ID,
+                _SDK_MEMORY_PLUGIN_VERSION,
+                (
+                    ClaimDraft(
+                        kind="answer_writeback",
+                        subject_id=cited_spans[0],
+                        predicate="grounded_answer",
+                        object_value={
+                            "question": question_text,
+                            "answer": clean_answer,
+                            "cited_span_ids": cited_spans,
+                        },
+                        confidence=1.0,
+                        evidence_refs=tuple(cited_spans),
+                        valid_from_ns=first_span.mono_start_ns,
+                    ),
+                ),
+            )
 
     def ask_stream(
         self,
@@ -1387,18 +1697,19 @@ class MemoryBridge(Traced):
                     else f"Reference time: {datetime_text(ref)}"
                 )
                 q_input = ModelInput(text=prompt_text, assets=q_assets)
+                gen_hits = (
+                    self._redact_search_hits_for_remote(hits)
+                    if self._settings.redact_biometrics_for_remote
+                    and _looks_remote_backend(self._backends.answerer)
+                    else hits
+                )
                 result = yield from self._run_answer_generation(
                     q_input=q_input,
-                    hits=hits,
+                    hits=gen_hits,
                     answer_policy=answer_policy,
                 )
-                if (
-                    effective_writeback
-                    and self._settings.access_reinforcement
-                    and not result.abstained
-                ):
-                    for hit in result.hits:
-                        self._salience.record_access(hit.id)
+                if effective_writeback and not result.abstained:
+                    self._commit_answer_writeback(question_text=q_text, result=result)
         yield AnswerChunk(result=result)
         return result
 

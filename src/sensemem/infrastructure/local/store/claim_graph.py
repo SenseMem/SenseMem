@@ -120,6 +120,33 @@ def _fts_row_for_claim(item: PendingClaim) -> tuple[str, str, str, str, str]:
     )
 
 
+_CANDIDATE_LINK_PREDICATES = ("candidate_link", "candidate_same_as")
+_CANDIDATE_TARGET_KEYS = (
+    "target",
+    "target_id",
+    "same_as",
+    "entity_id",
+    "object_id",
+    "id",
+    "alias",
+    "value",
+)
+
+
+def _candidate_link_targets(value: object) -> set[str]:
+    if isinstance(value, str):
+        stripped = value.strip()
+        return {stripped} if stripped else set()
+    if isinstance(value, Mapping):
+        targets: set[str] = set()
+        for key in _CANDIDATE_TARGET_KEYS:
+            raw = value.get(key)
+            if isinstance(raw, str) and raw.strip():
+                targets.add(raw.strip())
+        return targets
+    return set()
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class PendingClaim:
     """Validated claim payload ready for insertion into `claims`."""
@@ -137,6 +164,7 @@ class PendingClaim:
     valid_until_ns: int | None
     known_at_ns: int
     status: ClaimStatus = "active"
+    status_reason: str | None = None
     span_id: str | None = None
 
 
@@ -391,7 +419,15 @@ class ClaimGraphStore:
                 INSERT INTO claim_status_log (claim_id, status, epoch, reason)
                 VALUES (?, ?, ?, ?)
                 """,
-                [(item.claim_id, item.status, write_epoch, reason) for item in claims],
+                [
+                    (
+                        item.claim_id,
+                        item.status,
+                        write_epoch,
+                        reason if item.status_reason is None else item.status_reason,
+                    )
+                    for item in claims
+                ],
             )
             active_fts_rows = [
                 _fts_row_for_claim(item) for item in claims if item.status == "active"
@@ -653,7 +689,8 @@ class ClaimGraphStore:
             if status is not None:
                 params.append(status)
             rows = connection.execute(
-                f"SELECT {_CLAIM_COLUMNS} FROM claims WHERE subject_id IN ({marks}){status_sql}",
+                f"SELECT {_CLAIM_COLUMNS} FROM claims INDEXED BY claims_key_idx "
+                f"WHERE subject_id IN ({marks}){status_sql}",
                 tuple(params),
             ).fetchall()
             results.extend(_claim_from_row(row) for row in rows)
@@ -714,26 +751,130 @@ class ClaimGraphStore:
         for batch, marks in batched_ids(unique_claim_ids):
             _collect(
                 f"SELECT {_CLAIM_COLUMNS} FROM claims "
-                f"WHERE claim_id IN ({marks}) AND status = 'active'{temp_sql}",
-                [*batch, *temp_params],
+                f"WHERE claim_id IN ({marks}) AND status = 'active'",
+                batch,
             )
         for batch, marks in batched_ids(unique_subjects):
             _collect(
-                f"SELECT {_CLAIM_COLUMNS} FROM claims "
-                f"WHERE subject_id IN ({marks}) AND status = 'active'{temp_sql}",
-                [*batch, *temp_params],
+                f"SELECT {_CLAIM_COLUMNS} FROM claims INDEXED BY claims_key_idx "
+                f"WHERE subject_id IN ({marks}) AND status = 'active'",
+                batch,
             )
         for batch, marks in batched_ids(unique_kinds):
             _collect(
-                f"SELECT {_CLAIM_COLUMNS} FROM claims "
-                f"WHERE kind IN ({marks}) AND status = 'active'{temp_sql}",
-                [*batch, *temp_params],
+                f"SELECT {_CLAIM_COLUMNS} FROM claims INDEXED BY claims_kind_valid_idx "
+                f"WHERE kind IN ({marks}) AND status = 'active'",
+                batch,
             )
-        if not unique_claim_ids and not unique_subjects and not unique_kinds and temp_sql:
+        if temp_sql:
             _collect(
-                f"SELECT {_CLAIM_COLUMNS} FROM claims WHERE status = 'active'{temp_sql}",
+                f"SELECT {_CLAIM_COLUMNS} FROM claims INDEXED BY claims_status_valid_idx "
+                f"WHERE status = 'active'{temp_sql}",
                 temp_params,
             )
+        return tuple(by_id[cid] for cid in sorted(by_id))
+
+    def fetch_claims_by_predicate_window(
+        self,
+        predicates: Sequence[str],
+        *,
+        mono_from_ns: int | None = None,
+        mono_until_ns: int | None = None,
+        status: ClaimStatus | None = "active",
+        connection: sqlite3.Connection | None = None,
+    ) -> tuple[ClaimView, ...]:
+        """Fetch claims matching `predicates` and optional status/temporal window via index."""
+        unique_predicates = sorted(set(predicates))
+        if not unique_predicates:
+            return ()
+        if connection is not None:
+            return self._fetch_claims_by_predicate_window_conn(
+                connection,
+                unique_predicates,
+                mono_from_ns=mono_from_ns,
+                mono_until_ns=mono_until_ns,
+                status=status,
+            )
+        with self._connections.read_transaction() as conn:
+            return self._fetch_claims_by_predicate_window_conn(
+                conn,
+                unique_predicates,
+                mono_from_ns=mono_from_ns,
+                mono_until_ns=mono_until_ns,
+                status=status,
+            )
+
+    @staticmethod
+    def _fetch_claims_by_predicate_window_conn(
+        connection: sqlite3.Connection,
+        predicates: Sequence[str],
+        *,
+        mono_from_ns: int | None,
+        mono_until_ns: int | None,
+        status: ClaimStatus | None,
+    ) -> tuple[ClaimView, ...]:
+        temp_sql, temp_params = _temporal_overlap_clause(mono_from_ns, mono_until_ns)
+        status_sql = " AND status = ?" if status is not None else ""
+        results: list[ClaimView] = []
+        for batch, marks in batched_ids(predicates):
+            params: list[object] = list(batch)
+            if status is not None:
+                params.append(status)
+            params.extend(temp_params)
+            rows = connection.execute(
+                f"SELECT {_CLAIM_COLUMNS} FROM claims INDEXED BY claims_predicate_status_valid_idx "
+                f"WHERE predicate IN ({marks}){status_sql}{temp_sql}",
+                tuple(params),
+            ).fetchall()
+            results.extend(_claim_from_row(row) for row in rows)
+        results.sort(key=lambda item: item.claim_id)
+        return tuple(results)
+
+    def list_active_candidate_links(
+        self,
+        subjects: Sequence[str],
+        *,
+        connection: sqlite3.Connection | None = None,
+    ) -> tuple[ClaimView, ...]:
+        """Fetch active `candidate_link` / `candidate_same_as` claims involving `subjects`."""
+        subject_set = {item.strip() for item in subjects if item.strip()}
+        if not subject_set:
+            return ()
+        if connection is not None:
+            return self._list_active_candidate_links_conn(connection, subject_set)
+        with self._connections.read_transaction() as conn:
+            return self._list_active_candidate_links_conn(conn, subject_set)
+
+    @staticmethod
+    def _list_active_candidate_links_conn(
+        connection: sqlite3.Connection,
+        subject_set: set[str],
+    ) -> tuple[ClaimView, ...]:
+        by_id: dict[str, ClaimView] = {}
+        marks = ", ".join("?" for _ in _CANDIDATE_LINK_PREDICATES)
+        pred_rows = connection.execute(
+            f"""
+            SELECT {_CLAIM_COLUMNS}
+            FROM claims INDEXED BY claims_predicate_status_valid_idx
+            WHERE predicate IN ({marks}) AND status = 'active'
+            """,
+            _CANDIDATE_LINK_PREDICATES,
+        ).fetchall()
+        kind_rows = connection.execute(
+            f"""
+            SELECT {_CLAIM_COLUMNS}
+            FROM claims INDEXED BY claims_kind_valid_idx
+            WHERE kind = 'candidate_link' AND status = 'active'
+            """,
+        ).fetchall()
+        for row in (*pred_rows, *kind_rows):
+            claim = _claim_from_row(row)
+            if claim.claim_id in by_id:
+                continue
+            if claim.subject_id in subject_set or bool(
+                _candidate_link_targets(claim.object_value) & subject_set
+            ):
+                by_id[claim.claim_id] = claim
         return tuple(by_id[cid] for cid in sorted(by_id))
 
     def fetch_children_edges(

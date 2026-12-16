@@ -29,13 +29,6 @@ class _ProcessWorkers:
 
     def __init__(self) -> None:
         self.async_calls = ThreadPoolExecutor(max_workers=64, thread_name_prefix="sensemem-async")
-        self.index = ThreadPoolExecutor(max_workers=16, thread_name_prefix="sensemem-index")
-        self.speech = ThreadPoolExecutor(max_workers=8, thread_name_prefix="sensemem-speech")
-        self.perception = ThreadPoolExecutor(
-            max_workers=16, thread_name_prefix="sensemem-perception"
-        )
-        self.seal = ThreadPoolExecutor(max_workers=8, thread_name_prefix="sensemem-seal")
-        self.live_id = ThreadPoolExecutor(max_workers=2, thread_name_prefix="sensemem-live-id")
         self.model_work = ThreadPoolExecutor(
             max_workers=16, thread_name_prefix="sensemem-model", initializer=_mark_model_worker
         )

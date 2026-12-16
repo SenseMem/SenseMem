@@ -15,7 +15,7 @@ from sensemem._validation import (
     unit_interval,
 )
 from sensemem.exceptions import ValidationError
-from sensemem.plugin_abi import DEFAULT_DEVICE_PROFILE, DeviceProfile
+from sensemem.plugin_abi import DEFAULT_DEVICE_PROFILE, DeviceProfile, DeviceProfileConfig
 from sensemem.types import IndexQuantization, RetrievalMode
 
 ProgressiveZoomMode: TypeAlias = Literal["reactive", "plan"]
@@ -39,9 +39,10 @@ class MemorySettings:
     writeback: _StrictBool = True
     access_reinforcement: _StrictBool = True
     progressive_zoom: ProgressiveZoomMode = "reactive"
-    device_profile: DeviceProfile = DEFAULT_DEVICE_PROFILE
+    device_profile: DeviceProfile | DeviceProfileConfig = DEFAULT_DEVICE_PROFILE
     enable_default_plugins: _StrictBool = True
     auto_span_segmentation: _StrictBool = True
+    redact_biometrics_for_remote: _StrictBool = True
 
     def __post_init__(self) -> None:
         if not isinstance(self.index_quantization, IndexQuantization):
@@ -50,13 +51,17 @@ class MemorySettings:
             raise ValidationError("retrieval_mode must be a RetrievalMode")
         if self.progressive_zoom not in {"reactive", "plan"}:
             raise ValidationError("progressive_zoom must be 'reactive' or 'plan'")
-        if self.device_profile not in _DEVICE_PROFILES:
+        if (
+            not isinstance(self.device_profile, DeviceProfileConfig)
+            and self.device_profile not in _DEVICE_PROFILES
+        ):
             raise ValidationError("device_profile must be glasses, mobile, or edge_host")
         for name in (
             "writeback",
             "access_reinforcement",
             "enable_default_plugins",
             "auto_span_segmentation",
+            "redact_biometrics_for_remote",
         ):
             strict_bool(getattr(self, name), name)
         for name in ("minimum_relevance", "ambiguity_margin"):

@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import builtins
 import errno
+import json
 import logging
 from collections.abc import Generator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import RLock
+from typing import Protocol, runtime_checkable
 
 from opentelemetry import trace
 from opentelemetry.trace import Tracer
@@ -21,7 +23,10 @@ from sensemem._capacity import Capacity
 from sensemem._resources import Resource, close_quietly, unique_resources
 from sensemem._telemetry import TRACER_NAME
 from sensemem._validation import strict_bool
-from sensemem.builtin_plugins import MCPCapabilityDiscovery, default_builtin_plugins
+from sensemem.builtin_plugins import (
+    MCPCapabilityDiscovery,
+    default_builtin_plugins,
+)
 from sensemem.capabilities import MemoryCapabilities
 from sensemem.configuration import (
     MemorySpec,
@@ -31,6 +36,7 @@ from sensemem.configuration import (
 from sensemem.content import Blob, ContentInput
 from sensemem.exceptions import (
     IndexUnavailableError,
+    ModelError,
     SenseMemError,
     StorageError,
     ValidationError,
@@ -44,7 +50,7 @@ from sensemem.kernel.evidence_axis import AdaptiveSpanCutter, EvidenceAxis
 from sensemem.kernel.execution import Execution, StreamWorkers
 from sensemem.kernel.lifecycle import Lifecycle
 from sensemem.kernel.memory_bridge import MemoryBridge
-from sensemem.kernel.plugin_runtime import PluginRuntime
+from sensemem.kernel.plugin_runtime import PluginRuntime, run_wave_tasks
 from sensemem.kernel.runtime import Index, Storage, open_store
 from sensemem.kernel.salience_scheduler import SalienceBudgetScheduler
 from sensemem.kernel.settings import resolve_settings
@@ -111,6 +117,19 @@ from sensemem.types import (
 __all__ = ["Memory"]
 
 LOGGER = logging.getLogger(__name__)
+_GLASSES_LIGHTWEIGHT_BUILTIN_IDS = frozenset(
+    {"sensemem.builtin.grounding", "sensemem.builtin.visual_surprise"}
+)
+
+
+@runtime_checkable
+class _ErrorCapturingPlugin(Protocol):
+    def pop_last_error(self) -> SenseMemError | None: ...
+
+
+@runtime_checkable
+class _PlanInvalidatingPlugin(Protocol):
+    def invalidate_cached_plan(self) -> None: ...
 
 
 class Memory:
@@ -150,6 +169,26 @@ class Memory:
             close_plugins=True,
         )
 
+    def _register_startup_plugins(self, plugins: MemoryPlugins) -> None:
+        unified = plugins.unified_runtime_plugins(data_dir=self.data_dir)
+        explicit_ids = {item.manifest.plugin_id for item in unified}
+        if self._settings.enable_default_plugins:
+            for builtin_plugin in default_builtin_plugins(
+                transcriber=plugins.transcriber,
+                face_analyzer=plugins.face_analyzer,
+            ):
+                pid = builtin_plugin.manifest.plugin_id
+                if pid in explicit_ids or (
+                    self._device_profile.profile == "glasses"
+                    and pid not in _GLASSES_LIGHTWEIGHT_BUILTIN_IDS
+                ):
+                    close_quietly(builtin_plugin)
+                    continue
+                self._plugin_runtime.register_plugin(builtin_plugin)
+                self._default_plugin_ids.add(pid)
+        for runtime_plugin in unified:
+            self._register_unified_plugin_at_open(runtime_plugin)
+
     def _open(
         self,
         data_dir: str | Path,
@@ -161,6 +200,7 @@ class Memory:
     ) -> None:
         self._close_plugins = strict_bool(close_plugins, "close_plugins")
         self._plugins = plugins
+        self._mcp_discovery: MCPCapabilityDiscovery | None = None
         owned_plugins: tuple[Resource, ...] = (plugins,) if self._close_plugins else ()
         store: LocalStore | None = None
         execution: Execution | None = None
@@ -170,10 +210,10 @@ class Memory:
             tracer = trace.get_tracer(TRACER_NAME) if tracer is None else tracer
             self._tracer = tracer
             self._settings = resolve_settings(settings)
-            self._device_profile = DeviceProfileConfig.for_profile(self._settings.device_profile)
+            self._device_profile = self._settings.device_profile
             self._backends = resolve_backends(
-                embedder=plugins.embedder,
-                answerer=plugins.answerer,
+                embedder=plugins.effective_embedder(),
+                answerer=plugins.effective_answerer(),
                 transcriber=plugins.transcriber,
                 vision_describer=plugins.vision_describer,
                 face_analyzer=plugins.face_analyzer,
@@ -200,20 +240,7 @@ class Memory:
         self._wire_planes(tracer)
         self._lifecycle.mark_open()
         try:
-            unified = plugins.unified_runtime_plugins(data_dir=self.data_dir)
-            explicit_ids = {item.manifest.plugin_id for item in unified}
-            if self._settings.enable_default_plugins:
-                for builtin_plugin in default_builtin_plugins(
-                    transcriber=plugins.transcriber,
-                    face_analyzer=plugins.face_analyzer,
-                ):
-                    pid = builtin_plugin.manifest.plugin_id
-                    if pid in explicit_ids:
-                        continue
-                    self._plugin_runtime.register_plugin(builtin_plugin)
-                    self._default_plugin_ids.add(pid)
-            for runtime_plugin in unified:
-                self._register_unified_plugin_at_open(runtime_plugin)
+            self._register_startup_plugins(plugins)
         except BaseException:
             self._lifecycle.mark_closed()
             self._close_resources()
@@ -221,7 +248,11 @@ class Memory:
 
     def _register_unified_plugin_at_open(self, plugin: RuntimePlugin) -> None:
         manifest = self._plugin_runtime.register_plugin(plugin)
-        if manifest.role == "stream" and (manifest.trigger_tiers & {"seal_time", "idle_backfill"}):
+        if (
+            self._device_profile.backfill_rate_ms_per_s > 0.0
+            and manifest.role == "stream"
+            and (manifest.trigger_tiers & {"seal_time", "idle_backfill"})
+        ):
             spans = self._all_evidence_spans()
             if spans:
                 self._salience.enqueue_backfill(
@@ -288,6 +319,7 @@ class Memory:
                 else None
             ),
             space_id=self._backends.space_id if self._backends.embedder is not None else None,
+            redact_biometrics_for_remote=self._settings.redact_biometrics_for_remote,
         )
         self._bridge = MemoryBridge(
             tracer=tracer,
@@ -304,6 +336,7 @@ class Memory:
             run_plugin_on_span=lambda pid, sid, tier: self._run_plugin_on_span_impl(
                 pid, sid, tier=tier, env_bucket="default"
             ),
+            backfill_enabled=profile.backfill_rate_ms_per_s > 0.0,
         )
 
     @classmethod
@@ -472,14 +505,33 @@ class Memory:
     def _embed_unified_query(self, text: str) -> tuple[float, ...]:
         emb_plugins = self._plugin_runtime.plugins_by_role("embedding")
         if emb_plugins:
-            ok, vectors, _res = self._plugin_runtime.invoke_embedding(
-                emb_plugins[0].plugin_id,
+            manifest = emb_plugins[0]
+            pid = manifest.plugin_id
+            tier: TriggerTier = (
+                "hot_path"
+                if "hot_path" in manifest.trigger_tiers
+                else next(iter(sorted(manifest.trigger_tiers)))
+            )
+            ok, vectors, res = self._plugin_runtime.invoke_embedding(
+                pid,
                 (ModelInput(text=text),),
                 task=EmbedTask.QUERY.value,
-                tier="hot_path",
+                tier=tier,
             )
             if ok and vectors:
                 return vectors[0]
+            if not ok:
+                plugin = self._plugin_runtime.get_plugin(pid)
+                if isinstance(plugin, _ErrorCapturingPlugin):
+                    captured = plugin.pop_last_error()
+                    if captured is not None:
+                        raise captured
+                reason = "timeout" if res.error_code == "timeout" else "model_failed"
+                raise ModelError("embedding plugin failed", reason=reason, stage="embed")
+            return ()
+        snap = self._plugin_runtime.breaker_snapshot(EMBEDDING_PLUGIN_ID)
+        if snap is not None and snap.state == "open":
+            raise ModelError("embedding circuit open", reason="model_failed", stage="embed")
         if self._backends.embedder is None:
             return ()
         vectors_fb = self._backends.embedder.embed((ModelInput(text=text),), task=EmbedTask.QUERY)
@@ -527,6 +579,7 @@ class Memory:
         manifest = self._plugin_runtime.register_plugin(plugin, replace=effective_replace)
         if (
             enqueue_backfill
+            and self._device_profile.backfill_rate_ms_per_s > 0.0
             and manifest.role == "stream"
             and (manifest.trigger_tiers & {"seal_time", "idle_backfill"})
         ):
@@ -538,6 +591,23 @@ class Memory:
                     manifest.version,
                 )
         return manifest
+
+    def attach_mcp_discovery(self, discovery: MCPCapabilityDiscovery | None) -> None:
+        """Attach or clear automatic MCP plugin discovery for unknown incoming MIME types."""
+        self._lifecycle.require_open()
+        if discovery is not None and not isinstance(discovery, MCPCapabilityDiscovery):
+            raise ValidationError("discovery must be an MCPCapabilityDiscovery instance or None")
+        self._mcp_discovery = discovery
+
+    def _maybe_discover_mcp_for_media(self, media_types: Sequence[str]) -> None:
+        discovery = self._mcp_discovery
+        if discovery is None or not media_types:
+            return
+        self.discover_mcp_plugins(
+            discovery,
+            media_types,
+            enqueue_backfill=self._device_profile.backfill_rate_ms_per_s > 0.0,
+        )
 
     def discover_mcp_plugins(
         self,
@@ -566,15 +636,44 @@ class Memory:
         self._lifecycle.require_open()
         return self._plugin_runtime.register_plugin(plugin, replace=replace)
 
+    def _revoke_plugin_claims_and_views(
+        self,
+        plugin_id: str,
+        *,
+        plugin_version: str | None = None,
+        reason: str = "plugin_unloaded",
+    ) -> RevocationReport:
+        live_plugin = self._plugin_runtime.get_plugin(plugin_id)
+        if isinstance(live_plugin, _PlanInvalidatingPlugin):
+            live_plugin.invalidate_cached_plan()
+        report = self._claim_graph.revoke_plugin(
+            plugin_id, plugin_version=plugin_version, reason=reason
+        )
+        deleted_ids = self._store.embeddings.delete_for_plugin_derived_views(plugin_id)
+        if deleted_ids and self._index is not None:
+            self._index.delete(deleted_ids)
+        return report
+
     def unregister_plugin(self, plugin_id: str, *, revoke_claims: bool = False) -> bool:
         """Unregister one plugin, drop pending backfill, and optionally revoke its claims."""
         self._lifecycle.require_open()
         self._default_plugin_ids.discard(plugin_id)
+        live_plugin = self._plugin_runtime.get_plugin(plugin_id)
+        if isinstance(live_plugin, _PlanInvalidatingPlugin):
+            live_plugin.invalidate_cached_plan()
         removed = self._plugin_runtime.unregister_plugin(plugin_id)
         if removed:
             self._salience.drop_plugin(plugin_id)
             if revoke_claims:
-                self._claim_graph.revoke_plugin(plugin_id)
+                self._revoke_plugin_claims_and_views(plugin_id, reason="plugin_unloaded")
+            else:
+                skill_plans = self._claim_graph.query_claims(
+                    kind="skill_plan", plugin_id=plugin_id, status="active"
+                )
+                if skill_plans:
+                    self._claim_graph.retire_claims(
+                        [c.claim_id for c in skill_plans], reason="plugin_unloaded"
+                    )
         return removed
 
     def list_plugins(self) -> tuple[PluginManifest, ...]:
@@ -647,9 +746,12 @@ class Memory:
             by_id[prior_place.claim_id] = prior_place
 
         window_start_ns = max(0, span.mono_start_ns - 30_000_000_000)
-        for claim in self._claim_graph.query_claims(status="active"):
-            if claim.kind != "speech_transcript" and claim.predicate != "speech_transcript":
-                continue
+        for claim in self._store.claim_graph.fetch_claims_by_predicate_window(
+            ("speech_transcript",),
+            mono_from_ns=window_start_ns,
+            mono_until_ns=span.mono_end_ns,
+            status="active",
+        ):
             claim_end = (
                 claim.valid_from_ns if claim.valid_until_ns is None else claim.valid_until_ns
             )
@@ -658,7 +760,7 @@ class Memory:
 
         if plugin_id is not None:
             for claim in self._claim_graph.query_claims(
-                kind="skill_plan", subject_id=plugin_id, status="active"
+                kind="skill_plan", subject_id=plugin_id, plugin_id=plugin_id, status="active"
             ):
                 by_id[claim.claim_id] = claim
 
@@ -700,6 +802,17 @@ class Memory:
             ref in all_span_refs or ref.startswith(span_prefix) for ref in claim.evidence_refs
         )
 
+    @staticmethod
+    def _extract_entity_targets(claim: ClaimView) -> tuple[str, ...]:
+        if not isinstance(claim.object_value, Mapping):
+            return ()
+        targets: list[str] = []
+        for key in ("same_as", "target_id", "entity_id", "target", "object_id", "id"):
+            target = claim.object_value.get(key)
+            if isinstance(target, str) and target.strip():
+                targets.append(target.strip())
+        return tuple(targets)
+
     def _add_identity_and_label_priors(
         self,
         *,
@@ -710,7 +823,7 @@ class Memory:
         by_id: dict[str, ClaimView],
     ) -> None:
         atomic_preds = {"face_obs", "voice_obs", "face_observed", "voice_observed"}
-        target_keys = ("same_as", "target_id", "entity_id", "target", "object_id", "id")
+        window_start_ns = max(0, span.mono_start_ns - 30_000_000_000)
         for claim in self._store.claim_graph.list_active_identity_claims():
             relates = self._claim_relates_to_span(
                 claim,
@@ -719,31 +832,47 @@ class Memory:
                 all_span_refs=all_span_refs,
             )
             overlaps = claim.valid_from_ns <= span.mono_end_ns and (
-                claim.valid_until_ns is None or claim.valid_until_ns >= span.mono_start_ns
+                claim.valid_until_ns is None or claim.valid_until_ns >= window_start_ns
             )
             if claim.predicate in atomic_preds and not (relates or overlaps):
                 continue
             by_id[claim.claim_id] = claim
             span_entities.add(claim.subject_id)
-            if claim.predicate not in atomic_preds and isinstance(claim.object_value, Mapping):
-                for key in target_keys:
-                    target = claim.object_value.get(key)
-                    if isinstance(target, str) and target.strip():
-                        span_entities.add(target.strip())
+            if claim.predicate not in atomic_preds:
+                span_entities.update(self._extract_entity_targets(claim))
+
+        for claim in self._store.claim_graph.list_active_candidate_links(
+            sorted(span_entities | {span.span_id})
+        ):
+            by_id[claim.claim_id] = claim
+            span_entities.add(claim.subject_id)
+            span_entities.update(self._extract_entity_targets(claim))
 
         for claim in self._claim_graph.query_claims(kind="entity_label", status="active"):
             by_id[claim.claim_id] = claim
 
         if not span_entities:
             return
+        entity_preds = {
+            "label",
+            "name",
+            "same_as",
+            "observed_as",
+            "candidate_same_as",
+            "candidate_link",
+        }
         for claim in self._store.claim_graph.fetch_claims_for_subjects(
             sorted(span_entities), status="active"
         ):
-            if claim.predicate in {"label", "name"} or self._claim_relates_to_span(
-                claim,
-                span_id=span.span_id,
-                subject_candidates=subject_candidates,
-                all_span_refs=all_span_refs,
+            if (
+                claim.kind in {"entity_label", "identity_binding", "candidate_link"}
+                or claim.predicate in entity_preds
+                or self._claim_relates_to_span(
+                    claim,
+                    span_id=span.span_id,
+                    subject_candidates=subject_candidates,
+                    all_span_refs=all_span_refs,
+                )
             ):
                 by_id[claim.claim_id] = claim
 
@@ -774,6 +903,7 @@ class Memory:
         span: EventSpan,
         views: Sequence[PluginDerivedView],
         *,
+        plugin_id: str,
         tier: TriggerTier,
     ) -> None:
         if (
@@ -787,12 +917,22 @@ class Memory:
         if not texts:
             return
         emb_plugins = self._plugin_runtime.plugins_by_role("embedding")
-        emb_plugin_id = emb_plugins[0].plugin_id if emb_plugins else EMBEDDING_PLUGIN_ID
+        if emb_plugins:
+            emb_manifest = emb_plugins[0]
+            emb_plugin_id = emb_manifest.plugin_id
+            emb_tier: TriggerTier = (
+                tier
+                if tier in emb_manifest.trigger_tiers
+                else next(iter(sorted(emb_manifest.trigger_tiers)))
+            )
+        else:
+            emb_plugin_id = EMBEDDING_PLUGIN_ID
+            emb_tier = tier
         ok, vectors, _res = self._plugin_runtime.invoke_embedding(
             emb_plugin_id,
             [ModelInput(text=text) for text in texts],
             task=EmbedTask.DOCUMENT.value,
-            tier=tier,
+            tier=emb_tier,
         )
         if not ok or vectors is None or len(vectors) != len(texts):
             return
@@ -800,10 +940,11 @@ class Memory:
         created_at = epoch + timedelta(microseconds=span.wall_start_ns // 1_000)
         occurred_end_dt = epoch + timedelta(microseconds=span.wall_end_ns // 1_000)
         occurred_end = occurred_end_dt if occurred_end_dt > created_at else None
+        meta_json = json.dumps({"plugin_id": plugin_id})
         docs = [
             IndexDocument(
                 embedding=StoredEmbedding(
-                    embedding_id=f"{span.span_id}:dv:{idx}",
+                    embedding_id=f"{span.span_id}:dv:{plugin_id}:{idx}",
                     memory_id=span.span_id,
                     values=tuple(float(v) for v in vec),
                     model_id=self._backends.embedding_model,
@@ -812,7 +953,7 @@ class Memory:
                     created_at=created_at,
                 ),
                 content=text,
-                metadata_json="{}",
+                metadata_json=meta_json,
                 memory_type="episodic",
                 occurred_at=created_at,
                 occurred_end=occurred_end,
@@ -913,6 +1054,17 @@ class Memory:
         normal_drafts, contradiction_drafts, supersede_targets = self._partition_span_drafts(
             span, result.output.claims, result.output.derived_views
         )
+        if supersede_targets:
+            active_by_id = {c.claim_id: c for c in existing if c.status == "active"}
+            for target_id in supersede_targets:
+                target = active_by_id.get(target_id)
+                if target is None or (
+                    target.plugin_id != result.plugin_id
+                    and target.kind not in {"identity_binding", "candidate_link", "entity_label"}
+                ):
+                    raise ValidationError(
+                        f"plugin {result.plugin_id} cannot supersede claim {target_id!r}"
+                    )
         committed = False
         if normal_drafts:
             self._claim_graph.append_claims(result.plugin_id, result.version, normal_drafts)
@@ -927,7 +1079,9 @@ class Memory:
             )
             committed = True
         if result.output.derived_views:
-            self._index_derived_views_for_span(span, result.output.derived_views, tier=tier)
+            self._index_derived_views_for_span(
+                span, result.output.derived_views, plugin_id=result.plugin_id, tier=tier
+            )
         if committed:
             self._evidence_axis.mark_span_consolidated(span.span_id)
         return result
@@ -1016,7 +1170,7 @@ class Memory:
     ) -> RevocationReport:
         """Locally revoke all claims from one plugin and propagate BFS closure."""
         with self._lifecycle.operation():
-            return self._claim_graph.revoke_plugin(
+            return self._revoke_plugin_claims_and_views(
                 plugin_id, plugin_version=plugin_version, reason=reason
             )
 
@@ -1109,6 +1263,7 @@ class Memory:
         max_surprise: float | None = None
         with self._lifecycle.operation(), self._salience.foreground():
             self._evidence_axis.ingest(frame)
+            self._maybe_discover_mcp_for_media((frame.media_type,))
             hot_waves = self._plugin_runtime.execution_waves(
                 "hot_path", frozenset({frame.media_type}), role="stream"
             )
@@ -1136,8 +1291,19 @@ class Memory:
                     existing_claims=(),
                 )
                 for wave in hot_waves:
-                    for manifest in wave:
-                        res = self._plugin_runtime.invoke(manifest.plugin_id, "hot_path", hot_input)
+                    if len(wave) >= 2:
+                        wave_results = run_wave_tasks(
+                            wave,
+                            lambda manifest: self._plugin_runtime.invoke(
+                                manifest.plugin_id, "hot_path", hot_input
+                            ),
+                        )
+                    else:
+                        wave_results = tuple(
+                            self._plugin_runtime.invoke(manifest.plugin_id, "hot_path", hot_input)
+                            for manifest in wave
+                        )
+                    for res in wave_results:
                         if (
                             res.ok
                             and res.output is not None
@@ -1145,6 +1311,8 @@ class Memory:
                         ):
                             sig = max(0.0, float(res.output.surprise_signal))
                             max_surprise = sig if max_surprise is None else max(max_surprise, sig)
+            if max_surprise is not None and self._span_cutter.is_gyro_shaking(frame.stream_id):
+                max_surprise = None
             if self._settings.auto_span_segmentation:
                 cut = self._span_cutter.observe(frame, surprise_signal=max_surprise)
         if cut is not None:
@@ -1187,23 +1355,36 @@ class Memory:
                     span.stream_id, span.mono_start_ns, span.mono_end_ns
                 )
                 media_types = frozenset(sl.media_type for sl in slices.values())
+                self._maybe_discover_mcp_for_media(tuple(media_types))
                 waves = self._plugin_runtime.execution_waves(
                     "seal_time", media_types, role="stream"
                 )
                 for wave in waves:
-                    for manifest in wave:
-                        self._run_plugin_on_span_impl(
-                            manifest.plugin_id,
-                            span.span_id,
-                            tier="seal_time",
-                            env_bucket="default",
+                    if len(wave) >= 2:
+                        run_wave_tasks(
+                            wave,
+                            lambda manifest: self._run_plugin_on_span_impl(
+                                manifest.plugin_id,
+                                span.span_id,
+                                tier="seal_time",
+                                env_bucket="default",
+                            ),
                         )
-                for manifest in self._plugin_runtime.plugins_for(
-                    "idle_backfill", media_types, role="stream"
-                ):
-                    self._salience.enqueue_backfill(
-                        (span.span_id,), manifest.plugin_id, manifest.version
-                    )
+                    else:
+                        for manifest in wave:
+                            self._run_plugin_on_span_impl(
+                                manifest.plugin_id,
+                                span.span_id,
+                                tier="seal_time",
+                                env_bucket="default",
+                            )
+                if self._device_profile.backfill_rate_ms_per_s > 0.0:
+                    for manifest in self._plugin_runtime.plugins_for(
+                        "idle_backfill", media_types, role="stream"
+                    ):
+                        self._salience.enqueue_backfill(
+                            (span.span_id,), manifest.plugin_id, manifest.version
+                        )
                 updated = self._evidence_axis.get_span(span.span_id)
                 if updated is not None:
                     return updated

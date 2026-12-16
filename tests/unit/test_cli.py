@@ -151,6 +151,10 @@ UNEXPOSED_OPERATIONS: dict[str, str] = {
         "incremental delivery cannot survive one stable JSON document per invocation; `ask` "
         "returns the same answer"
     ),
+    "backpressure_stats": "stream backpressure telemetry reflects host-local EvidenceAxis queues",
+    "configure_channel_backpressure": "per-channel backpressure configuration alters in-process ingestion policy",
+    "discover_mcp_plugins": "MCP capability discovery instantiates local plugin callables in the owning process",
+    "attach_mcp_discovery": "attaching live MCP capability discovery registers local plugin callables in the owning process",
     "read_asset": "returns retained media bytes rather than the descriptor JSON printed by commands",
     "register_plugin": "OmniPlugin code registration grants host callables outside a single CLI invocation",
     "register_read_policy": "ReadPolicyPlugin code registration grants host callables outside a single CLI invocation",
@@ -1148,7 +1152,16 @@ def test_defer_add_and_microkernel_local_commands(
     assert status == 0 and clusters == {"clusters": []}
 
     status, plugins, _ = _run(capsys, "--app", app, "-q", "plugins")
-    assert status == 0 and plugins == {"plugins": []}
+    assert status == 0
+    plugin_ids = {
+        entry["plugin_id"]
+        for entry in cast(list[dict[str, object]], cast(dict[str, object], plugins)["plugins"])
+    }
+    assert {
+        "sensemem.builtin.face",
+        "sensemem.builtin.identity_linker",
+        "sensemem.model.embedding",
+    } <= plugin_ids
 
     status, ctx_hits, _ = _run(capsys, "--app", app, "-q", "search-context", "--text", "red wrench")
     assert status == 0 and "hits" in cast(dict[str, object], ctx_hits)
