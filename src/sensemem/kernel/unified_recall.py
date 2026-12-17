@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 
 from sensemem._validation import nonempty_text, optional_text
 from sensemem.exceptions import ModelError, ValidationError
+from sensemem.infrastructure.local.store.claim_graph import tokenize_unicode_text
 from sensemem.infrastructure.local.zvec_index import IndexHit
 from sensemem.kernel.claim_graph import ClaimGraph
 from sensemem.kernel.evidence_axis import EvidenceAxis
@@ -26,9 +27,13 @@ from sensemem.plugin_abi import (
     RecallHit,
     TriggerTier,
 )
+from sensemem.types import RetrievalMode
 
 _AXIS_ORDER: tuple[str, ...] = ("semantic", "temporal", "spatiotemporal", "entity")
 _SALIENCE_WEIGHT = 0.1
+_LEXICAL_RERANK_BONUS = 0.15
+_LEXICAL_ONLY_SCALE = 0.65
+_LEXICAL_FULL_COVERAGE_FLOOR = 0.75
 _BIOMETRIC_KINDS = frozenset({"identity_binding", "candidate_link", "entity_label"})
 _BIOMETRIC_PREDICATES = frozenset(
     {
@@ -254,10 +259,30 @@ class _MergedCandidate:
     matched_axes: tuple[str, ...] = ()
     evidence_refs: tuple[str, ...] = ()
     summary: str = ""
+    hybrid_dense_active: bool = False
+    full_lexical_match: bool = False
 
     @property
     def base_score(self) -> float:
         salience_bonus = _SALIENCE_WEIGHT * math.log1p(max(0.0, self.salience))
+        structured_axis = any(axis != "semantic" for axis in self.matched_axes)
+        if self.hybrid_dense_active and not structured_axis:
+            graph = min(1.0, max(0.0, self.graph_score))
+            if self.dense_score > 0.0:
+                base = (
+                    max(self.dense_score, _LEXICAL_FULL_COVERAGE_FLOOR * graph)
+                    if self.full_lexical_match
+                    else self.dense_score
+                )
+                lexical_bonus = _LEXICAL_RERANK_BONUS * graph
+                semantic = base + (1.0 - base) * lexical_bonus
+            else:
+                semantic = (
+                    _LEXICAL_FULL_COVERAGE_FLOOR * graph
+                    if self.full_lexical_match
+                    else _LEXICAL_ONLY_SCALE * graph
+                )
+            return semantic + salience_bonus
         return self.graph_score + self.dense_score + salience_bonus
 
     @property
@@ -421,37 +446,33 @@ class UnifiedRecall:
         summary_resolver: Callable[[str], str | None] | None = None,
         raise_reranker_errors: bool = False,
         rerank_span_factory: Callable[[int], AbstractContextManager[object]] | None = None,
+        retrieval_mode: RetrievalMode = RetrievalMode.HYBRID,
+        minimum_relevance: float = 0.0,
     ) -> tuple[RecallHit, ...]:
         """Combine ClaimGraph 4-axis/FTS5 recall, dense ZvecIndex hits, salience, and ReadPolicyPlugin."""
         if not isinstance(query, AssociativeQuery):
             raise ValidationError("query must be an AssociativeQuery instance")
         explicit_policy = optional_text(read_policy_id, "read_policy_id")
-        effective_embedding = self._resolve_query_embedding(query, query_embedding)
+        effective_embedding = (
+            None
+            if retrieval_mode is RetrievalMode.LEXICAL
+            else self._resolve_query_embedding(query, query_embedding)
+        )
         recall_limit = max(query.limit * 4, 40)
 
         candidates = self._gather_candidates(
             query,
             effective_embedding=effective_embedding,
             recall_limit=recall_limit,
+            retrieval_mode=retrieval_mode,
         )
-        if candidate_filter is not None:
-            filtered: dict[str, _MergedCandidate] = {}
-            for sid, cand in candidates.items():
-                probe = RecallHit(
-                    span_id=cand.span_id,
-                    score=cand.base_score,
-                    matched_axes=cand.matched_axes,
-                    evidence_refs=cand.evidence_refs,
-                    summary=cand.summary,
-                )
-                if candidate_filter(probe):
-                    filtered[sid] = cand
-            candidates = filtered
-        if summary_resolver is not None:
-            for cand in candidates.values():
-                resolved_summary = summary_resolver(cand.span_id)
-                if resolved_summary is not None:
-                    cand.summary = resolved_summary
+        candidates = self._prepare_candidates(
+            query,
+            candidates,
+            candidate_filter=candidate_filter,
+            summary_resolver=summary_resolver,
+            minimum_relevance=minimum_relevance,
+        )
         ordered = self._sort_candidates(candidates.values())
 
         manifests = {m.plugin_id: m for m in self._plugin_runtime.list_plugins()}
@@ -473,6 +494,7 @@ class UnifiedRecall:
                 summary_resolver=summary_resolver,
                 raise_reranker_errors=raise_reranker_errors,
                 rerank_span_factory=rerank_span_factory,
+                retrieval_mode=retrieval_mode,
             )
 
         return tuple(
@@ -644,25 +666,78 @@ class UnifiedRecall:
         *,
         effective_embedding: tuple[float, ...] | None,
         recall_limit: int,
+        retrieval_mode: RetrievalMode = RetrievalMode.HYBRID,
     ) -> dict[str, _MergedCandidate]:
         candidates: dict[str, _MergedCandidate] = {}
-        graph_hits = self._claim_graph.recall(replace(query, limit=recall_limit))
-        for hit in graph_hits:
-            candidates[hit.span_id] = _MergedCandidate(
-                span_id=hit.span_id,
-                graph_score=hit.score,
-                matched_axes=hit.matched_axes,
-                evidence_refs=hit.evidence_refs,
-                summary=hit.summary,
-            )
+        if retrieval_mode is not RetrievalMode.DENSE or _has_structured_filters(query):
+            graph_hits = self._claim_graph.recall(replace(query, limit=recall_limit))
+            for hit in graph_hits:
+                candidates[hit.span_id] = _MergedCandidate(
+                    span_id=hit.span_id,
+                    graph_score=hit.score,
+                    matched_axes=hit.matched_axes,
+                    evidence_refs=hit.evidence_refs,
+                    summary=hit.summary,
+                )
 
-        if self._zvec_index is not None and effective_embedding is not None:
+        dense_active = (
+            retrieval_mode is not RetrievalMode.LEXICAL
+            and self._zvec_index is not None
+            and effective_embedding is not None
+        )
+        if dense_active and effective_embedding is not None:
             self._merge_dense_hits(candidates, query, effective_embedding, recall_limit)
 
+        hybrid_dense = retrieval_mode is RetrievalMode.HYBRID and dense_active
         for span_id, cand in candidates.items():
+            cand.hybrid_dense_active = hybrid_dense
             snap = self._salience.get_salience(span_id)
             cand.salience = 0.0 if snap is None else snap.salience
         return candidates
+
+    @staticmethod
+    def _prepare_candidates(
+        query: AssociativeQuery,
+        candidates: dict[str, _MergedCandidate],
+        *,
+        candidate_filter: Callable[[RecallHit], bool] | None,
+        summary_resolver: Callable[[str], str | None] | None,
+        minimum_relevance: float,
+    ) -> dict[str, _MergedCandidate]:
+        if candidate_filter is not None:
+            candidates = {
+                sid: cand
+                for sid, cand in candidates.items()
+                if candidate_filter(
+                    RecallHit(
+                        span_id=cand.span_id,
+                        score=cand.base_score,
+                        matched_axes=cand.matched_axes,
+                        evidence_refs=cand.evidence_refs,
+                        summary=cand.summary,
+                    )
+                )
+            }
+        if summary_resolver is not None:
+            for cand in candidates.values():
+                resolved_summary = summary_resolver(cand.span_id)
+                if resolved_summary is not None:
+                    cand.summary = resolved_summary
+        query_tokens = frozenset(tokenize_unicode_text(query.text))
+        if query_tokens:
+            for cand in candidates.values():
+                if cand.graph_score > 0.0 and cand.summary:
+                    cand.full_lexical_match = query_tokens.issubset(
+                        frozenset(tokenize_unicode_text(cand.summary))
+                    )
+        if minimum_relevance <= 0.0:
+            return candidates
+        return {
+            sid: cand
+            for sid, cand in candidates.items()
+            if max(cand.base_score, cand.graph_score if cand.dense_score <= 0.0 else 0.0)
+            >= minimum_relevance
+        }
 
     def _search_dense(
         self,
@@ -763,6 +838,7 @@ class UnifiedRecall:
         summary_resolver: Callable[[str], str | None] | None = None,
         raise_reranker_errors: bool = False,
         rerank_span_factory: Callable[[int], AbstractContextManager[object]] | None = None,
+        retrieval_mode: RetrievalMode = RetrievalMode.HYBRID,
     ) -> list[_MergedCandidate]:
         current_order = ordered
         for pid in policy_ids:
@@ -806,6 +882,7 @@ class UnifiedRecall:
                     replace(query, text=proposal.expanded_query),
                     effective_embedding=effective_embedding,
                     recall_limit=recall_limit,
+                    retrieval_mode=retrieval_mode,
                 )
                 self._merge_expanded_candidates(
                     candidates,

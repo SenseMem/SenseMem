@@ -1146,7 +1146,8 @@ class ClaimGraphStore:
         """Search active claims in `claims_fts` via Unicode61 FTS5 and BM25 ranking."""
         if limit <= 0:
             return []
-        tokens = tuple(dict.fromkeys(tokenize_unicode_text(query_text)))[:64]
+        unique_tokens = tuple(dict.fromkeys(tokenize_unicode_text(query_text)))
+        tokens = unique_tokens[-256:] if len(unique_tokens) > 256 else unique_tokens
         if not tokens:
             return []
         match_expr = " OR ".join('"' + tok.replace('"', '""') + '"' for tok in tokens)

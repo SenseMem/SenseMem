@@ -16,6 +16,7 @@ from typing import NoReturn, Protocol, cast, runtime_checkable
 
 from opentelemetry.trace import Tracer
 
+from sensemem._telemetry import _record_generation_inputs, _record_retrieval_results
 from sensemem._validation import encode_page_cursor
 from sensemem.content import (
     _DERIVED_VIEW_KINDS,
@@ -115,6 +116,7 @@ from sensemem.types import (
     MemoryCategory,
     Modality,
     RetentionTier,
+    RetrievalMode,
 )
 
 _SDK_STREAM_ID = "_sdk_memory"
@@ -179,6 +181,42 @@ def _spatial_matches(scope: RetrievalScope, spatial: SpatialContext | None) -> b
     dy = spatial.y - scope.near.y
     dz = spatial.z - scope.near.z
     return (dx * dx + dy * dy + dz * dz) <= (scope.radius_m * scope.radius_m)
+
+
+_ASSET_EVIDENCE_CHARS: Mapping[Modality, int] = {
+    Modality.IMAGE: 2_000,
+    Modality.AUDIO: 4_000,
+    Modality.VIDEO: 12_000,
+}
+_DEFAULT_ASSET_EVIDENCE_CHARS = 4_000
+
+
+def _evidence_cost(hit: SearchHit) -> int:
+    return len(hit.content) + sum(
+        _DEFAULT_ASSET_EVIDENCE_CHARS
+        if asset.modality is None
+        else _ASSET_EVIDENCE_CHARS.get(asset.modality, _DEFAULT_ASSET_EVIDENCE_CHARS)
+        for asset in hit.assets
+    )
+
+
+def _pack_evidence_budget(
+    ranked: tuple[SearchHit, ...],
+    *,
+    limit: int,
+    budget_chars: int | None,
+) -> tuple[SearchHit, ...]:
+    selected = list(ranked[:limit])
+    if budget_chars is None or len(ranked) <= limit:
+        return tuple(selected)
+    spent = sum(_evidence_cost(hit) for hit in selected)
+    for hit in ranked[limit:]:
+        cost = _evidence_cost(hit)
+        if spent + cost > budget_chars:
+            continue
+        selected.append(hit)
+        spent += cost
+    return tuple(selected)
 
 
 def _clamp_unit(score: float) -> float:
@@ -1176,8 +1214,14 @@ class MemoryBridge(Traced):
         occ_until: datetime | None,
         norm_scope: RetrievalScope | None,
         explain_flag: bool,
+        ranked_limit: int | None = None,
     ) -> SearchResult:
-        query_embedding = self._embed_query_input(query_text, query_assets)
+        mode = self._settings.retrieval_mode
+        query_embedding = (
+            None
+            if mode is RetrievalMode.LEXICAL
+            else self._embed_query_input(query_text, query_assets)
+        )
         place_filter = None if norm_scope is None else norm_scope.place_id
         identity_filter = (
             frozenset({norm_scope.identity_id})
@@ -1195,7 +1239,10 @@ class MemoryBridge(Traced):
                 reason="unsupported_modality",
                 stage="embed",
             )
-        recall_limit = max(limit * 4, 40)
+        output_limit = limit if ranked_limit is None else max(limit, ranked_limit)
+        recall_limit = (
+            max(output_limit * 4, 100) if ranked_limit is not None else max(limit * 4, 40)
+        )
         assoc_query = AssociativeQuery(
             text=query_text,
             embedding=query_embedding,
@@ -1246,6 +1293,8 @@ class MemoryBridge(Traced):
             summary_resolver=_summary_resolver,
             raise_reranker_errors=True,
             rerank_span_factory=rerank_span,
+            retrieval_mode=mode,
+            minimum_relevance=self._settings.minimum_relevance,
         )
         candidates = [
             (rhit, rec)
@@ -1256,7 +1305,7 @@ class MemoryBridge(Traced):
         divisor = max_score if max_score > 1.0 else 1.0
         hits: list[SearchHit] = []
         trace_rows: list[RetrievalCandidateTrace] = []
-        for rank_idx, (rhit, rec) in enumerate(candidates[:limit], start=1):
+        for rank_idx, (rhit, rec) in enumerate(candidates[:output_limit], start=1):
             norm_score = _clamp_unit(rhit.score / divisor if divisor > 0.0 else rhit.score)
             search_hit = self._hit_from_recall(rhit, rec, norm_score)
             if search_hit is None:
@@ -1454,6 +1503,7 @@ class MemoryBridge(Traced):
         hits: tuple[SearchHit, ...],
         answer_policy: AnswerPolicy,
     ) -> Generator[AnswerChunk, None, AnswerResult]:
+        _record_generation_inputs(hits)
         answerer = self._backends.answerer
         assert answerer is not None
         routed = (
@@ -1661,7 +1711,8 @@ class MemoryBridge(Traced):
             norm_type = optional_memory_type(memory_type)
             norm_scope = validated_retrieval_scope(scope)
             q_text, q_assets = self._prepare_query_input(question, lease)
-            hits = self._search_prepared(
+            ranked_limit = max(limit, 100)
+            ranked_hits = self._search_prepared(
                 query_text=q_text,
                 query_assets=q_assets,
                 limit=limit,
@@ -1670,9 +1721,12 @@ class MemoryBridge(Traced):
                 occ_until=None,
                 norm_scope=norm_scope,
                 explain_flag=False,
+                ranked_limit=ranked_limit,
             ).hits
-            if self._run_progressive_zoom(effective_zoom=effective_zoom, hits=hits, limit=limit):
-                hits = self._search_prepared(
+            if self._run_progressive_zoom(
+                effective_zoom=effective_zoom, hits=ranked_hits[:limit], limit=limit
+            ):
+                ranked_hits = self._search_prepared(
                     query_text=q_text,
                     query_assets=q_assets,
                     limit=limit,
@@ -1681,7 +1735,14 @@ class MemoryBridge(Traced):
                     occ_until=None,
                     norm_scope=norm_scope,
                     explain_flag=False,
+                    ranked_limit=ranked_limit,
                 ).hits
+            _record_retrieval_results(ranked_hits)
+            hits = _pack_evidence_budget(
+                ranked_hits,
+                limit=limit,
+                budget_chars=self._settings.evidence_budget,
+            )
             if not hits and answer_policy == "strict":
                 result = AnswerResult(
                     answer=UNKNOWN_ANSWER,

@@ -567,8 +567,8 @@ def _score_semantic(
         token_score = (
             len(query_tokens & profile.tokens) / len(query_tokens) if query_tokens else 0.0
         )
-        if fts_score > 0.0 and max_fts_score > 0.0 and token_score == 0.0:
-            parts.append(fts_score / max_fts_score)
+        if fts_score > 0.0 and max_fts_score > 0.0:
+            parts.append(max(fts_score / max_fts_score, token_score))
         else:
             parts.append(token_score)
     if has_emb and query.embedding is not None:
