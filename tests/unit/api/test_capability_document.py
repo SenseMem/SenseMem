@@ -29,14 +29,11 @@ EVERYTHING = MemoryCapabilities(
     generation=frozenset({Modality.TEXT}),
     transcription=frozenset({Modality.AUDIO}),
     vision=frozenset({Modality.IMAGE}),
-    face=frozenset({Modality.IMAGE}),
     reranking=frozenset({Modality.TEXT}),
     reranking_model="qwen3-rerank",
     generation_model="qwen3-omni",
     transcription_space="funasr-nano:cam++",
     vision_model="qwen3-omni",
-    face_model="insightface",
-    speaker_recognition=True,
 )
 _SDK_ONLY = frozenset({"perceive"})
 

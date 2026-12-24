@@ -70,16 +70,11 @@ class MemoryCapabilities:
     generation_routes: tuple[frozenset[Modality], ...] = ()
     transcription: frozenset[Modality] = frozenset()
     vision: frozenset[Modality] = frozenset()
-    face: frozenset[Modality] = frozenset()
     reranking: frozenset[Modality] = frozenset()
     reranking_model: str | None = None
     generation_model: str | None = None
     transcription_space: str | None = None
     vision_model: str | None = None
-    face_model: str | None = None
-    # A TranscriptionBackend yields text; only a SpeechBackend resolves speakers, and the two
-    # occupy the same slot, so whether speech perception will work is not visible from the modalities.
-    speaker_recognition: bool = False
     embedding_spaces: tuple[tuple[str, int], ...] = ()
     dynamic_capabilities: frozenset[str] = frozenset()
 
@@ -115,7 +110,6 @@ class MemoryCapabilities:
             "generation",
             "transcription",
             "vision",
-            "face",
             "reranking",
         ):
             values = getattr(self, name)

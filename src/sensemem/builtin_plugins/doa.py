@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 from numpy.typing import NDArray
@@ -18,7 +19,6 @@ from sensemem.plugin_abi import (
     AgentToolContext,
     ChannelSlice,
     ClaimDraft,
-    MicArrayGeometry,
     PluginInput,
     PluginManifest,
     PluginOutput,
@@ -28,6 +28,185 @@ from sensemem.plugin_abi import (
 
 DOA_PLUGIN_ID = "sensemem.builtin.doa"
 _EPS = 1e-10
+
+
+def _positive_int(value: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValidationError(f"{name} must be a positive integer")
+    return value
+
+
+def _positive_finite(value: float, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise ValidationError(f"{name} must be a positive finite number")
+    result = float(value)
+    if not math.isfinite(result) or result <= 0.0:
+        raise ValidationError(f"{name} must be a positive finite number")
+    return result
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MicArrayGeometry:
+    """Physical microphone-array and camera FoV geometry for spatial DoA localization."""
+
+    layout: Literal["circular", "linear", "custom"]
+    mic_positions_m: tuple[tuple[float, float, float], ...]
+    sample_rate_hz: int = 16_000
+    speed_of_sound_mps: float = 343.0
+    camera_fov_deg: float = 90.0
+    camera_boresight_deg: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.layout not in {"circular", "linear", "custom"}:
+            raise ValidationError("layout must be 'circular', 'linear', or 'custom'")
+        positions = tuple(
+            (float(pos[0]), float(pos[1]), float(pos[2])) for pos in self.mic_positions_m
+        )
+        if len(positions) < 2:
+            raise ValidationError("MicArrayGeometry requires at least 2 microphones")
+        if any(not math.isfinite(coord) for pos in positions for coord in pos):
+            raise ValidationError("mic_positions_m must contain finite coordinates")
+        object.__setattr__(self, "mic_positions_m", positions)
+        _positive_int(self.sample_rate_hz, "sample_rate_hz")
+        object.__setattr__(
+            self,
+            "speed_of_sound_mps",
+            _positive_finite(self.speed_of_sound_mps, "speed_of_sound_mps"),
+        )
+        if not (0.0 < self.camera_fov_deg <= 360.0):
+            raise ValidationError("camera_fov_deg must be in (0, 360]")
+        if not math.isfinite(self.camera_boresight_deg):
+            raise ValidationError("camera_boresight_deg must be finite")
+
+    @classmethod
+    def desktop_circular_4mic(
+        cls,
+        *,
+        radius_m: float = 0.045,
+        sample_rate_hz: int = 16_000,
+        camera_fov_deg: float = 90.0,
+        camera_boresight_deg: float = 0.0,
+    ) -> MicArrayGeometry:
+        """Create a desktop-robot 4-mic circular array geometry (x=forward, y=left, z=up)."""
+        r = _positive_finite(radius_m, "radius_m")
+        positions = tuple(
+            (
+                r * math.cos(angle),
+                r * math.sin(angle),
+                0.0,
+            )
+            for angle in (0.0, math.pi / 2.0, math.pi, 3.0 * math.pi / 2.0)
+        )
+        return cls(
+            layout="circular",
+            mic_positions_m=positions,
+            sample_rate_hz=sample_rate_hz,
+            camera_fov_deg=camera_fov_deg,
+            camera_boresight_deg=camera_boresight_deg,
+        )
+
+    @classmethod
+    def desktop_linear_4mic(
+        cls,
+        *,
+        spacing_m: float = 0.04,
+        sample_rate_hz: int = 16_000,
+        camera_fov_deg: float = 90.0,
+        camera_boresight_deg: float = 0.0,
+    ) -> MicArrayGeometry:
+        """Create a desktop-robot 4-mic linear array along the left-right (y) axis."""
+        d = _positive_finite(spacing_m, "spacing_m")
+        offsets = (-1.5 * d, -0.5 * d, 0.5 * d, 1.5 * d)
+        positions = tuple((0.0, y, 0.0) for y in offsets)
+        return cls(
+            layout="linear",
+            mic_positions_m=positions,
+            sample_rate_hz=sample_rate_hz,
+            camera_fov_deg=camera_fov_deg,
+            camera_boresight_deg=camera_boresight_deg,
+        )
+
+    def is_in_fov(self, azimuth_deg: float, *, head_yaw_deg: float = 0.0) -> bool:
+        """Whether a world-frame azimuth lies inside the camera horizontal field of view."""
+        rel = ((azimuth_deg - head_yaw_deg - self.camera_boresight_deg + 180.0) % 360.0) - 180.0
+        return abs(rel) <= self.camera_fov_deg * 0.5
+
+    def visual_azimuth_deg(self, center_x_norm: float, *, head_yaw_deg: float = 0.0) -> float:
+        """Map normalized image center x in [0, 1] (0=left, 1=right) to world azimuth deg."""
+        # Convention: +azimuth is counter-clockwise (left of boresight) matching (x=fwd, y=left).
+        rel_deg = (0.5 - float(center_x_norm)) * self.camera_fov_deg
+        return ((self.camera_boresight_deg + head_yaw_deg + rel_deg + 180.0) % 360.0) - 180.0
+
+    def to_metadata(self) -> dict[str, object]:
+        return {
+            "layout": self.layout,
+            "mic_positions_m": [list(p) for p in self.mic_positions_m],
+            "sample_rate_hz": self.sample_rate_hz,
+            "speed_of_sound_mps": self.speed_of_sound_mps,
+            "camera_fov_deg": self.camera_fov_deg,
+            "camera_boresight_deg": self.camera_boresight_deg,
+        }
+
+    @classmethod
+    def from_metadata(cls, data: Mapping[str, object]) -> MicArrayGeometry | None:
+        raw_pos = data.get("mic_positions_m")
+        if not isinstance(raw_pos, Sequence) or isinstance(raw_pos, str | bytes):
+            return None
+        positions: list[tuple[float, float, float]] = []
+        for entry in raw_pos:
+            if not isinstance(entry, Sequence) or isinstance(entry, str | bytes) or len(entry) < 3:
+                return None
+            x, y, z = entry[0], entry[1], entry[2]
+            if (
+                isinstance(x, bool)
+                or not isinstance(x, int | float)
+                or isinstance(y, bool)
+                or not isinstance(y, int | float)
+                or isinstance(z, bool)
+                or not isinstance(z, int | float)
+            ):
+                return None
+            positions.append((float(x), float(y), float(z)))
+        layout_raw = data.get("layout", "custom")
+        layout: Literal["circular", "linear", "custom"] = (
+            "circular"
+            if layout_raw == "circular"
+            else "linear"
+            if layout_raw == "linear"
+            else "custom"
+        )
+        sr_raw = data.get("sample_rate_hz", 16_000)
+        sr = (
+            int(sr_raw)
+            if isinstance(sr_raw, int | float) and not isinstance(sr_raw, bool)
+            else 16_000
+        )
+        sos_raw = data.get("speed_of_sound_mps", 343.0)
+        sos = (
+            float(sos_raw)
+            if isinstance(sos_raw, int | float) and not isinstance(sos_raw, bool)
+            else 343.0
+        )
+        fov_raw = data.get("camera_fov_deg", 90.0)
+        fov = (
+            float(fov_raw)
+            if isinstance(fov_raw, int | float) and not isinstance(fov_raw, bool)
+            else 90.0
+        )
+        bore_raw = data.get("camera_boresight_deg", 0.0)
+        bore = (
+            float(bore_raw)
+            if isinstance(bore_raw, int | float) and not isinstance(bore_raw, bool)
+            else 0.0
+        )
+        return cls(
+            layout=layout,
+            mic_positions_m=tuple(positions),
+            sample_rate_hz=sr,
+            speed_of_sound_mps=sos,
+            camera_fov_deg=fov,
+            camera_boresight_deg=bore,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -286,6 +465,7 @@ class DoAPlugin:
             cost_units=0.5,
             role="stream",
             produces_predicates=frozenset({"doa_observed"}),
+            supported_profiles=frozenset({"mobile", "edge_host"}),
             tool_specs=(
                 ToolSpec(
                     name="doa_localize",
@@ -394,6 +574,7 @@ __all__ = [
     "DOA_PLUGIN_ID",
     "DoAPlugin",
     "DoASourceEstimate",
+    "MicArrayGeometry",
     "estimate_doa",
     "synthesize_multichannel_tdoa",
 ]

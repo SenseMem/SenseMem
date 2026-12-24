@@ -1554,14 +1554,7 @@ class ClaimGraphStore:
                 SELECT {_CLAIM_COLUMNS}
                 FROM claims
                 WHERE status = 'active'
-                  AND predicate IN (
-                    'same_as',
-                    'observed_as',
-                    'face_obs',
-                    'voice_obs',
-                    'face_observed',
-                    'voice_observed'
-                  )
+                  AND predicate IN ('same_as', 'observed_as')
             )
             ORDER BY claim_id
             """

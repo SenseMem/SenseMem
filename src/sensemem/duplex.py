@@ -91,10 +91,6 @@ _DEFAULT_LISTENING_THRESHOLD = 0.45
 _DEFAULT_SPEAKING_THRESHOLD = 0.80
 _DEFAULT_COOLDOWN_UNITS = 2
 _DEFAULT_MAX_SEEN_KEYS = _MAX_SEEN_KEYS
-_IDENTITY_HANDLE_TOOLS: frozenset[str] = frozenset(
-    {"identity_probe", "identity_bind", "identity_correct", "sensemem_entity_graph"}
-)
-_IDENTITY_INBOUND_TOOLS: frozenset[str] = frozenset({"identity_bind", "identity_correct"})
 _LOCAL_BIO_ID_RE = re.compile(r"\b(?:face_cluster|voice_cluster|speaker|doa)_[A-Za-z0-9_.-]+\b")
 _OPAQUE_HANDLE_RE = re.compile(r"\bcand_\d+\b")
 _REMOTE_STRIP_KEYS: frozenset[str] = frozenset(
@@ -1650,6 +1646,9 @@ class CoreMemoryToolPlugin:
                     mutates_state=definition.name in mutating_names,
                     cost_units=1.0,
                     always_visible=True,
+                    ephemeral_handles=(
+                        "outbound" if definition.name == "sensemem_entity_graph" else "none"
+                    ),
                 )
             )
         self._manifest = PluginManifest(
@@ -2433,7 +2432,11 @@ class DuplexMemorySession:
                 "sample_rate_hz": self._config.sample_rate,
             }
             if unit.mic_geometry is not None:
-                arr_meta["mic_geometry"] = unit.mic_geometry.to_metadata()
+                arr_meta["mic_geometry"] = (
+                    dict(unit.mic_geometry)
+                    if isinstance(unit.mic_geometry, Mapping)
+                    else dict(unit.mic_geometry.to_metadata())
+                )
             n_frames = len(unit.multichannel_audio_pcm_f32) // (4 * unit.audio_channels)
             mc_frame = StreamFrame(
                 stream_id=self._config.stream_id,
@@ -2972,9 +2975,9 @@ class DuplexMemorySession:
         return tool_name
 
     def _translate_inbound_tool_args(
-        self, tool_name: str, effective_name: str, args: dict[str, object]
+        self, tool_name: str, spec: ToolSpec | None, args: dict[str, object]
     ) -> dict[str, object]:
-        if effective_name not in _IDENTITY_INBOUND_TOOLS:
+        if spec is None or spec.ephemeral_handles != "bidirectional":
             return args
         if tool_name == INVOKE_PLUGIN_NAME:
             nested = args.get("arguments")
@@ -2984,11 +2987,11 @@ class DuplexMemorySession:
         return self._handle_map.translate_inbound_args(args)
 
     async def _format_outbound_tool_payload(
-        self, effective_name: str, payload: dict[str, object]
+        self, spec: ToolSpec | None, payload: dict[str, object]
     ) -> dict[str, object]:
         if not self._should_redact_remote():
             return payload
-        if effective_name in _IDENTITY_HANDLE_TOOLS:
+        if spec is not None and spec.ephemeral_handles in {"outbound", "bidirectional"}:
             return self._handle_map.translate_outbound_mapping(payload)
         if self._aliases_dirty:
             await self._refresh_person_aliases()
@@ -3024,9 +3027,10 @@ class DuplexMemorySession:
             self._deferred_tool_calls.append(event)
             return
         effective_name = self._effective_tool_name(event.name, args)
-        if self._should_redact_remote():
-            args = self._translate_inbound_tool_args(event.name, effective_name, args)
         binding = self._projector.resolve_binding(effective_name)
+        spec = binding.spec if binding is not None else None
+        if self._should_redact_remote():
+            args = self._translate_inbound_tool_args(event.name, spec, args)
         caller_id = binding.plugin_id if binding is not None else CoreMemoryToolPlugin.PLUGIN_ID
         async with self._tool_semaphore:
             self._kv_tracker.add_text_tokens(event.arguments_raw)
@@ -3069,10 +3073,10 @@ class DuplexMemorySession:
                 self._active_cancel_events.discard(cancel_event)
             self._tool_latencies_ms.append((time.monotonic() - t0) * 1000.0)
             if ok:
-                self._handle_tool_success(effective_name)
+                self._handle_tool_success(spec)
             else:
                 self._tool_calls_failed += 1
-            wire_payload = await self._format_outbound_tool_payload(effective_name, payload)
+            wire_payload = await self._format_outbound_tool_payload(spec, payload)
             content = json.dumps(wire_payload, ensure_ascii=False, allow_nan=False)
             eviction = self._kv_tracker.add_text_tokens(content)
             if eviction is not None:
@@ -3080,14 +3084,11 @@ class DuplexMemorySession:
             with suppress(SenseMemError):
                 await self._transport.send_tool_result(event.tool_call_id, content)
 
-    def _handle_tool_success(self, effective_name: str) -> None:
+    def _handle_tool_success(self, spec: ToolSpec | None) -> None:
         self._tool_calls_completed += 1
-        if (
-            effective_name in {"sensemem_remember", "identity_bind"}
-            and self._last_unit_index is not None
-        ):
-            self._kv_tracker.boost_unit_salience(self._last_unit_index, 0.8)
-        if effective_name in {"identity_bind", "identity_correct", "sensemem_correct_claim"}:
+        if spec is not None and spec.mutates_state:
+            if self._last_unit_index is not None:
+                self._kv_tracker.boost_unit_salience(self._last_unit_index, 0.8)
             self._aliases_dirty = True
             self._spawn_bg(self._refresh_person_aliases())
 

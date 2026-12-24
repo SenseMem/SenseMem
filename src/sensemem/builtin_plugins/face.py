@@ -18,6 +18,7 @@ from numpy.typing import NDArray
 
 from sensemem.content import AssetRef
 from sensemem.exceptions import ValidationError
+from sensemem.models.base import FaceBackend
 from sensemem.plugin_abi import (
     ChannelSlice,
     ClaimDraft,
@@ -322,8 +323,8 @@ def _rollup_records(sl: ChannelSlice) -> list[Mapping[str, object]]:
 
 
 def _resolve_detector_and_backend(
-    detector: FaceDetector | _FaceAnalyzeCallable | None,
-    backend: _FaceAnalyzeCallable | None,
+    detector: FaceDetector | FaceBackend | _FaceAnalyzeCallable | None,
+    backend: FaceBackend | _FaceAnalyzeCallable | None,
 ) -> tuple[FaceDetector | None, _FaceAnalyzeCallable | None]:
     if detector is not None and backend is not None:
         raise ValidationError("provide at most one of detector or backend")
@@ -378,8 +379,8 @@ class FacePlugin:
         self,
         *,
         gallery: Mapping[str, Sequence[float]] | None = None,
-        detector: FaceDetector | _FaceAnalyzeCallable | None = None,
-        backend: _FaceAnalyzeCallable | None = None,
+        detector: FaceDetector | FaceBackend | _FaceAnalyzeCallable | None = None,
+        backend: FaceBackend | _FaceAnalyzeCallable | None = None,
         asset_resolver: AssetResolver | None = None,
         owns_backend: bool = False,
         similarity_threshold: float = 0.6,
@@ -417,6 +418,7 @@ class FacePlugin:
             embedding_space_id=resolved_space,
             max_standby=max_standby,
             produces_predicates=frozenset({"face_observed"}),
+            supported_profiles=frozenset({"mobile", "edge_host"}),
         )
         self._gallery = _normalize_gallery(gallery)
         self._detector = resolved_detector

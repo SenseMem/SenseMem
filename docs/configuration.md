@@ -48,7 +48,7 @@ with Memory.from_config(config) as memory:
 
 Set `OPENAI_API_KEY` in the host environment. Each OpenAI slot can instead declare its own endpoint, credentials, timeout, and retries; see [provider fields](configuration/providers.md). Unknown fields/providers and out-of-range values are rejected. Declarative composition owns its adapters. `AsyncMemory.from_config()` accepts the same shape; use `MemorySpec.model_validate()` to validate without opening storage.
 
-`MemorySpec` accepts either a bundled `provider` or a registered `factory` in each backend field (`embedding`, `embedding_routes`, `generation`, `reranking`, `vision`, `speech`, `face`), plus `data_dir` and `settings`.
+`MemorySpec` accepts either a bundled `provider` or a registered `factory` in each backend field (`embedding`, `embedding_routes`, `generation`, `reranking`, `vision`, `speech`), plus `plugins` (`sensemem.plugin.face`, `sensemem.plugin.voiceprint`, `sensemem.plugin.doa`, `sensemem.plugin.agentic_identity`, `sensemem.plugin.ocr`, `sensemem.plugin.grounding`, `sensemem.plugin.visual_surprise`), `stream_plugins`, `read_policies`, `data_dir`, and `settings`.
 
 ### Loading a configuration file
 
@@ -77,7 +77,7 @@ Each slot enables its own capability. Setting `generation` does not enable `visi
 | Rerank text or multimodal candidates | `reranking` | [Semantic reranking](configuration/models.md#semantic-reranking) |
 | Transcribe and identify speech | `speech` | [FunASR](configuration/models.md#local-speech-with-funasr) |
 | Index visual captions/OCR | `vision` | [Visual descriptions](configuration/models.md#visual-descriptions) |
-| Analyze faces | `face` | [Provider fields](configuration/providers.md#local-provider-fields) |
+| Analyze faces, voiceprints, or DoA | `plugins` (`sensemem.plugin.face`, `sensemem.plugin.voiceprint`, `sensemem.plugin.doa`) | [Provider fields](configuration/providers.md#local-provider-fields) |
 | Change retrieval, grounding, or threshold policies | `settings` | [Runtime settings](configuration/settings.md) |
 
 For native media, declare the modalities the deployed endpoint accepts. Add matching speech or vision backends for caption/transcript routes. `memory.capabilities` describes the resolved composition; use the [quality gate](model-quality.md) to qualify it for your tasks.

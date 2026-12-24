@@ -106,11 +106,24 @@ def test_declarative_config_is_typed_strict_and_keeps_local_policy_separate(
                 "temperature": 0.1,
             },
             "speech": {"provider": "funasr", "device": "cuda:1"},
-            "face": {
-                "provider": "opencv",
-                "detector_model": tmp_path / "yunet.onnx",
-                "recognizer_model": tmp_path / "sface.onnx",
-            },
+            "plugins": [
+                {
+                    "factory": "sensemem.plugin.face",
+                    "options": {
+                        "provider": "opencv",
+                        "detector_model": tmp_path / "yunet.onnx",
+                        "recognizer_model": tmp_path / "sface.onnx",
+                    },
+                },
+                {
+                    "factory": "sensemem.plugin.voiceprint",
+                    "options": {"similarity_threshold": 0.72, "open_set_clustering": True},
+                },
+                {
+                    "factory": "sensemem.plugin.doa",
+                    "options": {"layout": "linear", "spacing_m": 0.05, "max_sources": 3},
+                },
+            ],
             "settings": {
                 "writeback": False,
                 "index_quantization": "fp16",
@@ -122,7 +135,7 @@ def test_declarative_config_is_typed_strict_and_keeps_local_policy_separate(
     assert isinstance(config.embedding, configuration.OpenAIEmbeddingConfig)
     assert isinstance(config.generation, configuration.OpenAIGenerationConfig)
     assert isinstance(config.speech, configuration.FunASRSpeechConfig)
-    assert isinstance(config.face, configuration.OpenCVFaceConfig)
+    assert len(config.plugins) == 3
     assert config.settings == MemorySettings(
         writeback=False,
         index_quantization=IndexQuantization.FP16,
@@ -131,8 +144,89 @@ def test_declarative_config_is_typed_strict_and_keeps_local_policy_separate(
     with pytest.raises(PydanticValidationError, match="extra_forbidden"):
         MemorySpec.model_validate(
             {
+                "face": {
+                    "provider": "opencv",
+                    "detector_model": tmp_path / "yunet.onnx",
+                    "recognizer_model": tmp_path / "sface.onnx",
+                }
+            }
+        )
+    with pytest.raises(PydanticValidationError, match="extra_forbidden"):
+        MemorySpec.model_validate(
+            {
                 "embedding": {"provider": "openai", "unexpected": True},
             }
+        )
+
+
+def test_builtin_biometric_and_doa_plugin_factories(tmp_path: Path) -> None:
+    from sensemem.builtin_plugins.doa import DoAPlugin
+    from sensemem.builtin_plugins.face import FacePlugin
+    from sensemem.builtin_plugins.voiceprint import VoiceprintPlugin
+
+    comp = configuration.build_memory_composition(
+        {
+            "data_dir": tmp_path,
+            "plugins": [
+                {
+                    "factory": "sensemem.plugin.face",
+                    "options": {
+                        "gallery": {"alice": [1.0, 0.0]},
+                        "similarity_threshold": 0.75,
+                        "camera_fov_deg": 110.0,
+                    },
+                },
+                {
+                    "factory": "sensemem.plugin.voiceprint",
+                    "options": {
+                        "voice_gallery_f0": {"alice": 210.0},
+                        "embedding_gallery": {"alice": [0.0, 1.0]},
+                        "open_set_clustering": False,
+                    },
+                },
+                {
+                    "factory": "sensemem.plugin.doa",
+                    "options": {"layout": "linear", "spacing_m": 0.05, "max_sources": 3},
+                },
+            ],
+        }
+    )
+    try:
+        face_p, voice_p, doa_p = comp.plugins.plugins
+        assert isinstance(face_p, FacePlugin)
+        assert isinstance(voice_p, VoiceprintPlugin)
+        assert isinstance(doa_p, DoAPlugin)
+        assert doa_p.geometry.layout == "linear"
+        assert doa_p.manifest.plugin_id == "sensemem.builtin.doa"
+    finally:
+        comp.close()
+
+    with pytest.raises(ValidationError, match="unsupported options"):
+        configuration.build_memory_composition(
+            {"plugins": [{"factory": "sensemem.plugin.face", "options": {"bogus": 1}}]}
+        )
+    with pytest.raises(ValidationError, match="provider='opencv'"):
+        configuration.build_memory_composition(
+            {
+                "plugins": [
+                    {
+                        "factory": "sensemem.plugin.face",
+                        "options": {"detector_model": tmp_path / "d.onnx"},
+                    }
+                ]
+            }
+        )
+    with pytest.raises(ValidationError, match="unsupported voiceprint plugin provider"):
+        configuration.build_memory_composition(
+            {
+                "plugins": [
+                    {"factory": "sensemem.plugin.voiceprint", "options": {"provider": "unknown"}}
+                ]
+            }
+        )
+    with pytest.raises(ValidationError, match="layout must be"):
+        configuration.build_memory_composition(
+            {"plugins": [{"factory": "sensemem.plugin.doa", "options": {"layout": "hex"}}]}
         )
 
 

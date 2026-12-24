@@ -17,12 +17,13 @@ from sensemem.builtin_plugins.agentic_identity import (
 )
 from sensemem.builtin_plugins.doa import (
     DoAPlugin,
+    MicArrayGeometry,
     estimate_doa,
     synthesize_multichannel_tdoa,
 )
 from sensemem.builtin_plugins.face import FacePlugin
 from sensemem.builtin_plugins.voiceprint import VoiceprintPlugin, compute_voice_signature
-from sensemem.plugin_abi import AgentToolContext, MicArrayGeometry, StreamFrame
+from sensemem.plugin_abi import AgentToolContext, StreamFrame
 
 
 def _speech_like_signal(

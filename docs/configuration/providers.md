@@ -135,6 +135,8 @@ generation:
 | Reranking / vLLM service | `model`, `base_url` | `api_key=None`, `timeout=60.0`, `batch_size=32`, `modalities=[text,image,video]`, `media_candidates=None`, `media_weight=0.5` |
 | Speech / FunASR | None | `device=auto`, `ncpu=4`, `vad_device=None`, `speaker_device=None` |
 | Speech / OpenAI | None | `model=whisper-1`, `space=None`, plus connection fields |
-| Face / OpenCV | `detector_model`, `recognizer_model` | `score_threshold=0.9`, `nms_threshold=0.3`, `top_k=5000`, `frame_interval_ms=1000`, `max_video_frames=300` |
+| Plugin `sensemem.plugin.face` (`provider="opencv"`) | `detector_model`, `recognizer_model` | `score_threshold=0.9`, `nms_threshold=0.3`, `top_k=5000`, `frame_interval_ms=1000`, `max_video_frames=300`, `open_set_clustering=True`, `similarity_threshold=0.6`, `camera_fov_deg=90.0` |
+| Plugin `sensemem.plugin.voiceprint` (`provider="funasr"` optional) | None | `open_set_clustering=True`, `similarity_threshold=0.6`, `emit_copresence=True`, `sample_rate_hz=8000.0`, `frame_size=800`, `device=auto`, `ncpu=4` |
+| Plugin `sensemem.plugin.doa` | None | `layout=circular`, `radius_m=0.045`, `spacing_m=0.04`, `sample_rate_hz=16000`, `camera_fov_deg=90.0`, `max_sources=2`, `min_rms=0.005` |
 
 Face thresholds accept `[0, 1]`. See [model setup](models.md) for loading and devices, and [runtime settings](settings.md) for retrieval and grounding controls.

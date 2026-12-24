@@ -18,6 +18,7 @@ from numpy.typing import NDArray
 
 from sensemem.content import AssetRef
 from sensemem.exceptions import ValidationError
+from sensemem.models.base import SpeechBackend
 from sensemem.plugin_abi import (
     ChannelSlice,
     ClaimDraft,
@@ -479,8 +480,8 @@ def _cluster_pitches(pitches: Sequence[float], min_group: int) -> list[tuple[flo
 
 
 def _resolve_voice_detector_and_backend(
-    detector: VoiceDetector | _SpeechAnalyzeCallable | None,
-    backend: _SpeechAnalyzeCallable | None,
+    detector: VoiceDetector | SpeechBackend | _SpeechAnalyzeCallable | None,
+    backend: SpeechBackend | _SpeechAnalyzeCallable | None,
 ) -> tuple[VoiceDetector | None, _SpeechAnalyzeCallable | None]:
     if detector is not None and backend is not None:
         raise ValidationError("provide at most one of detector or backend")
@@ -549,8 +550,8 @@ class VoiceprintPlugin:
         *,
         voice_gallery_f0: Mapping[str, float] | None = None,
         embedding_gallery: Mapping[str, Sequence[float]] | None = None,
-        detector: VoiceDetector | _SpeechAnalyzeCallable | None = None,
-        backend: _SpeechAnalyzeCallable | None = None,
+        detector: VoiceDetector | SpeechBackend | _SpeechAnalyzeCallable | None = None,
+        backend: SpeechBackend | _SpeechAnalyzeCallable | None = None,
         asset_resolver: AssetResolver | None = None,
         owns_backend: bool = False,
         emit_copresence: bool = True,
@@ -610,6 +611,7 @@ class VoiceprintPlugin:
             embedding_space_id=resolved_space,
             max_standby=max_standby,
             produces_predicates=frozenset({"voice_observed", "CoPresence"}),
+            supported_profiles=frozenset({"mobile", "edge_host"}),
         )
         self._f0_gallery = _parse_f0_gallery(voice_gallery_f0)
         self._embedding_gallery = _parse_voice_embedding_gallery(embedding_gallery)

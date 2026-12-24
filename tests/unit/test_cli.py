@@ -703,7 +703,9 @@ def test_doctor_publishes_the_capability_document_without_opening_a_store(
     assert status == 0
     report = cast(dict[str, object], document)
 
-    assert report["capabilities"] == declared_capabilities(embedder=_Embedder()).document()
+    expected = declared_capabilities(embedder=_Embedder()).document()
+    expected["dynamic_capabilities"] = ["embedding.encode"]
+    assert report["capabilities"] == expected
     assert "describe_vision" not in cast(
         list[str], cast(dict[str, object], report["capabilities"])["operations"]
     )
@@ -717,10 +719,11 @@ def test_doctor_publishes_the_capability_document_without_opening_a_store(
     )
     _status, seeing, _ = _run(capsys, "--config", config, "-q", "doctor")
     capabilities = cast(dict[str, object], cast(dict[str, object], seeing)["capabilities"])
-    assert (
-        capabilities
-        == declared_capabilities(embedder=_Embedder(), vision_describer=_Describer()).document()
-    )
+    expected_seeing = declared_capabilities(
+        embedder=_Embedder(), vision_describer=_Describer()
+    ).document()
+    expected_seeing["dynamic_capabilities"] = ["embedding.encode", "perception.vision_caption"]
+    assert capabilities == expected_seeing
     assert "describe_vision" not in cast(list[str], capabilities["operations"])
 
 

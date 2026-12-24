@@ -19,7 +19,7 @@ from sensemem.builtin_plugins.asr import (
 from sensemem.builtin_plugins.asr import (
     _SpeechAnalyzeCallable as _ASRSpeechAnalyzeCallable,
 )
-from sensemem.builtin_plugins.doa import DOA_PLUGIN_ID, DoAPlugin
+from sensemem.builtin_plugins.doa import DOA_PLUGIN_ID, DoAPlugin, MicArrayGeometry
 from sensemem.builtin_plugins.face import FaceDetector, FacePlugin, _FaceAnalyzeCallable
 from sensemem.builtin_plugins.grounding import GroundingPlugin
 from sensemem.builtin_plugins.mcp_adapter import (
@@ -167,6 +167,7 @@ __all__ = [
     "MCPCapabilityDiscovery",
     "MCPPluginAdapter",
     "MCPToolDescriptor",
+    "MicArrayGeometry",
     "OCRPlugin",
     "PhaseVoIGatePolicyPlugin",
     "PredicateTieredConflictPolicyPlugin",

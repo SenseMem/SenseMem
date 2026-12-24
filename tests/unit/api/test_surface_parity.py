@@ -124,7 +124,6 @@ CAPABILITIES = MemoryCapabilities(
     generation_model="qwen3-omni",
     reranking=frozenset({Modality.TEXT}),
     reranking_model="test-reranker",
-    speaker_recognition=True,
 )
 REST_REQUEST_MODELS: dict[str, type[BaseModel]] = {
     "createMemory": schemas.MemoryCreate,
@@ -484,10 +483,11 @@ def test_every_surface_publishes_one_capability_document() -> None:
 
     assert served == CAPABILITIES.document()
     assert greeted == CAPABILITIES.document()
-    assert (
-        probed
-        == declared_capabilities(embedder=_TinyEmbedder(), reranker=_TinyReranker()).document()
-    )
+    expected_probed = declared_capabilities(
+        embedder=_TinyEmbedder(), reranker=_TinyReranker()
+    ).document()
+    expected_probed["dynamic_capabilities"] = ["embedding.encode", "read_policy.rerank"]
+    assert probed == expected_probed
     assert probed is not None and probed["reranking_model"] == "test-reranker"
     assert set(probed or {}) == set(CAPABILITIES.document())
 
@@ -511,8 +511,6 @@ def test_the_capability_document_names_the_backend_each_operation_needs() -> Non
         embedding_space="s",
         embedding_dimension=8,
         transcription=frozenset({Modality.AUDIO}),
-        face=frozenset({Modality.IMAGE}),
-        speaker_recognition=True,
     ).operations == frozenset(
         {
             "search",

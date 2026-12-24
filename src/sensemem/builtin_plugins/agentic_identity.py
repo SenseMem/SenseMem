@@ -483,6 +483,7 @@ class AgenticIdentityPlugin:
             max_concurrency=4,
             cost_units=1.0,
             role="agent_tool",
+            supported_profiles=frozenset({"mobile", "edge_host"}),
             tool_specs=(
                 ToolSpec(
                     name="identity_probe",
@@ -503,6 +504,7 @@ class AgenticIdentityPlugin:
                     },
                     latency_sla_ms=300,
                     cost_units=1.0,
+                    ephemeral_handles="outbound",
                 ),
                 ToolSpec(
                     name="identity_bind",
@@ -525,6 +527,7 @@ class AgenticIdentityPlugin:
                     latency_sla_ms=200,
                     mutates_state=True,
                     cost_units=0.5,
+                    ephemeral_handles="bidirectional",
                 ),
                 ToolSpec(
                     name="identity_correct",
@@ -545,6 +548,7 @@ class AgenticIdentityPlugin:
                     latency_sla_ms=250,
                     mutates_state=True,
                     cost_units=0.5,
+                    ephemeral_handles="bidirectional",
                 ),
             ),
         )

@@ -14,7 +14,7 @@ import math
 import sys
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import Field, asdict
+from dataclasses import Field, asdict, replace
 from datetime import datetime
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
@@ -422,18 +422,26 @@ def _doctor_capabilities(plugins: object) -> _Document | None:
 
     if not isinstance(plugins, MemoryPlugins):
         return None
+    existing = {
+        id(item) for item in (*plugins.plugins, *plugins.stream_plugins, *plugins.read_policies)
+    }
+    adapted = plugins.unified_runtime_plugins()
     try:
         capabilities = declared_capabilities(
             embedder=plugins.effective_embedder(),
             answerer=plugins.effective_answerer(),
             transcriber=plugins.transcriber,
             vision_describer=plugins.vision_describer,
-            face_analyzer=plugins.face_analyzer,
             reranker=plugins.reranker,
         )
+        dynamic = frozenset(cap for item in adapted for cap in item.manifest.capabilities)
     except SenseMemError:
         return None
-    return capabilities.document()
+    finally:
+        for item in adapted:
+            if id(item) not in existing:
+                item.close()
+    return replace(capabilities, dynamic_capabilities=dynamic).document()
 
 
 def _application_target_exists(spec: str) -> None:

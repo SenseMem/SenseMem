@@ -16,6 +16,7 @@ import numpy as np
 
 from sensemem.content import AssetRef
 from sensemem.exceptions import ValidationError
+from sensemem.models.base import SpeechBackend, TranscriptionBackend
 from sensemem.plugin_abi import (
     ChannelSlice,
     ClaimDraft,
@@ -346,8 +347,21 @@ class ASRPlugin:
     def __init__(
         self,
         *,
-        transcriber: Transcriber | _TranscribeCallable | _SpeechAnalyzeCallable | None = None,
-        backend: _TranscribeCallable | _SpeechAnalyzeCallable | None = None,
+        transcriber: (
+            Transcriber
+            | SpeechBackend
+            | TranscriptionBackend
+            | _TranscribeCallable
+            | _SpeechAnalyzeCallable
+            | None
+        ) = None,
+        backend: (
+            SpeechBackend
+            | TranscriptionBackend
+            | _TranscribeCallable
+            | _SpeechAnalyzeCallable
+            | None
+        ) = None,
         asset_resolver: AssetResolver | None = None,
         owns_backend: bool = False,
         default_confidence: float = 0.85,

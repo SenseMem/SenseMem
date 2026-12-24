@@ -22,7 +22,6 @@ from sensemem.types import Modality
 _MODEL_STAGES = {
     "event_segmentation": "segment",
     "embedding": "embed",
-    "face": "recognize",
     "generation": "generate",
     "reranking": "reranking",
     "transcription": "transcribe",

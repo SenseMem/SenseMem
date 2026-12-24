@@ -17,7 +17,7 @@ import numpy as np
 
 from sensemem._validation import non_negative_int, nonempty_text, positive_finite, positive_int
 from sensemem.exceptions import ModelError, ValidationError
-from sensemem.plugin_abi import MicArrayGeometry, StreamFrame
+from sensemem.plugin_abi import StreamFrame
 from sensemem.prompts.duplex import DEFAULT_DUPLEX_MEMORY_INSTRUCTIONS
 from sensemem.redaction import is_remote_endpoint
 from sensemem.tools import ToolDefinition
@@ -92,6 +92,10 @@ class MiniCPMO5SessionConfig:
         positive_finite(self.connect_timeout_s, "connect_timeout_s")
 
 
+class _MetadataConvertible(Protocol):
+    def to_metadata(self) -> Mapping[str, object]: ...
+
+
 @dataclass(frozen=True, slots=True)
 class DuplexUnitInput:
     """One full-duplex 1-second input cadence unit with PCM audio, JPEG frame, and sensors."""
@@ -105,7 +109,7 @@ class DuplexUnitInput:
     wall_utc_ns: int | None = None
     multichannel_audio_pcm_f32: bytes | None = None
     audio_channels: int = 1
-    mic_geometry: MicArrayGeometry | None = None
+    mic_geometry: _MetadataConvertible | Mapping[str, object] | None = None
     head_yaw_deg: float = 0.0
 
     def __post_init__(self) -> None:

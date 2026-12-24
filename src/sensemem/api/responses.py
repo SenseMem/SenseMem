@@ -22,6 +22,7 @@ from sensemem.plugin_abi import (
     ClaimDraft,
     ClaimStatus,
     ClaimView,
+    DeviceProfile,
     EvidenceFlushReport,
     IsolationMode,
     PluginDerivedView,
@@ -310,6 +311,7 @@ class PluginManifestResponse(_ResponseModel):
     depends_on_capabilities: tuple[str, ...] = ()
     produces_predicates: tuple[str, ...] = ()
     tool_specs: tuple[dict[str, JsonValue], ...] = ()
+    supported_profiles: tuple[DeviceProfile, ...] = ("edge_host", "glasses", "mobile")
 
 
 class PluginManifestListResponse(_ResponseModel):
@@ -390,14 +392,11 @@ class CapabilitiesResponse(_ResponseModel):
     generation_routes: tuple[tuple[Modality, ...], ...]
     transcription: tuple[Modality, ...]
     vision: tuple[Modality, ...]
-    face: tuple[Modality, ...]
     reranking: tuple[Modality, ...]
     reranking_model: str | None
     generation_model: str | None
     transcription_space: str | None
     vision_model: str | None
-    face_model: str | None
-    speaker_recognition: bool
     embedding_spaces: tuple[tuple[str, int], ...] = ()
     dynamic_capabilities: tuple[str, ...] = ()
     operations: tuple[str, ...]
@@ -485,6 +484,7 @@ def plugin_manifest_response(manifest: PluginManifest) -> PluginManifestResponse
         policy_kind=manifest.policy_kind,
         depends_on_capabilities=tuple(sorted(manifest.depends_on_capabilities)),
         produces_predicates=tuple(sorted(manifest.produces_predicates)),
+        supported_profiles=tuple(sorted(manifest.supported_profiles)),
         tool_specs=tuple(
             {
                 "name": spec.name,

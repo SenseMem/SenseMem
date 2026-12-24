@@ -38,9 +38,6 @@ from sensemem.plugin_abi import (
 )
 
 _IDENTITY_PREDICATES = frozenset({"same_as", "observed_as"})
-_ATOMIC_IDENTITY_PREDICATES = frozenset(
-    {"face_obs", "voice_obs", "face_observed", "voice_observed"}
-)
 _CANDIDATE_IDENTITY_PREDICATES = frozenset({"candidate_link", "candidate_same_as"})
 _LABEL_PREDICATES = frozenset({"label", "name"})
 _PLACE_PREDICATES = frozenset({"place", "context.place", "at_place", "location"})
@@ -88,16 +85,16 @@ def _is_candidate_identity_claim(kind: str, predicate: str) -> bool:
     return kind in _CANDIDATE_IDENTITY_PREDICATES or predicate in _CANDIDATE_IDENTITY_PREDICATES
 
 
-def _is_atomic_identity_claim(kind: str, predicate: str) -> bool:
+def _is_identity_claim(kind: str, predicate: str) -> bool:
     if _is_candidate_identity_claim(kind, predicate):
         return False
-    return predicate in _ATOMIC_IDENTITY_PREDICATES
+    return predicate in _IDENTITY_PREDICATES
 
 
-def _is_identity_claim(kind: str, predicate: str) -> bool:
-    if _is_candidate_identity_claim(kind, predicate) or _is_atomic_identity_claim(kind, predicate):
+def _is_atomic_identity_claim(kind: str, predicate: str) -> bool:
+    if _is_candidate_identity_claim(kind, predicate) or _is_identity_claim(kind, predicate):
         return False
-    return kind == "identity_binding" or predicate in _IDENTITY_PREDICATES
+    return kind == "identity_binding"
 
 
 def _is_label_claim(kind: str, predicate: str) -> bool:
@@ -794,6 +791,7 @@ class ClaimGraph:
         conflict_classifier: Callable[[str, str], ConflictPolicyTier] | None = None,
         verify_evidence_refs: bool = True,
         on_invalidate_spans: Callable[[frozenset[str]], None] | None = None,
+        identity_authority_check: Callable[[str], bool] | None = None,
     ) -> None:
         self._store = store
         self._conflict_policy: ConflictPolicy | None = conflict_policy
@@ -802,6 +800,7 @@ class ClaimGraph:
         )
         self._verify_evidence_refs = verify_evidence_refs
         self._on_invalidate_spans: Callable[[frozenset[str]], None] | None = on_invalidate_spans
+        self._identity_authority_check: Callable[[str], bool] | None = identity_authority_check
         self._lock = threading.RLock()
         self._identity_epoch: int = -1
         self._identity_edges: dict[str, tuple[str, str]] = {}
@@ -987,8 +986,11 @@ class ClaimGraph:
                     if not trusted_authority:
                         can_counter_identity = (
                             clean_source == "user"
-                            or clean_source == "sensemem.builtin.agentic_identity"
                             or clean_source.startswith(_TRUSTED_SYSTEM_PLUGIN_PREFIXES)
+                            or (
+                                self._identity_authority_check is not None
+                                and self._identity_authority_check(clean_source)
+                            )
                         )
                         for target in targets:
                             allowed_identity = can_counter_identity and target.kind in {

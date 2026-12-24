@@ -255,13 +255,13 @@ Creation is content-addressed and idempotent. Deletion is also idempotent: `dele
 | `SalienceSnapshotResponse` | `span_id`, `initial_surprise`, `boost_score`, `access_count`, `salience`, `pinned`, `updated_at_ns` |
 | `BackfillReportResponse` | `executed`, `succeeded`, `failed`, `preempted`, `remaining`, `budget_exhausted` |
 | `EvidenceRetentionResponse` | `kept_hot`, `demoted_warm`, `deferred_unconsolidated`, `hot_bytes_after` |
-| `PluginManifestResponse` | `plugin_id`, `version`, `capabilities`, `accepted_media_types`, `trigger_tiers`, `isolation`, `timeout_ms`, `max_concurrency`, `cost_units`, `embedding_space_id`, `max_standby`, `role`, `policy_kind`, `depends_on_capabilities`, `produces_predicates`, `tool_specs` |
+| `PluginManifestResponse` | `plugin_id`, `version`, `capabilities`, `accepted_media_types`, `trigger_tiers`, `isolation`, `timeout_ms`, `max_concurrency`, `cost_units`, `embedding_space_id`, `max_standby`, `role`, `policy_kind`, `depends_on_capabilities`, `produces_predicates`, `tool_specs`, `supported_profiles` |
 | `PluginManifestListResponse` | `plugins` |
 | `BreakerSnapshotResponse` | `plugin_id`, `state`, `consecutive_failures`, `opened_at_ns`, `total_calls`, `total_timeouts`, `latency_ewma_ms` |
 | `PluginBreakerResponse` | `breaker` (`BreakerSnapshotResponse \| null`) |
 | `PluginExecutionResponse` | `plugin_id`, `version`, `tier`, `ok`, `output`, `error_code`, `error_detail`, `elapsed_ms`, `breaker_state`, `killed_on_timeout` |
 | `PluginExecutionListResponse` | `results` |
-| `CapabilitiesResponse` | `embedding`, `embedding_model`, `embedding_space`, `embedding_dimension`, `embedding_routes`, `embedding_spaces`, `generation`, `generation_routes`, `transcription`, `vision`, `face`, `reranking`, `reranking_model`, `generation_model`, `transcription_space`, `vision_model`, `face_model`, `speaker_recognition`, `dynamic_capabilities`, `operations` |
+| `CapabilitiesResponse` | `embedding`, `embedding_model`, `embedding_space`, `embedding_dimension`, `embedding_routes`, `embedding_spaces`, `generation`, `generation_routes`, `transcription`, `vision`, `reranking`, `reranking_model`, `generation_model`, `transcription_space`, `vision_model`, `dynamic_capabilities`, `operations` |
 | `HealthResponse` | `status`, `capabilities` |
 
 `modality` is `text`, `image`, `video`, `audio`, or `omni`. `memory_type` is `semantic`, `episodic`, or `procedural`. `event_level` is `raw`, `atomic`, `episode`, `day`, or `state`. `retention_tier` is `hot`, `warm`, or `cold`. `abstention_reason` is `no_evidence`, `insufficient_evidence`, or `null`. `abstained` reports that the answerer emitted the reserved `[insufficient_evidence]` token, or that grounding found no usable evidence at all; see [the SDK contract](python-values.md#abstention-signal) for the exact rule.
@@ -285,14 +285,11 @@ Creation is content-addressed and idempotent. Deletion is also idempotent: `dele
     "generation_routes": [["text"]],
     "transcription": ["audio"],
     "vision": [],
-    "face": [],
     "reranking": [],
     "reranking_model": null,
     "generation_model": "qwen3-omni",
     "transcription_space": "funasr-nano:cam++",
     "vision_model": null,
-    "face_model": null,
-    "speaker_recognition": true,
     "embedding_spaces": [["test-text:1024", 1024]],
     "dynamic_capabilities": [],
     "operations": [

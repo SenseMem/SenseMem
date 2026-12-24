@@ -41,7 +41,6 @@ Memory(
     answerer: GenerationBackend | None = None,
     transcriber: SpeechBackend | TranscriptionBackend | None = None,
     vision_describer: VisionDescriptionBackend | None = None,
-    face_analyzer: FaceBackend | None = None,
     reranker: RerankingBackend | None = None,
     stream_plugins: tuple[OmniPlugin, ...] = (),
     read_policies: tuple[ReadPolicyPlugin, ...] = (),

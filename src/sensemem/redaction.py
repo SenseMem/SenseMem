@@ -51,6 +51,11 @@ _BIOMETRIC_ID_PATTERN = re.compile(
 )
 
 
+def is_biometric_identifier(value: str) -> bool:
+    """Return True when ``value`` matches a biometric/identity cluster identifier pattern."""
+    return bool(value) and _BIOMETRIC_ID_PATTERN.search(value) is not None
+
+
 def is_remote_endpoint(url: str | None) -> bool:
     """Return True when ``url`` points to a non-loopback host."""
     if url is None:

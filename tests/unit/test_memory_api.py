@@ -28,11 +28,13 @@ from sensemem import (
     AsyncMemory,
     FaceAnalysis,
     FaceEmbedding,
+    FacePlugin,
     MemoryPlugins,
     MemorySettings,
     SpeakerEmbedding,
     SpeechAnalysis,
     SpeechTurn,
+    VoiceprintPlugin,
 )
 from sensemem.content import AssetRef, Blob
 from sensemem.exceptions import (
@@ -1043,7 +1045,7 @@ def test_memory_composes_explicit_plugins_and_local_policy(tmp_path: Path) -> No
         embedder=models,
         answerer=models,
         transcriber=models,
-        face_analyzer=faces,
+        plugins=(FacePlugin(backend=faces, owns_backend=True),),
     )
     config = MemorySettings(
         index_quantization=IndexQuantization.FP16,
@@ -1057,7 +1059,7 @@ def test_memory_composes_explicit_plugins_and_local_policy(tmp_path: Path) -> No
         assert memory._backends.embedder is models
         assert memory._backends.answerer is models
         assert memory._backends.transcriber is models
-        assert memory._backends.face_analyzer is faces
+        assert "identity.face" in memory.capabilities.dynamic_capabilities
         assert _FakeIndex.instances[-1].quantization is IndexQuantization.FP16
         assert memory._settings.minimum_relevance == 0
         assert memory._settings.ambiguity_margin == 0
@@ -1089,11 +1091,16 @@ def test_memory_from_config_uses_the_same_kernel_and_closes_resolved_backends(
         },
         "generation": {"provider": "openai", "model": "gpt-5-mini"},
         "speech": {"provider": "funasr"},
-        "face": {
-            "provider": "opencv",
-            "detector_model": tmp_path / "yunet.onnx",
-            "recognizer_model": tmp_path / "sface.onnx",
-        },
+        "plugins": [
+            {
+                "factory": "sensemem.plugin.face",
+                "options": {
+                    "provider": "opencv",
+                    "detector_model": tmp_path / "yunet.onnx",
+                    "recognizer_model": tmp_path / "sface.onnx",
+                },
+            }
+        ],
         "settings": {
             "index_quantization": "fp16",
             "minimum_relevance": 0,
@@ -1106,7 +1113,7 @@ def test_memory_from_config_uses_the_same_kernel_and_closes_resolved_backends(
         assert memory._backends.embedder is embedder
         assert memory._backends.answerer is answerer
         assert memory._backends.transcriber is speech
-        assert memory._backends.face_analyzer is faces
+        assert "identity.face" in memory.capabilities.dynamic_capabilities
         assert memory._settings.minimum_relevance == 0
         assert _FakeIndex.instances[-1].quantization is IndexQuantization.FP16
 
@@ -1193,7 +1200,6 @@ def test_memory_rejects_invalid_composition_values(tmp_path: Path) -> None:
         ("answerer", "GenerationBackend"),
         ("transcriber", "SpeechBackend or TranscriptionBackend"),
         ("vision_describer", "VisionDescriptionBackend"),
-        ("face_analyzer", "FaceBackend"),
         ("reranker", "RerankingBackend"),
     ],
 )
@@ -2174,12 +2180,21 @@ def test_capabilities_declares_what_a_composition_can_do(tmp_path: Path) -> None
         # Optional backends this composition did not supply read as absent rather than raising.
         assert declared.vision == frozenset()
         assert declared.vision_model is None
-        assert declared.speaker_recognition is False
+        assert "identity.voiceprint" not in declared.dynamic_capabilities
 
     speech = _FakeSpeech()
     with _memory(tmp_path / "speech", transcriber=speech) as memory:
-        assert memory.capabilities.speaker_recognition is True
+        assert "identity.voiceprint" not in memory.capabilities.dynamic_capabilities
         assert memory.capabilities.transcription == speech.transcription_capabilities
+
+    with Memory(
+        tmp_path / "speech_vp",
+        embedder=models,
+        answerer=models,
+        transcriber=speech,
+        plugins=(VoiceprintPlugin(backend=speech),),
+    ) as memory:
+        assert "identity.voiceprint" in memory.capabilities.dynamic_capabilities
 
 
 def test_ranking_does_not_hydrate_stored_embedding_vectors(tmp_path: Path) -> None:

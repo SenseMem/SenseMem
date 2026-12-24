@@ -50,7 +50,6 @@ CAPABILITIES = MemoryCapabilities(
     embedding_dimension=1024,
     generation=frozenset({Modality.TEXT}),
     generation_model="qwen3-omni",
-    speaker_recognition=True,
 )
 
 

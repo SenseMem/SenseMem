@@ -14,11 +14,10 @@ import numpy as np
 import websockets.asyncio.server as ws_server
 
 from sensemem import EmbedTask, Modality, ModelInput
-from sensemem.builtin_plugins.doa import synthesize_multichannel_tdoa
+from sensemem.builtin_plugins.doa import MicArrayGeometry, synthesize_multichannel_tdoa
 from sensemem.duplex import DuplexSessionConfig
 from sensemem.models.minicpm_o5_realtime import DuplexUnitInput
 from sensemem.plugin_abi import (
-    MicArrayGeometry,
     PluginDerivedView,
     PluginInput,
     PluginManifest,

@@ -199,7 +199,9 @@ def main(  # noqa: C901 - offline gates and evaluation share one CLI entry point
         return 0
     arguments = resolve_arguments(parser, parsed, download, overrides=overrides)
     if arguments.ingest_concurrency > 1 and (
-        memory_config is None or memory_config.speech is not None or memory_config.face is not None
+        memory_config is None
+        or memory_config.speech is not None
+        or any(plugin.factory == "sensemem.plugin.face" for plugin in memory_config.plugins)
     ):
         parser.error(
             "--ingest-concurrency above 1 requires an explicit --config without "

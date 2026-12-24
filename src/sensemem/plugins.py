@@ -11,13 +11,12 @@ from pathlib import Path
 from typing import cast
 
 from sensemem._resources import Closable, present_resources
-from sensemem.builtin_plugins import default_builtin_plugins
+from sensemem.builtin_plugins.asr import ASRPlugin
 from sensemem.content import AssetRef
 from sensemem.exceptions import ModelError, SenseMemError, ValidationError
 from sensemem.models.base import (
     EmbeddingBackend,
     EmbedTask,
-    FaceBackend,
     GenerationBackend,
     GenerationRoutingBackend,
     ModelInput,
@@ -643,7 +642,6 @@ class MemoryPlugins:
     answerer: GenerationBackend | None = None
     transcriber: SpeechBackend | TranscriptionBackend | None = None
     vision_describer: VisionDescriptionBackend | None = None
-    face_analyzer: FaceBackend | None = None
     reranker: RerankingBackend | None = None
     stream_plugins: tuple[OmniPlugin, ...] = ()
     read_policies: tuple[ReadPolicyPlugin, ...] = ()
@@ -655,7 +653,6 @@ class MemoryPlugins:
             *self.plugins,
             *self.read_policies,
             *self.stream_plugins,
-            self.face_analyzer,
             self.vision_describer,
             self.transcriber,
             self.answerer,
@@ -682,25 +679,9 @@ class MemoryPlugins:
         return None
 
     def _perception_runtime_plugins(self) -> tuple[RuntimePlugin, ...]:
-        if self.face_analyzer is None and self.transcriber is None:
+        if self.transcriber is None:
             return ()
-        wanted_ids: set[str] = set()
-        if self.face_analyzer is not None:
-            wanted_ids.add("sensemem.builtin.face")
-        if self.transcriber is not None:
-            wanted_ids.add("sensemem.builtin.asr")
-            if isinstance(self.transcriber, SpeechBackend):
-                wanted_ids.add("sensemem.builtin.voiceprint")
-        kept: list[RuntimePlugin] = []
-        for builtin in default_builtin_plugins(
-            transcriber=self.transcriber,
-            face_analyzer=self.face_analyzer,
-        ):
-            if builtin.manifest.plugin_id in wanted_ids:
-                kept.append(builtin)
-            else:
-                builtin.close()
-        return tuple(kept)
+        return (ASRPlugin(transcriber=self.transcriber, owns_backend=False),)
 
     def _backend_runtime_plugins(self, *, data_dir: Path | None) -> tuple[RuntimePlugin, ...]:
         candidates: list[RuntimePlugin] = []

@@ -1239,6 +1239,12 @@ class PluginRuntime:
                 if cap in entry.manifest.capabilities
             )
 
+    def has_capability(self, plugin_id: str, capability: str) -> bool:
+        """Return whether the registered plugin ``plugin_id`` declares ``capability``."""
+        with self._lock:
+            entry = self._plugins.get(plugin_id)
+            return entry is not None and capability in entry.manifest.capabilities
+
     def invoke_policy(
         self,
         policy_kind: PolicyKind,

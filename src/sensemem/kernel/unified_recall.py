@@ -40,6 +40,7 @@ from sensemem.plugin_abi import (
 from sensemem.redaction import (
     BIOMETRIC_FIELD_KEYS,
     REDACTED_PERSON,
+    is_biometric_identifier,
     is_remote_plugin,
     redact_biometric_text,
 )
@@ -54,10 +55,6 @@ _LEXICAL_FULL_COVERAGE_FLOOR = 0.75
 _BIOMETRIC_KINDS = frozenset({"identity_binding", "candidate_link", "entity_label"})
 _BIOMETRIC_PREDICATES = frozenset(
     {
-        "face_observed",
-        "face_obs",
-        "voice_observed",
-        "voice_obs",
         "same_as",
         "observed_as",
         "candidate_same_as",
@@ -77,7 +74,7 @@ def _looks_remote_backend(backend: object) -> bool:
 def _is_biometric_claim(claim: ClaimView) -> bool:
     if claim.kind in _BIOMETRIC_KINDS or claim.predicate in _BIOMETRIC_PREDICATES:
         return True
-    if claim.subject_id.startswith(("face_", "voice_", "speaker_", "person_")):
+    if is_biometric_identifier(claim.subject_id):
         return True
     if isinstance(claim.object_value, Mapping):
         return any(k.casefold() in _BIOMETRIC_OBJECT_KEYS for k in claim.object_value)
@@ -174,7 +171,7 @@ def _collect_linked_biometrics(
     entity_ids: set[str],
     identity_cache: _IdentityLookupCache | None = None,
 ) -> bool:
-    obs_preds = {"face_observed", "face_obs", "voice_observed", "voice_obs"}
+    non_obs_preds = {"same_as", "observed_as", "candidate_link", "candidate_same_as"}
     span_claims = claim_graph.query_claims(span_id=span_id, status="active")
     id_claims = (
         identity_cache.identity_claims
@@ -187,7 +184,11 @@ def _collect_linked_biometrics(
         else claim_graph.query_claims(kind="candidate_link", status="active")
     )
     dedup_obs = list(
-        {c.claim_id: c for c in (*span_claims, *id_claims) if c.predicate in obs_preds}.values()
+        {
+            c.claim_id: c
+            for c in (*span_claims, *id_claims)
+            if c.kind == "identity_binding" and c.predicate not in non_obs_preds
+        }.values()
     )
     found = False
     for obs_claim in dedup_obs:

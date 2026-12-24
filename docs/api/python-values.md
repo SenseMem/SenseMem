@@ -67,8 +67,8 @@ Look up the fields returned by memory and microkernel operations and the values 
 | --- | --- |
 | `EmbeddingRoute` | exact `modalities`, `max_assets_per_modality=None` |
 | `MemorySettings` | `index_quantization`, `retrieval_mode`, `minimum_relevance`, `ambiguity_margin`, `evidence_budget_chars`, `decay_half_life_days`, `writeback`, `access_reinforcement`, `progressive_zoom`, `device_profile` (`DeviceProfile \| DeviceProfileConfig`, default `"edge_host"`), `enable_default_plugins` (default `False`), `auto_span_segmentation`, `redact_biometrics_for_remote` (default `True`) |
-| `MemorySpec` | `data_dir`, `embedding`, `embedding_routes`, `generation`, `reranking`, `vision`, `speech`, `face`, `stream_plugins`, `read_policies`, `plugins`, `device_profile` (`DeviceProfile \| DeviceProfileConfig \| None`), `settings` |
-| `MemoryCapabilities` | `embedding`, `embedding_model`, `embedding_space`, `embedding_dimension`, `embedding_routes`, `embedding_spaces`, `generation`, `generation_routes`, `transcription`, `vision`, `face`, `reranking`, `reranking_model`, `generation_model`, `transcription_space`, `vision_model`, `face_model`, `speaker_recognition`, `dynamic_capabilities`; `operations` property, `supports_embedding(modalities, assets_per_modality=1)`, `supports_generation(modalities)` and `document()` |
+| `MemorySpec` | `data_dir`, `embedding`, `embedding_routes`, `generation`, `reranking`, `vision`, `speech`, `stream_plugins`, `read_policies`, `plugins`, `device_profile` (`DeviceProfile \| DeviceProfileConfig \| None`), `settings` |
+| `MemoryCapabilities` | `embedding`, `embedding_model`, `embedding_space`, `embedding_dimension`, `embedding_routes`, `embedding_spaces`, `generation`, `generation_routes`, `transcription`, `vision`, `reranking`, `reranking_model`, `generation_model`, `transcription_space`, `vision_model`, `dynamic_capabilities`; `operations` property, `supports_embedding(modalities, assets_per_modality=1)`, `supports_generation(modalities)` and `document()` |
 
 ## Abstention signal
 
@@ -137,6 +137,6 @@ The supported names exported by `sensemem` (`sensemem.__all__`) are:
 ## Full-duplex, policy, tool-projection, and identity exports
 
 - Policy and consolidation protocols: `PolicyKind`, `PolicyPlugin`, `SpanCutterPolicy`, `ConsolidationPolicy`, `ConsolidationIndex`, `ConsolidationHit`, `ConsolidationResult`, `ConflictPolicy`, `ProactiveGatePolicy`, `KVPagingPolicy`.
-- Agent tool and recall types: `AgentToolContext`, `AgentToolPlugin`, `PluginToolProjector`, `ToolPhase`, `ToolSpec`, `RecallTier`, `RecallTelemetry`.
+- Agent tool and recall types: `AgentToolContext`, `AgentToolPlugin`, `EphemeralHandleMode`, `PluginToolProjector`, `ToolPhase`, `ToolSpec`, `RecallTier`, `RecallTelemetry`.
 - Full-duplex session and realtime client: `DuplexMemorySession`, `DuplexSessionConfig`, `DuplexSessionMetrics`, `DuplexUnitInput`, `MiniCPMO5RealtimeClient`, `MiniCPMO5SessionConfig`.
 - Built-in spatial and identity exports: `MicArrayGeometry`, `AGENTIC_IDENTITY_PLUGIN_ID`, `DOA_PLUGIN_ID`.

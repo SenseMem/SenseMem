@@ -68,7 +68,6 @@ CAPABILITIES = MemoryCapabilities(
     embedding_dimension=1024,
     generation=frozenset({Modality.TEXT}),
     generation_model="qwen3-omni",
-    speaker_recognition=True,
 )
 
 
@@ -1030,14 +1029,11 @@ def test_health_reports_the_live_composition() -> None:
         "generation_routes": [["text"]],
         "transcription": [],
         "vision": [],
-        "face": [],
         "reranking": [],
         "reranking_model": None,
         "generation_model": "qwen3-omni",
         "transcription_space": None,
         "vision_model": None,
-        "face_model": None,
-        "speaker_recognition": True,
         "embedding_spaces": [],
         "dynamic_capabilities": [],
         "operations": [
@@ -1067,7 +1063,7 @@ def test_health_reads_the_injected_memory_rather_than_a_captured_snapshot() -> N
 
     assert body["capabilities"]["embedding_space"] == "space_2"
     assert body["capabilities"]["embedding"] == ["text"]
-    assert body["capabilities"]["speaker_recognition"] is False
+    assert "speaker_recognition" not in body["capabilities"]
 
 
 def test_error_envelope_reports_reason_stage_and_subject() -> None:

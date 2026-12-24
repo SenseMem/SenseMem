@@ -16,7 +16,6 @@ from sensemem.capabilities import MemoryCapabilities
 from sensemem.exceptions import ValidationError
 from sensemem.models.base import (
     EmbeddingBackend,
-    FaceBackend,
     GenerationBackend,
     GenerationRoutingBackend,
     RerankingBackend,
@@ -29,7 +28,6 @@ from sensemem.models.base import (
 from sensemem.types import Modality
 
 _NO_TRANSCRIPTION_SPACE = "none:asr-v1"
-_NO_FACE_SPACE = "none:face-v1"
 _NO_EMBEDDING_SPACE = "none:embed-v1"
 
 
@@ -86,22 +84,6 @@ def _vision_contract(
     )
 
 
-def _face_contract(
-    analyzer: FaceBackend | None,
-) -> tuple[frozenset[Modality], str, str, str]:
-    if analyzer is None:
-        return frozenset(), "none", _NO_FACE_SPACE, _NO_FACE_SPACE
-    capabilities = _modalities(analyzer.face_capabilities, "face")
-    if not capabilities or capabilities - {Modality.IMAGE, Modality.VIDEO}:
-        raise ValidationError("face capabilities must contain image or video")
-    return (
-        capabilities,
-        nonempty_text(analyzer.face_model, "face model"),
-        _embedding_space(analyzer.face_space),
-        _embedding_space(analyzer.face_analysis_space),
-    )
-
-
 def _embedding_contract(
     embedder: EmbeddingBackend | None,
 ) -> tuple[frozenset[Modality], str, str, int]:
@@ -128,7 +110,6 @@ def declared_capabilities(
     answerer: GenerationBackend | None = None,
     transcriber: SpeechBackend | TranscriptionBackend | None = None,
     vision_describer: VisionDescriptionBackend | None = None,
-    face_analyzer: FaceBackend | None = None,
     reranker: RerankingBackend | None = None,
 ) -> MemoryCapabilities:
     """Use the ordinary assembly boundary to inspect plugins without opening storage."""
@@ -137,7 +118,6 @@ def declared_capabilities(
         answerer=answerer,
         transcriber=transcriber,
         vision_describer=vision_describer,
-        face_analyzer=face_analyzer,
         reranker=reranker,
     ).capabilities
 
@@ -150,7 +130,6 @@ class Backends:
     answerer: GenerationBackend | None
     transcriber: SpeechBackend | TranscriptionBackend | None
     vision_describer: VisionDescriptionBackend | None
-    face_analyzer: FaceBackend | None
     embedding_capabilities: frozenset[Modality]
     embedding_model: str
     space_id: str
@@ -161,10 +140,6 @@ class Backends:
     vision_capabilities: frozenset[Modality]
     vision_model: str
     vision_space: str
-    face_capabilities: frozenset[Modality]
-    face_model: str
-    face_space: str
-    face_analysis_space: str
     reranker: RerankingBackend | None = None
     reranking_capabilities: frozenset[Modality] = frozenset()
 
@@ -208,14 +183,11 @@ class Backends:
                 generation_routes=routes,
                 transcription=self.transcription_capabilities,
                 vision=self.vision_capabilities,
-                face=self.face_capabilities,
                 reranking=self.reranking_capabilities,
                 reranking_model=None if self.reranker is None else self.reranker.reranking_model,
                 generation_model=generation_model_name(self.answerer),
                 transcription_space=None if self.transcriber is None else self.transcription_space,
                 vision_model=None if self.vision_describer is None else self.vision_model,
-                face_model=None if self.face_analyzer is None else self.face_model,
-                speaker_recognition=isinstance(self.transcriber, SpeechBackend),
             ),
         )
 
@@ -226,7 +198,6 @@ class Backends:
                 self.embedder,
                 self.transcriber,
                 self.vision_describer,
-                self.face_analyzer,
                 self.answerer,
                 self.reranker,
             )
@@ -239,7 +210,6 @@ def resolve_backends(
     answerer: GenerationBackend | None = None,
     transcriber: SpeechBackend | TranscriptionBackend | None = None,
     vision_describer: VisionDescriptionBackend | None = None,
-    face_analyzer: FaceBackend | None = None,
     reranker: RerankingBackend | None = None,
 ) -> Backends:
     """Validate each backend's declared contract and fold the results into one value."""
@@ -248,7 +218,6 @@ def resolve_backends(
         ("answerer", answerer, (GenerationBackend,)),
         ("transcriber", transcriber, (SpeechBackend, TranscriptionBackend)),
         ("vision_describer", vision_describer, (VisionDescriptionBackend,)),
-        ("face_analyzer", face_analyzer, (FaceBackend,)),
         ("reranker", reranker, (RerankingBackend,)),
     ):
         if backend is None:
@@ -269,13 +238,11 @@ def resolve_backends(
     generation_capabilities = _generation_contract(answerer)
     transcription_capabilities, transcription_space = _transcription_contract(transcriber)
     vision_capabilities, vision_model, vision_space = _vision_contract(vision_describer)
-    face_capabilities, face_model, face_space, face_analysis_space = _face_contract(face_analyzer)
     return Backends(
         embedder=embedder,
         answerer=answerer,
         transcriber=transcriber,
         vision_describer=vision_describer,
-        face_analyzer=face_analyzer,
         reranker=reranker,
         reranking_capabilities=reranking_capabilities,
         embedding_capabilities=embedding_capabilities,
@@ -288,8 +255,4 @@ def resolve_backends(
         vision_capabilities=vision_capabilities,
         vision_model=vision_model,
         vision_space=vision_space,
-        face_capabilities=face_capabilities,
-        face_model=face_model,
-        face_space=face_space,
-        face_analysis_space=face_analysis_space,
     )

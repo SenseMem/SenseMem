@@ -28,7 +28,8 @@ from pydantic import (
 from sensemem._resources import Closable, close_quietly, present_resources, unique_resources
 from sensemem._validation import absolute_http_url, server_base_url
 from sensemem.builtin_plugins.agentic_identity import AgenticIdentityPlugin
-from sensemem.builtin_plugins.doa import DoAPlugin
+from sensemem.builtin_plugins.doa import DoAPlugin, MicArrayGeometry
+from sensemem.builtin_plugins.face import FacePlugin
 from sensemem.builtin_plugins.grounding import GroundingPlugin
 from sensemem.builtin_plugins.ocr import OCRPlugin
 from sensemem.builtin_plugins.policies import (
@@ -40,6 +41,7 @@ from sensemem.builtin_plugins.policies import (
     SalienceKVPagerPolicyPlugin,
 )
 from sensemem.builtin_plugins.visual_surprise import VisualSurprisePlugin
+from sensemem.builtin_plugins.voiceprint import VoiceprintPlugin, _SpeechAnalyzeCallable
 from sensemem.exceptions import ValidationError
 from sensemem.infrastructure.local.gazetteer import (
     DEFAULT_GAZETTEER_BUDGET_CHARS,
@@ -385,7 +387,6 @@ class MemorySpec(_ConfigModel):
     reranking: ProviderOrFactory[RerankingProviderConfig] | None = None
     vision: ProviderOrFactory[OpenAIVisionConfig] | None = None
     speech: ProviderOrFactory[SpeechProviderConfig] | None = None
-    face: ProviderOrFactory[OpenCVFaceConfig] | None = None
     stream_plugins: tuple[PluginConfig, ...] = ()
     read_policies: tuple[PluginConfig, ...] = ()
     plugins: tuple[PluginConfig, ...] = ()
@@ -479,7 +480,6 @@ def build_memory_composition(
         vision = _resolve_slot(
             _build_vision, config.vision, catalog, (VisionDescriptionBackend,), resources
         )
-        face = _resolve_slot(_build_face, config.face, catalog, (FaceBackend,), resources)
         reranker = (
             None
             if config.reranking is None
@@ -528,7 +528,6 @@ def build_memory_composition(
             answerer=answerer,
             transcriber=transcriber,
             vision_describer=vision,
-            face_analyzer=face,
             reranker=reranker,
             stream_plugins=stream_plugins,
             read_policies=read_policies,
@@ -653,6 +652,207 @@ def _build_consolidation_policy(opts: Mapping[str, object]) -> BLCICMRConsolidat
     )
 
 
+def _validate_allowed_keys(
+    opts: Mapping[str, object], allowed: frozenset[str], factory_name: str
+) -> None:
+    unknown = sorted(set(opts) - allowed)
+    if unknown:
+        raise ValidationError(f"unsupported options for {factory_name}: {', '.join(unknown)}")
+
+
+def _opt_optional_str(opts: Mapping[str, object], key: str) -> str | None:
+    if key not in opts or opts[key] is None:
+        return None
+    raw = opts[key]
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValidationError(f"{key} must be a non-empty string")
+    return raw.strip()
+
+
+def _opt_float_mapping(opts: Mapping[str, object], key: str) -> dict[str, float] | None:
+    if key not in opts or opts[key] is None:
+        return None
+    raw = opts[key]
+    if not isinstance(raw, Mapping):
+        raise ValidationError(f"{key} must be a mapping")
+    parsed: dict[str, float] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not k.strip():
+            raise ValidationError(f"{key} keys must be non-empty strings")
+        if isinstance(v, bool) or not isinstance(v, int | float):
+            raise ValidationError(f"{key}[{k!r}] must be a number")
+        parsed[k] = float(v)
+    return parsed
+
+
+def _opt_vector_mapping(opts: Mapping[str, object], key: str) -> dict[str, list[float]] | None:
+    if key not in opts or opts[key] is None:
+        return None
+    raw = opts[key]
+    if not isinstance(raw, Mapping):
+        raise ValidationError(f"{key} must be a mapping")
+    parsed: dict[str, list[float]] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not k.strip():
+            raise ValidationError(f"{key} keys must be non-empty strings")
+        if not isinstance(v, Sequence) or isinstance(v, str | bytes):
+            raise ValidationError(f"{key}[{k!r}] must be a numeric sequence")
+        vec: list[float] = []
+        for item in v:
+            if isinstance(item, bool) or not isinstance(item, int | float):
+                raise ValidationError(f"{key}[{k!r}] must contain only numbers")
+            vec.append(float(item))
+        parsed[k] = vec
+    return parsed
+
+
+_FACE_BACKEND_KEYS = frozenset(
+    {
+        "detector_model",
+        "recognizer_model",
+        "score_threshold",
+        "nms_threshold",
+        "top_k",
+        "frame_interval_ms",
+        "max_video_frames",
+    }
+)
+_FACE_PLUGIN_KEYS = frozenset(
+    {
+        "gallery",
+        "similarity_threshold",
+        "open_set_clustering",
+        "camera_fov_deg",
+        "embedding_space_id",
+        "provider",
+        *_FACE_BACKEND_KEYS,
+    }
+)
+_VOICEPRINT_BACKEND_KEYS = frozenset({"device", "ncpu", "vad_device", "speaker_device"})
+_VOICEPRINT_PLUGIN_KEYS = frozenset(
+    {
+        "voice_gallery_f0",
+        "embedding_gallery",
+        "similarity_threshold",
+        "open_set_clustering",
+        "emit_copresence",
+        "sample_rate_hz",
+        "frame_size",
+        "f0_tolerance_ratio",
+        "min_voiced_frames",
+        "min_rms",
+        "min_autocorr",
+        "embedding_space_id",
+        "provider",
+        *_VOICEPRINT_BACKEND_KEYS,
+    }
+)
+_DOA_PLUGIN_KEYS = frozenset(
+    {
+        "layout",
+        "radius_m",
+        "spacing_m",
+        "sample_rate_hz",
+        "camera_fov_deg",
+        "camera_boresight_deg",
+        "max_sources",
+        "min_rms",
+    }
+)
+
+
+def _build_face_plugin(opts: Mapping[str, object]) -> FacePlugin:
+    _validate_allowed_keys(opts, _FACE_PLUGIN_KEYS, "sensemem.plugin.face")
+    backend: FaceBackend | None = None
+    if "provider" in opts:
+        provider = opts["provider"]
+        if provider != "opencv":
+            raise ValidationError(f"unsupported face plugin provider: {provider!r}")
+        backend_opts = {k: opts[k] for k in _FACE_BACKEND_KEYS if k in opts}
+        try:
+            cfg = OpenCVFaceConfig.model_validate({"provider": "opencv", **backend_opts})
+        except PydanticValidationError:
+            raise ValidationError("invalid opencv face plugin options") from None
+        backend = _build_face(cfg)
+    elif any(k in opts for k in _FACE_BACKEND_KEYS):
+        raise ValidationError("face backend options require provider='opencv'")
+    return FacePlugin(
+        gallery=_opt_vector_mapping(opts, "gallery"),
+        backend=backend,
+        owns_backend=backend is not None,
+        similarity_threshold=_opt_float(opts, "similarity_threshold", 0.6),
+        open_set_clustering=_opt_bool(opts, "open_set_clustering", True),
+        camera_fov_deg=_opt_float(opts, "camera_fov_deg", 90.0),
+        embedding_space_id=_opt_optional_str(opts, "embedding_space_id"),
+    )
+
+
+def _build_voiceprint_plugin(opts: Mapping[str, object]) -> VoiceprintPlugin:
+    _validate_allowed_keys(opts, _VOICEPRINT_PLUGIN_KEYS, "sensemem.plugin.voiceprint")
+    backend: _SpeechAnalyzeCallable | None = None
+    if "provider" in opts:
+        provider = opts["provider"]
+        if provider != "funasr":
+            raise ValidationError(f"unsupported voiceprint plugin provider: {provider!r}")
+        backend_opts = {k: opts[k] for k in _VOICEPRINT_BACKEND_KEYS if k in opts}
+        try:
+            cfg = FunASRSpeechConfig.model_validate({"provider": "funasr", **backend_opts})
+        except PydanticValidationError:
+            raise ValidationError("invalid funasr voiceprint plugin options") from None
+        speech = _build_speech(cfg)
+        if not isinstance(speech, _SpeechAnalyzeCallable):
+            close_quietly(speech)
+            raise ValidationError("voiceprint provider must implement analyze(assets)")
+        backend = speech
+    elif any(k in opts for k in _VOICEPRINT_BACKEND_KEYS):
+        raise ValidationError("voiceprint backend options require provider='funasr'")
+    return VoiceprintPlugin(
+        voice_gallery_f0=_opt_float_mapping(opts, "voice_gallery_f0"),
+        embedding_gallery=_opt_vector_mapping(opts, "embedding_gallery"),
+        backend=backend,
+        owns_backend=backend is not None,
+        emit_copresence=_opt_bool(opts, "emit_copresence", True),
+        sample_rate_hz=_opt_float(opts, "sample_rate_hz", 8000.0),
+        frame_size=_opt_int(opts, "frame_size", 800),
+        f0_tolerance_ratio=_opt_float(opts, "f0_tolerance_ratio", 0.12),
+        similarity_threshold=_opt_float(opts, "similarity_threshold", 0.6),
+        open_set_clustering=_opt_bool(opts, "open_set_clustering", True),
+        min_voiced_frames=_opt_int(opts, "min_voiced_frames", 3),
+        min_rms=_opt_float(opts, "min_rms", 0.01),
+        min_autocorr=_opt_float(opts, "min_autocorr", 0.45),
+        embedding_space_id=_opt_optional_str(opts, "embedding_space_id"),
+    )
+
+
+def _build_doa_plugin(opts: Mapping[str, object]) -> DoAPlugin:
+    _validate_allowed_keys(opts, _DOA_PLUGIN_KEYS, "sensemem.plugin.doa")
+    layout = opts.get("layout", "circular")
+    sample_rate_hz = _opt_int(opts, "sample_rate_hz", 16_000)
+    camera_fov_deg = _opt_float(opts, "camera_fov_deg", 90.0)
+    camera_boresight_deg = _opt_float(opts, "camera_boresight_deg", 0.0)
+    if layout == "circular":
+        geometry = MicArrayGeometry.desktop_circular_4mic(
+            radius_m=_opt_float(opts, "radius_m", 0.045),
+            sample_rate_hz=sample_rate_hz,
+            camera_fov_deg=camera_fov_deg,
+            camera_boresight_deg=camera_boresight_deg,
+        )
+    elif layout == "linear":
+        geometry = MicArrayGeometry.desktop_linear_4mic(
+            spacing_m=_opt_float(opts, "spacing_m", 0.04),
+            sample_rate_hz=sample_rate_hz,
+            camera_fov_deg=camera_fov_deg,
+            camera_boresight_deg=camera_boresight_deg,
+        )
+    else:
+        raise ValidationError("layout must be 'circular' or 'linear'")
+    return DoAPlugin(
+        geometry=geometry,
+        max_sources=_opt_int(opts, "max_sources", 2),
+        min_rms=_opt_float(opts, "min_rms", 0.005),
+    )
+
+
 def _builtin_factories() -> dict[str, PluginFactory]:
     """Create an instance-local catalog; bundled factories follow the application contract."""
 
@@ -682,7 +882,6 @@ def _builtin_factories() -> dict[str, PluginFactory]:
         "sensemem.vision.openai": configured(OpenAIVisionConfig, _build_vision, "openai"),
         "sensemem.speech.openai": configured(OpenAITranscriptionConfig, _build_speech, "openai"),
         "sensemem.speech.funasr": configured(FunASRSpeechConfig, _build_speech, "funasr"),
-        "sensemem.face.opencv": configured(OpenCVFaceConfig, _build_face, "opencv"),
         "sensemem.reranking.sentence-transformers": configured(
             SentenceTransformersRerankingConfig, _build_reranking, "sentence-transformers"
         ),
@@ -700,7 +899,9 @@ def _builtin_factories() -> dict[str, PluginFactory]:
         "sensemem.policy.kv_paging": lambda opts: SalienceKVPagerPolicyPlugin(
             strategy="salience_aware" if opts.get("strategy") == "salience_aware" else "fifo",
         ),
-        "sensemem.plugin.doa": lambda _opts: DoAPlugin(),
+        "sensemem.plugin.face": _build_face_plugin,
+        "sensemem.plugin.voiceprint": _build_voiceprint_plugin,
+        "sensemem.plugin.doa": _build_doa_plugin,
         "sensemem.plugin.agentic_identity": lambda _opts: AgenticIdentityPlugin(),
         "sensemem.plugin.ocr": lambda opts: OCRPlugin(
             min_confidence=_opt_float(opts, "min_confidence", 0.0),

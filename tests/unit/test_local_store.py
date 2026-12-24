@@ -271,7 +271,7 @@ def test_list_active_identity_claims_uses_indexes_not_full_scan(tmp_path: Path) 
                       AND predicate NOT IN ('candidate_link', 'candidate_same_as')
                     UNION
                     SELECT claim_id FROM claims
-                    WHERE status = 'active' AND predicate IN ('same_as', 'face_observed')
+                    WHERE status = 'active' AND predicate IN ('same_as', 'observed_as')
                 )
                 """
             ).fetchall()

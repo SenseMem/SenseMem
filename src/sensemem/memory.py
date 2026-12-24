@@ -68,7 +68,6 @@ from sensemem.kernel.unified_recall import UnifiedRecall
 from sensemem.models.base import (
     EmbeddingBackend,
     EmbedTask,
-    FaceBackend,
     GenerationBackend,
     ModelInput,
     RerankingBackend,
@@ -157,7 +156,6 @@ class Memory:
         answerer: GenerationBackend | None = None,
         transcriber: SpeechBackend | TranscriptionBackend | None = None,
         vision_describer: VisionDescriptionBackend | None = None,
-        face_analyzer: FaceBackend | None = None,
         reranker: RerankingBackend | None = None,
         stream_plugins: tuple[OmniPlugin, ...] = (),
         read_policies: tuple[ReadPolicyPlugin, ...] = (),
@@ -172,7 +170,6 @@ class Memory:
                 answerer=answerer,
                 transcriber=transcriber,
                 vision_describer=vision_describer,
-                face_analyzer=face_analyzer,
                 reranker=reranker,
                 stream_plugins=stream_plugins,
                 read_policies=read_policies,
@@ -189,15 +186,12 @@ class Memory:
         if self._settings.enable_default_plugins:
             for builtin_plugin in default_builtin_plugins(
                 transcriber=plugins.transcriber,
-                face_analyzer=plugins.face_analyzer,
             ):
                 manifest = builtin_plugin.manifest
                 pid = manifest.plugin_id
-                is_heavy_biometric = pid == "sensemem.builtin.doa" or any(
-                    cap.startswith("identity.") for cap in manifest.capabilities
-                )
-                if pid in explicit_ids or (
-                    self._device_profile.profile == "glasses" and is_heavy_biometric
+                if (
+                    pid in explicit_ids
+                    or self._device_profile.profile not in manifest.supported_profiles
                 ):
                     close_quietly(builtin_plugin)
                     continue
@@ -233,7 +227,6 @@ class Memory:
                 answerer=plugins.effective_answerer(),
                 transcriber=plugins.transcriber,
                 vision_describer=plugins.vision_describer,
-                face_analyzer=plugins.face_analyzer,
                 reranker=plugins.reranker,
             )
             if self._backends.embedder is not None:
@@ -405,6 +398,9 @@ class Memory:
             store=self._store.claim_graph,
             conflict_classifier=_runtime_conflict_classifier,  # type: ignore[arg-type]
             verify_evidence_refs=True,
+            identity_authority_check=lambda pid: self._plugin_runtime.has_capability(
+                pid, "identity.agentic_binding"
+            ),
         )
         self._salience = SalienceBudgetScheduler(
             store=self._store.salience,
@@ -1104,7 +1100,7 @@ class Memory:
         span_entities: set[str],
         by_id: dict[str, ClaimView],
     ) -> None:
-        atomic_preds = {"face_obs", "voice_obs", "face_observed", "voice_observed"}
+        link_preds = {"same_as", "observed_as"}
         window_start_ns = max(0, span.mono_start_ns - 30_000_000_000)
         for claim in self._store.claim_graph.list_active_identity_claims():
             relates = self._claim_relates_to_span(
@@ -1116,11 +1112,12 @@ class Memory:
             overlaps = claim.valid_from_ns <= span.mono_end_ns and (
                 claim.valid_until_ns is None or claim.valid_until_ns >= window_start_ns
             )
-            if claim.predicate in atomic_preds and not (relates or overlaps):
+            is_atomic = claim.kind == "identity_binding" and claim.predicate not in link_preds
+            if is_atomic and not (relates or overlaps):
                 continue
             by_id[claim.claim_id] = claim
             span_entities.add(claim.subject_id)
-            if claim.predicate not in atomic_preds:
+            if not is_atomic:
                 span_entities.update(self._extract_entity_targets(claim))
 
         for claim in self._store.claim_graph.list_active_candidate_links(
@@ -1942,7 +1939,12 @@ class Memory:
                 )
                 if text_val:
                     summary_parts.append(text_val)
-            elif claim.predicate in {"face_observed", "voice_observed"}:
+            elif claim.kind == "identity_binding" and claim.predicate not in {
+                "same_as",
+                "observed_as",
+                "candidate_link",
+                "candidate_same_as",
+            }:
                 entity_ids.append(claim.subject_id)
         if summary_parts or entity_ids:
             dedup_entities = tuple(dict.fromkeys(entity_ids))
