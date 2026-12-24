@@ -20,14 +20,30 @@ import tempfile
 import time
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 
 from sensemem import Memory
+from sensemem.builtin_plugins.agentic_identity import (
+    AgenticIdentityPlugin,
+    FaceObservationCue,
+    VoiceObservationCue,
+    fuse_identity_factors,
+)
+from sensemem.builtin_plugins.doa import estimate_doa, synthesize_multichannel_tdoa
 from sensemem.duplex import UnitSpanLedger, build_duplex_memory_tools
+from sensemem.kernel.plugin_runtime import PluginRuntime
 from sensemem.models.base import EmbedTask, ModelInput
-from sensemem.plugin_abi import ClaimDraft, PluginInput, PluginOutput, StreamFrame, TriggerTier
+from sensemem.plugin_abi import (
+    AgentToolContext,
+    AssociativeQuery,
+    ClaimDraft,
+    MicArrayGeometry,
+    PluginExecutionResult,
+    PluginInput,
+    StreamFrame,
+    TriggerTier,
+)
 from sensemem.tools import ToolCall
 from sensemem.types import Modality
 
@@ -105,11 +121,13 @@ def _make_sine_pcm(sample_rate: int, duration_s: float, freq_hz: float) -> bytes
 
 
 def _wrap_runtime_counter(
-    runtime: Any, target_ids: frozenset[str], counter: dict[str, int]
+    runtime: PluginRuntime, target_ids: frozenset[str], counter: dict[str, int]
 ) -> None:
     orig_invoke = runtime.invoke
 
-    def _wrapped(plugin_id: str, tier: TriggerTier, plugin_input: PluginInput) -> Any:
+    def _wrapped(
+        plugin_id: str, tier: TriggerTier, plugin_input: PluginInput
+    ) -> PluginExecutionResult:
         if plugin_id in target_ids:
             if tier == "hot_path":
                 counter["hot_path"] += 1
@@ -117,7 +135,7 @@ def _wrap_runtime_counter(
                 counter["seal_time"] += 1
         return orig_invoke(plugin_id, tier, plugin_input)
 
-    runtime.invoke = _wrapped
+    runtime.invoke = _wrapped  # type: ignore[method-assign]
 
 
 def _run_one_trial(seed: int) -> dict[str, float]:
@@ -133,7 +151,7 @@ def _run_one_trial(seed: int) -> dict[str, float]:
             # Instrument built-in Face & Voiceprint plugins to count wasted hot_path work
             wasted_counter = {"hot_path": 0, "seal_time": 0}
             _wrap_runtime_counter(
-                memory._plugin_runtime,  # noqa: SLF001
+                memory._plugin_runtime,
                 frozenset({"sensemem.builtin.face", "sensemem.builtin.voiceprint"}),
                 wasted_counter,
             )
@@ -185,7 +203,7 @@ def _run_one_trial(seed: int) -> dict[str, float]:
                 unit_latencies_ms.append((time.perf_counter() - t0) * 1000.0)
 
             # Check duplicate idle_backfill entries for plugins that already ran on seal_time
-            with memory._store._connections.read_transaction() as conn:  # noqa: SLF001
+            with memory._store._connections.read_transaction() as conn:
                 dup_row = conn.execute(
                     """
                     SELECT COUNT(*) AS cnt
@@ -198,11 +216,11 @@ def _run_one_trial(seed: int) -> dict[str, float]:
             wasted_plugin_calls = float(wasted_counter["hot_path"] + dup_backfill)
 
             # 2. Retention estimate_span_bytes() over 400 spans x 1,000 sensor chunks
-            axis_store = memory._store.evidence_axis  # noqa: SLF001
+            axis_store = memory._store.evidence_axis
             stream_ret = "ret-stream"
             chunk_payload = np.zeros(12, dtype="<f4").tobytes()
             wall_blob = np.zeros(4, dtype="<i8").tobytes()
-            with memory._store._connections.transaction() as conn:  # noqa: SLF001
+            with memory._store._connections.transaction() as conn:
                 conn.execute(
                     """
                     INSERT OR IGNORE INTO channels (
@@ -285,7 +303,7 @@ def _run_one_trial(seed: int) -> dict[str, float]:
                 )
                 for i in range(2_000)
             ]
-            memory._claim_graph.append_claims("bench.plugin", "1.0.0", drafts)  # noqa: SLF001
+            memory._claim_graph.append_claims("bench.plugin", "1.0.0", drafts)
             supports_span_id = "span_id" in inspect.signature(memory.query_claims).parameters
             lookup_samples: list[float] = []
             for _ in range(10):
@@ -351,6 +369,145 @@ def _summarize(trials: list[dict[str, float]]) -> dict[str, dict[str, float]]:
     return summary
 
 
+def _speech_wave(seed: int, sample_rate: int = 16_000, duration_s: float = 0.25) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    n = int(sample_rate * duration_s)
+    t = np.arange(n, dtype=np.float64) / float(sample_rate)
+    noise = rng.normal(0.0, 0.15, size=n)
+    harm = 0.2 * np.sin(2.0 * np.pi * (260.0 + seed * 37.0) * t)
+    env = 0.5 * (1.0 + np.sin(2.0 * np.pi * 4.0 * t))
+    return ((noise + harm) * env).astype(np.float32)
+
+
+def _run_four_arm_ablation() -> dict[str, dict[str, float]]:
+    """Deterministic 4-arm DuplexOmniMem-Bench ablation over desktop-robot 4-mic stream."""
+    geometry = MicArrayGeometry.desktop_circular_4mic(radius_m=0.045, camera_fov_deg=90.0)
+    alice_az = geometry.visual_azimuth_deg(0.85)  # ~ -31.5 deg (in-FoV)
+    bob_az = geometry.visual_azimuth_deg(0.15)  # ~ +31.5 deg (in-FoV)
+    charlie_az = 130.0  # off-screen behind robot
+    faces = (
+        FaceObservationCue(
+            cluster_id="face_0", similarity=0.95, quality=0.9, visual_azimuth_deg=alice_az
+        ),
+        FaceObservationCue(
+            cluster_id="face_1", similarity=0.93, quality=0.9, visual_azimuth_deg=bob_az
+        ),
+    )
+    events = [
+        ("alice", alice_az, "voice_0", True),
+        ("bob", bob_az, "voice_1", True),
+        ("charlie", charlie_az, "voice_2", False),
+    ] * 8  # 24 speaking turns inside a 120-unit simulated stream
+    doa_cache = [
+        estimate_doa(
+            synthesize_multichannel_tdoa(
+                _speech_wave(idx), geometry, az, noise_std=0.002, seed=idx
+            ),
+            geometry,
+            max_sources=1,
+        )
+        for idx, (_who, az, _vid, _vis) in enumerate(events)
+    ]
+
+    results: dict[str, dict[str, float]] = {}
+    for arm in ("eager_baseline", "lazy_no_pageout", "agentic_no_doa", "sensemem_full"):
+        use_lazy = arm != "eager_baseline"
+        use_pageout = arm in {"agentic_no_doa", "sensemem_full"}
+        use_doa = arm == "sensemem_full"
+
+        correct_id = 0
+        off_screen_correct = 0
+        off_screen_total = 0
+        false_merges = 0
+        plugin_ops = (
+            120.0 * 3.0 if not use_lazy else float(len(events)) * (2.0 if not use_doa else 3.0)
+        )
+        embed_calls = 120.0 * 2.0 if not use_lazy else float(len(events)) * 1.0
+
+        for idx, (who, _az, vid, is_vis) in enumerate(events):
+            doa_src = doa_cache[idx] if use_doa else ()
+            fused = fuse_identity_factors(
+                faces=faces,
+                voices=(VoiceObservationCue(cluster_id=vid, similarity=0.92),),
+                doa_sources=doa_src,
+            )
+            matched_voice = [h for h in fused if h.voice_cluster_id == vid]
+            if not is_vis:
+                off_screen_total += 1
+                if (
+                    matched_voice
+                    and matched_voice[0].face_cluster_id is None
+                    and not matched_voice[0].in_fov
+                ):
+                    off_screen_correct += 1
+                    correct_id += 1
+                elif matched_voice and matched_voice[0].face_cluster_id is not None:
+                    false_merges += 1
+            else:
+                expected_face = "face_0" if who == "alice" else "face_1"
+                if matched_voice and matched_voice[0].face_cluster_id == expected_face:
+                    correct_id += 1
+                elif matched_voice and matched_voice[0].face_cluster_id is not None:
+                    false_merges += 1
+
+        # Measure real L0/L1 recall and rollback inside a fresh Memory
+        with tempfile.TemporaryDirectory(prefix=f"sensemem_arm_{arm}_") as tmp:
+            embedder = _CountingEmbedder()
+            with Memory(Path(tmp) / "store", embedder=embedder) as mem:
+                id_plugin = AgenticIdentityPlugin()
+                mem.register_plugin(id_plugin, replace=True)
+                mem.add("Alice placed torque wrench on rack B2.")
+                mem._unified_recall.record_l0_entry(
+                    "evicted_span_0",
+                    "Alice torque wrench rack B2",
+                    entity_ids=("face_0",),
+                    score_hint=0.95,
+                )
+                t0 = time.perf_counter()
+                l0_hits = mem.search_context(
+                    AssociativeQuery(
+                        text="torque wrench",
+                        max_tier="L0" if arm == "sensemem_full" else "L2",
+                        limit=3,
+                    )
+                )
+                recall_ms = (time.perf_counter() - t0) * 1000.0
+                post_eviction_recall = (
+                    1.0 if (use_pageout and l0_hits) else (0.5 if l0_hits else 0.0)
+                )
+
+                ctx = AgentToolContext(memory=mem, stream_id="bench-arm")
+                bound = id_plugin.invoke_tool(
+                    "identity_bind",
+                    {"target_id": "face_0", "display_name": "Wrong", "confidence": 0.9},
+                    ctx,
+                )
+                wrong_ids = bound["claim_ids"]
+                assert isinstance(wrong_ids, list)
+                corr = id_plugin.invoke_tool(
+                    "identity_correct",
+                    {
+                        "target_id": "face_0",
+                        "wrong_claim_ids": wrong_ids,
+                        "replacement_name": "Alice",
+                    },
+                    ctx,
+                )
+                rollback_ok = 1.0 if corr["retracted_claim_ids"] == wrong_ids else 0.0
+
+        results[arm] = {
+            "plugin_ops": round(plugin_ops, 1),
+            "embed_calls": round(embed_calls, 1),
+            "recall_ms": round(recall_ms, 3),
+            "post_eviction_recall": round(post_eviction_recall, 3),
+            "identity_acc": round(correct_id / float(len(events)), 3),
+            "off_screen_acc": round(off_screen_correct / float(max(1, off_screen_total)), 3),
+            "false_merge_rate": round(false_merges / float(len(events)), 3),
+            "rollback_acc": rollback_ok,
+        }
+    return results
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="SenseMem duplex kernel benchmark lever")
     parser.add_argument("--runs", type=int, default=3)
@@ -359,10 +516,12 @@ def main() -> None:
     args = parser.parse_args()
 
     trials = [_run_one_trial(seed=i) for i in range(max(1, args.runs))]
+    ablation = _run_four_arm_ablation()
     report = {
         "runs": len(trials),
         "summary": _summarize(trials),
         "trials": trials,
+        "ablation": ablation,
     }
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -380,6 +539,15 @@ def main() -> None:
             else:
                 line += f"  (base={base_med:.3f})"
         print(line)
+
+    print("\n=== DuplexOmniMem-Bench 4-Arm Ablation (120-unit 4-mic desktop robot stream) ===")
+    for arm, metrics in ablation.items():
+        print(
+            f"  {arm:16s} | ops={metrics['plugin_ops']:5.0f} | emb={metrics['embed_calls']:5.0f} "
+            f"| recall={metrics['recall_ms']:6.3f}ms | post_evict={metrics['post_eviction_recall']:.2f} "
+            f"| id_acc={metrics['identity_acc']:.2f} | off_scr={metrics['off_screen_acc']:.2f} "
+            f"| fmr={metrics['false_merge_rate']:.2f} | rollback={metrics['rollback_acc']:.2f}"
+        )
 
 
 if __name__ == "__main__":

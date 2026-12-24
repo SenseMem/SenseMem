@@ -1164,9 +1164,19 @@ class AssociativeQuery:
     co_present_entities: frozenset[str] = frozenset()
     entity_ids: frozenset[str] = frozenset()
     limit: int = 10
+    deadline_ms: float | None = None
+    max_tier: Literal["L0", "L1", "L2"] = "L2"
 
-    def __post_init__(self) -> None:
+    def _validate_temporal_and_budget(self) -> None:
         positive_int(self.limit, "query limit")
+        if self.deadline_ms is not None:
+            object.__setattr__(
+                self,
+                "deadline_ms",
+                positive_finite(self.deadline_ms, "deadline_ms"),
+            )
+        if self.max_tier not in {"L0", "L1", "L2"}:
+            raise ValidationError("max_tier must be 'L0', 'L1', or 'L2'")
         if self.mono_from_ns is not None:
             non_negative_int(self.mono_from_ns, "mono_from_ns")
         if self.mono_until_ns is not None:
@@ -1177,6 +1187,9 @@ class AssociativeQuery:
             and self.mono_until_ns < self.mono_from_ns
         ):
             raise ValidationError("mono_until_ns must be >= mono_from_ns")
+
+    def __post_init__(self) -> None:
+        self._validate_temporal_and_budget()
         if self.embedding is not None:
             vec = tuple(float(v) for v in self.embedding)
             if not vec or any(not math.isfinite(v) for v in vec):

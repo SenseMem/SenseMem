@@ -59,6 +59,7 @@ all = [
     "transformers>=5.18,<6",
     "uvicorn>=0.54,<1",
     "vllm>=0.20.2,<0.27 ; platform_machine == 'x86_64' and sys_platform == 'linux'",
+    "websockets>=15,<16",
 ]
 benchmarks = [
     # download.py imports httpx at module scope; huggingface-hub happens to require it today.
@@ -84,6 +85,7 @@ openai = [
     "httpx2>=2.16,<3",
     "openai[realtime]>=3,<4",
     "pillow>=13,<14",
+    "websockets>=15,<16",
 ]
 face = [
     "opencv-python-headless>=4.10,<6",

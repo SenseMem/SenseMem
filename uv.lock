@@ -4370,6 +4370,7 @@ all = [
     { name = "transformers" },
     { name = "uvicorn" },
     { name = "vllm", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "websockets" },
 ]
 benchmarks = [
     { name = "httpx" },
@@ -4416,6 +4417,7 @@ openai = [
     { name = "httpx2" },
     { name = "openai", extra = ["realtime"] },
     { name = "pillow" },
+    { name = "websockets" },
 ]
 reranking = [
     { name = "huggingface-hub" },
@@ -4512,6 +4514,8 @@ requires-dist = [
     { name = "uvicorn", marker = "extra == 'server'", specifier = ">=0.54,<1" },
     { name = "vllm", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'all'", specifier = ">=0.20.2,<0.27" },
     { name = "vllm", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'reranking'", specifier = ">=0.20.2,<0.27" },
+    { name = "websockets", marker = "extra == 'all'", specifier = ">=15,<16" },
+    { name = "websockets", marker = "extra == 'openai'", specifier = ">=15,<16" },
     { name = "zvec", specifier = ">=0.8.1,<0.9" },
 ]
 provides-extras = ["all", "benchmarks", "observability", "openai", "face", "gazetteer", "local", "server", "mcp", "reranking"]

@@ -374,8 +374,8 @@ async def _dispatch_scenario_unit(
     scenario_id: str,
     u: int,
     find_first_span_id: Callable[[], str | None],
-    find_target_claim_id: Callable[[str], str | None],
-    on_trigger_contradiction: Callable[[str], Awaitable[None]],
+    find_target_claim_id: Callable[[], str | None],
+    on_trigger_contradiction: Callable[[], Awaitable[None]],
 ) -> None:
     if scenario_id == "kv_eviction_workshop":
         await _handle_workshop_unit(conn, u, find_first_span_id)

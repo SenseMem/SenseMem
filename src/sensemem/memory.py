@@ -438,7 +438,7 @@ class Memory:
         defer: bool = False,
     ) -> MemoryRecord:
         """Add one memory; defer=True stores raw evidence and claims without model calls."""
-        return self._bridge.add(
+        record = self._bridge.add(
             content,
             occurred_at=occurred_at,
             occurred_end=occurred_end,
@@ -447,6 +447,9 @@ class Memory:
             context=context,
             defer=defer,
         )
+        if record.content.strip():
+            self._unified_recall.record_l0_entry(record.id, record.content, score_hint=0.85)
+        return record
 
     def add_many(
         self,
@@ -1508,6 +1511,11 @@ class Memory:
                 stream_id, mono_start_ns, mono_end_ns, span_id=span_id
             )
             self._salience.record_span_salience(span.span_id, initial_surprise)
+            self._unified_recall.record_l0_entry(
+                span.span_id,
+                f"stream {span.stream_id} span {span.span_id}",
+                score_hint=min(1.0, max(0.2, initial_surprise)),
+            )
             if run_plugins:
                 slices = self._evidence_axis.load_window(
                     span.stream_id, span.mono_start_ns, span.mono_end_ns

@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import math
 import re
+import threading
+import time
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
+from typing import Literal
 
 from sensemem._validation import nonempty_text, optional_text
 from sensemem.exceptions import ModelError, ValidationError
@@ -415,8 +419,27 @@ def _build_read_context(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _L0Entry:
+    span_id: str
+    summary: str
+    tokens: frozenset[str]
+    entity_ids: frozenset[str]
+    score_hint: float
+
+
+@dataclass(frozen=True, slots=True)
+class RecallTelemetry:
+    """Timing and anytime tier-stop telemetry captured for the most recent UnifiedRecall.search."""
+
+    stopped_at_tier: Literal["L0", "L1", "L2"]
+    l0_hits: int
+    total_ms: float
+    stage_timings_ms: dict[str, float]
+
+
 class UnifiedRecall:
-    """Unified 4-axis, FTS5, dense ANN, salience, and ReadPolicyPlugin retrieval plane."""
+    """Unified anytime L0-L3 recall plane (L0 working memory, L1 BLCI/FTS/Zvec, L2 ReadPolicy)."""
 
     def __init__(
         self,
@@ -433,6 +456,7 @@ class UnifiedRecall:
         latent_cause: LatentCauseIndex | None = None,
         latent_cause_page_budget: int | None = None,
         latent_cause_thread_chronologically: bool = False,
+        l0_capacity: int = 256,
     ) -> None:
         self._evidence_axis = evidence_axis
         self._claim_graph = claim_graph
@@ -446,6 +470,84 @@ class UnifiedRecall:
         self._latent_cause = latent_cause
         self._latent_cause_page_budget = latent_cause_page_budget
         self._latent_cause_thread_chronologically = bool(latent_cause_thread_chronologically)
+        self._l0_lock = threading.Lock()
+        self._l0_capacity = max(16, l0_capacity)
+        self._l0_entries: OrderedDict[str, _L0Entry] = OrderedDict()
+        self.last_search_telemetry: RecallTelemetry | None = None
+
+    def record_l0_entry(
+        self,
+        span_id: str,
+        summary: str,
+        *,
+        entity_ids: Iterable[str] = (),
+        score_hint: float = 0.85,
+    ) -> None:
+        """Upsert one hot span or active entity summary into the bounded L0 working-memory LRU."""
+        clean_id = span_id.strip()
+        if not clean_id:
+            return
+        entry = _L0Entry(
+            span_id=clean_id,
+            summary=summary.strip(),
+            tokens=frozenset(tokenize_unicode_text(summary)),
+            entity_ids=frozenset(e.strip() for e in entity_ids if e.strip()),
+            score_hint=max(0.0, min(1.0, float(score_hint))),
+        )
+        with self._l0_lock:
+            self._l0_entries[clean_id] = entry
+            self._l0_entries.move_to_end(clean_id)
+            while len(self._l0_entries) > self._l0_capacity:
+                self._l0_entries.popitem(last=False)
+
+    def l0_entries(self) -> tuple[RecallHit, ...]:
+        """Snapshot the current L0 working-memory roster newest-first."""
+        with self._l0_lock:
+            items = list(reversed(self._l0_entries.values()))
+        return tuple(
+            RecallHit(
+                span_id=entry.span_id,
+                score=entry.score_hint,
+                matched_axes=("l0",),
+                evidence_refs=(entry.span_id,),
+                summary=entry.summary,
+            )
+            for entry in items
+        )
+
+    def _search_l0(self, query: AssociativeQuery) -> tuple[RecallHit, ...]:
+        q_tokens = frozenset(tokenize_unicode_text(query.text))
+        q_entities = query.entity_ids | query.co_present_entities
+        with self._l0_lock:
+            entries = list(reversed(self._l0_entries.values()))
+        scored: list[RecallHit] = []
+        for recency_rank, entry in enumerate(entries):
+            tok_overlap = len(q_tokens & entry.tokens) if q_tokens else 0
+            ent_overlap = len(q_entities & entry.entity_ids) if q_entities else 0
+            if (q_tokens or q_entities) and tok_overlap == 0 and ent_overlap == 0:
+                continue
+            cov = (tok_overlap / len(q_tokens)) if q_tokens else 0.0
+            ent_cov = (ent_overlap / len(q_entities)) if q_entities else 0.0
+            recency_bonus = max(0.0, 0.05 - recency_rank * 0.001)
+            score = min(
+                1.0, max(0.1, 0.65 * cov + 0.30 * ent_cov + 0.1 * entry.score_hint + recency_bonus)
+            )
+            axes: list[str] = ["l0"]
+            if ent_overlap > 0:
+                axes.append("entity")
+            if tok_overlap > 0:
+                axes.append("semantic")
+            scored.append(
+                RecallHit(
+                    span_id=entry.span_id,
+                    score=score,
+                    matched_axes=tuple(axes),
+                    evidence_refs=(entry.span_id,),
+                    summary=entry.summary,
+                )
+            )
+        scored.sort(key=lambda h: (-h.score, h.span_id))
+        return tuple(scored[: query.limit])
 
     def search(
         self,
@@ -460,9 +562,28 @@ class UnifiedRecall:
         retrieval_mode: RetrievalMode = RetrievalMode.HYBRID,
         minimum_relevance: float = 0.0,
     ) -> tuple[RecallHit, ...]:
-        """Combine ClaimGraph 4-axis/FTS5 recall, dense ZvecIndex hits, salience, and ReadPolicyPlugin."""
+        """Combine anytime L0 working memory, L1 BLCI/FTS5/Zvec/ClaimGraph, and L2 ReadPolicyPlugin."""
         if not isinstance(query, AssociativeQuery):
             raise ValidationError("query must be an AssociativeQuery instance")
+        t0 = time.perf_counter()
+        timings: dict[str, float] = {}
+
+        t_l0 = time.perf_counter()
+        l0_hits = self._search_l0(query)
+        timings["L0"] = round((time.perf_counter() - t_l0) * 1000.0, 3)
+        elapsed_l0 = (time.perf_counter() - t0) * 1000.0
+        if query.max_tier == "L0" or (
+            query.deadline_ms is not None and elapsed_l0 >= query.deadline_ms and l0_hits
+        ):
+            self.last_search_telemetry = RecallTelemetry(
+                stopped_at_tier="L0",
+                l0_hits=len(l0_hits),
+                total_ms=round(elapsed_l0, 3),
+                stage_timings_ms=timings,
+            )
+            return l0_hits
+
+        t_l1 = time.perf_counter()
         explicit_policy = optional_text(read_policy_id, "read_policy_id")
         effective_embedding = (
             None
@@ -485,6 +606,8 @@ class UnifiedRecall:
             minimum_relevance=minimum_relevance,
         )
         ordered = self._sort_candidates(candidates.values())
+        timings["L1"] = round((time.perf_counter() - t_l1) * 1000.0, 3)
+        elapsed_l1 = (time.perf_counter() - t0) * 1000.0
 
         manifests = {m.plugin_id: m for m in self._plugin_runtime.list_plugins()}
         policy_ids = (
@@ -492,7 +615,12 @@ class UnifiedRecall:
             if explicit_policy is not None
             else [m.plugin_id for m in manifests.values() if m.role == "read_policy"]
         )
-        if policy_ids and (ordered or explicit_policy is not None):
+        stopped_tier: Literal["L0", "L1", "L2"] = "L1"
+        budget_allows_l2 = query.max_tier == "L2" and (
+            query.deadline_ms is None or elapsed_l1 < query.deadline_ms
+        )
+        if budget_allows_l2 and policy_ids and (ordered or explicit_policy is not None):
+            t_l2 = time.perf_counter()
             ordered = self._apply_read_policies(
                 query=query,
                 candidates=candidates,
@@ -507,6 +635,8 @@ class UnifiedRecall:
                 rerank_span_factory=rerank_span_factory,
                 retrieval_mode=retrieval_mode,
             )
+            timings["L2"] = round((time.perf_counter() - t_l2) * 1000.0, 3)
+            stopped_tier = "L2"
 
         hits = tuple(
             RecallHit(
@@ -517,6 +647,12 @@ class UnifiedRecall:
                 summary=cand.summary,
             )
             for cand in ordered[: query.limit]
+        )
+        self.last_search_telemetry = RecallTelemetry(
+            stopped_at_tier=stopped_tier,
+            l0_hits=len(l0_hits),
+            total_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            stage_timings_ms=timings,
         )
         if self._latent_cause is not None and self._latent_cause_thread_chronologically:
             return self._linearize_hits(hits)

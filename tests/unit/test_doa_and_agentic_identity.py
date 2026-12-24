@@ -183,7 +183,8 @@ def test_agentic_identity_offscreen_isolation_and_reversible_rollback(tmp_path: 
             },
             ctx,
         )
-        assert claim_ids[0] in corr_res["retracted_claim_ids"]
+        retracted_ids = corr_res["retracted_claim_ids"]
+        assert isinstance(retracted_ids, list) and claim_ids[0] in retracted_ids
         active_labels = memory.query_claims(
             kind="entity_label", subject_id="face_cluster_0", status="active"
         )

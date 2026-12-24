@@ -76,17 +76,21 @@ Every model backend attaches through the same 4-role `PluginRuntime` ABI using i
 
 ### 6. MemoryBridge, UnifiedRecall, and Rebuildable Projection
 
-`MemoryBridge` implements `Memory` / `AsyncMemory` CRUD, `search()`, `ask()`, `ask_stream()`, `reindex()`, and `optimize()` directly over the four-primitive microkernel, embedding both `add()` documents and stream `PluginDerivedView` outputs via `PluginRuntime` into SQLite `embeddings` and `ZvecIndex`. `UnifiedRecall` powers `search()`, `search_context()`, and `ask_context()`, fusing 4-axis `ClaimGraph` recall, `claims_fts` lexical matching, `ZvecIndex` dense search (skipping orthogonal zero-relevance vectors), salience, and `ReadPolicyPlugin` reranking. In `ask()` / `ask_stream()`, `_stream_answer_with_breaker()` enforces the persisted generation circuit breaker, `redact_biometrics_for_remote` strips biometric context (`[person_redacted]`) before remote/OpenAI answerers, and `writeback=True` records access reinforcement and commits `kind="answer_writeback"` `grounded_answer` claims in `ClaimGraph`.
+`MemoryBridge` implements `Memory` / `AsyncMemory` CRUD, `search()`, `ask()`, `ask_stream()`, `reindex()`, and `optimize()` directly over the four-primitive microkernel, embedding both `add()` documents and stream `PluginDerivedView` outputs via `PluginRuntime` into SQLite `embeddings` and `ZvecIndex`. `UnifiedRecall` implements anytime L0–L3 virtual memory recall (`max_tier` and `deadline_ms` on `AssociativeQuery`): an O(1) bounded LRU L0 working-memory cache, L1 `BLCI-CMR` (`LatentCauseIndex` with incremental O(K) downdates and `float16` cold vectors) + `claims_fts` + `ZvecIndex` + 4-axis `ClaimGraph`, and L2 `ReadPolicyPlugin` reranking. In `ask()` / `ask_stream()`, `_stream_answer_with_breaker()` enforces the persisted generation circuit breaker, `redact_biometrics_for_remote` strips biometric context (`[person_redacted]`) before remote/OpenAI answerers, and `writeback=True` records access reinforcement and commits `kind="answer_writeback"` `grounded_answer` claims in `ClaimGraph`.
 
-### 7. Storage Schema (v31)
+### 7. Storage Schema (v32)
 
-SQLite `SCHEMA_VERSION = 31` enforces 17 tables (`REQUIRED_TABLES`) with legacy spine tables deleted:
+SQLite `SCHEMA_VERSION = 32` enforces 18 tables (`REQUIRED_TABLES`) including the indexed `claim_span_refs` table for O(1) span-to-claim lookups:
 
-| Table family | Tables (17 total) |
+| Table family | Tables (18 total) |
 | --- | --- |
 | Metadata & vector store | `store_metadata`, `embeddings` |
 | `EvidenceAxis` & `PluginRuntime` | `evidence_blobs`, `channels`, `sensor_chunks`, `event_spans`, `span_blobs`, `channel_rollups`, `clock_offsets`, `plugin_breakers` |
-| `ClaimGraph` & `SalienceBudgetScheduler` | `claims`, `claim_edges`, `claim_status_log`, `claim_views`, `claims_fts`, `span_salience`, `backfill_queue` |
+| `ClaimGraph` & `SalienceBudgetScheduler` | `claims`, `claim_span_refs`, `claim_edges`, `claim_status_log`, `claim_views`, `claims_fts`, `span_salience`, `backfill_queue` |
+
+### 8. Full-Duplex Everything-is-a-Plugin & Desktop-Robot Identity Suite
+
+`PluginRole` spans 6 unified roles (`stream`, `agent_tool`, `policy`, `read_policy`, `embedding`, `generation`). All 5 kernel and duplex policies (`span_cutter`, `consolidation`, `conflict_resolution`, `proactive_gate`, `kv_paging`) are registered as swappable `PolicyPlugin` instances via `src/sensemem/kernel/policies.py`. `PluginToolProjector` (`src/sensemem/kernel/tool_projector.py`) projects declared `ToolSpec` entries (including external `MCPPluginAdapter` tools and core duplex memory tools) into `DuplexMemorySession` with KV-prefix-stable progressive disclosure and phase-aware deferral during speech. The desktop-robot flagship suite adds `MicArrayGeometry`, lazy GCC-PHAT/SRP-PHAT `DoAPlugin`, open-set clustering in `FacePlugin`/`VoiceprintPlugin`, and log-odds factor-graph `AgenticIdentityPlugin` (`identity_probe`, `identity_bind`, `identity_correct`).
 
 ## System Invariants
 
