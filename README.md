@@ -41,10 +41,10 @@ An assistant should remember where you left the spare key, record dual-clock aud
 
 - **One memory for every modality.** Store ordered text, images, audio, and video together with `add()`, or ingest dual-clock open-MIME and packed `float32` sensor frames (`StreamFrame`) into `EvidenceAxis` (`ingest_frame`, `flush_evidence`, `seal_evidence_span`, `load_evidence_window`).
 - **Provenanced, reversible belief graph.** `ClaimGraph` stores bitemporal claims, tracks `claim_views` and connected-component `entity_clusters`, indexes text with Unicode/CJK `claims_fts`, and supports local BFS rollback via `inject_counter_evidence()` and `revoke_plugin_claims()` without mutating raw evidence.
-- **Unified plugin runtime and read policies.** Register `OmniPlugin` instances (`FacePlugin`, `VoiceprintPlugin`, `ASRPlugin`, `OCRPlugin`, `GroundingPlugin`, `CrossModalIdentityPlugin`, `VisualSurprisePlugin`, and external `MCPPluginAdapter` tools) and `ReadPolicyPlugin` rankers under persisted circuit-breaker and `thread`/`process` isolation.
+- **Unified plugin runtime and read policies.** Register `OmniPlugin` instances (`FacePlugin`, `VoiceprintPlugin`, `ASRPlugin`, `OCRPlugin`, `GroundingPlugin`, `DoAPlugin`, `AgenticIdentityPlugin`, `VisualSurprisePlugin`, and external `MCPPluginAdapter` tools) and `ReadPolicyPlugin` rankers under persisted circuit-breaker and `thread`/`process` isolation.
 - **Unified multi-axis recall and grounded answering.** Combine dense `ZvecIndex` vectors, Unicode `claims_fts`, 4-axis spatiotemporal/entity `associative_recall()`, `search_context()`, `ask_context()`, lazy `zoom_evidence_span()`, and grounded `ask()` / `ask_stream()`.
 - **Salience-budgeted backfill and retention.** Prioritize idle historical backfill (`step_backfill()`) under foreground preemption and enforce byte budgets (`apply_evidence_retention()`) across `HOT` and `WARM` tiers without erasing raw evidence bytes.
-- **Own your data and model choices.** Run embedded with SQLite Schema v31 (`state.sqlite3`) and `evidence_blobs/` CAS; `ZvecIndex` rebuilds from stored embeddings without another embedding pass.
+- **Own your data and model choices.** Run embedded with SQLite Schema v33 (19 tables in `state.sqlite3`) and `evidence_blobs/` CAS; `ZvecIndex` rebuilds from stored embeddings without another embedding pass.
 
 The SDK, REST (`/v1`), MCP (19 tools), and CLI (`--config`, `--app`, `--url`) share one four-primitive microkernel. Start embedded, connect an agent through MCP, or serve HTTP clients from the same runtime.
 

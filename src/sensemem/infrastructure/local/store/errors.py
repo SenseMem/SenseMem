@@ -17,7 +17,3 @@ class LocalStoreCapacityError(RuntimeError):
 
 class UnsupportedSchemaError(RuntimeError):
     """Raised when the data directory has an unknown or incomplete schema."""
-
-
-class StaleOperationError(RuntimeError):
-    """Raised when concurrent state changed before a commit transaction completed."""

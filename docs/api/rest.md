@@ -114,7 +114,7 @@ The following illustrates the part shapes; replace the abbreviated media strings
 | `POST /v1/optimize` | `optimizeMemory` | none | `200 StatusResponse` |
 | `POST /v1/memories` | `createMemory` | `MemoryCreate` | `201 MemoryResponse` |
 | `POST /v1/memories/batch` | `createMemories` | `MemoryBatchCreate` | `201 MemoryListResponse` |
-| `POST /v1/memories/capture` | `captureMemory` | `MemoryCreate` | `201 MemoryResponse` |
+| `POST /v1/memories/capture` | `captureMemory` | `MemoryCaptureCreate` | `201 MemoryResponse` |
 | `GET /v1/memories` | `listMemories` | `limit`, `cursor` query parameters | `200 PageResponse` |
 | `GET /v1/memories/{memory_id}` | `getMemory` | non-empty path value | `200 MemoryResponse` |
 | `GET /v1/memories/{memory_id}/assets/{asset_id}` | `readAsset` | memory and asset IDs | `200` original binary media and MIME type |
@@ -131,7 +131,7 @@ The following illustrates the part shapes; replace the abbreviated media strings
 | `POST /v1/spans/{span_id}/salience` | `boostSpanSalience` | `span_id` path + `BoostSalienceRequest` | `200 SalienceSnapshotResponse` |
 | `POST /v1/retention/apply` | `applyEvidenceRetention` | `EvidenceRetentionRequest` | `200 EvidenceRetentionResponse` |
 | `POST /v1/backfill/step` | `stepBackfill` | `BackfillStepRequest` | `200 BackfillReportResponse` |
-| `GET /v1/claims` | `queryClaims` | optional `kind`, `subject_id`, `plugin_id`, `status` query params | `200 ClaimListResponse` |
+| `GET /v1/claims` | `queryClaims` | optional `kind`, `subject_id`, `plugin_id`, `status`, `span_id`, `since_epoch` query params | `200 ClaimListResponse` |
 | `GET /v1/claims/view` | `claimView` | required `subject_id`, `predicate` query params | `200 ClaimViewValueResponse` |
 | `POST /v1/claims/counter-evidence` | `injectCounterEvidence` | `CounterEvidenceRequest` | `200 RevocationReportResponse` |
 | `GET /v1/entities/clusters` | `entityClusters` | none | `200 EntityClusterListResponse` |
@@ -148,10 +148,11 @@ Request fields and defaults are:
 | Request | Fields |
 | --- | --- |
 | `MemoryCreate` | required `content`; optional `occurred_at`, `occurred_end`, `metadata`, `context`; `memory_type="semantic"`; `defer=false` |
+| `MemoryCaptureCreate` | same fields as `MemoryCreate`, with `defer=true` by default (explicit `"defer": false` is honored) |
 | `MemoryBatchCreate` | required `items` (1–1,024 `MemoryBatchItem` entries with `content` and optional `occurred_at`, `occurred_end`, `metadata`, `context`); `memory_type="semantic"`; `defer=false` |
-| `QueryRequest` | required `query`; `limit=10`; `explain=false`; optional `memory_type`, `reference_at`, `occurred_from`, `occurred_until`, `scope` |
-| `AnswerRequest` | required `question`; `limit=5`; `answer_policy="strict"`; optional `memory_type`, `reference_at`, `scope`, `writeback`, `progressive_zoom` |
-| `StreamFrameRequest` | required `stream_id`, `channel_id`, `mono_ns`, `wall_utc_ns`, `media_type`; exactly one of `payload_base64` or `samples` (requires `sample_rate_hz`); optional `mono_end_ns`; `sample_count=0`; `axis_count=0`; `metadata={}` |
+| `QueryRequest` | required `query`; `limit=10`; `explain=false`; optional `memory_type`, `reference_at`, `occurred_from`, `occurred_until`, `scope`; `max_tier="L2"`; optional `deadline_ms` |
+| `AnswerRequest` | required `question`; `limit=5`; `answer_policy="strict"`; optional `memory_type`, `reference_at`, `scope`, `writeback`, `progressive_zoom`; `max_tier="L2"`; optional `deadline_ms` |
+| `StreamFrameRequest` | required `stream_id`, `channel_id`, `mono_ns`, `wall_utc_ns`, `media_type`; exactly one of `payload_base64` or `samples` (requires `sample_rate_hz`); optional `mono_end_ns`; `sample_count=0`; `axis_count=0`; `metadata={}`; `auto_seal=true` |
 | `FlushEvidenceRequest` | optional `stream_id`, `before_mono_ns` |
 | `LoadWindowRequest` | required `mono_start_ns`, `mono_end_ns`; optional `channels` |
 | `SealSpanRequest` | required `stream_id`, `mono_start_ns`, `mono_end_ns`; optional `span_id`; `initial_surprise=0.0`; `run_plugins=false` |
@@ -159,10 +160,11 @@ Request fields and defaults are:
 | `BoostSalienceRequest` | required `delta`; `related_span_ids=()`; `decay=0.5` |
 | `EvidenceRetentionRequest` | required `budget_bytes`; optional `span_sizes` |
 | `BackfillStepRequest` | `max_steps=10` (1–10,000); `respect_budget=true` |
-| `AssociativeQueryRequest` | `text=""`; optional `embedding`, `mono_from_ns`, `mono_until_ns`, `place`, `trajectory`, `activity`; `co_present_entities=()`; `entity_ids=()`; `limit=10` |
+| `AssociativeQueryRequest` | `text=""`; optional `embedding`, `mono_from_ns`, `mono_until_ns`, `place`, `trajectory`, `activity`; `co_present_entities=()`; `entity_ids=()`; `limit=10`; `max_tier="L2"`; optional `deadline_ms`; `include_history=false`; optional `valid_at_ns` |
 | `ContextSearchRequest` | required `query` (`AssociativeQueryRequest`); optional `query_embedding`, `read_policy_id` |
 | `ContextAskRequest` | required `question`; optional `query` (`AssociativeQueryRequest`), `query_embedding`, `read_policy_id` |
-| `CounterEvidenceRequest` | required `source_id`, `target_claim_ids` (min 1); `replacement_drafts=()`; `reason="counter_evidence"` |
+| `ClaimDraftInput` | required `kind`, `subject_id`, `predicate`, `object_value`, `evidence_refs` (min 1), `valid_from_ns`; `confidence=1.0`; optional `event_time_ns`, `valid_until_ns`; `depends_on=()` |
+| `CounterEvidenceRequest` | required `source_id`, `target_claim_ids` (min 1); `replacement_drafts=()` (`ClaimDraftInput`); `reason="counter_evidence"` |
 | `RunPluginOnSpanRequest` | `tier="seal_time"`; `env_bucket="default"` |
 | `RevokePluginRequest` | optional `plugin_version`; `reason="plugin_unloaded"` |
 | List memories query | `limit=100`; optional opaque `cursor` |
@@ -213,7 +215,7 @@ Search-request scope:
 }
 ```
 
-Creation is content-addressed and idempotent. Deletion is also idempotent: `deleted` reports whether a record existed. `askMemory` and `askStream` require an answerer configured in the injected memory. `captureMemory` calls `add(..., defer=True)`, committing raw `EvidenceAxis` frames, the `EventSpan`, and `ClaimGraph` claims without calling any model or embedder.
+Creation is content-addressed and idempotent. Deletion is also idempotent: `deleted` reports whether a record existed. `askMemory` and `askStream` require an answerer configured in the injected memory. `captureMemory` defaults to `defer=true`, committing raw `EvidenceAxis` frames, the `EventSpan`, and `ClaimGraph` claims without calling any model or embedder; passing `"defer": false` runs the full embedding and indexing path.
 
 ### Retrieval trace
 
@@ -240,7 +242,8 @@ Creation is content-addressed and idempotent. Deletion is also idempotent: `dele
 | `EventSpanResponse` | `span_id`, `stream_id`, `mono_start_ns`, `mono_end_ns`, `wall_start_ns`, `wall_end_ns`, `retention_tier`, `consolidated`, `created_at_ns`, `blob_ids` |
 | `ChannelSliceResponse` | `channel_id`, `media_type`, `mono_start_ns`, `mono_end_ns`, `wall_start_ns`, `wall_end_ns`, `blob_ids`, `sample_count`, `axis_count`, `samples_base64`, `wall_ns_base64`, `rollup` |
 | `ChannelSliceMapResponse` | `slices` (map of `channel_id` to `ChannelSliceResponse`) |
-| `ClaimViewResponse` | `claim_id`, `kind`, `subject_id`, `predicate`, `object_value`, `plugin_id`, `plugin_version`, `confidence`, `evidence_refs`, `valid_from_ns`, `valid_until_ns`, `known_at_ns`, `status`, `epoch` |
+| `ClaimDraftResponse` | `kind`, `subject_id`, `predicate`, `object_value`, `confidence`, `evidence_refs`, `event_time_ns`, `valid_from_ns`, `valid_until_ns`, `depends_on` |
+| `ClaimViewResponse` | `claim_id`, `kind`, `subject_id`, `predicate`, `object_value`, `plugin_id`, `plugin_version`, `confidence`, `evidence_refs`, `event_time_ns`, `valid_from_ns`, `valid_until_ns`, `known_at_ns`, `status`, `epoch` |
 | `ClaimListResponse` | `claims` |
 | `ClaimViewValueResponse` | `subject_id`, `predicate`, `value` |
 | `EntityClusterListResponse` | `clusters` |
@@ -252,7 +255,7 @@ Creation is content-addressed and idempotent. Deletion is also idempotent: `dele
 | `SalienceSnapshotResponse` | `span_id`, `initial_surprise`, `boost_score`, `access_count`, `salience`, `pinned`, `updated_at_ns` |
 | `BackfillReportResponse` | `executed`, `succeeded`, `failed`, `preempted`, `remaining`, `budget_exhausted` |
 | `EvidenceRetentionResponse` | `kept_hot`, `demoted_warm`, `deferred_unconsolidated`, `hot_bytes_after` |
-| `PluginManifestResponse` | `plugin_id`, `version`, `capabilities`, `accepted_media_types`, `trigger_tiers`, `isolation`, `timeout_ms`, `max_concurrency`, `cost_units`, `embedding_space_id`, `max_standby`, `role` |
+| `PluginManifestResponse` | `plugin_id`, `version`, `capabilities`, `accepted_media_types`, `trigger_tiers`, `isolation`, `timeout_ms`, `max_concurrency`, `cost_units`, `embedding_space_id`, `max_standby`, `role`, `policy_kind`, `depends_on_capabilities`, `produces_predicates`, `tool_specs` |
 | `PluginManifestListResponse` | `plugins` |
 | `BreakerSnapshotResponse` | `plugin_id`, `state`, `consecutive_failures`, `opened_at_ns`, `total_calls`, `total_timeouts`, `latency_ewma_ms` |
 | `PluginBreakerResponse` | `breaker` (`BreakerSnapshotResponse \| null`) |
@@ -300,7 +303,6 @@ Creation is content-addressed and idempotent. Deletion is also idempotent: `dele
       "search",
       "search_context",
       "step_backfill",
-      "transcribe",
       "zoom_evidence_span"
     ]
   }
@@ -378,7 +380,7 @@ REST and MCP share a directory's 32 request slots before body parsing or framewo
 | --- | --- |
 | Complete `/v1` request body | 8 MiB before JSON parsing |
 | Content parts | 1 through 16 |
-| One URL source string | 8,192 characters |
+| One URL source string | 11,184,940 characters (`4 * ((8 MiB + 2) // 3) + 128`) |
 | Normalized text, including combined text parts | 65,536 characters |
 | Search, answer, or page `limit` | 1 through 100 |
 | `MemoryBatchCreate.items` | 1 through 1,024 items |

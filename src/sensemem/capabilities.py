@@ -199,9 +199,6 @@ class MemoryCapabilities:
         """Optional operations this composition can serve, derived from the backends above."""
         available = {
             "ask": bool(self.generation),
-            "perceive": (self.speaker_recognition and bool(self.transcription)) or bool(self.face),
-            "transcribe": bool(self.transcription),
-            "describe_vision": bool(self.vision),
             "search": True,
             "search_context": True,
             "ask_context": True,

@@ -260,7 +260,10 @@ def test_v1_microkernel_slices_a_through_e_end_to_end(tmp_path: Path) -> None:
     ) as mem:
         # Start with Grounding + ASR + Voiceprint (no Face/OCR yet).
         grounding = GroundingPlugin(gazetteer=places)
-        voice = VoiceprintPlugin(voice_gallery_f0={"alice": 195.0, "bob": 125.0})
+        voice = VoiceprintPlugin(
+            voice_gallery_f0={"alice": 195.0, "bob": 125.0},
+            trigger_tiers=frozenset({"seal_time", "lazy_read_time"}),
+        )
         asr = ASRPlugin(
             transcriber=lambda p_in: (
                 [("Remember the whiteboard code 4291", 0, 500)]
@@ -319,6 +322,7 @@ def test_v1_microkernel_slices_a_through_e_end_to_end(tmp_path: Path) -> None:
             )
         )
         assert hits and hits[0].span_id == "span_cafe"
+        assert "entity" in hits[0].matched_axes
 
         # Slice A: Hot-load FacePlugin + OCRPlugin and run budgeted backfill + lazy zoom.
         face = FacePlugin(gallery={"alice": alice_vec, "bob": bob_vec})
@@ -761,5 +765,6 @@ def test_register_plugin_enqueues_over_1000_sealed_spans_without_truncation(
                 run_plugins=False,
             )
 
+        pending_before = mem._salience.pending_count()
         mem.register_plugin(_DerivedViewOnlyPlugin(), enqueue_backfill=True)
-        assert mem._salience.pending_count() == total_spans
+        assert mem._salience.pending_count() - pending_before == total_spans

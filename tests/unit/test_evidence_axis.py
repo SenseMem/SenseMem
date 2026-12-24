@@ -24,10 +24,11 @@ from sensemem import (
     Modality,
     StreamFrame,
 )
+from sensemem.builtin_plugins.policies import AdaptiveSpanCutter
 from sensemem.exceptions import StorageError, ValidationError
 from sensemem.infrastructure.local import DataDirectoryInUseError, LocalStore
 from sensemem.infrastructure.local.store.evidence_axis import StoredEvidenceBlob
-from sensemem.kernel.evidence_axis import AdaptiveSpanCutter, EvidenceAxis
+from sensemem.kernel.evidence_axis import EvidenceAxis
 from sensemem.models.base import EmbedTask, ModelInput
 from sensemem.types import RetentionTier
 

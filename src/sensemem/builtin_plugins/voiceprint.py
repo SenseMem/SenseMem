@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
+import re
+import tempfile
+import threading
+import wave
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 import numpy as np
 from numpy.typing import NDArray
 
+from sensemem.content import AssetRef
 from sensemem.exceptions import ValidationError
 from sensemem.plugin_abi import (
     ChannelSlice,
@@ -21,6 +27,7 @@ from sensemem.plugin_abi import (
     PluginOutput,
     TriggerTier,
 )
+from sensemem.types import Modality
 
 VoiceDetector = Callable[[PluginInput], Sequence[Mapping[str, object]]]
 AssetResolver = Callable[[PluginInput], Sequence[object]]
@@ -49,24 +56,110 @@ class _SpeechAnalyzeCallable(Protocol):
     def analyze(self, assets: Sequence[object]) -> Sequence[object]: ...
 
 
-@dataclass(frozen=True, slots=True)
-class _SliceAsset:
-    """Lightweight structural asset descriptor constructed from a ChannelSlice."""
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
-    id: str
-    media_type: str
-    modality: str
-    path: Path | None = None
+
+def _default_channel_sample_rate(channel_id: str, fallback: float) -> float:
+    cid = channel_id.lower()
+    if cid == "mic_pcm16k_f32" or "16k" in cid:
+        return 16_000.0
+    return fallback
+
+
+def _build_asset_ref(
+    asset_id: str,
+    *,
+    media_type: str,
+    modality: Modality,
+    path: Path | None = None,
+) -> AssetRef:
+    prefix = "video/" if modality is Modality.VIDEO else "audio/"
+    resolved_mt = (
+        media_type
+        if media_type.lower().startswith(prefix)
+        else ("video/mp4" if modality is Modality.VIDEO else "audio/wav")
+    )
     size_bytes: int | None = None
     sha256: str | None = None
-    name: str | None = None
+    if path is not None and path.is_file():
+        digest = hashlib.sha256()
+        total = 0
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65_536), b""):
+                total += len(chunk)
+                digest.update(chunk)
+        size_bytes = total
+        sha256 = digest.hexdigest()
+    return AssetRef(
+        id=asset_id,
+        modality=modality,
+        media_type=resolved_mt,
+        size_bytes=size_bytes,
+        sha256=sha256,
+        path=path,
+    )
 
-    @property
-    def is_resolved(self) -> bool:
-        return self.path is not None
+
+def _write_temp_wav(channel_id: str, sl: ChannelSlice, wav_path: Path, default_sr: float) -> bool:
+    if sl.sample_count > 0 and sl.axis_count > 0 and sl.samples_bytes:
+        arr = sl.samples_array()
+        mono = arr[:, 0] if arr.ndim == 2 and arr.shape[1] >= 1 else arr.reshape(-1)
+        if mono.size == 0:
+            return False
+        pcm16 = (np.clip(mono.astype(np.float64, copy=False), -1.0, 1.0) * 32767.0).astype("<i2")
+        rate = max(
+            1, round(_extract_sample_rate(sl, _default_channel_sample_rate(channel_id, default_sr)))
+        )
+        with wave.open(str(wav_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(rate)
+            wf.writeframes(pcm16.tobytes())
+        return True
+    if (
+        sl.sample_count == 0
+        and sl.samples_bytes
+        and sl.media_type.lower() in {"audio/wav", "audio/x-wav", "audio/wave"}
+    ):
+        wav_path.write_bytes(sl.samples_bytes)
+        return True
+    return False
 
 
-_DEFAULT_TIERS: frozenset[TriggerTier] = frozenset({"seal_time", "idle_backfill", "lazy_read_time"})
+def _is_strict_speech_backend(backend: object) -> bool:
+    caps = getattr(backend, "transcription_capabilities", None)
+    return isinstance(caps, frozenset) and any(isinstance(item, Modality) for item in caps)
+
+
+def _select_audio_slices(
+    channel_slices: Mapping[str, ChannelSlice],
+) -> list[tuple[str, ChannelSlice]]:
+    audio_items = [(cid, sl) for cid, sl in channel_slices.items() if _is_audio_slice(cid, sl)]
+    if len(audio_items) <= 1:
+        return audio_items
+    embedding_items = [(cid, sl) for cid, sl in audio_items if _is_embedding_slice(cid, sl)]
+    pcm_items = [(cid, sl) for cid, sl in audio_items if not _is_embedding_slice(cid, sl)]
+    raw_pcm_items = [(cid, sl) for cid, sl in pcm_items if sl.sample_count > 0 and sl.samples_bytes]
+    if len(raw_pcm_items) <= 1:
+        return audio_items
+    preferred = next(
+        ((cid, sl) for cid, sl in raw_pcm_items if cid == "mic_pcm16k_f32"),
+        None,
+    )
+    if preferred is None:
+        preferred = next(
+            ((cid, sl) for cid, sl in raw_pcm_items if sl.axis_count == 1),
+            raw_pcm_items[0],
+        )
+    selected: list[tuple[str, ChannelSlice]] = list(embedding_items)
+    for cid, sl in pcm_items:
+        has_raw_pcm = sl.sample_count > 0 and bool(sl.samples_bytes)
+        if not has_raw_pcm or cid == preferred[0]:
+            selected.append((cid, sl))
+    return selected
+
+
+_DEFAULT_TIERS: frozenset[TriggerTier] = frozenset({"idle_backfill", "lazy_read_time"})
 
 
 def _positive_float(value: float, label: str) -> float:
@@ -173,32 +266,47 @@ def _rollup_asset_hints(
 def _extract_speech_assets(
     plugin_input: PluginInput,
     asset_resolver: AssetResolver | None,
+    stack: ExitStack,
+    default_sr: float,
 ) -> tuple[object, ...]:
     if asset_resolver is not None:
         return tuple(asset_resolver(plugin_input))
     assets: list[object] = []
-    for channel_id, sl in plugin_input.channel_slices.items():
-        if not _is_audio_slice(channel_id, sl):
-            continue
+    tmp_dir: Path | None = None
+    for channel_id, sl in _select_audio_slices(plugin_input.channel_slices):
         explicit, path_map, fallback_path = _rollup_asset_hints(sl)
         if explicit:
             assets.extend(explicit)
             continue
-        modality = "video" if sl.media_type.startswith("video/") else "audio"
+        modality = Modality.VIDEO if sl.media_type.startswith("video/") else Modality.AUDIO
         if sl.blob_ids:
             assets.extend(
-                _SliceAsset(
-                    id=bid,
+                _build_asset_ref(
+                    bid,
                     media_type=sl.media_type,
                     modality=modality,
                     path=path_map.get(bid, fallback_path),
                 )
                 for bid in sl.blob_ids
             )
+        elif sl.samples_bytes and fallback_path is None:
+            if tmp_dir is None:
+                tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="sm_vp_")))
+            safe = _SAFE_FILENAME_RE.sub("_", f"{plugin_input.span_id}_{channel_id}").strip("_")
+            wav_path = tmp_dir / f"{safe or 'audio'}.wav"
+            if _write_temp_wav(channel_id, sl, wav_path, default_sr):
+                assets.append(
+                    _build_asset_ref(
+                        f"{plugin_input.span_id}:{channel_id}",
+                        media_type="audio/wav",
+                        modality=Modality.AUDIO,
+                        path=wav_path,
+                    )
+                )
         elif sl.sample_count > 0 or sl.rollup is not None or fallback_path is not None:
             assets.append(
-                _SliceAsset(
-                    id=f"{plugin_input.span_id}:{channel_id}",
+                _build_asset_ref(
+                    f"{plugin_input.span_id}:{channel_id}",
                     media_type=sl.media_type,
                     modality=modality,
                     path=fallback_path,
@@ -230,7 +338,8 @@ def _extract_sample_rate(sl: ChannelSlice, default_sr: float) -> float:
     if not isinstance(sl.rollup, Mapping):
         return default_sr
     summary = sl.rollup.get("summary")
-    for container in (summary, sl.rollup):
+    metadata = sl.rollup.get("metadata")
+    for container in (summary, metadata, sl.rollup):
         if isinstance(container, Mapping):
             raw = container.get("sample_rate_hz")
             if (
@@ -243,21 +352,39 @@ def _extract_sample_rate(sl: ChannelSlice, default_sr: float) -> float:
     return default_sr
 
 
+def _vad_voiced_frames(mono: NDArray[np.float64]) -> list[NDArray[np.float64]]:
+    eff_frame = min(512, mono.size)
+    hop = max(1, eff_frame // 2)
+    frames = [mono[start : start + eff_frame] for start in range(0, mono.size - eff_frame + 1, hop)]
+    if not frames:
+        return []
+    frame_rms = [float(np.sqrt(np.mean(frame * frame))) for frame in frames]
+    max_frame_rms = max(frame_rms)
+    vad_threshold = max(0.005, 0.25 * max_frame_rms)
+    return [frame for frame, rms in zip(frames, frame_rms, strict=True) if rms >= vad_threshold]
+
+
 def compute_voice_signature(
     samples: NDArray[np.float32] | NDArray[np.float64],
     sample_rate_hz: float = 16_000.0,
     *,
     num_bands: int = 16,
 ) -> NDArray[np.float64] | None:
-    """Compute a pure-NumPy L2-normalized log-band spectral-energy voiceprint signature."""
-    mono = np.asarray(samples, dtype=np.float64).reshape(-1)
-    if mono.size < 128:
+    """Compute a zero-dependency L2-normalized voice signature (log-bands + centroid + rolloff).
+
+    Used only when no external neural speaker-embedding backend (e.g., ECAPA-TDNN / CAM++)
+    is attached to `VoiceprintPlugin`. Applies adaptive energy-VAD frame gating so silence
+    segments do not dilute the speaker vector.
+    """
+    arr = np.asarray(samples, dtype=np.float64)
+    mono = arr[:, 0].reshape(-1) if arr.ndim == 2 and arr.shape[1] >= 1 else arr.reshape(-1)
+    if mono.size < 128 or float(np.sqrt(np.mean(mono * mono))) < 1e-4:
         return None
-    rms = float(np.sqrt(np.mean(mono * mono)))
-    if rms < 1e-4:
+    voiced = _vad_voiced_frames(mono)
+    if not voiced:
         return None
-    eff_frame = min(512, mono.size)
-    hop = max(1, eff_frame // 2)
+
+    eff_frame = voiced[0].size
     window = np.hanning(eff_frame).astype(np.float64)
     n_fft = 1 << math.ceil(math.log2(max(eff_frame, 128)))
     freqs = np.fft.rfftfreq(n_fft, d=1.0 / sample_rate_hz)
@@ -265,25 +392,26 @@ def compute_voice_signature(
     edges = np.geomspace(low_hz, max(low_hz + 10.0, high_hz), num_bands + 1)
 
     accum = np.zeros(num_bands, dtype=np.float64)
-    count = 0
-    for start in range(0, mono.size - eff_frame + 1, hop):
-        frame = mono[start : start + eff_frame]
-        if float(np.sqrt(np.mean(frame * frame))) < 0.005:
-            continue
+    centroid_sum = 0.0
+    rolloff_sum = 0.0
+    for frame in voiced:
         mag = np.abs(np.fft.rfft(frame * window, n=n_fft)) ** 2
+        total_energy = float(np.sum(mag)) + 1e-12
+        centroid_sum += float(np.sum(freqs * mag) / total_energy) / max(1.0, high_hz)
+        cum = np.cumsum(mag) / total_energy
+        roll_idx = min(int(np.searchsorted(cum, 0.85)), freqs.size - 1)
+        rolloff_sum += float(freqs[roll_idx]) / max(1.0, high_hz)
         for b_idx in range(num_bands):
             mask = (freqs >= edges[b_idx]) & (freqs < edges[b_idx + 1])
             if np.any(mask):
                 accum[b_idx] += float(np.mean(mag[mask]))
-        count += 1
-    if count == 0:
-        return None
-    log_bands = np.log1p(accum / float(count))
+    count = float(len(voiced))
+    log_bands = np.log1p(accum / count)
     centered = log_bands - float(np.mean(log_bands))
-    norm = float(np.linalg.norm(centered))
-    if norm <= 1e-9:
-        return None
-    return centered / norm
+    stats = np.array([centroid_sum / count, rolloff_sum / count], dtype=np.float64)
+    feat = np.concatenate([centered, stats])
+    norm = float(np.linalg.norm(feat))
+    return None if norm <= 1e-9 else feat / norm
 
 
 def _to_pcm_frames(arr: NDArray[np.float32], frame_size: int) -> NDArray[np.float64] | None:
@@ -436,6 +564,7 @@ class VoiceprintPlugin:
         min_autocorr: float = 0.45,
         embedding_space_id: str | None = None,
         version: str = "1.0.0",
+        trigger_tiers: frozenset[TriggerTier] = _DEFAULT_TIERS,
         isolation: IsolationMode = "thread",
         timeout_ms: int = 500,
         max_concurrency: int = 2,
@@ -461,6 +590,7 @@ class VoiceprintPlugin:
         resolved_space = _resolve_voice_space(embedding_space_id, resolved_backend)
         self._similarity_threshold = float(similarity_threshold)
         self._open_set_clustering = bool(open_set_clustering)
+        self._cluster_lock = threading.RLock()
         self._open_set_centroids: list[NDArray[np.float64]] = []
         self._open_set_counts: list[int] = []
         self._min_voiced_frames = int(min_voiced_frames)
@@ -472,7 +602,7 @@ class VoiceprintPlugin:
             version=version,
             capabilities=frozenset({"identity.voiceprint"}),
             accepted_media_types=frozenset({"audio/*", "video/*"}),
-            trigger_tiers=_DEFAULT_TIERS,
+            trigger_tiers=trigger_tiers,
             isolation=isolation,
             timeout_ms=timeout_ms,
             max_concurrency=max_concurrency,
@@ -491,6 +621,15 @@ class VoiceprintPlugin:
     @property
     def manifest(self) -> PluginManifest:
         return self._manifest
+
+    def __getstate__(self) -> dict[str, object]:
+        state = dict(self.__dict__)
+        state.pop("_cluster_lock", None)
+        return state
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        self.__dict__.update(state)
+        self._cluster_lock = threading.RLock()
 
     def process(self, tier: TriggerTier, plugin_input: PluginInput) -> PluginOutput:
         del tier
@@ -540,24 +679,25 @@ class VoiceprintPlugin:
             return best_id, best_sim
         if not self._open_set_clustering:
             return "unknown_voice", 0.0
-        cluster_pairs = [
-            (f"voice_cluster_{idx}", centroid)
-            for idx, centroid in enumerate(self._open_set_centroids)
-        ]
-        c_label, c_sim = self._best_embedding_match(unit_vec, cluster_pairs)
-        if c_label is not None and c_sim >= self._similarity_threshold:
-            c_idx = int(c_label.rsplit("_", 1)[1])
-            n = self._open_set_counts[c_idx]
-            updated = self._open_set_centroids[c_idx] * n + unit_vec
-            norm = float(np.linalg.norm(updated))
-            if norm > 0.0:
-                self._open_set_centroids[c_idx] = updated / norm
-            self._open_set_counts[c_idx] = n + 1
-            return c_label, c_sim
-        new_idx = len(self._open_set_centroids)
-        self._open_set_centroids.append(unit_vec.copy())
-        self._open_set_counts.append(1)
-        return f"voice_cluster_{new_idx}", 1.0
+        with self._cluster_lock:
+            cluster_pairs = [
+                (f"voice_cluster_{idx}", centroid)
+                for idx, centroid in enumerate(self._open_set_centroids)
+            ]
+            c_label, c_sim = self._best_embedding_match(unit_vec, cluster_pairs)
+            if c_label is not None and c_sim >= self._similarity_threshold:
+                c_idx = int(c_label.rsplit("_", 1)[1])
+                n = self._open_set_counts[c_idx]
+                updated = self._open_set_centroids[c_idx] * n + unit_vec
+                norm = float(np.linalg.norm(updated))
+                if norm > 0.0:
+                    self._open_set_centroids[c_idx] = updated / norm
+                self._open_set_counts[c_idx] = n + 1
+                return c_label, c_sim
+            new_idx = len(self._open_set_centroids)
+            self._open_set_centroids.append(unit_vec.copy())
+            self._open_set_counts.append(1)
+            return f"voice_cluster_{new_idx}", 1.0
 
     def close(self) -> None:
         if self._owns_backend and self._backend is not None:
@@ -617,6 +757,35 @@ class VoiceprintPlugin:
         bucket[1].extend(refs)
         bucket[2].update(extra)
 
+    def _record_embedding_match(
+        self,
+        unit: NDArray[np.float64],
+        det_conf: float,
+        f0_hz: float | None,
+        refs: tuple[str, ...],
+        matches: dict[str, tuple[list[float], list[str], dict[str, object]]],
+    ) -> None:
+        matched = self._match_embedding(unit)
+        match_mode = "embedding"
+        if matched is None and self._open_set_clustering:
+            cluster_id, cluster_sim = self.match_or_cluster_embedding(unit)
+            if cluster_id != "unknown_voice":
+                matched = (cluster_id, max(0.0, min(1.0, cluster_sim)))
+                match_mode = "open_set_cluster"
+        if matched is None:
+            return
+        extra: dict[str, object] = {"match_mode": match_mode}
+        if f0_hz is not None:
+            extra["f0_hz"] = f0_hz
+            extra["pitch_hz"] = f0_hz
+        self._record_hit(
+            matched[0],
+            max(0.0, min(1.0, matched[1] * det_conf)),
+            refs,
+            extra,
+            matches,
+        )
+
     def _record_mapping(
         self,
         item: Mapping[str, object],
@@ -640,20 +809,9 @@ class VoiceprintPlugin:
             raw_vec = item.get("descriptor")
         unit = _try_normalize_vector(raw_vec)
         if unit is not None:
-            matched = self._match_embedding(unit)
-            if matched is not None:
-                det_conf = _unit_float(item.get("confidence"), 1.0)
-                extra = {"match_mode": "embedding"}
-                if f0_hz is not None:
-                    extra["f0_hz"] = f0_hz
-                    extra["pitch_hz"] = f0_hz
-                self._record_hit(
-                    matched[0],
-                    max(0.0, min(1.0, matched[1] * det_conf)),
-                    refs,
-                    extra,
-                    matches,
-                )
+            self._record_embedding_match(
+                unit, _unit_float(item.get("confidence"), 1.0), f0_hz, refs, matches
+            )
             return
         if f0_hz is not None:
             matched_f0 = self._match_f0(f0_hz)
@@ -685,7 +843,11 @@ class VoiceprintPlugin:
         )
         if raw_vec is not None:
             rec["embedding"] = raw_vec
-        if "entity_id" not in rec and not self._embedding_gallery:
+        if (
+            "entity_id" not in rec
+            and not self._embedding_gallery
+            and not (self._open_set_clustering and raw_vec is not None)
+        ):
             speaker_label = getattr(speaker, "speaker_label", None)
             if isinstance(speaker_label, str) and speaker_label.strip():
                 rec["entity_id"] = speaker_label.strip()
@@ -738,11 +900,21 @@ class VoiceprintPlugin:
         matches: dict[str, tuple[list[float], list[str], dict[str, object]]],
     ) -> None:
         assert self._backend is not None
-        assets = _extract_speech_assets(plugin_input, self._asset_resolver)
-        if not assets:
-            return
-        for analysis in self._backend.analyze(assets):
-            self._record_speech_analysis(analysis, allowed, fallback_refs, matches)
+        with ExitStack() as stack:
+            assets = _extract_speech_assets(
+                plugin_input, self._asset_resolver, stack, self._sample_rate_hz
+            )
+            if _is_strict_speech_backend(self._backend):
+                assets = tuple(
+                    asset for asset in assets if isinstance(asset, AssetRef) and asset.is_resolved
+                )
+                if not assets:
+                    self._extract_from_slices(plugin_input, allowed, matches)
+                    return
+            if not assets:
+                return
+            for analysis in self._backend.analyze(assets):
+                self._record_speech_analysis(analysis, allowed, fallback_refs, matches)
 
     def _extract_from_slices(
         self,
@@ -750,16 +922,33 @@ class VoiceprintPlugin:
         allowed: frozenset[str],
         matches: dict[str, tuple[list[float], list[str], dict[str, object]]],
     ) -> None:
-        for channel_id, sl in plugin_input.channel_slices.items():
-            if not _is_audio_slice(channel_id, sl):
-                continue
+        for channel_id, sl in _select_audio_slices(plugin_input.channel_slices):
             refs = _slice_refs(plugin_input.span_id, channel_id, sl)
             arr = sl.samples_array()
+            default_sr = _default_channel_sample_rate(channel_id, self._sample_rate_hz)
             if _is_embedding_slice(channel_id, sl):
                 self._match_embedding_array(arr, refs, matches)
             elif self._f0_gallery and arr.shape[0] > 0:
-                self._match_pcm_slice(sl, arr, refs, matches)
-            elif self._embedding_gallery and arr.shape[0] > 0 and arr.shape[1] > 1:
+                self._match_pcm_slice(channel_id, sl, arr, refs, matches)
+            elif self._open_set_clustering and arr.shape[0] > 0:
+                sr = _extract_sample_rate(sl, default_sr)
+                sig = compute_voice_signature(arr, sample_rate_hz=sr)
+                if sig is not None:
+                    cluster_id, sim = self.match_or_cluster_embedding(sig)
+                    if cluster_id != "unknown_voice":
+                        self._record_hit(
+                            cluster_id,
+                            max(0.0, min(1.0, sim)),
+                            refs,
+                            {"match_mode": "open_set_signature"},
+                            matches,
+                        )
+            elif (
+                self._embedding_gallery
+                and not sl.media_type.startswith("audio/pcm")
+                and arr.shape[0] > 0
+                and arr.shape[1] > 1
+            ):
                 self._match_embedding_array(arr, refs, matches)
             self._extract_rollup(sl, allowed, refs, matches)
 
@@ -776,9 +965,20 @@ class VoiceprintPlugin:
             matched = self._match_embedding(unit)
             if matched is not None:
                 self._record_hit(matched[0], matched[1], refs, {"match_mode": "embedding"}, matches)
+            elif self._open_set_clustering:
+                cluster_id, sim = self.match_or_cluster_embedding(unit)
+                if cluster_id != "unknown_voice":
+                    self._record_hit(
+                        cluster_id,
+                        max(0.0, min(1.0, sim)),
+                        refs,
+                        {"match_mode": "open_set_cluster"},
+                        matches,
+                    )
 
     def _match_pcm_slice(
         self,
+        channel_id: str,
         sl: ChannelSlice,
         arr: NDArray[np.float32],
         refs: tuple[str, ...],
@@ -787,7 +987,9 @@ class VoiceprintPlugin:
         frames = _to_pcm_frames(arr, self._frame_size)
         if frames is None:
             return
-        sr = _extract_sample_rate(sl, self._sample_rate_hz)
+        sr = _extract_sample_rate(
+            sl, _default_channel_sample_rate(channel_id, self._sample_rate_hz)
+        )
         pitches = _estimate_f0_frames(
             frames,
             sample_rate_hz=sr,

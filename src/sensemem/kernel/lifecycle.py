@@ -41,8 +41,7 @@ class Lifecycle:
         *,
         storage: Storage,
     ) -> None:
-        self._store = storage.store
-        self._write_lock = storage.write_lock
+        del storage
         self._owner_pid = os.getpid()
         self._lifecycle = Condition()
         self._active_operations = 0

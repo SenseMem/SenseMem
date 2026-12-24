@@ -92,8 +92,10 @@ class MemoryStub:
         occurred_until: datetime | None = None,
         scope: RetrievalScope | None = None,
         explain: bool = False,
+        deadline_ms: float | None = None,
+        max_tier: str = "L2",
     ) -> SearchResult:
-        del scope
+        del scope, deadline_ms, max_tier
         self._fail()
         self.calls.append(
             (
@@ -119,13 +121,16 @@ class MemoryStub:
         answer_policy: AnswerPolicy = "strict",
         writeback: bool | None = None,
         progressive_zoom: ProgressiveZoomMode | None = None,
+        max_tier: str = "L2",
+        deadline_ms: float | None = None,
     ) -> AnswerResult:
-        del scope, writeback, progressive_zoom
+        del scope, writeback, progressive_zoom, max_tier, deadline_ms
         self._fail()
         self.calls.append(("ask", question, limit, memory_type, reference_at, answer_policy))
         return AnswerResult(answer="The toolbox is blue.", hits=(_hit(),))
 
-    def ingest_frame(self, frame: StreamFrame) -> None:
+    def ingest_frame(self, frame: StreamFrame, *, auto_seal: bool = True) -> None:
+        del auto_seal
         self._fail()
         self.calls.append(("ingest_frame", frame.stream_id, frame.channel_id, frame.mono_ns))
 
@@ -283,7 +288,10 @@ class MemoryStub:
         subject_id: str | None = None,
         plugin_id: str | None = None,
         status: ClaimStatus | None = None,
+        span_id: str | None = None,
+        since_epoch: int | None = None,
     ) -> tuple[ClaimView, ...]:
+        del span_id, since_epoch
         self._fail()
         self.calls.append(("query_claims", kind, subject_id, plugin_id, status))
         return (_claim_view(subject_id=subject_id or "entity_1"),)

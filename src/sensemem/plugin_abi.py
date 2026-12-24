@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Callable, Iterator, Mapping, Sequence
+import threading
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Generic, Literal, Protocol, TypeAlias, TypeVar, runtime_checkable
 
@@ -12,6 +13,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from sensemem._validation import (
+    non_negative_finite,
     non_negative_int,
     nonempty_text,
     open_media_type,
@@ -24,6 +26,7 @@ from sensemem._validation import (
 from sensemem.exceptions import ValidationError
 from sensemem.types import RetentionTier
 
+RecallTier: TypeAlias = Literal["L0", "L1", "L2", "L3"]
 TriggerTier: TypeAlias = Literal[
     "hot_path",
     "seal_time",
@@ -55,7 +58,9 @@ ConflictPolicyTier: TypeAlias = Literal[
     "conservative_identity",
 ]
 BreakerStatus: TypeAlias = Literal["closed", "open", "half_open"]
-ClaimStatus: TypeAlias = Literal["active", "contested", "retracted", "plugin_revoked"]
+ClaimStatus: TypeAlias = Literal[
+    "active", "contested", "pending_confirmation", "retracted", "plugin_revoked"
+]
 
 DEFAULT_DEVICE_PROFILE: DeviceProfile = "edge_host"
 
@@ -336,6 +341,7 @@ class DeviceProfileConfig:
     batch_window_ns: int
     backfill_rate_ms_per_s: float
     backfill_capacity_ms: float
+    max_concurrency: int = 4
 
     def __post_init__(self) -> None:
         if self.profile not in _DEVICE_PROFILES:
@@ -344,8 +350,9 @@ class DeviceProfileConfig:
             raise ValidationError("default_isolation must be inline, thread, or process")
         non_negative_int(self.max_standby, "max_standby")
         positive_int(self.batch_window_ns, "batch_window_ns")
-        non_negative_int(int(self.backfill_rate_ms_per_s), "backfill_rate_ms_per_s")
-        non_negative_int(int(self.backfill_capacity_ms), "backfill_capacity_ms")
+        non_negative_finite(self.backfill_rate_ms_per_s, "backfill_rate_ms_per_s")
+        non_negative_finite(self.backfill_capacity_ms, "backfill_capacity_ms")
+        positive_int(self.max_concurrency, "max_concurrency")
 
     @classmethod
     def for_profile(cls, profile: DeviceProfile) -> DeviceProfileConfig:
@@ -358,6 +365,7 @@ class DeviceProfileConfig:
                 batch_window_ns=1_000_000_000,
                 backfill_rate_ms_per_s=0.0,
                 backfill_capacity_ms=0.0,
+                max_concurrency=2,
             )
         if profile == "mobile":
             return cls(
@@ -367,6 +375,7 @@ class DeviceProfileConfig:
                 batch_window_ns=1_000_000_000,
                 backfill_rate_ms_per_s=150.0,
                 backfill_capacity_ms=1_000.0,
+                max_concurrency=4,
             )
         if profile == "edge_host":
             return cls(
@@ -376,6 +385,7 @@ class DeviceProfileConfig:
                 batch_window_ns=1_000_000_000,
                 backfill_rate_ms_per_s=200.0,
                 backfill_capacity_ms=2_000.0,
+                max_concurrency=8,
             )
         raise ValidationError("device profile must be glasses, mobile, or edge_host")
 
@@ -391,6 +401,7 @@ class ToolSpec:
     allowed_phases: frozenset[ToolPhase] = frozenset({"listening", "speaking"})
     mutates_state: bool = False
     cost_units: float = 1.0
+    always_visible: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "name", nonempty_text(self.name, "tool name"))
@@ -411,6 +422,7 @@ class ToolSpec:
         object.__setattr__(self, "allowed_phases", phases)
         strict_bool(self.mutates_state, "mutates_state")
         object.__setattr__(self, "cost_units", positive_finite(self.cost_units, "tool cost_units"))
+        strict_bool(self.always_visible, "always_visible")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -423,6 +435,7 @@ class AgentToolContext:
     span_lookup: Callable[[str], object] | None = None
     phase: ToolPhase = "listening"
     metadata: Mapping[str, object] = field(default_factory=dict)
+    cancel_event: threading.Event | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "stream_id", nonempty_text(self.stream_id, "stream_id"))
@@ -430,6 +443,182 @@ class AgentToolContext:
             non_negative_int(self.active_unit_index, "active_unit_index")
         if self.phase not in _TOOL_PHASES:
             raise ValidationError("phase must be 'listening' or 'speaking'")
+
+
+_VIEW_INTERNALS = frozenset({"_caller_plugin_id", "_caller_plugin_version", "_memory"})
+
+
+def _unwrap_tool_memory_view(view: AgentToolMemoryView) -> object:
+    """Internal kernel helper to unwrap the backing Memory of an AgentToolMemoryView."""
+    return object.__getattribute__(view, "_memory")
+
+
+class AgentToolMemoryView:
+    """Restricted read and validated-write capability handle exposed to AgentToolPlugins.
+
+    Prevents untrusted tool plugins from registering/unregistering plugins, mutating
+    runtime policies, spoofing plugin provenance, or touching private kernel attributes.
+    """
+
+    __slots__ = ("_caller_plugin_id", "_caller_plugin_version", "_memory")
+
+    def __init__(
+        self,
+        memory: object,
+        *,
+        caller_plugin_id: str | None = None,
+        caller_plugin_version: str = "1.0.0",
+    ) -> None:
+        object.__setattr__(self, "_memory", memory)
+        object.__setattr__(
+            self,
+            "_caller_plugin_id",
+            None if caller_plugin_id is None else nonempty_text(caller_plugin_id, "plugin_id"),
+        )
+        object.__setattr__(
+            self,
+            "_caller_plugin_version",
+            nonempty_text(caller_plugin_version, "plugin_version"),
+        )
+
+    def __getattribute__(self, name: str) -> object:
+        if name in _VIEW_INTERNALS or (name.startswith("_") and not name.startswith("__")):
+            raise AttributeError(f"AgentToolMemoryView blocks access to attribute {name!r}")
+        return object.__getattribute__(self, name)
+
+    def __getattr__(self, name: str) -> object:
+        if name.startswith("_") or name in {
+            "register_plugin",
+            "unregister_plugin",
+            "register_read_policy",
+            "close",
+            "inject_counter_evidence",
+        }:
+            raise AttributeError(f"AgentToolMemoryView denies access to {name!r}")
+        allowed = {
+            "add",
+            "search",
+            "search_context",
+            "ask",
+            "ask_context",
+            "associative_recall",
+            "zoom_evidence_span",
+            "query_claims",
+            "get_claims_by_ids",
+            "claim_view",
+            "entity_clusters",
+            "boost_span_salience",
+            "list_plugins",
+            "load_evidence_window",
+            "run_plugin_on_span",
+            "capabilities",
+            "stats",
+        }
+        if name not in allowed:
+            raise AttributeError(f"AgentToolMemoryView denies access to {name!r}")
+        return getattr(object.__getattribute__(self, "_memory"), name)
+
+    def inject_counter_evidence(
+        self,
+        plugin_id: str,
+        target_claim_ids: Sequence[str],
+        *,
+        replacement_drafts: Sequence[ClaimDraft] = (),
+        reason: str = "contradiction",
+        known_at_ns: int | None = None,
+    ) -> object:
+        """Forward counter-evidence pinned to the authenticated caller plugin identity."""
+        mem = object.__getattribute__(self, "_memory")
+        caller_id = object.__getattribute__(self, "_caller_plugin_id")
+        pinned_id = caller_id or plugin_id
+        claim_graph = getattr(mem, "_claim_graph", None)
+        if claim_graph is not None and callable(
+            getattr(claim_graph, "inject_counter_evidence", None)
+        ):
+            return claim_graph.inject_counter_evidence(
+                pinned_id,
+                target_claim_ids,
+                replacement_drafts,
+                reason=reason,
+                known_at_ns=known_at_ns,
+                trusted_authority=False,
+            )
+        inject_fn = getattr(mem, "inject_counter_evidence", None)
+        if not callable(inject_fn):
+            raise ValidationError("memory handle does not expose inject_counter_evidence")
+        return inject_fn(
+            pinned_id,
+            target_claim_ids,
+            replacement_drafts=replacement_drafts,
+            reason=reason,
+            known_at_ns=known_at_ns,
+        )
+
+    def append_validated_claims(
+        self,
+        plugin_id: str,
+        plugin_version: str,
+        drafts: Sequence[ClaimDraft],
+        *,
+        known_at_ns: int | None = None,
+    ) -> tuple[ClaimView, ...]:
+        """Append claims through ClaimGraph pinned to the authenticated caller identity."""
+        mem = object.__getattribute__(self, "_memory")
+        caller_id = object.__getattribute__(self, "_caller_plugin_id")
+        caller_ver = object.__getattribute__(self, "_caller_plugin_version")
+        cg = getattr(mem, "_claim_graph", None)
+        if cg is None:
+            raise ValidationError("memory handle does not expose ClaimGraph")
+        effective_id = caller_id or plugin_id
+        effective_ver = caller_ver if caller_id is not None else plugin_version
+        return cg.append_claims(  # type: ignore[no-any-return]
+            effective_id, effective_ver, drafts, known_at_ns=known_at_ns
+        )
+
+    def invoke_stream_probe(
+        self,
+        plugin_id: str,
+        plugin_input: PluginInput,
+        *,
+        tier: TriggerTier = "lazy_read_time",
+    ) -> tuple[bool, PluginOutput | None, PluginExecutionResult]:
+        """Invoke a stream plugin through PluginRuntime (never directly)."""
+        runtime = getattr(object.__getattribute__(self, "_memory"), "_plugin_runtime", None)
+        if runtime is None:
+            raise ValidationError("memory handle does not expose PluginRuntime")
+        res: PluginExecutionResult = runtime.invoke(plugin_id, tier, plugin_input)
+        return res.ok, res.output, res
+
+    def active_capability_plugins(self, capability: str) -> tuple[PluginManifest, ...]:
+        """Return manifests for active stream plugins declaring ``capability``."""
+        runtime = getattr(object.__getattribute__(self, "_memory"), "_plugin_runtime", None)
+        if runtime is None:
+            return ()
+        return runtime.plugins_by_capability(capability)  # type: ignore[no-any-return]
+
+    def invoke_capability_probes(
+        self,
+        capability: str,
+        plugin_input: PluginInput,
+        *,
+        tier: TriggerTier = "lazy_read_time",
+    ) -> tuple[PluginExecutionResult, ...]:
+        """Invoke every active stream plugin declaring ``capability`` via PluginRuntime."""
+        runtime = getattr(object.__getattribute__(self, "_memory"), "_plugin_runtime", None)
+        if runtime is None:
+            return ()
+        results: list[PluginExecutionResult] = []
+        for manifest in runtime.plugins_by_capability(capability):
+            if manifest.role != "stream" or tier not in manifest.trigger_tiers:
+                continue
+            res: PluginExecutionResult = runtime.invoke(manifest.plugin_id, tier, plugin_input)
+            results.append(res)
+        return tuple(results)
+
+    def get_span(self, span_id: str) -> object | None:
+        """Fetch an immutable EventSpan header without exposing mutable internals."""
+        axis = getattr(object.__getattribute__(self, "_memory"), "_evidence_axis", None)
+        return None if axis is None else axis.get_span(span_id)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -666,6 +855,7 @@ class ClaimView:
     known_at_ns: int
     status: ClaimStatus
     epoch: int
+    event_time_ns: int | None = None
 
 
 Claim: TypeAlias = ClaimView
@@ -683,6 +873,7 @@ class ClaimDraft:
     evidence_refs: tuple[str, ...]
     valid_from_ns: int
     valid_until_ns: int | None = None
+    event_time_ns: int | None = None
     depends_on: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -700,6 +891,8 @@ class ClaimDraft:
             raise ValidationError("claim draft requires at least one evidence_ref")
         object.__setattr__(self, "evidence_refs", refs)
         non_negative_int(self.valid_from_ns, "claim valid_from_ns")
+        if self.event_time_ns is not None:
+            non_negative_int(self.event_time_ns, "claim event_time_ns")
         if self.valid_until_ns is not None:
             non_negative_int(self.valid_until_ns, "claim valid_until_ns")
             if self.valid_until_ns < self.valid_from_ns:
@@ -780,7 +973,8 @@ class PluginOutput:
                 or not math.isfinite(self.surprise_signal)
             ):
                 raise ValidationError("surprise_signal must be a finite number")
-            object.__setattr__(self, "surprise_signal", float(self.surprise_signal))
+            clamped = max(0.0, min(100.0, float(self.surprise_signal)))
+            object.__setattr__(self, "surprise_signal", clamped)
 
     @property
     def is_empty(self) -> bool:
@@ -828,6 +1022,7 @@ def validate_plugin_output(
     plugin_input: PluginInput,
     *,
     plugin_id: str | None = None,
+    allowed_predicates: frozenset[str] = frozenset(),
 ) -> PluginOutput:
     """Validate untrusted plugin output against input evidence and active dependencies."""
     if not isinstance(output, PluginOutput):
@@ -840,6 +1035,10 @@ def validate_plugin_output(
     for draft in output.claims:
         if not isinstance(draft, ClaimDraft):
             raise ValidationError("plugin claims must be ClaimDraft instances")
+        if allowed_predicates and draft.predicate not in allowed_predicates:
+            raise ValidationError(
+                f"claim predicate {draft.predicate!r} is outside manifest produces_predicates"
+            )
         missing_refs = [ref for ref in draft.evidence_refs if ref not in allowed]
         if missing_refs:
             raise ValidationError(f"claim references unknown evidence_refs: {missing_refs}")
@@ -1017,6 +1216,67 @@ class SpanCutterPolicy(PolicyPlugin, Protocol):
 
 
 @runtime_checkable
+class ConsolidationIndex(Protocol):
+    """Structural contract for bounded-memory consolidation & reinstatement indexes."""
+
+    @property
+    def max_causes(self) -> int: ...
+
+    @property
+    def dimension(self) -> int: ...
+
+    def cause_of(self, item_id: str) -> int | None: ...
+
+    def ingest(
+        self,
+        item_id: str,
+        vector: Sequence[float] | NDArray[np.float32] | NDArray[np.float64],
+        *,
+        occurred_at_ns: int,
+        upsert: bool = False,
+    ) -> int: ...
+
+    def rebuild(
+        self,
+        items: Iterable[
+            tuple[str, Sequence[float] | NDArray[np.float32] | NDArray[np.float64], int]
+        ],
+    ) -> int: ...
+
+    def reinstate(
+        self,
+        query_vector: Sequence[float] | NDArray[np.float32] | NDArray[np.float64],
+        *,
+        page_budget: int,
+        limit: int,
+        thread_chronologically: bool = True,
+    ) -> object: ...
+
+    def remove(self, item_ids: Iterable[str]) -> int: ...
+
+    def clear(self) -> None: ...
+
+
+@runtime_checkable
+class ConsolidationHit(Protocol):
+    """One reinstated item returned by a ConsolidationIndex."""
+
+    @property
+    def item_id(self) -> str: ...
+
+    @property
+    def score(self) -> float: ...
+
+
+@runtime_checkable
+class ConsolidationResult(Protocol):
+    """Result object returned by ConsolidationIndex.reinstate()."""
+
+    @property
+    def items(self) -> Sequence[ConsolidationHit]: ...
+
+
+@runtime_checkable
 class ConsolidationPolicy(PolicyPlugin, Protocol):
     """Pluggable bounded-memory consolidation and reinstatement policy."""
 
@@ -1165,7 +1425,9 @@ class AssociativeQuery:
     entity_ids: frozenset[str] = frozenset()
     limit: int = 10
     deadline_ms: float | None = None
-    max_tier: Literal["L0", "L1", "L2"] = "L2"
+    max_tier: RecallTier = "L2"
+    include_history: bool = False
+    valid_at_ns: int | None = None
 
     def _validate_temporal_and_budget(self) -> None:
         positive_int(self.limit, "query limit")
@@ -1175,8 +1437,13 @@ class AssociativeQuery:
                 "deadline_ms",
                 positive_finite(self.deadline_ms, "deadline_ms"),
             )
-        if self.max_tier not in {"L0", "L1", "L2"}:
-            raise ValidationError("max_tier must be 'L0', 'L1', or 'L2'")
+        if self.max_tier not in {"L0", "L1", "L2", "L3"}:
+            raise ValidationError("max_tier must be 'L0', 'L1', 'L2', or 'L3'")
+        object.__setattr__(
+            self, "include_history", strict_bool(self.include_history, "include_history")
+        )
+        if self.valid_at_ns is not None:
+            non_negative_int(self.valid_at_ns, "valid_at_ns")
         if self.mono_from_ns is not None:
             non_negative_int(self.mono_from_ns, "mono_from_ns")
         if self.mono_until_ns is not None:

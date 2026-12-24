@@ -120,8 +120,10 @@ class FakeMemory(MemoryStub):
         answer_policy: AnswerPolicy = "strict",
         writeback: bool | None = None,
         progressive_zoom: str | None = None,
+        max_tier: str = "L2",
+        deadline_ms: float | None = None,
     ) -> Generator[AnswerChunk, None, AnswerResult]:
-        del scope, writeback, progressive_zoom
+        del scope, writeback, progressive_zoom, max_tier, deadline_ms
         self._fail()
         self.calls.append(
             (
@@ -411,6 +413,8 @@ def test_answer_stream_sends_status_events_without_mixing_them_into_answer_text(
             answer_policy: AnswerPolicy = "strict",
             writeback: bool | None = None,
             progressive_zoom: str | None = None,
+            max_tier: str = "L2",
+            deadline_ms: float | None = None,
         ) -> Generator[AnswerChunk, None, AnswerResult]:
             del (
                 question,
@@ -421,6 +425,8 @@ def test_answer_stream_sends_status_events_without_mixing_them_into_answer_text(
                 answer_policy,
                 writeback,
                 progressive_zoom,
+                max_tier,
+                deadline_ms,
             )
             result = AnswerResult(answer="It is blue.", hits=(_hit(),))
             yield AnswerChunk(status="zooming")
@@ -482,6 +488,8 @@ def test_answer_stream_failure_after_a_delta_ends_with_an_error_event() -> None:
             answer_policy: AnswerPolicy = "strict",
             writeback: bool | None = None,
             progressive_zoom: str | None = None,
+            max_tier: str = "L2",
+            deadline_ms: float | None = None,
         ) -> Generator[AnswerChunk, None, AnswerResult]:
             del (
                 question,
@@ -492,6 +500,8 @@ def test_answer_stream_failure_after_a_delta_ends_with_an_error_event() -> None:
                 answer_policy,
                 writeback,
                 progressive_zoom,
+                max_tier,
+                deadline_ms,
             )
             yield AnswerChunk(text="partial answer")
             failure = ModelError(
@@ -541,6 +551,8 @@ async def test_answer_stream_closes_after_the_transport_send_fails(
             answer_policy: AnswerPolicy = "strict",
             writeback: bool | None = None,
             progressive_zoom: str | None = None,
+            max_tier: str = "L2",
+            deadline_ms: float | None = None,
         ) -> Generator[AnswerChunk, None, AnswerResult]:
             del (
                 question,
@@ -551,6 +563,8 @@ async def test_answer_stream_closes_after_the_transport_send_fails(
                 answer_policy,
                 writeback,
                 progressive_zoom,
+                max_tier,
+                deadline_ms,
             )
             result = AnswerResult(answer="answer")
             try:

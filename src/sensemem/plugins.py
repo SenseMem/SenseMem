@@ -42,8 +42,9 @@ from sensemem.plugin_abi import (
     RuntimePlugin,
     TriggerTier,
 )
-from sensemem.prompts.generation import UNKNOWN_ANSWER
+from sensemem.prompts.generation import UNKNOWN_ANSWER, with_reference_time_line
 from sensemem.records import AnswerResult, SearchHit
+from sensemem.redaction import is_remote_plugin, redact_biometric_mapping, redact_biometric_text
 from sensemem.types import AbstentionReason, AnswerPolicy, Modality
 
 EMBEDDING_PLUGIN_ID = "sensemem.model.embedding"
@@ -65,7 +66,7 @@ class EmbeddingBackendPlugin:
             capabilities=frozenset({"embedding.encode"}),
             accepted_media_types=frozenset({"*/*"}),
             trigger_tiers=frozenset({"hot_path", "seal_time", "idle_backfill", "lazy_read_time"}),
-            isolation="inline",
+            isolation="thread",
             timeout_ms=60_000,
             max_concurrency=4,
             embedding_space_id=backend.embedding_space,
@@ -101,11 +102,28 @@ class EmbeddingBackendPlugin:
             EmbedTask.QUERY if task in {"query", EmbedTask.QUERY.value} else EmbedTask.DOCUMENT
         )
         inputs: list[ModelInput] = []
+        remote = is_remote_plugin(self._backend)
         for item in items:
             if isinstance(item, ModelInput):
-                inputs.append(item)
+                if remote:
+                    inputs.append(
+                        ModelInput(
+                            text=redact_biometric_text(item.text) if item.text else item.text,
+                            assets=item.assets,
+                            source_metadata=(
+                                {
+                                    k: redact_biometric_mapping(v)
+                                    for k, v in item.source_metadata.items()
+                                }
+                                if item.source_metadata
+                                else item.source_metadata
+                            ),
+                        )
+                    )
+                else:
+                    inputs.append(item)
             elif isinstance(item, str):
-                inputs.append(ModelInput(text=item))
+                inputs.append(ModelInput(text=redact_biometric_text(item) if remote else item))
             else:
                 raise ValidationError("embedding plugin inputs must be ModelInput or str")
         try:
@@ -133,7 +151,7 @@ class GenerationBackendPlugin:
             capabilities=frozenset({"generation.answer"}),
             accepted_media_types=frozenset({"*/*"}),
             trigger_tiers=frozenset({"lazy_read_time"}),
-            isolation="inline",
+            isolation="thread",
             timeout_ms=120_000,
             max_concurrency=4,
             role="generation",
@@ -159,9 +177,19 @@ class GenerationBackendPlugin:
         *,
         answer_policy: str = "strict",
         redact_biometrics: bool = False,
+        aliases: Sequence[str] = (),
     ) -> object:
         self._tls.last_error = None
         q_input = prompt if isinstance(prompt, ModelInput) else ModelInput(text=str(prompt))
+        ctx_meta = q_input.source_metadata.get("context") if q_input.source_metadata else None
+        if isinstance(ctx_meta, Mapping):
+            ref_time = ctx_meta.get("reference_time")
+            if isinstance(ref_time, str):
+                q_input = ModelInput(
+                    text=with_reference_time_line(q_input.text, ref_time),
+                    assets=q_input.assets,
+                    source_metadata=q_input.source_metadata,
+                )
         now_utc = datetime.now(UTC)
         converted: list[SearchHit] = []
         for item in hits:
@@ -185,28 +213,41 @@ class GenerationBackendPlugin:
                         source_event_ids=refs,
                     )
                 )
-        if redact_biometrics:
-            biometric_keys = frozenset(
-                {
-                    "face_embedding",
-                    "voice_embedding",
-                    "speaker_embedding",
-                    "embedding",
-                    "f0_hz",
-                    "pitch",
-                    "biometrics",
-                    "face_id",
-                    "voice_id",
-                    "identity_id",
-                }
+        if redact_biometrics or is_remote_plugin(self._backend):
+            q_input = ModelInput(
+                text=(
+                    redact_biometric_text(q_input.text, aliases) if q_input.text else q_input.text
+                ),
+                assets=q_input.assets,
+                source_metadata=(
+                    {
+                        k: redact_biometric_mapping(v, aliases)
+                        for k, v in q_input.source_metadata.items()
+                    }
+                    if q_input.source_metadata
+                    else q_input.source_metadata
+                ),
             )
             converted = [
                 replace(
                     hit,
-                    metadata={k: v for k, v in hit.metadata.items() if k not in biometric_keys},
+                    content=(
+                        redact_biometric_text(hit.content, aliases) if hit.content else hit.content
+                    ),
+                    metadata=(
+                        redact_biometric_mapping(hit.metadata, aliases) if hit.metadata else {}
+                    ),
+                    parts=tuple(
+                        part
+                        if part.kind == "asset"
+                        else replace(part, value=redact_biometric_text(part.value, aliases))
+                        for part in hit.parts
+                    ),
+                    derived_views=tuple(
+                        replace(view, text=redact_biometric_text(view.text, aliases))
+                        for view in hit.derived_views
+                    ),
                 )
-                if any(k in hit.metadata for k in biometric_keys)
-                else hit
                 for hit in converted
             ]
         typed_hits = tuple(converted)
@@ -230,8 +271,15 @@ class GenerationBackendPlugin:
 class RerankerReadPolicyPlugin:
     """Adapt a RerankingBackend to the unified ReadPolicyPlugin ABI."""
 
-    def __init__(self, backend: RerankingBackend, *, owns_backend: bool = False) -> None:
+    def __init__(
+        self,
+        backend: RerankingBackend,
+        *,
+        data_dir: Path | None = None,
+        owns_backend: bool = False,
+    ) -> None:
         self._backend = backend
+        self._data_dir = data_dir
         self._owns_backend = bool(owns_backend)
         self._manifest = PluginManifest(
             plugin_id=RERANKER_PLUGIN_ID,
@@ -239,7 +287,7 @@ class RerankerReadPolicyPlugin:
             capabilities=frozenset({"read_policy.rerank"}),
             accepted_media_types=frozenset({"*/*"}),
             trigger_tiers=frozenset({"lazy_read_time"}),
-            isolation="inline",
+            isolation="thread",
             timeout_ms=60_000,
             max_concurrency=4,
             role="read_policy",
@@ -271,19 +319,63 @@ class RerankerReadPolicyPlugin:
             )
         return score
 
+    def _resolve_blob_asset(self, blob_id: str, supported: frozenset[Modality]) -> AssetRef | None:
+        if self._data_dir is None or len(blob_id) < 2 or "/" in blob_id or "\\" in blob_id:
+            return None
+        candidate = self._data_dir / f"evidence_blobs/{blob_id[:2]}/{blob_id}"
+        if not candidate.is_file():
+            return None
+        header = candidate.read_bytes()[:12]
+        if header.startswith(b"\xff\xd8\xff"):
+            modality, media_type = Modality.IMAGE, "image/jpeg"
+        elif header.startswith(b"\x89PNG"):
+            modality, media_type = Modality.IMAGE, "image/png"
+        elif header.startswith(b"RIFF") and header[8:12] == b"WEBP":
+            modality, media_type = Modality.IMAGE, "image/webp"
+        elif header[4:8] == b"ftyp":
+            modality, media_type = Modality.VIDEO, "video/mp4"
+        else:
+            return None
+        if modality not in supported:
+            return None
+        return AssetRef(
+            id=blob_id,
+            modality=modality,
+            media_type=media_type,
+            size_bytes=candidate.stat().st_size,
+            sha256=blob_id,
+            path=candidate,
+        )
+
+    def _build_candidate_input(
+        self,
+        summary: str,
+        evidence_refs: Sequence[str],
+        supported: frozenset[Modality],
+    ) -> ModelInput | None:
+        assets: list[AssetRef] = []
+        if Modality.IMAGE in supported or Modality.VIDEO in supported:
+            for ref in evidence_refs:
+                if (asset := self._resolve_blob_asset(ref, supported)) is not None:
+                    assets.append(asset)
+        text = summary if (summary and Modality.TEXT in supported) else ""
+        if not text and not assets:
+            return None
+        return ModelInput(text=text, assets=tuple(assets))
+
     def rank(self, context: ReadContext) -> ReadProposal:
-        if (
-            not context.query_text.strip()
-            or len(context.candidates) <= 1
-            or Modality.TEXT not in self._backend.reranking_capabilities
-        ):
+        supported = self._backend.reranking_capabilities
+        if not context.query_text.strip() or len(context.candidates) <= 1 or not supported:
             return ReadProposal(ranked_scores=())
-        doc_inputs = [
-            ModelInput(text=summary)
-            for cand in context.candidates
-            if (summary := cand.summary.strip())
-        ]
-        valid_ids = [cand.span_id for cand in context.candidates if cand.summary.strip()]
+        doc_inputs: list[ModelInput] = []
+        valid_ids: list[str] = []
+        for cand in context.candidates:
+            model_in = self._build_candidate_input(
+                cand.summary.strip(), cand.evidence_refs, supported
+            )
+            if model_in is not None:
+                doc_inputs.append(model_in)
+                valid_ids.append(cand.span_id)
         if not doc_inputs:
             return ReadProposal(ranked_scores=())
         try:
@@ -332,7 +424,7 @@ class VisionCaptionPlugin:
             version="1.0.0",
             capabilities=frozenset({"perception.vision_caption"}),
             accepted_media_types=frozenset({"image/*", "video/*"}),
-            trigger_tiers=frozenset({"seal_time", "idle_backfill", "lazy_read_time"}),
+            trigger_tiers=frozenset({"idle_backfill", "lazy_read_time"}),
             isolation="thread",
             timeout_ms=60_000,
             max_concurrency=2,
@@ -599,14 +691,16 @@ class MemoryPlugins:
             wanted_ids.add("sensemem.builtin.asr")
             if isinstance(self.transcriber, SpeechBackend):
                 wanted_ids.add("sensemem.builtin.voiceprint")
-        return tuple(
-            builtin
-            for builtin in default_builtin_plugins(
-                transcriber=self.transcriber,
-                face_analyzer=self.face_analyzer,
-            )
-            if builtin.manifest.plugin_id in wanted_ids
-        )
+        kept: list[RuntimePlugin] = []
+        for builtin in default_builtin_plugins(
+            transcriber=self.transcriber,
+            face_analyzer=self.face_analyzer,
+        ):
+            if builtin.manifest.plugin_id in wanted_ids:
+                kept.append(builtin)
+            else:
+                builtin.close()
+        return tuple(kept)
 
     def _backend_runtime_plugins(self, *, data_dir: Path | None) -> tuple[RuntimePlugin, ...]:
         candidates: list[RuntimePlugin] = []
@@ -615,7 +709,9 @@ class MemoryPlugins:
         if self.answerer is not None:
             candidates.append(GenerationBackendPlugin(self.answerer, owns_backend=False))
         if self.reranker is not None:
-            candidates.append(RerankerReadPolicyPlugin(self.reranker, owns_backend=False))
+            candidates.append(
+                RerankerReadPolicyPlugin(self.reranker, data_dir=data_dir, owns_backend=False)
+            )
         if self.vision_describer is not None:
             candidates.append(
                 VisionCaptionPlugin(self.vision_describer, data_dir=data_dir, owns_backend=False)

@@ -57,11 +57,18 @@ def _document_from_row(row: sqlite3.Row) -> IndexDocument:
         embedding = StoredEmbedding(
             embedding_id=row_text(row, "embedding_id"),
             memory_id=row_text(row, "span_id"),
+            object_part=row_int(row, "object_part"),
             values=values,
             model_id=row_text(row, "model_id"),
             space_id=row_text(row, "space_id"),
             task=row_text(row, "task"),
             created_at=_ns_to_datetime(row_int(row, "created_at_ns")),
+        )
+        raw_entities = json.loads(row_text(row, "entity_ids_json"))
+        entity_ids = (
+            tuple(str(e) for e in raw_entities if isinstance(e, str))
+            if isinstance(raw_entities, list)
+            else ()
         )
         return IndexDocument(
             embedding=embedding,
@@ -71,9 +78,44 @@ def _document_from_row(row: sqlite3.Row) -> IndexDocument:
             occurred_at=_optional_ns_to_datetime(row, "occurred_at"),
             occurred_end=_optional_ns_to_datetime(row, "occurred_end"),
             place_id=optional_row_text(row, "place_id"),
+            entity_ids=entity_ids,
         )
     except ValueError as error:
         raise StoredDataError("stored embedding document is invalid") from error
+
+
+def _extract_embedding_plugin_id(doc: IndexDocument) -> str | None:
+    if doc.metadata_json:
+        try:
+            decoded = json.loads(doc.metadata_json)
+        except ValueError:
+            decoded = None
+        if isinstance(decoded, dict):
+            raw = decoded.get("plugin_id")
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+    emb_id = doc.embedding.embedding_id
+    if ":dv:" in emb_id:
+        tail = emb_id.split(":dv:", 1)[1]
+        if ":" in tail:
+            candidate = tail.rsplit(":", 1)[0].strip()
+            if candidate:
+                return candidate
+    return None
+
+
+def _embedding_plugin_version(metadata_json: str) -> str | None:
+    if not metadata_json:
+        return None
+    try:
+        decoded = json.loads(metadata_json)
+    except ValueError:
+        return None
+    if isinstance(decoded, dict):
+        raw = decoded.get("plugin_version")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return None
 
 
 class EmbeddingProjectionStore:
@@ -105,6 +147,9 @@ class EmbeddingProjectionStore:
                     _optional_datetime_to_ns(doc.occurred_at),
                     _optional_datetime_to_ns(doc.occurred_end),
                     doc.place_id,
+                    json.dumps(list(doc.entity_ids), ensure_ascii=False, separators=(",", ":")),
+                    emb.object_part,
+                    _extract_embedding_plugin_id(doc),
                     _datetime_to_ns(emb.created_at),
                 )
             )
@@ -114,8 +159,9 @@ class EmbeddingProjectionStore:
                 INSERT INTO embeddings (
                     embedding_id, span_id, model_id, space_id, task,
                     dimension, vector_blob, content, metadata_json,
-                    memory_type, occurred_at, occurred_end, place_id, created_at_ns
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    memory_type, occurred_at, occurred_end, place_id,
+                    entity_ids_json, object_part, plugin_id, created_at_ns
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (embedding_id) DO UPDATE SET
                     span_id = excluded.span_id,
                     model_id = excluded.model_id,
@@ -129,6 +175,9 @@ class EmbeddingProjectionStore:
                     occurred_at = excluded.occurred_at,
                     occurred_end = excluded.occurred_end,
                     place_id = excluded.place_id,
+                    entity_ids_json = excluded.entity_ids_json,
+                    object_part = excluded.object_part,
+                    plugin_id = excluded.plugin_id,
                     created_at_ns = excluded.created_at_ns
                 """,
                 rows,
@@ -147,44 +196,59 @@ class EmbeddingProjectionStore:
                 connection.execute("DELETE FROM embeddings WHERE span_id = ?", (span_id,))
         return deleted_ids
 
-    def delete_for_plugin_derived_views(self, plugin_id: str) -> tuple[str, ...]:
-        """Delete derived-view embeddings authored by `plugin_id` and return deleted IDs."""
+    def delete_for_plugin_derived_views(
+        self, plugin_id: str, *, plugin_version: str | None = None
+    ) -> tuple[str, ...]:
+        """Delete derived-view embeddings authored by `plugin_id` via indexed lookup."""
         require_identifier(plugin_id, "plugin_id")
-        escaped = plugin_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        id_pattern = f"%:dv:{escaped}:%"
-        meta_pattern = f"%{escaped}%"
         with self._connections.transaction() as connection:
             rows = connection.execute(
                 """
                 SELECT embedding_id, metadata_json
                 FROM embeddings
-                WHERE span_id || '' != ''
-                  AND (
-                    embedding_id LIKE ? ESCAPE '\\'
-                    OR metadata_json LIKE ? ESCAPE '\\'
-                  )
+                WHERE plugin_id = ?
                 ORDER BY embedding_id ASC
                 """,
-                (id_pattern, meta_pattern),
+                (plugin_id,),
             ).fetchall()
             matched_ids: list[str] = []
             for row in rows:
-                emb_id = row_text(row, "embedding_id")
-                raw_meta = row_text(row, "metadata_json")
-                is_match = False
-                if ":dv:" in emb_id:
-                    tail = emb_id.split(":dv:", 1)[1]
-                    if ":" in tail and tail.rsplit(":", 1)[0] == plugin_id:
-                        is_match = True
-                if not is_match and raw_meta:
-                    try:
-                        decoded = json.loads(raw_meta)
-                    except ValueError:
-                        decoded = None
-                    if isinstance(decoded, dict) and decoded.get("plugin_id") == plugin_id:
-                        is_match = True
-                if is_match:
-                    matched_ids.append(emb_id)
+                if plugin_version is not None:
+                    row_ver = _embedding_plugin_version(row_text(row, "metadata_json"))
+                    if row_ver is not None and row_ver != plugin_version:
+                        continue
+                matched_ids.append(row_text(row, "embedding_id"))
+            if matched_ids:
+                for batch, placeholders in batched_ids(matched_ids):
+                    connection.execute(
+                        f"DELETE FROM embeddings WHERE embedding_id IN ({placeholders})",
+                        tuple(batch),
+                    )
+        return tuple(matched_ids)
+
+    def delete_for_span_plugins(self, span_plugins: Sequence[tuple[str, str]]) -> tuple[str, ...]:
+        """Delete derived-view embeddings matching `(span_id, plugin_id)` pairs."""
+        if not span_plugins:
+            return ()
+        pairs = set(span_plugins)
+        span_ids = sorted({span_id for span_id, _pid in pairs})
+        matched_ids: list[str] = []
+        with self._connections.transaction() as connection:
+            for batch, placeholders in batched_ids(span_ids):
+                rows = connection.execute(
+                    f"""
+                    SELECT embedding_id, span_id, plugin_id
+                    FROM embeddings
+                    WHERE span_id IN ({placeholders}) AND plugin_id IS NOT NULL
+                    """,
+                    tuple(batch),
+                ).fetchall()
+                for row in rows:
+                    sid = row_text(row, "span_id")
+                    pid = optional_row_text(row, "plugin_id")
+                    if pid is not None and (sid, pid) in pairs:
+                        matched_ids.append(row_text(row, "embedding_id"))
+            matched_ids = sorted(set(matched_ids))
             if matched_ids:
                 for batch, placeholders in batched_ids(matched_ids):
                     connection.execute(
@@ -221,7 +285,8 @@ class EmbeddingProjectionStore:
                 """
                 SELECT embedding_id, span_id, model_id, space_id, task,
                        dimension, vector_blob, content, metadata_json,
-                       memory_type, occurred_at, occurred_end, place_id, created_at_ns
+                       memory_type, occurred_at, occurred_end, place_id,
+                       entity_ids_json, object_part, created_at_ns
                 FROM embeddings
                 ORDER BY created_at_ns ASC, embedding_id ASC
                 """

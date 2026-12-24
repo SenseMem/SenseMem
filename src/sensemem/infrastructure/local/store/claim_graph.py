@@ -22,6 +22,7 @@ from sensemem.plugin_abi import ClaimStatus, ClaimView, json_ready_value
 
 STATUS_RANK: dict[ClaimStatus, int] = {
     "active": 0,
+    "pending_confirmation": 1,
     "contested": 1,
     "retracted": 2,
     "plugin_revoked": 3,
@@ -30,6 +31,7 @@ STATUS_RANK: dict[ClaimStatus, int] = {
 _STATUS_CASE_SQL = (
     "CASE status "
     "WHEN 'active' THEN 0 "
+    "WHEN 'pending_confirmation' THEN 1 "
     "WHEN 'contested' THEN 1 "
     "WHEN 'retracted' THEN 2 "
     "WHEN 'plugin_revoked' THEN 3 "
@@ -38,7 +40,8 @@ _STATUS_CASE_SQL = (
 
 _CLAIM_COLUMNS = (
     "claim_id, kind, subject_id, predicate, object_json, plugin_id, plugin_version, "
-    "confidence, evidence_refs, valid_from_ns, valid_until_ns, known_at_ns, status, epoch"
+    "confidence, evidence_refs, event_time_ns, valid_from_ns, valid_until_ns, "
+    "known_at_ns, status, epoch"
 )
 
 _CJK_RANGE = (
@@ -187,6 +190,7 @@ class PendingClaim:
     valid_from_ns: int
     valid_until_ns: int | None
     known_at_ns: int
+    event_time_ns: int | None = None
     status: ClaimStatus = "active"
     status_reason: str | None = None
     span_id: str | None = None
@@ -219,6 +223,8 @@ class ClaimStatusLogEntry:
 def _parse_status(value: str) -> ClaimStatus:
     if value == "active":
         return "active"
+    if value == "pending_confirmation":
+        return "pending_confirmation"
     if value == "contested":
         return "contested"
     if value == "retracted":
@@ -266,6 +272,7 @@ def _claim_from_row(row: sqlite3.Row) -> ClaimView:
         plugin_version=row_text(row, "plugin_version"),
         confidence=row_float(row, "confidence"),
         evidence_refs=_decode_evidence_refs(row_text(row, "evidence_refs")),
+        event_time_ns=_optional_row_int(row, "event_time_ns"),
         valid_from_ns=row_int(row, "valid_from_ns"),
         valid_until_ns=_optional_row_int(row, "valid_until_ns"),
         known_at_ns=row_int(row, "known_at_ns"),
@@ -431,6 +438,7 @@ class ClaimGraphStore:
                 item.plugin_version,
                 item.confidence,
                 _encode_json(list(item.evidence_refs)),
+                item.event_time_ns,
                 item.valid_from_ns,
                 item.valid_until_ns,
                 item.known_at_ns,
@@ -441,7 +449,7 @@ class ClaimGraphStore:
         ]
         if claim_rows:
             connection.executemany(
-                f"INSERT INTO claims ({_CLAIM_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                f"INSERT INTO claims ({_CLAIM_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 claim_rows,
             )
             span_ref_rows = [
@@ -472,17 +480,33 @@ class ClaimGraphStore:
                     for item in claims
                 ],
             )
-            active_fts_rows = [
-                _fts_row_for_claim(item) for item in claims if item.status == "active"
+            fts_candidates = [
+                item for item in claims if item.status in {"active", "pending_confirmation"}
             ]
-            if active_fts_rows:
-                connection.executemany(
-                    """
-                    INSERT INTO claims_fts (claim_id, span_id, subject_id, predicate, text)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    active_fts_rows,
-                )
+            if fts_candidates:
+                cids = [item.claim_id for item in fts_candidates]
+                rowid_by_cid: dict[str, int] = {}
+                for batch, marks in batched_ids(cids):
+                    for r in connection.execute(
+                        f"SELECT rowid, claim_id FROM claims WHERE claim_id IN ({marks})",
+                        tuple(batch),
+                    ).fetchall():
+                        rowid_by_cid[str(r[1])] = int(r[0])
+                fts_rows = [
+                    (rowid_by_cid[item.claim_id], *_fts_row_for_claim(item))
+                    for item in fts_candidates
+                    if item.claim_id in rowid_by_cid
+                ]
+                if fts_rows:
+                    connection.executemany(
+                        """
+                        INSERT INTO claims_fts (
+                            rowid, claim_id, span_id, subject_id, predicate, text
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        fts_rows,
+                    )
         if edges:
             self._insert_edges_conn(connection, edges)
         return tuple(
@@ -496,6 +520,7 @@ class ClaimGraphStore:
                 plugin_version=item.plugin_version,
                 confidence=item.confidence,
                 evidence_refs=item.evidence_refs,
+                event_time_ns=item.event_time_ns,
                 valid_from_ns=item.valid_from_ns,
                 valid_until_ns=item.valid_until_ns,
                 known_at_ns=item.known_at_ns,
@@ -577,14 +602,52 @@ class ClaimGraphStore:
                     (claim_id, target_status, write_epoch, reason),
                 )
                 changed.append((claim_id, target_status))
-        if changed:
-            changed_ids = [cid for cid, _ in changed]
-            for batch, marks in batched_ids(changed_ids):
-                connection.execute(
-                    f"DELETE FROM claims_fts WHERE claim_id IN ({marks})",
-                    tuple(batch),
-                )
+        if changed and reason != "temporal_supersede":
+            to_delete_fts = [
+                cid
+                for cid, new_status in changed
+                if new_status not in {"contested", "pending_confirmation"}
+            ]
+            for batch, marks in batched_ids(to_delete_fts):
+                rowids = [
+                    (int(r[0]),)
+                    for r in connection.execute(
+                        f"SELECT rowid FROM claims WHERE claim_id IN ({marks})",
+                        tuple(batch),
+                    ).fetchall()
+                ]
+                if rowids:
+                    connection.executemany(
+                        "DELETE FROM claims_fts WHERE rowid = ?",
+                        rowids,
+                    )
         return tuple(changed)
+
+    def close_valid_until(
+        self,
+        claim_ids_and_until: Mapping[str, int],
+        *,
+        connection: sqlite3.Connection | None = None,
+    ) -> None:
+        """Close `valid_until_ns` on superseded claims without shrinking past `valid_from_ns`."""
+        if not claim_ids_and_until:
+            return
+        rows = [
+            (int(until_ns), int(until_ns), cid) for cid, until_ns in claim_ids_and_until.items()
+        ]
+        sql = """
+            UPDATE claims
+            SET valid_until_ns = CASE
+                WHEN ? < valid_from_ns THEN valid_from_ns
+                ELSE ?
+            END
+            WHERE claim_id = ? AND (valid_until_ns IS NULL OR valid_until_ns > valid_from_ns)
+        """
+        if connection is not None:
+            connection.executemany(sql, rows)
+            return
+        with self._connections.transaction() as conn:
+            conn.executemany(sql, rows)
 
     def fetch_claims(
         self,
@@ -895,6 +958,8 @@ class ClaimGraphStore:
     ) -> tuple[ClaimView, ...]:
         by_id: dict[str, ClaimView] = {}
         marks = ", ".join("?" for _ in _CANDIDATE_LINK_PREDICATES)
+        subj_list = sorted(subject_set)
+        subj_marks = ", ".join("?" for _ in subj_list)
         pred_rows = connection.execute(
             f"""
             SELECT {_CLAIM_COLUMNS}
@@ -907,8 +972,9 @@ class ClaimGraphStore:
             f"""
             SELECT {_CLAIM_COLUMNS}
             FROM claims INDEXED BY claims_kind_valid_idx
-            WHERE kind = 'candidate_link' AND status = 'active'
+            WHERE kind = 'candidate_link' AND status = 'active' AND subject_id IN ({subj_marks})
             """,
+            tuple(subj_list),
         ).fetchall()
         for row in (*pred_rows, *kind_rows):
             claim = _claim_from_row(row)
@@ -1215,8 +1281,11 @@ class ClaimGraphStore:
             status=status,
             since_epoch=since_epoch,
         )
+        order_clause = (
+            "ORDER BY epoch, claim_id" if since_epoch is not None else "ORDER BY claim_id"
+        )
         rows = connection.execute(
-            f"SELECT {_CLAIM_COLUMNS} FROM claims {where_sql} ORDER BY claim_id",
+            f"SELECT {_CLAIM_COLUMNS} FROM claims {where_sql} {order_clause}",
             tuple(params),
         ).fetchall()
         return tuple(_claim_from_row(row) for row in rows)
@@ -1263,12 +1332,31 @@ class ClaimGraphStore:
             for row in rows
         ]
 
+    def get_claims_by_ids(
+        self,
+        claim_ids: Sequence[str],
+        *,
+        connection: sqlite3.Connection | None = None,
+    ) -> tuple[ClaimView, ...]:
+        """Fetch claims by primary key without scanning the claims table."""
+        unique_ids = sorted({cid.strip() for cid in claim_ids if cid.strip()})
+        if not unique_ids:
+            return ()
+        marks = ", ".join("?" for _ in unique_ids)
+        sql = f"SELECT {_CLAIM_COLUMNS} FROM claims WHERE claim_id IN ({marks}) ORDER BY claim_id"
+        if connection is not None:
+            rows = connection.execute(sql, tuple(unique_ids)).fetchall()
+            return tuple(_claim_from_row(row) for row in rows)
+        with self._connections.read_transaction() as conn:
+            rows = conn.execute(sql, tuple(unique_ids)).fetchall()
+        return tuple(_claim_from_row(row) for row in rows)
+
     def list_active_identity_claims(
         self,
         *,
         connection: sqlite3.Connection | None = None,
     ) -> tuple[ClaimView, ...]:
-        """Fetch active identity claims (excluding non-merging candidate links)."""
+        """Fetch active identity claims (excluding non-merging candidate links) via indexes."""
         if connection is not None:
             return self._list_active_identity_claims_conn(connection)
         with self._connections.read_transaction() as conn:
@@ -1281,20 +1369,25 @@ class ClaimGraphStore:
         rows = connection.execute(
             f"""
             SELECT {_CLAIM_COLUMNS}
-            FROM claims
-            WHERE status = 'active'
-              AND (
-                kind = 'identity_binding'
-                OR predicate IN (
+            FROM (
+                SELECT {_CLAIM_COLUMNS}
+                FROM claims
+                WHERE status = 'active'
+                  AND kind = 'identity_binding'
+                  AND predicate NOT IN ('candidate_link', 'candidate_same_as')
+                UNION
+                SELECT {_CLAIM_COLUMNS}
+                FROM claims
+                WHERE status = 'active'
+                  AND predicate IN (
                     'same_as',
                     'observed_as',
                     'face_obs',
                     'voice_obs',
                     'face_observed',
                     'voice_observed'
-                )
-              )
-              AND predicate NOT IN ('candidate_link', 'candidate_same_as')
+                  )
+            )
             ORDER BY claim_id
             """
         ).fetchall()
@@ -1369,3 +1462,166 @@ class ClaimGraphStore:
                 (status,),
             ).fetchone()
         return 0 if row is None else row_int(row, "cnt")
+
+    def evidence_refs_exist(
+        self,
+        refs: Sequence[str],
+        *,
+        connection: sqlite3.Connection | None = None,
+    ) -> set[str]:
+        """Return the subset of ``refs`` present in `event_spans`, `evidence_blobs`, or `claims`."""
+        unique = tuple(dict.fromkeys(r for r in refs if r))
+        if not unique:
+            return set()
+        if connection is not None:
+            return self._evidence_refs_exist_conn(connection, unique)
+        with self._connections.read_transaction() as conn:
+            return self._evidence_refs_exist_conn(conn, unique)
+
+    @staticmethod
+    def _classify_evidence_refs(
+        refs: Sequence[str],
+    ) -> tuple[
+        dict[str, list[str]],
+        dict[str, list[str]],
+        dict[str, list[str]],
+        dict[tuple[str, str], list[str]],
+        dict[str, list[str]],
+    ]:
+        span_refs: dict[str, list[str]] = {}
+        blob_refs: dict[str, list[str]] = {}
+        claim_refs: dict[str, list[str]] = {}
+        channel_refs: dict[tuple[str, str], list[str]] = {}
+        untyped_refs: dict[str, list[str]] = {}
+        for ref in refs:
+            if ref.startswith("span:"):
+                span_refs.setdefault(ref[5:], []).append(ref)
+            elif ref.startswith("blob:"):
+                blob_refs.setdefault(ref[5:], []).append(ref)
+            elif ref.startswith("claim:"):
+                claim_refs.setdefault(ref[6:], []).append(ref)
+            elif ":" in ref:
+                left, right = ref.split(":", 1)
+                if left and right:
+                    channel_refs.setdefault((left, right), []).append(ref)
+            else:
+                untyped_refs.setdefault(ref, []).append(ref)
+        return span_refs, blob_refs, claim_refs, channel_refs, untyped_refs
+
+    @staticmethod
+    def _match_table_refs(
+        connection: sqlite3.Connection,
+        mapping: Mapping[str, list[str]],
+        table: str,
+        column: str,
+        *,
+        extra_where: str = "",
+    ) -> tuple[set[str], set[str]]:
+        matched_refs: set[str] = set()
+        matched_keys: set[str] = set()
+        if not mapping:
+            return matched_refs, matched_keys
+        for batch, marks in batched_ids(list(mapping)):
+            rows = connection.execute(
+                f"SELECT {column} FROM {table} WHERE {column} IN ({marks}){extra_where}",
+                tuple(batch),
+            ).fetchall()
+            for row in rows:
+                key = row_text(row, column)
+                matched_keys.add(key)
+                matched_refs.update(mapping[key])
+        return matched_refs, matched_keys
+
+    @staticmethod
+    def _match_channel_refs(
+        connection: sqlite3.Connection,
+        channel_refs: Mapping[tuple[str, str], list[str]],
+    ) -> set[str]:
+        if not channel_refs:
+            return set()
+        span_ids = list({sid for sid, _ in channel_refs})
+        valid_pairs: set[tuple[str, str]] = set()
+        for batch, marks in batched_ids(span_ids):
+            for sql in (
+                f"SELECT span_id, channel_id FROM span_blobs WHERE span_id IN ({marks})",
+                f"SELECT span_id, channel_id FROM channel_rollups WHERE span_id IN ({marks})",
+            ):
+                for row in connection.execute(sql, tuple(batch)).fetchall():
+                    valid_pairs.add((row_text(row, "span_id"), row_text(row, "channel_id")))
+        found: set[str] = set()
+        for pair, orig_list in channel_refs.items():
+            if pair in valid_pairs:
+                found.update(orig_list)
+        return found
+
+    @classmethod
+    def _evidence_refs_exist_conn(
+        cls,
+        connection: sqlite3.Connection,
+        refs: Sequence[str],
+    ) -> set[str]:
+        span_refs, blob_refs, claim_refs, channel_refs, untyped_refs = cls._classify_evidence_refs(
+            refs
+        )
+        found_refs: set[str] = set()
+        for mapping, table, column, extra_where in (
+            (span_refs, "event_spans", "span_id", ""),
+            (blob_refs, "evidence_blobs", "blob_id", ""),
+            (claim_refs, "claims", "claim_id", " AND status = 'active'"),
+        ):
+            hits, _ = cls._match_table_refs(
+                connection, mapping, table, column, extra_where=extra_where
+            )
+            found_refs.update(hits)
+        found_refs.update(cls._match_channel_refs(connection, channel_refs))
+
+        remaining = dict(untyped_refs)
+        for table, column, extra_where in (
+            ("event_spans", "span_id", ""),
+            ("evidence_blobs", "blob_id", ""),
+            ("claims", "claim_id", " AND status = 'active'"),
+        ):
+            if not remaining:
+                break
+            hits, hit_keys = cls._match_table_refs(
+                connection, remaining, table, column, extra_where=extra_where
+            )
+            found_refs.update(hits)
+            for key in hit_keys:
+                remaining.pop(key, None)
+        return found_refs
+
+    def fetch_latest_prior_place_claim(
+        self,
+        span_id: str,
+        mono_start_ns: int,
+        *,
+        connection: sqlite3.Connection | None = None,
+    ) -> ClaimView | None:
+        """Return the most recent active Place claim at or before ``mono_start_ns``."""
+        if connection is not None:
+            return self._fetch_latest_prior_place_claim_conn(connection, span_id, mono_start_ns)
+        with self._connections.read_transaction() as conn:
+            return self._fetch_latest_prior_place_claim_conn(conn, span_id, mono_start_ns)
+
+    @staticmethod
+    def _fetch_latest_prior_place_claim_conn(
+        connection: sqlite3.Connection,
+        span_id: str,
+        mono_start_ns: int,
+    ) -> ClaimView | None:
+        row = connection.execute(
+            f"""
+            SELECT {_CLAIM_COLUMNS}
+            FROM claims
+            WHERE kind = 'context_primitive'
+              AND status = 'active'
+              AND predicate IN ('Place', 'place', 'context.place', 'at_place', 'location')
+              AND subject_id != ?
+              AND valid_from_ns <= ?
+            ORDER BY valid_from_ns DESC, known_at_ns DESC, claim_id DESC
+            LIMIT 1
+            """,
+            (span_id, mono_start_ns),
+        ).fetchone()
+        return None if row is None else _claim_from_row(row)

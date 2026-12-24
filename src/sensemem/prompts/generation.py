@@ -81,6 +81,15 @@ One chunk supplies no discernible activity or supported completion:
 ```
 """
 UNKNOWN_ANSWER = "I don't know based on the available memories."
+
+
+def with_reference_time_line(question: str, reference_time: str) -> str:
+    """Append the reference timestamp line to a question outside the kernel."""
+    stripped = question.strip()
+    ref_line = f"Reference time: {reference_time}"
+    return f"{stripped}\n{ref_line}" if stripped else ref_line
+
+
 # Use the same opaque marker in the policy and refusal decoder, independently of answer
 # language. Keeping it equal to ``[AbstentionReason.INSUFFICIENT_EVIDENCE.value]`` keeps the
 # instruction and the meter aligned without importing runtime types into pure prompts.

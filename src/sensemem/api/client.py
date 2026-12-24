@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 from typing import TypeAlias
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
-from sensemem.exceptions import StorageError
+from sensemem.exceptions import StorageError, ValidationError
 
 JsonDocument: TypeAlias = dict[str, object]
 
@@ -23,6 +24,13 @@ class RemoteFailure(Exception):
 def request_json(
     url: str, method: str, path: str, body: JsonDocument | None, timeout: float
 ) -> JsonDocument:
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValidationError(
+            "SenseMem owner URL must use http:// or https:// with a host",
+            reason="input_invalid",
+            stage="request",
+        )
     payload = None if body is None else json.dumps(body).encode("utf-8")
     headers = {"Accept": "application/json"}
     if payload is not None:

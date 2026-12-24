@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
+import re
+import tempfile
+import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -11,6 +16,7 @@ from typing import Protocol, runtime_checkable
 import numpy as np
 from numpy.typing import NDArray
 
+from sensemem.content import AssetRef
 from sensemem.exceptions import ValidationError
 from sensemem.plugin_abi import (
     ChannelSlice,
@@ -21,6 +27,7 @@ from sensemem.plugin_abi import (
     PluginOutput,
     TriggerTier,
 )
+from sensemem.types import Modality
 
 FaceDetector = Callable[[PluginInput], Sequence[Mapping[str, object]]]
 AssetResolver = Callable[[PluginInput], Sequence[object]]
@@ -52,21 +59,55 @@ class _FaceAnalyzeCallable(Protocol):
     def analyze(self, assets: Sequence[object]) -> Sequence[object]: ...
 
 
-@dataclass(frozen=True, slots=True)
-class _SliceAsset:
-    """Lightweight structural asset descriptor constructed from a ChannelSlice."""
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
-    id: str
-    media_type: str
-    modality: str
-    path: Path | None = None
+
+def _image_suffix(media_type: str) -> str:
+    lower = media_type.lower()
+    if "png" in lower:
+        return ".png"
+    if "webp" in lower:
+        return ".webp"
+    if "bmp" in lower:
+        return ".bmp"
+    return ".jpg"
+
+
+def _build_asset_ref(
+    asset_id: str,
+    *,
+    media_type: str,
+    modality: Modality,
+    path: Path | None = None,
+) -> AssetRef:
+    prefix = "video/" if modality is Modality.VIDEO else "image/"
+    resolved_mt = media_type if media_type.lower().startswith(prefix) else f"{prefix}jpeg"
+    if modality is Modality.VIDEO and not media_type.lower().startswith("video/"):
+        resolved_mt = "video/mp4"
     size_bytes: int | None = None
     sha256: str | None = None
-    name: str | None = None
+    if path is not None and path.is_file():
+        digest = hashlib.sha256()
+        total = 0
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65_536), b""):
+                total += len(chunk)
+                digest.update(chunk)
+        size_bytes = total
+        sha256 = digest.hexdigest()
+    return AssetRef(
+        id=asset_id,
+        modality=modality,
+        media_type=resolved_mt,
+        size_bytes=size_bytes,
+        sha256=sha256,
+        path=path,
+    )
 
-    @property
-    def is_resolved(self) -> bool:
-        return self.path is not None
+
+def _is_strict_face_backend(backend: object) -> bool:
+    caps = getattr(backend, "face_capabilities", None)
+    return isinstance(caps, frozenset) and any(isinstance(item, Modality) for item in caps)
 
 
 @dataclass(slots=True)
@@ -79,7 +120,7 @@ class _FaceMatchBucket:
     track_id: str | None = None
 
 
-_DEFAULT_TIERS: frozenset[TriggerTier] = frozenset({"seal_time", "idle_backfill", "lazy_read_time"})
+_DEFAULT_TIERS: frozenset[TriggerTier] = frozenset({"idle_backfill", "lazy_read_time"})
 
 
 def _normalize_vector(values: Sequence[object], *, label: str) -> NDArray[np.float64]:
@@ -198,10 +239,12 @@ def _rollup_asset_hints(
 def _extract_face_assets(
     plugin_input: PluginInput,
     asset_resolver: AssetResolver | None,
+    stack: ExitStack,
 ) -> tuple[object, ...]:
     if asset_resolver is not None:
         return tuple(asset_resolver(plugin_input))
     assets: list[object] = []
+    tmp_dir: Path | None = None
     for channel_id, sl in plugin_input.channel_slices.items():
         if not _is_face_slice(channel_id, sl):
             continue
@@ -209,21 +252,40 @@ def _extract_face_assets(
         if explicit:
             assets.extend(explicit)
             continue
-        modality = "video" if sl.media_type.startswith("video/") else "image"
+        modality = Modality.VIDEO if sl.media_type.startswith("video/") else Modality.IMAGE
         if sl.blob_ids:
             assets.extend(
-                _SliceAsset(
-                    id=bid,
+                _build_asset_ref(
+                    bid,
                     media_type=sl.media_type,
                     modality=modality,
                     path=path_map.get(bid, fallback_path),
                 )
                 for bid in sl.blob_ids
             )
+        elif (
+            sl.media_type.startswith("image/")
+            and sl.sample_count == 0
+            and sl.samples_bytes
+            and fallback_path is None
+        ):
+            if tmp_dir is None:
+                tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="sm_face_")))
+            safe = _SAFE_FILENAME_RE.sub("_", f"{plugin_input.span_id}_{channel_id}").strip("_")
+            img_path = tmp_dir / f"{safe or 'frame'}{_image_suffix(sl.media_type)}"
+            img_path.write_bytes(sl.samples_bytes)
+            assets.append(
+                _build_asset_ref(
+                    f"{plugin_input.span_id}:{channel_id}",
+                    media_type=sl.media_type,
+                    modality=Modality.IMAGE,
+                    path=img_path,
+                )
+            )
         elif sl.sample_count > 0 or sl.rollup is not None or fallback_path is not None:
             assets.append(
-                _SliceAsset(
-                    id=f"{plugin_input.span_id}:{channel_id}",
+                _build_asset_ref(
+                    f"{plugin_input.span_id}:{channel_id}",
                     media_type=sl.media_type,
                     modality=modality,
                     path=fallback_path,
@@ -322,6 +384,7 @@ class FacePlugin:
         owns_backend: bool = False,
         similarity_threshold: float = 0.6,
         open_set_clustering: bool = False,
+        camera_fov_deg: float = 90.0,
         embedding_space_id: str | None = None,
         version: str = "1.0.0",
         trigger_tiers: frozenset[TriggerTier] = _DEFAULT_TIERS,
@@ -362,12 +425,23 @@ class FacePlugin:
         self._owns_backend = bool(owns_backend)
         self._similarity_threshold = float(similarity_threshold)
         self._open_set_clustering = bool(open_set_clustering)
+        self._camera_fov_deg = float(camera_fov_deg)
+        self._cluster_lock = threading.RLock()
         self._open_set_centroids: list[NDArray[np.float64]] = []
         self._open_set_counts: list[int] = []
 
     @property
     def manifest(self) -> PluginManifest:
         return self._manifest
+
+    def __getstate__(self) -> dict[str, object]:
+        state = dict(self.__dict__)
+        state.pop("_cluster_lock", None)
+        return state
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        self.__dict__.update(state)
+        self._cluster_lock = threading.RLock()
 
     def process(self, tier: TriggerTier, plugin_input: PluginInput) -> PluginOutput:
         del tier
@@ -408,27 +482,28 @@ class FacePlugin:
             return matched
         if not self._open_set_clustering:
             return ("unknown_face", 0.0)
-        best_idx = -1
-        best_sim = -1.0
-        for idx, centroid in enumerate(self._open_set_centroids):
-            if centroid.shape == unit_vec.shape:
-                sim = float(np.dot(unit_vec, centroid))
-                if sim > best_sim:
-                    best_sim = sim
-                    best_idx = idx
-        if best_idx >= 0 and best_sim >= self._similarity_threshold:
-            weight = max(0.1, float(quality))
-            prev_n = self._open_set_counts[best_idx]
-            updated = self._open_set_centroids[best_idx] * prev_n + unit_vec * weight
-            norm = float(np.linalg.norm(updated))
-            if norm > 0.0:
-                self._open_set_centroids[best_idx] = updated / norm
-            self._open_set_counts[best_idx] = prev_n + 1
-            return (f"face_cluster_{best_idx}", best_sim)
-        new_idx = len(self._open_set_centroids)
-        self._open_set_centroids.append(unit_vec.copy())
-        self._open_set_counts.append(1)
-        return (f"face_cluster_{new_idx}", 1.0)
+        with self._cluster_lock:
+            best_idx = -1
+            best_sim = -1.0
+            for idx, centroid in enumerate(self._open_set_centroids):
+                if centroid.shape == unit_vec.shape:
+                    sim = float(np.dot(unit_vec, centroid))
+                    if sim > best_sim:
+                        best_sim = sim
+                        best_idx = idx
+            if best_idx >= 0 and best_sim >= self._similarity_threshold:
+                weight = max(0.1, float(quality))
+                prev_n = self._open_set_counts[best_idx]
+                updated = self._open_set_centroids[best_idx] * prev_n + unit_vec * weight
+                norm = float(np.linalg.norm(updated))
+                if norm > 0.0:
+                    self._open_set_centroids[best_idx] = updated / norm
+                self._open_set_counts[best_idx] = prev_n + 1
+                return (f"face_cluster_{best_idx}", best_sim)
+            new_idx = len(self._open_set_centroids)
+            self._open_set_centroids.append(unit_vec.copy())
+            self._open_set_counts.append(1)
+            return (f"face_cluster_{new_idx}", 1.0)
 
     def _match_gallery(self, unit_vec: NDArray[np.float64]) -> tuple[str, float] | None:
         if not self._gallery:
@@ -506,15 +581,20 @@ class FacePlugin:
         if unit is None:
             return
         matched = self._match_gallery(unit)
-        if matched is None:
-            return
-        entity_id, sim = matched
         det_conf = _unit_float(item.get("confidence"), 1.0)
+        if matched is None:
+            if not self._open_set_clustering:
+                return
+            cluster_id, cluster_sim = self.match_or_cluster(unit.tolist(), quality=det_conf)
+            if cluster_id == "unknown_face":
+                return
+            matched = (cluster_id, max(0.0, min(1.0, cluster_sim)))
+        entity_id, sim = matched
         self._record_hit(
             entity_id,
             max(0.0, min(1.0, sim * det_conf)),
             refs,
-            "embedding",
+            "embedding" if not entity_id.startswith("face_cluster_") else "open_set_cluster",
             matches,
             mouth_activity=mouth_activity,
             bbox=bbox,
@@ -540,7 +620,11 @@ class FacePlugin:
         )
         if raw_vec is not None:
             rec["embedding"] = raw_vec
-        if "entity_id" not in rec and not self._gallery:
+        if (
+            "entity_id" not in rec
+            and not self._gallery
+            and not (self._open_set_clustering and raw_vec is not None)
+        ):
             face_label = getattr(face, "face_label", None)
             if isinstance(face_label, str) and face_label.strip():
                 rec["entity_id"] = face_label.strip()
@@ -566,19 +650,27 @@ class FacePlugin:
         matches: dict[str, _FaceMatchBucket],
     ) -> None:
         assert self._backend is not None
-        assets = _extract_face_assets(plugin_input, self._asset_resolver)
-        if not assets:
-            return
-        for analysis in self._backend.analyze(assets):
-            if isinstance(analysis, Mapping):
-                self._record_mapping(analysis, allowed, fallback_refs, matches)
-                continue
-            faces = getattr(analysis, "faces", None)
-            if isinstance(faces, Iterable) and not isinstance(faces, str | bytes | bytearray):
-                for face in faces:
-                    self._record_face_object(face, allowed, fallback_refs, matches)
-            else:
-                self._record_face_object(analysis, allowed, fallback_refs, matches)
+        with ExitStack() as stack:
+            assets = _extract_face_assets(plugin_input, self._asset_resolver, stack)
+            if _is_strict_face_backend(self._backend):
+                assets = tuple(
+                    asset for asset in assets if isinstance(asset, AssetRef) and asset.is_resolved
+                )
+                if not assets:
+                    self._extract_from_slices(plugin_input, allowed, matches)
+                    return
+            if not assets:
+                return
+            for analysis in self._backend.analyze(assets):
+                if isinstance(analysis, Mapping):
+                    self._record_mapping(analysis, allowed, fallback_refs, matches)
+                    continue
+                faces = getattr(analysis, "faces", None)
+                if isinstance(faces, Iterable) and not isinstance(faces, str | bytes | bytearray):
+                    for face in faces:
+                        self._record_face_object(face, allowed, fallback_refs, matches)
+                else:
+                    self._record_face_object(analysis, allowed, fallback_refs, matches)
 
     def _match_vector_and_record(
         self,
@@ -592,6 +684,13 @@ class FacePlugin:
         matched = self._match_gallery(unit)
         if matched is not None:
             self._record_hit(matched[0], matched[1], refs, "embedding", matches)
+            return
+        if self._open_set_clustering:
+            cluster_id, sim = self.match_or_cluster(unit.tolist())
+            if cluster_id != "unknown_face":
+                self._record_hit(
+                    cluster_id, max(0.0, min(1.0, sim)), refs, "open_set_cluster", matches
+                )
 
     def _extract_from_slices(
         self,
@@ -636,6 +735,12 @@ class FacePlugin:
                 obj["mouth_activity"] = round(max(bucket.mouth_activities), 4)
             if bucket.bbox is not None:
                 obj["bbox"] = [round(v, 4) for v in bucket.bbox]
+                # OpenCVFaceAnalyzer emits normalized (x, y, width, height) boxes.
+                center_x = bucket.bbox[0] + 0.5 * bucket.bbox[2]
+                if 0.0 <= center_x <= 1.0:
+                    # +azimuth is counter-clockwise (left of boresight), matching MicArrayGeometry.
+                    obj["visual_azimuth_deg"] = round((0.5 - center_x) * self._camera_fov_deg, 2)
+            obj["quality"] = confidence
             if bucket.track_id is not None:
                 obj["track_id"] = bucket.track_id
             claims.append(

@@ -13,9 +13,7 @@ from typing import Protocol, runtime_checkable
 from sensemem._resources import Closable, present_resources, unique_resources
 from sensemem._validation import nonempty_text, positive_int
 from sensemem.capabilities import MemoryCapabilities
-from sensemem.content import DerivedViewKind
-from sensemem.exceptions import ModelError, ValidationError
-from sensemem.kernel.content import PreparedContent, is_derived_only_text, prepared_modalities
+from sensemem.exceptions import ValidationError
 from sensemem.models.base import (
     EmbeddingBackend,
     FaceBackend,
@@ -33,8 +31,6 @@ from sensemem.types import Modality
 _NO_TRANSCRIPTION_SPACE = "none:asr-v1"
 _NO_FACE_SPACE = "none:face-v1"
 _NO_EMBEDDING_SPACE = "none:embed-v1"
-SPEECH_VIEW_KINDS: frozenset[DerivedViewKind] = frozenset({"audio_transcript", "speech_identities"})
-VISUAL_VIEW_KINDS: frozenset[DerivedViewKind] = frozenset({"visual_description", "facts"})
 
 
 @runtime_checkable
@@ -54,38 +50,6 @@ def generation_model_name(backend: object) -> str | None:
     if isinstance(backend, _NamedGenerationBackend) and isinstance(backend.generation_model, str):
         return backend.generation_model
     return None
-
-
-def fallback_unsupported(
-    prepared: PreparedContent,
-    supported: frozenset[Modality],
-    operation: str,
-    *,
-    rescuable: frozenset[Modality] = frozenset(),
-) -> frozenset[Modality]:
-    unsupported = prepared_modalities(prepared) - supported
-    view_kinds = {view.kind for view in prepared.derived_views}
-    fallback = {Modality.AUDIO}
-    if any(asset.transcript is not None for asset in prepared.assets) or (
-        view_kinds & SPEECH_VIEW_KINDS
-    ):
-        fallback.add(Modality.VIDEO)
-    if prepared.visual_description or (view_kinds & VISUAL_VIEW_KINDS):
-        fallback.update((Modality.IMAGE, Modality.VIDEO))
-    # Before derived text exists, callers name modalities their configured perception can read.
-    fallback.update(rescuable)
-    fatal = set(unsupported - fallback)
-    if Modality.TEXT not in supported:
-        fatal.update(unsupported & fallback)
-    if fatal == {Modality.TEXT} and is_derived_only_text(prepared):
-        fatal.clear()
-    if fatal:
-        names = ", ".join(sorted(modality.value for modality in fatal))
-        raise ModelError(
-            f"configured {operation} model does not support: {names}",
-            reason="unsupported_modality",
-        )
-    return unsupported
 
 
 def _transcription_contract(

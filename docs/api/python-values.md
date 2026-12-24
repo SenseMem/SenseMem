@@ -31,11 +31,11 @@ Look up the fields returned by memory and microkernel operations and the values 
 | `EventSpan` | `span_id`, `stream_id`, `mono_start_ns`, `mono_end_ns`, `wall_start_ns`, `wall_end_ns`, `retention_tier`, `consolidated`, `created_at_ns`, `blob_ids` |
 | `ClockReport` | `stream_id`, `max_mono_ns`, `watermark_ns`, `clock_jumps`, `late_frames` |
 | `EvidenceFlushReport` | `sensor_chunks_committed`, `blobs_committed`, `durable_watermarks_ns` |
-| `ClaimView` (`Claim`) | `claim_id`, `kind`, `subject_id`, `predicate`, `object_value`, `plugin_id`, `plugin_version`, `confidence`, `evidence_refs`, `valid_from_ns`, `valid_until_ns`, `known_at_ns`, `status`, `epoch` |
-| `ClaimDraft` | `kind`, `subject_id`, `predicate`, `object_value`, `confidence`, `evidence_refs`, `valid_from_ns`, `valid_until_ns`, `depends_on` |
+| `ClaimView` (`Claim`) | `claim_id`, `kind`, `subject_id`, `predicate`, `object_value`, `plugin_id`, `plugin_version`, `confidence`, `evidence_refs`, `event_time_ns`, `valid_from_ns`, `valid_until_ns`, `known_at_ns`, `status`, `epoch` |
+| `ClaimDraft` | `kind`, `subject_id`, `predicate`, `object_value`, `confidence`, `evidence_refs`, `event_time_ns`, `valid_from_ns`, `valid_until_ns`, `depends_on` |
 | `ReduceStats` | `keys_reduced`, `clusters_reduced`, `claims_read`, `epoch` |
 | `RevocationReport` | `revoked_claim_ids`, `contested_claim_ids`, `retracted_claim_ids`, `reduce_stats` |
-| `AssociativeQuery` | `text`, `embedding`, `mono_from_ns`, `mono_until_ns`, `place`, `trajectory`, `activity`, `co_present_entities`, `entity_ids`, `limit` |
+| `AssociativeQuery` | `text`, `embedding`, `mono_from_ns`, `mono_until_ns`, `place`, `trajectory`, `activity`, `co_present_entities`, `entity_ids`, `limit`, `max_tier`, `deadline_ms`, `include_history`, `valid_at_ns` |
 | `RecallHit` | `span_id`, `score`, `matched_axes`, `evidence_refs`, `summary` |
 | `SalienceSnapshot` | `span_id`, `initial_surprise`, `boost_score`, `access_count`, `salience`, `pinned`, `updated_at_ns` |
 | `BackfillReport` | `executed`, `succeeded`, `failed`, `preempted`, `remaining`, `budget_exhausted` |
@@ -58,9 +58,7 @@ Look up the fields returned by memory and microkernel operations and the values 
 | `SpatialContext` | `frame_id`, `anchor`, `x`, `y`, `z`, `orientation_xyzw`, `position_uncertainty_m` |
 | `ObservationContext` | `basis`, `source_id`, `confidence`, `valid_from`, `valid_until`, `spatial`, `place_id` |
 | `RetrievalScope` | `valid_at`, `known_at`, `near`, `radius_m`, `place_id`, `identity_id` |
-| `SpeakerSegment` | `asset_id`, `start_ms`, `end_ms`, `text`, `speaker_id`, `speaker_name`, `identity_score` |
 | `SpeakerName` | `speaker_label`, `name` |
-| `FaceObservation` | `asset_id`, `bounding_box`, `identity_id`, `identity_name`, `identity_score`, `observed_at_ms`, `track_id`, `mouth_activity` |
 | `VisualDescription` | `text`, `facts`, `speaker_names` |
 
 ## Composition values
@@ -68,7 +66,7 @@ Look up the fields returned by memory and microkernel operations and the values 
 | Value | Fields |
 | --- | --- |
 | `EmbeddingRoute` | exact `modalities`, `max_assets_per_modality=None` |
-| `MemorySettings` | `index_quantization`, `retrieval_mode`, `minimum_relevance`, `ambiguity_margin`, `evidence_budget_chars`, `decay_half_life_days`, `writeback`, `access_reinforcement`, `progressive_zoom`, `device_profile` (`DeviceProfile \| DeviceProfileConfig`, default `"edge_host"`), `enable_default_plugins`, `auto_span_segmentation`, `redact_biometrics_for_remote` (default `True`) |
+| `MemorySettings` | `index_quantization`, `retrieval_mode`, `minimum_relevance`, `ambiguity_margin`, `evidence_budget_chars`, `decay_half_life_days`, `writeback`, `access_reinforcement`, `progressive_zoom`, `device_profile` (`DeviceProfile \| DeviceProfileConfig`, default `"edge_host"`), `enable_default_plugins` (default `False`), `auto_span_segmentation`, `redact_biometrics_for_remote` (default `True`) |
 | `MemorySpec` | `data_dir`, `embedding`, `embedding_routes`, `generation`, `reranking`, `vision`, `speech`, `face`, `stream_plugins`, `read_policies`, `plugins`, `device_profile` (`DeviceProfile \| DeviceProfileConfig \| None`), `settings` |
 | `MemoryCapabilities` | `embedding`, `embedding_model`, `embedding_space`, `embedding_dimension`, `embedding_routes`, `embedding_spaces`, `generation`, `generation_routes`, `transcription`, `vision`, `face`, `reranking`, `reranking_model`, `generation_model`, `transcription_space`, `vision_model`, `face_model`, `speaker_recognition`, `dynamic_capabilities`; `operations` property, `supports_embedding(modalities, assets_per_modality=1)`, `supports_generation(modalities)` and `document()` |
 
@@ -96,12 +94,12 @@ Look up the fields returned by memory and microkernel operations and the values 
 | `SpatialAnchor` | `observer`, `subject` |
 | `TriggerTier` (literal alias) | `hot_path`, `seal_time`, `idle_backfill`, `lazy_read_time` |
 | `IsolationMode` (literal alias) | `inline`, `thread`, `process` |
-| `PluginRole` (literal alias) | `stream`, `read_policy`, `embedding`, `generation` |
+| `PluginRole` (literal alias) | `stream`, `agent_tool`, `policy`, `read_policy`, `embedding`, `generation` |
 | `DeviceProfile` (literal alias) | `glasses`, `mobile`, `edge_host` (`DEFAULT_DEVICE_PROFILE = "edge_host"`) |
 | `BackpressurePolicy` (literal alias) | `drop_oldest`, `drop_non_keyframe`, `spill_wal`, `reject` |
 | `ConflictPolicyTier` (literal alias) | `evolvable_single`, `multi_valued`, `conservative_identity` |
 | `BreakerStatus` (literal alias) | `closed`, `open`, `half_open` |
-| `ClaimStatus` (literal alias) | `active`, `contested`, `retracted`, `plugin_revoked` |
+| `ClaimStatus` (literal alias) | `active`, `contested`, `pending_confirmation`, `retracted`, `plugin_revoked` |
 
 ## Memory capabilities
 
@@ -128,10 +126,17 @@ The supported names exported by `sensemem` (`sensemem.__all__`) are:
 | `Memory` | `Memory`, `AsyncMemory` |
 | Composition | `MemorySpec`, `MemoryComposition`, `MemorySettings`, `MemoryPlugins`, `PluginConfig`, `PluginFactory`, `build_memory_composition` |
 | Microkernel ABI | `DEFAULT_DEVICE_PROFILE`, `AssociativeQuery`, `BackfillReport`, `BackpressurePolicy`, `BreakerSnapshot`, `BreakerStatus`, `ChannelSlice`, `Claim`, `ClaimDraft`, `ClaimStatus`, `ClaimView`, `ClockReport`, `ConflictPolicyTier`, `DeviceProfile`, `DeviceProfileConfig`, `EmbeddingPlugin`, `EventSpan`, `EvidenceFlushReport`, `GenerationPlugin`, `IsolationMode`, `OmniPlugin`, `PluginDerivedView`, `PluginExecutionResult`, `PluginInput`, `PluginManifest`, `PluginOutput`, `PluginRole`, `ReadCandidate`, `ReadContext`, `ReadPolicyPlugin`, `ReadProposal`, `RecallHit`, `ReduceStats`, `RetentionOutcome`, `RevocationReport`, `RuntimePlugin`, `SalienceSnapshot`, `StreamFrame`, `TriggerTier`, `validate_plugin_output` |
-| Built-in & backend plugins | `ASRPlugin`, `CrossModalIdentityPlugin`, `EmbeddingBackendPlugin`, `FacePlugin`, `GenerationBackendPlugin`, `GroundingPlugin`, `MCPCapabilityDiscovery`, `MCPPluginAdapter`, `MCPToolDescriptor`, `OCRPlugin`, `RerankerReadPolicyPlugin`, `VisionCaptionPlugin`, `VisualSurprisePlugin`, `VoiceprintPlugin`, `default_builtin_plugins` |
+| Built-in & backend plugins | `ASRPlugin`, `AdaptiveSpanCutterPolicyPlugin`, `AgenticIdentityPlugin`, `BLCICMRConsolidationPlugin`, `DoAPlugin`, `EmbeddingBackendPlugin`, `FacePlugin`, `GenerationBackendPlugin`, `GroundingPlugin`, `MCPCapabilityDiscovery`, `MCPPluginAdapter`, `MCPToolDescriptor`, `OCRPlugin`, `PhaseVoIGatePolicyPlugin`, `PredicateTieredConflictPolicyPlugin`, `RerankerReadPolicyPlugin`, `SalienceKVPagerPolicyPlugin`, `VisionCaptionPlugin`, `VisualSurprisePlugin`, `VoiceprintPlugin`, `default_builtin_plugins` |
 | Tools and agents | `Tool`, `RegisteredTool`, `ToolDefinition`, `ToolCall`, `ToolResult`, `ToolError`, `ToolRegistry`, `AgentBackend`, `AgentStep`, `AgentTurn`, `AgentResult`, `AgentRunner`, `OpenAIAgent` |
-| Content and records | `ContentAtom`, `ContentInput`, `ContentPart`, `DerivedView`, `Blob`, `AssetRef`, `MemoryRecord`, `SearchHit`, `AnswerResult`, `AnswerChunk`, `Page`, `ObservationContext`, `RetrievalScope`, `SpatialContext`, `SpeakerSegment`, `SpeakerName`, `FaceObservation`, `VisualDescription`, `SpeechTurn`, `SpeakerEmbedding`, `SpeechAnalysis`, `FaceEmbedding`, `FaceAnalysis`, `MemoryCapabilities`, `PendingCapture`, `SearchResult`, `RetrievalTrace`, `RetrievalCandidateTrace`, `VisualRetrievalMatch`, `TimelineEntry`, `LiveWindowSnapshot`, `ZoomResult`, `EntityState`, `EntityMergeRecord`, `EntityMergeResult`, `EntityRelation`, `IdentityMatch`, `BoundaryDecision`, `CompactionReport`, `EventChunk`, `EventObservation`, `EventSegment`, `RetentionPolicy`, `RetentionReport`, `EvidenceOperationOutcome`, `operate_over_hits`, `ProceduralSkill`, `BeliefRevision`, `EvolutionReport`, `SpeculativeRecallSnapshot` |
+| Content and records | `ContentAtom`, `ContentInput`, `ContentPart`, `DerivedView`, `Blob`, `AssetRef`, `MemoryRecord`, `SearchHit`, `AnswerResult`, `AnswerChunk`, `Page`, `ObservationContext`, `RetrievalScope`, `SpatialContext`, `SpeakerName`, `VisualDescription`, `SpeechTurn`, `SpeakerEmbedding`, `SpeechAnalysis`, `FaceEmbedding`, `FaceAnalysis`, `MemoryCapabilities`, `PendingCapture`, `SearchResult`, `RetrievalTrace`, `RetrievalCandidateTrace`, `VisualRetrievalMatch`, `TimelineEntry`, `LiveWindowSnapshot`, `ZoomResult`, `EntityState`, `EntityMergeRecord`, `EntityMergeResult`, `EntityRelation`, `IdentityMatch`, `BoundaryDecision`, `CompactionReport`, `EventChunk`, `EventObservation`, `EventSegment`, `RetentionPolicy`, `RetentionReport`, `EvidenceOperationOutcome`, `operate_over_hits`, `ProceduralSkill`, `BeliefRevision`, `EvolutionReport`, `SpeculativeRecallSnapshot` |
 | Enums and literal aliases | `AnswerPolicy`, `Modality`, `MemoryCategory`, `EventLevel`, `RetentionTier`, `ZoomResolution`, `SpatialAnchor`, `AbstentionReason`, `IndexQuantization`, `RetrievalMode`, `RetrievalRejection`, `EmbedTask`, `CapabilityKind`, `StreamBackpressurePolicy` |
 | Backend protocols | `EmbeddingBackend`, `EmbeddingRoute`, `RerankingBackend`, `GenerationBackend`, `StreamingGenerationBackend`, `RecallPlanningBackend`, `TranscriptionBackend`, `SpeechBackend`, `VisionDescriptionBackend`, `VisionAnalysisBackend`, `EmbeddingInputSupport`, `MediaSelectionBackend`, `SourceMetadataBackend`, `GenerationMediaBackend`, `GenerationRoutingBackend`, `FaceBackend`, `EventSegmentationBackend`, `ModelInput` |
 | Bundled adapters | `SentenceTransformersEmbedder`, `SentenceTransformersReranker`, `Qwen3VLReranker`, `VLLMReranker`, `OpenAIEmbedder`, `OpenAITranscriber`, `OpenAICompletion`, `GenerationRouter`, `EmbeddingRouter`, `EvidenceGeneration`, `GazetteerEnricher`, `OfflineGazetteer`, `OpenCVFaceAnalyzer`, `FunASRTranscriber`, `FunASRRecipe`, `DEFAULT_FUNASR_MODEL_ID`, `DEFAULT_FUNASR_RECIPE` |
 | Exceptions | `SenseMemError`, `ValidationError`, `MemoryNotFoundError`, `ModelError`, `ModelOutputTruncatedError`, `StorageError`, `IndexUnavailableError` |
+
+## Full-duplex, policy, tool-projection, and identity exports
+
+- Policy and consolidation protocols: `PolicyKind`, `PolicyPlugin`, `SpanCutterPolicy`, `ConsolidationPolicy`, `ConsolidationIndex`, `ConsolidationHit`, `ConsolidationResult`, `ConflictPolicy`, `ProactiveGatePolicy`, `KVPagingPolicy`.
+- Agent tool and recall types: `AgentToolContext`, `AgentToolPlugin`, `PluginToolProjector`, `ToolPhase`, `ToolSpec`, `RecallTier`, `RecallTelemetry`.
+- Full-duplex session and realtime client: `DuplexMemorySession`, `DuplexSessionConfig`, `DuplexSessionMetrics`, `DuplexUnitInput`, `MiniCPMO5RealtimeClient`, `MiniCPMO5SessionConfig`.
+- Built-in spatial and identity exports: `MicArrayGeometry`, `AGENTIC_IDENTITY_PLUGIN_ID`, `DOA_PLUGIN_ID`.

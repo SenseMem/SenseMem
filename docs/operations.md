@@ -13,7 +13,7 @@ Keep memory available and recoverable with explicit lifecycle, backup, and index
 
 ## Start and stop
 
-Open one owner with the store's compatible embedding spaces and index configuration. Startup validates Schema v31 (`17` tables), opens or creates `zvec/`, and checks stored embedding space metadata.
+Open one owner with the store's compatible embedding spaces and index configuration. Startup validates Schema v33 (`19` tables), opens or creates `zvec/`, and checks stored embedding space metadata.
 
 Use a context manager or call `Memory.close()`. Close rejects new work, waits for active calls, flushes `EvidenceAxis` and closes `PluginRuntime`, releases resources, and releases `.sensemem.lock`. The lock file may remain on disk; its operating-system lock determines ownership.
 
@@ -126,7 +126,7 @@ Monitor SQLite, `evidence_blobs/`, and `zvec/` disk usage, free inodes, headroom
 4. Reopen with compatible embedding spaces or ingest observations into a fresh directory.
 5. Verify records, media, claims, retrieval, and telemetry before routing traffic.
 
-Startup validates store metadata and Schema v31 markers rather than migrating legacy schemas in place:
+Startup validates store metadata and Schema v33 markers rather than migrating legacy schemas in place:
 
 | Change | Required action |
 | --- | --- |

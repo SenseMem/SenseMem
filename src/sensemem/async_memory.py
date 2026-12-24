@@ -14,6 +14,7 @@ from sensemem.capabilities import MemoryCapabilities
 from sensemem.configuration import MemorySpec, PluginFactory
 from sensemem.content import Blob, ContentInput
 from sensemem.exceptions import ValidationError
+from sensemem.kernel.tool_projector import PluginToolProjector
 from sensemem.memory import Memory
 from sensemem.plugin_abi import (
     AssociativeQuery,
@@ -31,8 +32,11 @@ from sensemem.plugin_abi import (
     PluginExecutionResult,
     PluginInput,
     PluginManifest,
+    PolicyKind,
+    PolicyPlugin,
     ReadPolicyPlugin,
     RecallHit,
+    RecallTier,
     RetentionOutcome,
     RevocationReport,
     RuntimePlugin,
@@ -158,6 +162,8 @@ class AsyncMemory:
         occurred_until: datetime | None = None,
         scope: RetrievalScope | None = None,
         explain: bool = False,
+        deadline_ms: float | None = None,
+        max_tier: RecallTier = "L2",
     ) -> SearchResult:
         return await self._memory._execution.run_in_worker(
             self._memory.search,
@@ -169,6 +175,8 @@ class AsyncMemory:
             occurred_until=occurred_until,
             scope=scope,
             explain=explain,
+            deadline_ms=deadline_ms,
+            max_tier=max_tier,
         )
 
     async def ask(
@@ -182,6 +190,8 @@ class AsyncMemory:
         answer_policy: AnswerPolicy = "strict",
         writeback: bool | None = None,
         progressive_zoom: ProgressiveZoomMode | None = None,
+        max_tier: RecallTier = "L2",
+        deadline_ms: float | None = None,
     ) -> AnswerResult:
         return await self._memory._execution.run_in_worker(
             self._memory.ask,
@@ -193,6 +203,8 @@ class AsyncMemory:
             answer_policy=answer_policy,
             writeback=writeback,
             progressive_zoom=progressive_zoom,
+            max_tier=max_tier,
+            deadline_ms=deadline_ms,
         )
 
     def ask_stream(
@@ -206,6 +218,8 @@ class AsyncMemory:
         answer_policy: AnswerPolicy = "strict",
         writeback: bool | None = None,
         progressive_zoom: ProgressiveZoomMode | None = None,
+        max_tier: RecallTier = "L2",
+        deadline_ms: float | None = None,
     ) -> AsyncGenerator[AnswerChunk, None]:
         """Answer as ask() does, yielding chunks as the model produces them."""
         stream = self._memory.ask_stream(
@@ -217,6 +231,8 @@ class AsyncMemory:
             answer_policy=answer_policy,
             writeback=writeback,
             progressive_zoom=progressive_zoom,
+            max_tier=max_tier,
+            deadline_ms=deadline_ms,
         )
         return self._memory._execution.pump(stream)
 
@@ -283,6 +299,17 @@ class AsyncMemory:
 
     async def list_plugins(self) -> tuple[PluginManifest, ...]:
         return await self._memory._execution.run_in_worker(self._memory.list_plugins)
+
+    async def active_policy(self, policy_kind: PolicyKind) -> PolicyPlugin | None:
+        return await self._memory._execution.run_in_worker(self._memory.active_policy, policy_kind)
+
+    async def tool_projector(
+        self, *, progressive_disclosure_threshold: int = 12
+    ) -> PluginToolProjector:
+        return await self._memory._execution.run_in_worker(
+            self._memory.tool_projector,
+            progressive_disclosure_threshold=progressive_disclosure_threshold,
+        )
 
     async def plugin_breaker(self, plugin_id: str) -> BreakerSnapshot | None:
         return await self._memory._execution.run_in_worker(self._memory.plugin_breaker, plugin_id)
@@ -377,6 +404,7 @@ class AsyncMemory:
         replacement_drafts: Sequence[ClaimDraft] = (),
         *,
         reason: str = "counter_evidence",
+        trusted_authority: bool = True,
     ) -> RevocationReport:
         return await self._memory._execution.run_in_worker(
             self._memory.inject_counter_evidence,
@@ -384,6 +412,7 @@ class AsyncMemory:
             target_claim_ids,
             replacement_drafts,
             reason=reason,
+            trusted_authority=trusted_authority,
         )
 
     async def query_claims(
@@ -393,6 +422,8 @@ class AsyncMemory:
         subject_id: str | None = None,
         plugin_id: str | None = None,
         status: ClaimStatus | None = None,
+        span_id: str | None = None,
+        since_epoch: int | None = None,
     ) -> tuple[ClaimView, ...]:
         return await self._memory._execution.run_in_worker(
             self._memory.query_claims,
@@ -400,11 +431,28 @@ class AsyncMemory:
             subject_id=subject_id,
             plugin_id=plugin_id,
             status=status,
+            span_id=span_id,
+            since_epoch=since_epoch,
+        )
+
+    async def get_claims_by_ids(self, claim_ids: Sequence[str]) -> tuple[ClaimView, ...]:
+        return await self._memory._execution.run_in_worker(
+            self._memory.get_claims_by_ids, claim_ids
         )
 
     async def claim_view(self, subject_id: str, predicate: str) -> object | None:
         return await self._memory._execution.run_in_worker(
             self._memory.claim_view, subject_id, predicate
+        )
+
+    async def claim_views_for_key(
+        self, subject_id: str, predicate: str, *, include_history: bool = False
+    ) -> tuple[ClaimView, ...]:
+        return await self._memory._execution.run_in_worker(
+            self._memory.claim_views_for_key,
+            subject_id,
+            predicate,
+            include_history=include_history,
         )
 
     async def entity_clusters(self) -> tuple[dict[str, object], ...]:
@@ -416,12 +464,16 @@ class AsyncMemory:
         *,
         span_embeddings: Mapping[str, tuple[float, ...]] | None = None,
         span_texts: Mapping[str, str] | None = None,
+        include_history: bool = False,
+        valid_at_ns: int | None = None,
     ) -> tuple[RecallHit, ...]:
         return await self._memory._execution.run_in_worker(
             self._memory.associative_recall,
             query,
             span_embeddings=span_embeddings,
             span_texts=span_texts,
+            include_history=include_history,
+            valid_at_ns=valid_at_ns,
         )
 
     async def search_context(
@@ -454,8 +506,10 @@ class AsyncMemory:
             read_policy_id=read_policy_id,
         )
 
-    async def ingest_frame(self, frame: StreamFrame) -> None:
-        await self._memory._execution.run_in_worker(self._memory.ingest_frame, frame)
+    async def ingest_frame(self, frame: StreamFrame, *, auto_seal: bool = True) -> None:
+        await self._memory._execution.run_in_worker(
+            self._memory.ingest_frame, frame, auto_seal=auto_seal
+        )
 
     async def flush_evidence(
         self,

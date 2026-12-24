@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import heapq
-import math
 import threading
+import time
 from bisect import bisect_left, bisect_right
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TypeAlias
 
@@ -41,33 +41,10 @@ from sensemem.plugin_abi import (
 )
 from sensemem.types import RetentionTier
 
-_VISUAL_EXACT_TYPES: frozenset[str] = frozenset(
-    {"sensor/visual_patch", "sensor/patch", "application/x-patch"}
-)
 _KEYFRAME_FRAME_TYPES: frozenset[str] = frozenset(
     {"i", "i-frame", "iframe", "key", "keyframe", "idr"}
 )
-_MAD_NORMAL_SCALE = 1.4826
-_NOISE_FLOOR_FRACTION = 0.05
-_GAIN_MIN = 0.25
-_GAIN_MAX = 4.0
 _WAL_BATCH_LIMIT = 64
-_AUDIO_SILENCE_CUT_NS = 800_000_000
-_AUDIO_RMS_THRESHOLD = 0.01
-_GYRO_GATE_RAD_S = 2.5
-_HARD_SURPRISE_THRESHOLD = 5.0
-_PCM16_MEDIA_TYPES: frozenset[str] = frozenset(
-    {
-        "audio/pcm",
-        "audio/pcm16",
-        "audio/l16",
-        "audio/raw",
-        "audio/x-raw",
-        "audio/wav",
-        "audio/x-wav",
-        "audio/wave",
-    }
-)
 
 
 @dataclass(slots=True)
@@ -171,7 +148,7 @@ def _validate_backpressure_policy(policy: object) -> BackpressurePolicy:
 
 def _is_visual_media(media_type: str) -> bool:
     normalized = media_type.strip().lower()
-    return normalized.startswith(("image/", "video/")) or normalized in _VISUAL_EXACT_TYPES
+    return normalized.startswith(("image/", "video/"))
 
 
 def _default_backpressure_policy(media_type: str, channel_id: str) -> BackpressurePolicy:
@@ -179,7 +156,11 @@ def _default_backpressure_policy(media_type: str, channel_id: str) -> Backpressu
     normalized = media_type.strip().lower()
     if normalized == "sensor/imu":
         return "drop_oldest"
-    if _is_visual_media(normalized):
+    if _is_visual_media(normalized) or normalized in {
+        "sensor/visual_patch",
+        "sensor/patch",
+        "application/x-patch",
+    }:
         return "drop_non_keyframe"
     return "spill_wal"
 
@@ -222,6 +203,73 @@ def _lookup_offset(history: Sequence[tuple[int, int]], mono_ns: int) -> int:
     if idx == 0:
         return history[0][1]
     return history[idx - 1][1]
+
+
+def _merge_rollup_metadata(
+    rows: Sequence[ChannelRollupRow],
+    extra: Mapping[str, object] | None,
+) -> dict[str, object] | None:
+    merged = _merge_rollups(rows)
+    if merged is None and not extra:
+        return None
+    out: dict[str, object] = dict(merged) if merged is not None else {}
+    summary_obj = out.get("summary")
+    if extra:
+        summary_map: dict[str, object] = (
+            dict(summary_obj) if isinstance(summary_obj, Mapping) else {}
+        )
+        for k, v in extra.items():
+            summary_map.setdefault(k, v)
+            out.setdefault(k, v)
+        out["summary"] = summary_map
+    elif isinstance(summary_obj, Mapping):
+        for k, v in summary_obj.items():
+            out.setdefault(k, v)
+    return out
+
+
+def _merge_blob_slices(
+    blob_rows: Sequence[SpanBlobLink],
+    result: dict[str, ChannelSlice],
+    mono_start_ns: int,
+    mono_end_ns: int,
+    channels: Sequence[str] | None,
+    rollup_fn: Callable[[str], dict[str, object] | None],
+) -> None:
+    blobs_by_channel: dict[str, list[SpanBlobLink]] = {}
+    for link in blob_rows:
+        key = link.channel_id if link.channel_id else f"blobs:{link.media_type}"
+        blobs_by_channel.setdefault(key, []).append(link)
+    for key, links in blobs_by_channel.items():
+        if channels is not None and key not in channels:
+            continue
+        bids = tuple(item.blob_id for item in links)
+        b_wall_start = min(item.wall_start_ns for item in links)
+        b_wall_end = max(item.wall_end_ns for item in links)
+        existing = result.get(key)
+        if existing is not None:
+            merged_wall_start = (
+                min(existing.wall_start_ns, b_wall_start)
+                if existing.wall_start_ns > 0
+                else b_wall_start
+            )
+            result[key] = replace(
+                existing,
+                wall_start_ns=merged_wall_start,
+                wall_end_ns=max(existing.wall_end_ns, b_wall_end),
+                blob_ids=existing.blob_ids + bids,
+            )
+        else:
+            result[key] = ChannelSlice(
+                channel_id=key,
+                media_type=links[0].media_type,
+                mono_start_ns=mono_start_ns,
+                mono_end_ns=mono_end_ns,
+                wall_start_ns=b_wall_start,
+                wall_end_ns=b_wall_end,
+                blob_ids=bids,
+                rollup=rollup_fn(key),
+            )
 
 
 def _merge_rollups(rows: Sequence[ChannelRollupRow]) -> dict[str, object] | None:
@@ -298,7 +346,13 @@ def _slice_from_chunks(
     )
 
 
-def _compute_rollup(span_id: str, channel_id: str, sl: ChannelSlice) -> ChannelRollupRow | None:
+def _compute_rollup(
+    span_id: str,
+    channel_id: str,
+    sl: ChannelSlice,
+    *,
+    extra_metadata: Mapping[str, object] | None = None,
+) -> ChannelRollupRow | None:
     if sl.sample_count == 0 or sl.axis_count == 0:
         return None
     arr = sl.samples_array().astype(np.float64, copy=False)
@@ -307,6 +361,10 @@ def _compute_rollup(span_id: str, channel_id: str, sl: ChannelSlice) -> ChannelR
     minimum = [round(float(x), 6) for x in np.min(arr, axis=0)]
     maximum = [round(float(x), 6) for x in np.max(arr, axis=0)]
     p95 = [round(float(x), 6) for x in np.percentile(arr, 95.0, axis=0)]
+    summary: dict[str, object] = {"sample_count": sl.sample_count, "axis_count": sl.axis_count}
+    if extra_metadata:
+        for k, v in extra_metadata.items():
+            summary[k] = v
     return ChannelRollupRow(
         span_id=span_id,
         channel_id=channel_id,
@@ -315,7 +373,7 @@ def _compute_rollup(span_id: str, channel_id: str, sl: ChannelSlice) -> ChannelR
         minimum=tuple(minimum),
         maximum=tuple(maximum),
         p95=tuple(p95),
-        summary={"sample_count": sl.sample_count, "axis_count": sl.axis_count},
+        summary=summary,
     )
 
 
@@ -351,10 +409,24 @@ class EvidenceAxis:
         self._max_pending_writes = max_pending_writes
         self._lock = threading.RLock()
         self._clocks: dict[str, _StreamClock] = {}
+        load_offsets = getattr(store, "load_all_clock_offsets", None)
+        if callable(load_offsets):
+            for sid, pairs in load_offsets().items():
+                if not pairs:
+                    continue
+                last_mono, last_offset = pairs[-1]
+                self._clocks[sid] = _StreamClock(
+                    max_mono_ns=last_mono,
+                    offset_cur_ns=last_offset,
+                    offset_target_ns=last_offset,
+                    offset_history=list(pairs),
+                    slew_history=list(pairs),
+                )
         self._heaps: dict[str, list[tuple[int, int, StreamFrame]]] = {}
         self._seq_counter = 0
         self._sensor_buffers: dict[tuple[str, str], _ChannelBuffer] = {}
         self._pending_blobs: dict[str, list[_PendingBlobRef]] = {}
+        self._channel_metadata: dict[tuple[str, str], dict[str, object]] = {}
         self._channel_policies: dict[tuple[str, str], BackpressurePolicy] = {
             key: _validate_backpressure_policy(policy)
             for key, policy in store.load_channel_policies().items()
@@ -412,58 +484,55 @@ class EvidenceAxis:
             }
 
     def _resolve_policy(
-        self, stream_id: str, channel_id: str, media_type: str
+        self,
+        stream_id: str,
+        channel_id: str,
+        media_type: str,
+        metadata: Mapping[str, object] | None = None,
     ) -> BackpressurePolicy:
+        if metadata is not None and metadata.get("durable") is True:
+            return "spill_wal"
         configured = self._channel_policies.get((stream_id, channel_id))
         if configured is not None:
             return configured
         return _default_backpressure_policy(media_type, channel_id)
-
-    @staticmethod
-    def _collect_run(
-        batch: Sequence[_WalDataItem | _WalClockOffsetItem], start: int, item_type: type[object]
-    ) -> tuple[list[object], int]:
-        run: list[object] = []
-        idx = start
-        while idx < len(batch) and isinstance(batch[idx], item_type):
-            run.append(batch[idx])
-            idx += 1
-        return run, idx
 
     def _commit_wal_batch(
         self,
         batch: Sequence[_WalDataItem | _WalClockOffsetItem],
     ) -> tuple[list[tuple[_PendingBlobRef | None, str | None, int, bool, bool]], Exception | None]:
         outcomes: list[tuple[_PendingBlobRef | None, str | None, int, bool, bool]] = []
-        idx = 0
-        count = len(batch)
+        clock_items: list[_WalClockOffsetItem] = []
+        blob_items: list[_WalBlobItem] = []
+        chunk_items: list[_WalChunkItem] = []
+        for item in batch:
+            if isinstance(item, _WalClockOffsetItem):
+                clock_items.append(item)
+            elif isinstance(item, _WalBlobItem):
+                blob_items.append(item)
+            else:
+                chunk_items.append(item)
         try:
-            while idx < count:
-                item = batch[idx]
-                if isinstance(item, _WalClockOffsetItem):
-                    self._store.record_clock_offset(item.stream_id, item.mono_ns, item.offset_ns)
-                    outcomes.append((None, None, -1, False, False))
-                    idx += 1
-                    continue
-                if isinstance(item, _WalBlobItem):
-                    raw_blobs, idx = self._collect_run(batch, idx, _WalBlobItem)
-                    blob_run = [b for b in raw_blobs if isinstance(b, _WalBlobItem)]
-                    if len(blob_run) == 1 or "store_blob" in self._store.__dict__:
-                        for b in blob_run:
-                            blob_ref = self._write_blob_item(b)
-                            outcomes.append((blob_ref, b.stream_id, b.mono_end_ns, True, False))
-                    else:
-                        blob_refs = self._write_blob_batch(blob_run)
-                        outcomes.extend(
-                            (ref, b.stream_id, b.mono_end_ns, True, False)
-                            for b, ref in zip(blob_run, blob_refs, strict=True)
-                        )
-                    continue
-                raw_chunks, idx = self._collect_run(batch, idx, _WalChunkItem)
-                chunk_run = [c for c in raw_chunks if isinstance(c, _WalChunkItem)]
-                self._write_chunk_batch(chunk_run)
+            for clock_item in clock_items:
+                self._store.record_clock_offset(
+                    clock_item.stream_id, clock_item.mono_ns, clock_item.offset_ns
+                )
+                outcomes.append((None, None, -1, False, False))
+            if blob_items:
+                if "store_blob" in self._store.__dict__:
+                    for b in blob_items:
+                        blob_ref = self._write_blob_item(b)
+                        outcomes.append((blob_ref, b.stream_id, b.mono_end_ns, True, False))
+                else:
+                    blob_refs = self._write_blob_batch(blob_items)
+                    outcomes.extend(
+                        (ref, b.stream_id, b.mono_end_ns, True, False)
+                        for b, ref in zip(blob_items, blob_refs, strict=True)
+                    )
+            if chunk_items:
+                self._write_chunk_batch(chunk_items)
                 outcomes.extend(
-                    (None, c.stream_id, c.chunk.mono_end_ns, False, True) for c in chunk_run
+                    (None, c.stream_id, c.chunk.mono_end_ns, False, True) for c in chunk_items
                 )
         except Exception as exc:
             return outcomes, exc
@@ -542,6 +611,21 @@ class EvidenceAxis:
         blob_ids = self._store.store_blob_batch(
             [(item.payload, item.media_type, item.wall_corrected) for item in items],
         )
+        self._store.record_stream_blobs(
+            [
+                (
+                    item.stream_id,
+                    item.channel_id,
+                    blob_id,
+                    item.media_type,
+                    item.mono_start_ns,
+                    item.mono_end_ns,
+                    item.wall_corrected,
+                    item.wall_corrected,
+                )
+                for item, blob_id in zip(items, blob_ids, strict=True)
+            ]
+        )
         return tuple(
             _PendingBlobRef(
                 blob_id=blob_id,
@@ -574,6 +658,22 @@ class EvidenceAxis:
             media_type=item.media_type,
             created_at_ns=item.wall_corrected,
         )
+        record_sb = getattr(self._store, "record_stream_blobs", None)
+        if callable(record_sb):
+            record_sb(
+                [
+                    (
+                        item.stream_id,
+                        item.channel_id,
+                        stored.blob_id,
+                        item.media_type,
+                        item.mono_start_ns,
+                        item.mono_end_ns,
+                        item.wall_corrected,
+                        item.wall_corrected,
+                    )
+                ]
+            )
         return _PendingBlobRef(
             blob_id=stored.blob_id,
             channel_id=item.channel_id,
@@ -789,6 +889,11 @@ class EvidenceAxis:
         with self._lock:
             if self._closed:
                 raise StorageError("evidence axis is closed", reason="closed", stage="admission")
+            if frame.metadata:
+                ch_key = (frame.stream_id, frame.channel_id)
+                merged_meta = self._channel_metadata.setdefault(ch_key, {})
+                for k, v in frame.metadata.items():
+                    merged_meta[k] = v
             clock = self._clocks.setdefault(frame.stream_id, _StreamClock())
             if frame.mono_ns < clock.watermark_ns and clock.max_mono_ns >= 0:
                 clock.late_frames += 1
@@ -876,7 +981,9 @@ class EvidenceAxis:
             )
             return 0
         end_ns = frame.mono_ns if frame.mono_end_ns is None else frame.mono_end_ns
-        policy = self._resolve_policy(frame.stream_id, frame.channel_id, frame.media_type)
+        policy = self._resolve_policy(
+            frame.stream_id, frame.channel_id, frame.media_type, frame.metadata
+        )
         item = _WalBlobItem(
             stream_id=frame.stream_id,
             channel_id=frame.channel_id,
@@ -920,7 +1027,9 @@ class EvidenceAxis:
             payload_blob=frame.payload,
             wall_blob=np.ascontiguousarray(wall_arr, dtype="<i8").tobytes(),
         )
-        policy = self._resolve_policy(frame.stream_id, frame.channel_id, frame.media_type)
+        policy = self._resolve_policy(
+            frame.stream_id, frame.channel_id, frame.media_type, frame.metadata
+        )
         item = _WalChunkItem(
             stream_id=frame.stream_id,
             channel_id=frame.channel_id,
@@ -1015,12 +1124,12 @@ class EvidenceAxis:
         self._enqueue_or_commit(item, enforce_backpressure=enforce_backpressure)
         return 1
 
-    def _flush_locked(
+    def _enqueue_flush_locked(
         self,
         stream_id: str | None = None,
         *,
         before_mono_ns: int | None = None,
-    ) -> EvidenceFlushReport:
+    ) -> tuple[tuple[str, ...], int, int]:
         target_streams = (
             (nonempty_text(stream_id, "stream_id"),)
             if stream_id is not None
@@ -1040,6 +1149,11 @@ class EvidenceAxis:
                 continue
             if before_mono_ns is None or buf.first_mono_ns <= before_mono_ns:
                 self._flush_channel_buffer(buf, enforce_backpressure=False)
+        return target_streams, blobs_before, chunks_before
+
+    def _finish_flush_report(
+        self, target_streams: tuple[str, ...], blobs_before: int, chunks_before: int
+    ) -> EvidenceFlushReport:
         self._wait_wal_drained()
         with self._wal_cond:
             blobs_after = self._committed_blobs_total
@@ -1065,7 +1179,10 @@ class EvidenceAxis:
         with self._lock:
             if self._closed:
                 raise StorageError("evidence axis is closed", reason="closed", stage="flush")
-            return self._flush_locked(stream_id, before_mono_ns=before_mono_ns)
+            target_streams, blobs_before, chunks_before = self._enqueue_flush_locked(
+                stream_id, before_mono_ns=before_mono_ns
+            )
+        return self._finish_flush_report(target_streams, blobs_before, chunks_before)
 
     def seal_span(
         self,
@@ -1089,14 +1206,34 @@ class EvidenceAxis:
         with self._lock:
             if self._closed:
                 raise StorageError("evidence axis is closed", reason="closed", stage="seal")
-            self._flush_locked(sid, before_mono_ns=mono_end_ns)
-            with self._wal_cond:
-                pending = list(self._pending_blobs.get(sid, ()))
-            matched = [
-                ref
-                for ref in pending
-                if ref.mono_end_ns >= mono_start_ns and ref.mono_start_ns <= mono_end_ns
-            ]
+            self._enqueue_flush_locked(sid, before_mono_ns=mono_end_ns)
+            chan_meta_snapshot = {
+                cid: dict(meta)
+                for (m_sid, cid), meta in self._channel_metadata.items()
+                if m_sid == sid
+            }
+        # Wait for WAL durability outside self._lock so concurrent ingest() stays unblocked.
+        self._wait_wal_drained()
+        # Load durable stream_blobs so blob links survive process restarts & overlapping spans.
+        durable_rows = self._store.load_stream_blobs(sid, mono_start_ns, mono_end_ns)
+        matched_by_key: dict[tuple[str, str, int], _PendingBlobRef] = {
+            (bid, ch_id, m_s): _PendingBlobRef(
+                blob_id=bid,
+                channel_id=ch_id,
+                media_type=mtype,
+                mono_start_ns=m_s,
+                mono_end_ns=m_e,
+                wall_start_ns=w_s,
+                wall_end_ns=w_e,
+            )
+            for bid, ch_id, mtype, m_s, m_e, w_s, w_e in durable_rows
+        }
+        with self._wal_cond:
+            pending = list(self._pending_blobs.get(sid, ()))
+        for ref in pending:
+            if ref.mono_end_ns >= mono_start_ns and ref.mono_start_ns <= mono_end_ns:
+                matched_by_key.setdefault((ref.blob_id, ref.channel_id, ref.mono_start_ns), ref)
+        matched = list(matched_by_key.values())
 
         matched.sort(key=lambda item: (item.mono_start_ns, item.mono_end_ns, item.channel_id))
         window = self.load_window(sid, mono_start_ns, mono_end_ns)
@@ -1106,13 +1243,29 @@ class EvidenceAxis:
         wall_ends = [item.wall_end_ns for item in matched] + [
             sl.wall_end_ns for sl in window.values() if sl.wall_end_ns > 0
         ]
-        wall_start = min(wall_starts) if wall_starts else mono_start_ns
-        wall_end = max(wall_ends) if wall_ends else mono_end_ns
-        rollups = tuple(
-            rollup
-            for cid, sl in window.items()
-            if (rollup := _compute_rollup(resolved_id, cid, sl)) is not None
+        wall_start, wall_end = self._resolve_span_wall_window(
+            sid, mono_start_ns, mono_end_ns, wall_starts, wall_ends
         )
+        rollups_list: list[ChannelRollupRow] = []
+        for cid, sl in window.items():
+            meta = chan_meta_snapshot.get(cid)
+            rollup = _compute_rollup(resolved_id, cid, sl, extra_metadata=meta)
+            if rollup is not None:
+                rollups_list.append(rollup)
+            elif meta:
+                rollups_list.append(
+                    ChannelRollupRow(
+                        span_id=resolved_id,
+                        channel_id=cid,
+                        mean=(),
+                        std=(),
+                        minimum=(),
+                        maximum=(),
+                        p95=(),
+                        summary=dict(meta),
+                    )
+                )
+        rollups = tuple(rollups_list)
         blob_links = tuple(
             SpanBlobLink(
                 blob_id=item.blob_id,
@@ -1148,6 +1301,47 @@ class EvidenceAxis:
                     ]
         return written
 
+    def _resolve_span_wall_window(
+        self,
+        stream_id: str,
+        mono_start_ns: int,
+        mono_end_ns: int,
+        wall_starts: Sequence[int],
+        wall_ends: Sequence[int],
+    ) -> tuple[int, int]:
+        if wall_starts:
+            start = min(wall_starts)
+            return start, (max(wall_ends) if wall_ends else start)
+        offset_ns: int | None = None
+        with self._lock:
+            clock_state = self._clocks.get(stream_id)
+            if clock_state is not None:
+                offset_ns = clock_state.offset_cur_ns
+        if offset_ns is not None:
+            start = max(0, mono_start_ns + offset_ns)
+            return start, max(start, mono_end_ns + offset_ns)
+        now_wall = time.time_ns()
+        return now_wall, now_wall + max(0, mono_end_ns - mono_start_ns)
+
+    def _attach_resolved_blob_paths(self, result: dict[str, ChannelSlice]) -> None:
+        for cid, sl in list(result.items()):
+            if not sl.blob_ids:
+                continue
+            resolved_paths = {
+                bid: str(p) for bid in sl.blob_ids if (p := self._store.blob_path(bid)) is not None
+            }
+            if not resolved_paths:
+                continue
+            merged_rollup = dict(sl.rollup) if isinstance(sl.rollup, Mapping) else {}
+            existing_paths = merged_rollup.get("asset_paths")
+            if isinstance(existing_paths, Mapping):
+                combined_paths = dict(existing_paths)
+                combined_paths.update(resolved_paths)
+            else:
+                combined_paths = resolved_paths
+            merged_rollup["asset_paths"] = combined_paths
+            result[cid] = replace(sl, rollup=merged_rollup)
+
     def load_window(
         self,
         stream_id: str,
@@ -1158,6 +1352,10 @@ class EvidenceAxis:
     ) -> dict[str, ChannelSlice]:
         """Load aligned sensor slices, blob references, and rollups for a monotonic window."""
         sid = nonempty_text(stream_id, "stream_id")
+        with self._lock:
+            if not self._closed:
+                # Drain any reorder-heap or buffered sensor frames overlapping this live window.
+                self._enqueue_flush_locked(sid, before_mono_ns=mono_end_ns)
         self._wait_wal_drained()
         channel_meta = self._store.load_channel_metadata(sid)
         chunks = self._store.load_sensor_chunks(sid, mono_start_ns, mono_end_ns, channels=channels)
@@ -1167,6 +1365,15 @@ class EvidenceAxis:
         by_channel: dict[str, list[StoredSensorChunk]] = {}
         for chunk in chunks:
             by_channel.setdefault(chunk.channel_id, []).append(chunk)
+        with self._lock:
+            live_meta = {
+                cid: dict(meta)
+                for (m_sid, cid), meta in self._channel_metadata.items()
+                if m_sid == sid
+            }
+
+        def _rollup_with_meta(cid: str) -> dict[str, object] | None:
+            return _merge_rollup_metadata(rollups.get(cid, ()), live_meta.get(cid))
 
         result: dict[str, ChannelSlice] = {}
         for channel_id, group in by_channel.items():
@@ -1179,43 +1386,36 @@ class EvidenceAxis:
                 chunks=group,
                 mono_start_ns=mono_start_ns,
                 mono_end_ns=mono_end_ns,
-                rollup=_merge_rollups(rollups.get(channel_id, ())),
+                rollup=_rollup_with_meta(channel_id),
             )
         if blob_rows:
-            blobs_by_channel: dict[str, list[SpanBlobLink]] = {}
-            for link in blob_rows:
-                key = link.channel_id if link.channel_id else f"blobs:{link.media_type}"
-                blobs_by_channel.setdefault(key, []).append(link)
-            for key, links in blobs_by_channel.items():
-                if channels is not None and key not in channels:
-                    continue
-                bids = tuple(item.blob_id for item in links)
-                b_wall_start = min(item.wall_start_ns for item in links)
-                b_wall_end = max(item.wall_end_ns for item in links)
-                existing = result.get(key)
-                if existing is not None:
-                    merged_wall_start = (
-                        min(existing.wall_start_ns, b_wall_start)
-                        if existing.wall_start_ns > 0
-                        else b_wall_start
-                    )
-                    result[key] = replace(
-                        existing,
-                        wall_start_ns=merged_wall_start,
-                        wall_end_ns=max(existing.wall_end_ns, b_wall_end),
-                        blob_ids=existing.blob_ids + bids,
-                    )
-                else:
-                    result[key] = ChannelSlice(
-                        channel_id=key,
-                        media_type=links[0].media_type,
-                        mono_start_ns=mono_start_ns,
-                        mono_end_ns=mono_end_ns,
-                        wall_start_ns=b_wall_start,
-                        wall_end_ns=b_wall_end,
-                        blob_ids=bids,
-                        rollup=_merge_rollups(rollups.get(key, ())),
-                    )
+            _merge_blob_slices(
+                blob_rows,
+                result,
+                mono_start_ns,
+                mono_end_ns,
+                channels,
+                _rollup_with_meta,
+            )
+        self._attach_resolved_blob_paths(result)
+        # Expose live unsealed metadata-only channels (e.g., face.detections) before span seal.
+        for cid in live_meta:
+            if cid in result or (channels is not None and cid not in channels):
+                continue
+            media_type, axis_count = channel_meta.get(cid, ("sensor/metadata", 1))
+            meta_wall_s, meta_wall_e = self._resolve_span_wall_window(
+                sid, mono_start_ns, mono_end_ns, (), ()
+            )
+            result[cid] = ChannelSlice(
+                channel_id=cid,
+                media_type=media_type,
+                mono_start_ns=mono_start_ns,
+                mono_end_ns=mono_end_ns,
+                wall_start_ns=meta_wall_s,
+                wall_end_ns=meta_wall_e,
+                axis_count=1 if axis_count is None else axis_count,
+                rollup=_rollup_with_meta(cid),
+            )
         return result
 
     def get_span(self, span_id: str) -> EventSpan | None:
@@ -1271,11 +1471,13 @@ class EvidenceAxis:
     def close(self) -> None:
         """Flush all pending buffered frames and stop the async WAL writer thread."""
         flush_error: Exception | None = None
+        should_wait = False
         with self._lock:
             if self._closed:
                 return
             try:
-                self._flush_locked()
+                self._enqueue_flush_locked()
+                should_wait = True
             except Exception as exc:
                 flush_error = exc
             finally:
@@ -1283,313 +1485,13 @@ class EvidenceAxis:
                 with self._wal_cond:
                     self._worker_stopping = True
                     self._wal_cond.notify_all()
+        if should_wait:
+            try:
+                self._wait_wal_drained()
+            except Exception as exc:
+                if flush_error is None:
+                    flush_error = exc
         if self._worker_thread is not None and self._worker_thread.is_alive():
             self._worker_thread.join()
         if flush_error is not None:
             raise flush_error
-
-
-def _compute_visual_z_score(
-    prev_patch: NDArray[np.float32], curr_patch: NDArray[np.float32]
-) -> float:
-    prev_centered = prev_patch - float(np.mean(prev_patch))
-    curr_centered = curr_patch - float(np.mean(curr_patch))
-    prev_energy = float(np.sum(prev_centered * prev_centered))
-    if prev_energy > 1e-12:
-        raw_gain = float(np.sum(prev_centered * curr_centered)) / prev_energy
-        gain = float(np.clip(raw_gain, _GAIN_MIN, _GAIN_MAX))
-    else:
-        gain = 1.0
-    residual = np.abs(curr_centered - gain * prev_centered)
-    spatial = np.mean(residual, axis=-1) if residual.ndim == 3 else residual
-    med = float(np.median(spatial))
-    mad = float(np.median(np.abs(spatial - med)))
-    peak = float(np.max(spatial))
-    value_scale = max(float(np.max(np.abs(prev_patch))), float(np.max(np.abs(curr_patch))), 1.0)
-    scale = max(_MAD_NORMAL_SCALE * mad, _NOISE_FLOOR_FRACTION * value_scale)
-    return max(0.0, (peak - med) / scale)
-
-
-def _extract_visual_patch(frame: StreamFrame) -> NDArray[np.float32] | None:
-    if not _is_visual_media(frame.media_type):
-        return None
-    if frame.sample_count > 0 and frame.axis_count > 0:
-        arr = np.frombuffer(frame.payload, dtype="<f4").reshape(
-            frame.sample_count, frame.axis_count
-        )
-        return arr[0].copy() if frame.sample_count == 1 else arr.copy()
-    if (
-        frame.media_type in _VISUAL_EXACT_TYPES
-        and len(frame.payload) >= 16
-        and len(frame.payload) % 4 == 0
-    ):
-        arr = np.frombuffer(frame.payload, dtype="<f4")
-        if bool(np.all(np.isfinite(arr))):
-            return arr.copy()
-    return None
-
-
-def _byte_histogram(payload: bytes) -> NDArray[np.float32]:
-    raw = np.frombuffer(payload, dtype=np.uint8)
-    counts = np.bincount(raw, minlength=256).astype(np.float32)
-    total = float(raw.size)
-    if total > 0.0:
-        counts /= total
-    return counts
-
-
-def _extract_imu_gyro_norm(frame: StreamFrame) -> float | None:
-    for key in ("gyro_norm_rad_s", "gyro_norm"):
-        raw = frame.metadata.get(key)
-        if (
-            not isinstance(raw, bool)
-            and isinstance(raw, int | float)
-            and math.isfinite(raw)
-            and raw >= 0.0
-        ):
-            return float(raw)
-    if frame.media_type != "sensor/imu" or frame.sample_count <= 0 or frame.axis_count <= 0:
-        return None
-    arr = np.frombuffer(frame.payload, dtype="<f4").reshape(frame.sample_count, frame.axis_count)
-    cid = frame.channel_id.lower()
-    if frame.axis_count >= 6:
-        norms = np.linalg.norm(arr[:, 3:6].astype(np.float64, copy=False), axis=1)
-    elif frame.axis_count == 3 and "gyro" in cid:
-        norms = np.linalg.norm(arr[:, :3].astype(np.float64, copy=False), axis=1)
-    elif frame.axis_count == 1 and "gyro" in cid:
-        norms = np.abs(arr[:, 0].astype(np.float64, copy=False))
-    else:
-        return None
-    finite = norms[np.isfinite(norms)]
-    return float(np.max(finite)) if finite.size > 0 else None
-
-
-def _pcm16_payload_slice(media_type: str, payload: bytes) -> bytes | None:
-    if media_type not in _PCM16_MEDIA_TYPES:
-        return None
-    if len(payload) >= 44 and payload[:4] == b"RIFF" and payload[8:12] == b"WAVE":
-        offset = 12
-        limit = len(payload)
-        while offset + 8 <= limit:
-            chunk_id = payload[offset : offset + 4]
-            chunk_size = int.from_bytes(payload[offset + 4 : offset + 8], "little")
-            data_start = offset + 8
-            if chunk_id == b"data":
-                pcm = payload[data_start : min(limit, data_start + chunk_size)]
-                usable = len(pcm) - (len(pcm) % 2)
-                return pcm[:usable] if usable >= 2 else None
-            offset = data_start + chunk_size + (chunk_size % 2)
-        pcm = payload[44:]
-        usable = len(pcm) - (len(pcm) % 2)
-        return pcm[:usable] if usable >= 2 else None
-    if len(payload) >= 2 and len(payload) % 2 == 0:
-        return payload
-    return None
-
-
-def _extract_audio_vad_active(frame: StreamFrame) -> bool | None:
-    if not frame.media_type.startswith("audio/"):
-        return None
-    if "vad_active" in frame.metadata:
-        raw_vad = frame.metadata["vad_active"]
-        if isinstance(raw_vad, bool):
-            return raw_vad
-        if isinstance(raw_vad, int) and raw_vad in (0, 1):
-            return bool(raw_vad)
-    if "audio_rms" in frame.metadata:
-        raw_rms = frame.metadata["audio_rms"]
-        if (
-            not isinstance(raw_rms, bool)
-            and isinstance(raw_rms, int | float)
-            and math.isfinite(raw_rms)
-            and raw_rms >= 0.0
-        ):
-            return float(raw_rms) >= _AUDIO_RMS_THRESHOLD
-    if frame.sample_count > 0:
-        arr = np.frombuffer(frame.payload, dtype="<f4").astype(np.float64, copy=False)
-        if arr.size == 0 or not bool(np.all(np.isfinite(arr))):
-            return None
-        rms = float(np.sqrt(np.mean(arr * arr)))
-        return rms >= _AUDIO_RMS_THRESHOLD
-    pcm = _pcm16_payload_slice(frame.media_type, frame.payload)
-    if pcm is not None:
-        samples = np.frombuffer(pcm, dtype="<i2").astype(np.float64) / 32768.0
-        rms = float(np.sqrt(np.mean(samples * samples)))
-        return rms >= _AUDIO_RMS_THRESHOLD
-    return None
-
-
-def _classify_imu_mode(arr: NDArray[np.float32]) -> str | None:
-    if arr.shape[0] < 2 or arr.shape[1] < 3:
-        return None
-    acc = arr[:, :3].astype(np.float64, copy=False)
-    gyro = arr[:, 3:6].astype(np.float64, copy=False) if arr.shape[1] >= 6 else np.zeros_like(acc)
-    acc_mag = np.linalg.norm(acc, axis=1)
-    acc_std = float(np.std(acc_mag - float(np.mean(acc_mag))))
-    acc_z_bias = float(np.mean(acc[:, 2]) - 9.81)
-    gyro_peak = float(np.max(np.linalg.norm(gyro, axis=1)))
-    if gyro_peak >= _GYRO_GATE_RAD_S:
-        return None
-    if acc_std < 0.35:
-        return "still"
-    if acc_z_bias > 0.3 or acc_std > 1.6:
-        return "stairs"
-    return "walking"
-
-
-@dataclass(slots=True)
-class _AdaptiveCutState:
-    open_mono_ns: int | None = None
-    last_end_ns: int = 0
-    current_mode: str | None = None
-    pending_mode_change: bool = False
-    latest_gyro_norm: float = 0.0
-    prev_visual_patches: dict[str, NDArray[np.float32]] = field(default_factory=dict)
-    prev_visual_hists: dict[str, NDArray[np.float32]] = field(default_factory=dict)
-    audio_was_active: bool = False
-    audio_silence_start_ns: int | None = None
-    pending_audio_silence_cut: bool = False
-
-
-class AdaptiveSpanCutter:
-    """Adaptive window cutter driven by visual surprise, IMU mode shifts, audio VAD, and max duration."""
-
-    def __init__(
-        self,
-        min_window_ns: int = 2_000_000_000,
-        max_window_ns: int = 15_000_000_000,
-        soft_cut_min_ns: int = 5_000_000_000,
-        visual_z_threshold: float = 8.0,
-    ) -> None:
-        non_negative_int(min_window_ns, "min_window_ns")
-        positive_int(max_window_ns, "max_window_ns")
-        non_negative_int(soft_cut_min_ns, "soft_cut_min_ns")
-        if max_window_ns < min_window_ns:
-            raise ValidationError("max_window_ns must be >= min_window_ns")
-        self._min_window_ns = min_window_ns
-        self._max_window_ns = max_window_ns
-        self._soft_cut_min_ns = soft_cut_min_ns
-        self._visual_z_threshold = positive_finite(visual_z_threshold, "visual_z_threshold")
-        self._lock = threading.Lock()
-        self._streams: dict[str, _AdaptiveCutState] = {}
-
-    def is_gyro_shaking(self, stream_id: str) -> bool:
-        """Return whether the stream's latest IMU gyro norm meets or exceeds the shake gate."""
-        sid = nonempty_text(stream_id, "stream_id")
-        with self._lock:
-            state = self._streams.get(sid)
-            return state is not None and state.latest_gyro_norm >= _GYRO_GATE_RAD_S
-
-    def _detect_hard_spike(
-        self,
-        state: _AdaptiveCutState,
-        frame: StreamFrame,
-        surprise_signal: float | None,
-    ) -> bool:
-        patch = _extract_visual_patch(frame)
-        prev_patch: NDArray[np.float32] | None = None
-        prev_hist: NDArray[np.float32] | None = None
-        hist: NDArray[np.float32] | None = None
-        if patch is not None:
-            prev_patch = state.prev_visual_patches.get(frame.channel_id)
-            state.prev_visual_patches[frame.channel_id] = patch
-        elif frame.media_type.startswith("image/") and frame.sample_count == 0:
-            hist = _byte_histogram(frame.payload)
-            prev_hist = state.prev_visual_hists.get(frame.channel_id)
-            state.prev_visual_hists[frame.channel_id] = hist
-
-        if state.latest_gyro_norm >= _GYRO_GATE_RAD_S:
-            return False
-        if surprise_signal is not None and surprise_signal > _HARD_SURPRISE_THRESHOLD:
-            return True
-        if patch is not None:
-            if prev_patch is not None and prev_patch.shape == patch.shape:
-                return _compute_visual_z_score(prev_patch, patch) > self._visual_z_threshold
-            return False
-        if hist is not None and prev_hist is not None:
-            l1_diff = float(np.sum(np.abs(hist - prev_hist)))
-            return (l1_diff * 16.0) > self._visual_z_threshold
-        return False
-
-    def _update_imu_mode(self, state: _AdaptiveCutState, frame: StreamFrame) -> None:
-        if frame.media_type != "sensor/imu" or frame.sample_count < 2 or frame.axis_count < 3:
-            return
-        arr = np.frombuffer(frame.payload, dtype="<f4").reshape(
-            frame.sample_count, frame.axis_count
-        )
-        mode = _classify_imu_mode(arr)
-        if mode is None:
-            return
-        if state.current_mode is None:
-            state.current_mode = mode
-        elif mode != state.current_mode:
-            state.pending_mode_change = True
-            state.current_mode = mode
-
-    def _update_audio_vad(self, state: _AdaptiveCutState, frame: StreamFrame, end_ns: int) -> None:
-        active = _extract_audio_vad_active(frame)
-        if active is None:
-            return
-        if active:
-            state.audio_was_active = True
-            state.audio_silence_start_ns = None
-            state.pending_audio_silence_cut = False
-            return
-        if not state.audio_was_active:
-            return
-        if state.audio_silence_start_ns is None:
-            state.audio_silence_start_ns = frame.mono_ns
-        if end_ns - state.audio_silence_start_ns >= _AUDIO_SILENCE_CUT_NS:
-            state.pending_audio_silence_cut = True
-
-    def observe(
-        self, frame: StreamFrame, *, surprise_signal: float | None = None
-    ) -> tuple[int, int] | None:
-        """Observe one StreamFrame and return `(mono_start_ns, mono_end_ns)` when ready to cut."""
-        if not isinstance(frame, StreamFrame):
-            raise ValidationError("frame must be a StreamFrame instance")
-        validated_surprise: float | None = None
-        if surprise_signal is not None:
-            if (
-                isinstance(surprise_signal, bool)
-                or not isinstance(surprise_signal, int | float)
-                or not math.isfinite(surprise_signal)
-            ):
-                raise ValidationError("surprise_signal must be a finite number")
-            validated_surprise = float(surprise_signal)
-
-        end_ns = frame.mono_ns if frame.mono_end_ns is None else frame.mono_end_ns
-        gyro_norm = _extract_imu_gyro_norm(frame)
-        with self._lock:
-            state = self._streams.setdefault(frame.stream_id, _AdaptiveCutState())
-            if state.open_mono_ns is None:
-                state.open_mono_ns = frame.mono_ns
-                state.last_end_ns = end_ns
-            else:
-                state.last_end_ns = max(state.last_end_ns, end_ns)
-            if gyro_norm is not None:
-                state.latest_gyro_norm = gyro_norm
-            dt = state.last_end_ns - state.open_mono_ns
-
-            hard_spike = self._detect_hard_spike(state, frame, validated_surprise)
-            self._update_imu_mode(state, frame)
-            self._update_audio_vad(state, frame, end_ns)
-
-            soft_min = min(self._soft_cut_min_ns, self._max_window_ns)
-            should_cut = (
-                dt >= self._max_window_ns
-                or (hard_spike and dt >= self._min_window_ns)
-                or (
-                    (state.pending_mode_change or state.pending_audio_silence_cut)
-                    and dt >= soft_min
-                )
-            )
-            if not should_cut:
-                return None
-            window = (state.open_mono_ns, state.last_end_ns)
-            state.open_mono_ns = None
-            state.pending_mode_change = False
-            state.pending_audio_silence_cut = False
-            state.audio_was_active = False
-            state.audio_silence_start_ns = None
-            return window

@@ -99,12 +99,16 @@ REST_TRANSPORT_ROUTES: frozenset[str] = frozenset({"captureMemory"})
 MCP_TRANSPORT_TOOLS: frozenset[str] = frozenset({"capture"})
 # Operations no transport exposes, each with the reason.
 UNEXPOSED_OPERATIONS: dict[str, str] = {
+    "active_policy": "Returns an in-process PolicyPlugin instance outside network serialization",
     "backpressure_stats": "Stream backpressure counters reflect host-local EvidenceAxis queues",
+    "claim_views_for_key": "Internal key-level ClaimView history lookup; use query_claims over transports",
     "configure_channel_backpressure": "Per-channel backpressure configuration alters in-process ingestion policy",
     "discover_mcp_plugins": "MCP capability discovery instantiates local plugin callables on the in-process host",
     "attach_mcp_discovery": "attaching live MCP capability discovery registers local plugin callables on the in-process host",
+    "get_claims_by_ids": "Batch internal primary-key lookup used by in-process tool plugins",
     "register_plugin": "OmniPlugin code registration grants host callables outside fixed transports",
     "register_read_policy": "ReadPolicyPlugin code registration grants host callables outside fixed transports",
+    "tool_projector": "Returns an in-process PluginToolProjector handle outside network serialization",
     "unregister_plugin": "OmniPlugin removal stays on the in-process host",
     "run_plugin": "direct OmniPlugin invocation stays on the in-process host",
 }
@@ -125,7 +129,7 @@ CAPABILITIES = MemoryCapabilities(
 REST_REQUEST_MODELS: dict[str, type[BaseModel]] = {
     "createMemory": schemas.MemoryCreate,
     "createMemories": schemas.MemoryBatchCreate,
-    "captureMemory": schemas.MemoryCreate,
+    "captureMemory": schemas.MemoryCaptureCreate,
     "searchMemories": schemas.QueryRequest,
     "askMemory": schemas.AnswerRequest,
     "askStream": schemas.AnswerRequest,
@@ -272,6 +276,10 @@ def test_transport_fields_name_sdk_arguments(operation: str) -> None:
                 "co_present_entities",
                 "entity_ids",
                 "limit",
+                "deadline_ms",
+                "max_tier",
+                "include_history",
+                "valid_at_ns",
             }
         assert _mcp_tool_parameters(tool) <= mcp_allowed, operation
 
@@ -507,8 +515,6 @@ def test_the_capability_document_names_the_backend_each_operation_needs() -> Non
         speaker_recognition=True,
     ).operations == frozenset(
         {
-            "perceive",
-            "transcribe",
             "search",
             "search_context",
             "ask_context",

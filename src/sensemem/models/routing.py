@@ -170,6 +170,12 @@ class GenerationRouter:
     def resources(self) -> tuple[GenerationBackend, ...]:
         return self.backends
 
+    @property
+    def is_remote(self) -> bool:
+        from sensemem.redaction import is_remote_plugin
+
+        return any(is_remote_plugin(item) for item in self.backends)
+
     def close(self) -> None:
         _close_routes(self.backends, "failed to close generation routes")
 
@@ -344,6 +350,12 @@ class EmbeddingRouter:
 
     def resources(self) -> tuple[EmbeddingBackend, ...]:
         return self.backends
+
+    @property
+    def is_remote(self) -> bool:
+        from sensemem.redaction import is_remote_plugin
+
+        return any(is_remote_plugin(item) for item in self.backends)
 
     def close(self) -> None:
         _close_routes(self.backends, "failed to close embedding routes")

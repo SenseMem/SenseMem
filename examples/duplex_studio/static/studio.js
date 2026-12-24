@@ -8,6 +8,7 @@
     liveKeyForm: $('liveKeyForm'),
     apiKeyInput: $('apiKeyInput'),
     startBtn: $('startBtn'),
+    resetBtn: $('resetBtn'),
     scenarioDesc: $('scenarioDesc'),
     cameraVideo: $('cameraVideo'),
     sceneCanvas: $('sceneCanvas'),
@@ -46,6 +47,7 @@
     running: false,
     ws: null,
     scenarios: [],
+    gateLog: [],
     kvMax: 420,
     kvLow: 200,
     currentUnit: 0,
@@ -166,7 +168,9 @@
     els.nonSpokenStream.scrollTop = els.nonSpokenStream.scrollHeight;
   }
 
-  function renderDoaRadar(roster) {
+  function renderDoaRadar(roster, clusters) {
+    const safeRoster = Array.isArray(roster) ? roster : [];
+    const safeClusters = Array.isArray(clusters) ? clusters : [];
     const canvas = els.doaCanvas;
     if (canvas) {
       const ctx = canvas.getContext('2d');
@@ -190,7 +194,7 @@
         ctx.arc(cx, cy, r, -Math.PI * 0.75, -Math.PI * 0.25);
         ctx.closePath();
         ctx.fill();
-        roster.forEach((item) => {
+        safeRoster.forEach((item) => {
           if (typeof item.azimuth_deg !== 'number') return;
           const rad = (-90 - item.azimuth_deg) * (Math.PI / 180);
           const px = cx + Math.cos(rad) * (r * 0.72);
@@ -208,21 +212,31 @@
     const list = els.rosterList;
     if (!list) return;
     clearChildren(list);
-    if (!roster.length) {
+    if (!safeRoster.length && !safeClusters.length) {
       const p = document.createElement('p');
       p.className = 'empty-note';
       p.textContent = 'Run the Who-is-Who DoA lab to inspect live azimuth bindings.';
       list.appendChild(p);
       return;
     }
-    roster.forEach((item) => {
+    safeRoster.forEach((item) => {
       const row = document.createElement('div');
-      row.className = 'digest-card';
+      row.className = 'digest-item';
       const label = item.display_name || item.entity_id;
       const az = typeof item.azimuth_deg === 'number' ? `${item.azimuth_deg} deg` : 'n/a';
       row.textContent = `${label} | ${az} | ${item.in_fov ? 'in-FoV' : 'off-screen'} | p=${item.posterior}`;
       list.appendChild(row);
     });
+    if (!safeRoster.length && safeClusters.length) {
+      safeClusters.forEach((cluster) => {
+        const row = document.createElement('div');
+        row.className = 'digest-item';
+        const cid = cluster.cluster_id || cluster.entity_id || 'cluster';
+        const members = Array.isArray(cluster.members) ? cluster.members.join(', ') : '';
+        row.textContent = members ? `${cid}: ${members}` : String(cid);
+        list.appendChild(row);
+      });
+    }
   }
 
   function renderSnapshot(snapshot) {
@@ -251,10 +265,11 @@
     }
 
     renderPageouts(snapshot.pageout_log || []);
-    renderDoaRadar(snapshot.roster || []);
+    renderDoaRadar(snapshot.roster || [], snapshot.clusters || []);
     renderSpans(snapshot.spans || []);
     renderClaims(snapshot.claims || []);
-    renderGateLog(snapshot.gate_log || []);
+    state.gateLog = (snapshot.gate_log || []).slice(-40);
+    renderGateLog(state.gateLog);
   }
 
   function renderPageouts(items) {
@@ -431,6 +446,12 @@
       appendNonSpoken('Standalone event injected', msg.content || '', 'code');
       return;
     }
+    if (kind === 'gate_decision' && msg.entry) {
+      state.gateLog.push(msg.entry);
+      if (state.gateLog.length > 40) state.gateLog = state.gateLog.slice(-40);
+      renderGateLog(state.gateLog);
+      return;
+    }
     if (kind === 'state_snapshot') {
       renderSnapshot(msg.snapshot);
       return;
@@ -449,7 +470,60 @@
     clearChildren(els.spokenStream);
     clearChildren(els.nonSpokenStream);
     state.activeSpokenEl = null;
+    state.gateLog = [];
     els.zoomDrawer.classList.add('hidden');
+  }
+
+  async function resetAll() {
+    if (state.running) stopSession(false);
+    try {
+      await fetch('/api/session/reset', { method: 'POST' });
+    } catch {
+      /* ignore reset network error */
+    }
+    resetViews();
+    const setEmpty = (container, text) => {
+      clearChildren(container);
+      const p = document.createElement('p');
+      p.className = 'empty-note';
+      p.textContent = text;
+      container.appendChild(p);
+    };
+    setEmpty(els.spokenStream, 'Spoken responses appear here as units stream.');
+    setEmpty(
+      els.nonSpokenStream,
+      'Internal thinking and async tool calls run here without blocking speech.'
+    );
+    setEmpty(els.pageoutList, 'No KV-PageOut digests emitted yet.');
+    setEmpty(els.spansList, 'Sealed spans appear after units flush to EvidenceAxis.');
+    setEmpty(els.gateList, 'Gate evaluations appear when alerts or KV page-outs arrive.');
+    clearChildren(els.claimsBody);
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 3;
+    td.className = 'empty-cell';
+    td.textContent = 'No claims recorded yet.';
+    tr.appendChild(td);
+    els.claimsBody.appendChild(tr);
+    renderDoaRadar([], []);
+    state.currentUnit = 0;
+    setPhase('idle');
+    els.statUnits.textContent = '0';
+    els.statSpans.textContent = '0';
+    els.statLatency.textContent = '0 ms';
+    els.statBudget.textContent = '0';
+    els.kvCounter.textContent = `0 tokens (evict > ${state.kvMax})`;
+    els.kvFill.style.width = '0%';
+    els.kvEvictions.textContent = '0';
+    els.kvPaged.textContent = '0';
+    els.kvBackfill.textContent = '0';
+    els.gateSent.textContent = '0';
+    els.gateDeferred.textContent = '0';
+    els.gateFlushed.textContent = '0';
+    els.gateSuppressed.textContent = '0';
+    els.frameLabel.textContent = 'Idle, unit 0';
+    els.frameDetail.textContent = 'Select a scenario and start the session.';
+    drawSceneFrame(0, 'idle', 'Idle, unit 0', 'Select a scenario and click Start session.');
   }
 
   function startSession() {
@@ -710,6 +784,7 @@
     });
 
     els.startBtn.addEventListener('click', startSession);
+    if (els.resetBtn) els.resetBtn.addEventListener('click', resetAll);
     els.closeZoomBtn.addEventListener('click', () => els.zoomDrawer.classList.add('hidden'));
   }
 
@@ -721,9 +796,20 @@
       const data = await res.json();
       state.scenarios = data.scenarios || [];
       if (state.scenarios.length) {
-        els.scenarioDesc.textContent = state.scenarios[0].description;
-        state.kvMax = state.scenarios[0].kv_context_max_tokens;
-        state.kvLow = state.scenarios[0].kv_context_low_tokens;
+        const previous = els.scenarioSelect.value;
+        clearChildren(els.scenarioSelect);
+        state.scenarios.forEach((sc) => {
+          const opt = document.createElement('option');
+          opt.value = sc.id;
+          opt.textContent = sc.title || sc.id;
+          els.scenarioSelect.appendChild(opt);
+        });
+        const selected =
+          state.scenarios.find((s) => s.id === previous) || state.scenarios[0];
+        els.scenarioSelect.value = selected.id;
+        els.scenarioDesc.textContent = selected.description;
+        state.kvMax = selected.kv_context_max_tokens;
+        state.kvLow = selected.kv_context_low_tokens;
         els.kvCounter.textContent = `0 tokens (evict > ${state.kvMax})`;
       }
     } catch {

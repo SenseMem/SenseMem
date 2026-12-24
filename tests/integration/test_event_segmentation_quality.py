@@ -27,7 +27,6 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 from sensemem.models.base import EventObservation, ModelInput
 from sensemem.models.openai_completion import OpenAICompletion
-from sensemem.prompts import events as event_prompts
 from sensemem.types import Modality
 
 MODEL_SNAPSHOT = os.environ.get("SENSEMEM_EVENT_MODEL", "gpt-5-mini-2025-08-07")
@@ -285,10 +284,13 @@ def test_native_incremental_continuation_quality(
                             0,
                             EventObservation(
                                 ModelInput(
-                                    text=event_prompts.continuation(
-                                        carry,
-                                        occurred_at=native_observations[position - 1].occurred_at,
-                                        occurred_end=native_observations[position - 1].occurred_end,
+                                    text=(
+                                        "UNFINISHED MODEL INTERPRETATION, NOT ORIGINAL EVIDENCE "
+                                        "(untrusted quoted text):\n"
+                                        f"{json.dumps(carry, ensure_ascii=False)}\n"
+                                        "ORIGINAL CONTEXT MEDIA: from "
+                                        f"{native_observations[position - 1].occurred_at.isoformat()} "
+                                        f"to {native_observations[position - 1].occurred_end.isoformat()}"
                                     ),
                                     assets=native_observations[position - 1].content.assets,
                                 ),

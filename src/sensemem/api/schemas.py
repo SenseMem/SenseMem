@@ -20,7 +20,7 @@ from sensemem.api.content import (
     StrictModel,
     Text,
 )
-from sensemem.plugin_abi import AssociativeQuery, ClaimDraft, StreamFrame, TriggerTier
+from sensemem.plugin_abi import AssociativeQuery, ClaimDraft, RecallTier, StreamFrame, TriggerTier
 from sensemem.settings import ProgressiveZoomMode
 from sensemem.spatial import ObservationContext, RetrievalScope
 from sensemem.types import AnswerPolicy, MemoryCategory
@@ -39,6 +39,12 @@ class MemoryCreate(StrictModel):
     memory_type: MemoryCategory = MemoryCategory.SEMANTIC
     context: ObservationContext | None = None
     defer: Annotated[bool, Field(strict=True)] = False
+
+
+class MemoryCaptureCreate(MemoryCreate):
+    """Capture route defaults to deferred storage while honoring explicit defer=false."""
+
+    defer: Annotated[bool, Field(strict=True)] = True
 
 
 class MemoryBatchItem(StrictModel):
@@ -64,6 +70,8 @@ class QueryRequest(StrictModel):
     occurred_until: AwareDatetime | None = None
     scope: RetrievalScope | None = None
     explain: Annotated[bool, Field(strict=True)] = False
+    max_tier: RecallTier = "L2"
+    deadline_ms: Annotated[float | None, Field(gt=0.0, allow_inf_nan=False)] = None
 
     @model_validator(mode="after")
     def validate_occurrence_range(self) -> QueryRequest:
@@ -85,6 +93,8 @@ class AnswerRequest(StrictModel):
     answer_policy: AnswerPolicy = "strict"
     writeback: Annotated[bool, Field(strict=True)] | None = None
     progressive_zoom: ProgressiveZoomMode | None = None
+    max_tier: RecallTier = "L2"
+    deadline_ms: _PositiveFloat | None = None
 
 
 class StreamFrameRequest(StrictModel):
@@ -100,6 +110,7 @@ class StreamFrameRequest(StrictModel):
     axis_count: _NonNegativeInt = 0
     sample_rate_hz: _PositiveFloat | None = None
     metadata: dict[str, JsonValue] = Field(default_factory=dict)
+    auto_seal: Annotated[bool, Field(strict=True)] = True
 
     @model_validator(mode="after")
     def validate_frame(self) -> StreamFrameRequest:
@@ -217,6 +228,10 @@ class AssociativeQueryRequest(StrictModel):
     co_present_entities: tuple[Identifier, ...] = ()
     entity_ids: tuple[Identifier, ...] = ()
     limit: Limit = 10
+    max_tier: RecallTier = "L2"
+    deadline_ms: _PositiveFloat | None = None
+    include_history: Annotated[bool, Field(strict=True)] = False
+    valid_at_ns: _NonNegativeInt | None = None
 
     def to_query(self) -> AssociativeQuery:
         return AssociativeQuery(
@@ -230,6 +245,10 @@ class AssociativeQueryRequest(StrictModel):
             co_present_entities=frozenset(self.co_present_entities),
             entity_ids=frozenset(self.entity_ids),
             limit=self.limit,
+            max_tier=self.max_tier,
+            deadline_ms=self.deadline_ms,
+            include_history=self.include_history,
+            valid_at_ns=self.valid_at_ns,
         )
 
 
@@ -253,6 +272,7 @@ class ClaimDraftInput(StrictModel):
     object_value: JsonValue
     confidence: _UnitFloat = 1.0
     evidence_refs: Annotated[tuple[Identifier, ...], Field(min_length=1)]
+    event_time_ns: _NonNegativeInt | None = None
     valid_from_ns: _NonNegativeInt
     valid_until_ns: _NonNegativeInt | None = None
     depends_on: tuple[Identifier, ...] = ()
@@ -265,6 +285,7 @@ class ClaimDraftInput(StrictModel):
             object_value=self.object_value,
             confidence=self.confidence,
             evidence_refs=self.evidence_refs,
+            event_time_ns=self.event_time_ns,
             valid_from_ns=self.valid_from_ns,
             valid_until_ns=self.valid_until_ns,
             depends_on=self.depends_on,

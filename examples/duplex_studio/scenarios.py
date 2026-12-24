@@ -10,18 +10,26 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 
+import numpy as np
 import websockets.asyncio.server as ws_server
 
 from sensemem import EmbedTask, Modality, ModelInput
+from sensemem.builtin_plugins.doa import synthesize_multichannel_tdoa
 from sensemem.duplex import DuplexSessionConfig
 from sensemem.models.minicpm_o5_realtime import DuplexUnitInput
 from sensemem.plugin_abi import (
+    MicArrayGeometry,
     PluginDerivedView,
     PluginInput,
     PluginManifest,
     PluginOutput,
+    StreamFrame,
     TriggerTier,
 )
+
+ROBOT_MIC_GEOMETRY = MicArrayGeometry.desktop_circular_4mic(radius_m=0.045, camera_fov_deg=90.0)
+_ALICE_FACE_VEC = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+_BOB_FACE_VEC = [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
 ALL_MODALITIES = frozenset({Modality.TEXT, Modality.IMAGE, Modality.AUDIO, Modality.VIDEO})
 _FRAME_PLACEHOLDER = b"\xff\xd8\xff\xe0studio\xff\xd9"
@@ -207,6 +215,121 @@ def build_unit(unit_index: int, *, active: bool = True) -> DuplexUnitInput:
     )
 
 
+def _speaker_band_wave(speaker_kind: int, *, samples: int = 4_000, sr: int = 16_000) -> np.ndarray:
+    rng = np.random.default_rng(100 + speaker_kind)
+    t = np.arange(samples, dtype=np.float64) / float(sr)
+    base_freqs = (
+        (180.0, 360.0, 540.0, 900.0),  # Alice: lower-mid harmonic profile
+        (260.0, 780.0, 1560.0, 2340.0),  # Bob: bright mid-high harmonic profile
+        (120.0, 240.0, 1200.0, 2800.0),  # Charlie: wide bass + high-band profile
+    )[speaker_kind % 3]
+    sig = np.zeros(samples, dtype=np.float64)
+    for freq in base_freqs:
+        sig += 0.12 * np.sin(2.0 * np.pi * freq * t)
+    sig += 0.04 * rng.standard_normal(samples)
+    return sig.astype(np.float32)
+
+
+def build_robot_doa_unit(
+    unit_index: int, *, mono_ns: int | None = None, wall_ns: int | None = None
+) -> DuplexUnitInput:
+    """Build a realistic 4-mic desktop-robot unit with TDOA audio and face detections."""
+    alice_az = ROBOT_MIC_GEOMETRY.visual_azimuth_deg(0.85)  # ~ -31.5 deg (right in camera)
+    bob_az = ROBOT_MIC_GEOMETRY.visual_azimuth_deg(0.15)  # ~ +31.5 deg (left in camera)
+    charlie_az = 130.0  # off-screen behind robot
+
+    if unit_index == 0:
+        wave = _speaker_band_wave(0)
+        az = alice_az
+        detections: list[dict[str, object]] = [
+            {
+                "kind": "face",
+                "embedding": _ALICE_FACE_VEC,
+                "bbox": [0.78, 0.25, 0.92, 0.65],
+                "mouth_activity": 0.92,
+                "confidence": 0.95,
+            }
+        ]
+    elif unit_index == 1:
+        wave = _speaker_band_wave(1)
+        az = bob_az
+        detections = [
+            {
+                "kind": "face",
+                "embedding": _BOB_FACE_VEC,
+                "bbox": [0.08, 0.25, 0.22, 0.65],
+                "mouth_activity": 0.90,
+                "confidence": 0.94,
+            }
+        ]
+    elif unit_index == 2:
+        wave = _speaker_band_wave(2)
+        az = charlie_az
+        detections = [
+            {
+                "kind": "face",
+                "embedding": _ALICE_FACE_VEC,
+                "bbox": [0.78, 0.25, 0.92, 0.65],
+                "mouth_activity": 0.05,
+                "confidence": 0.93,
+            },
+            {
+                "kind": "face",
+                "embedding": _BOB_FACE_VEC,
+                "bbox": [0.08, 0.25, 0.22, 0.65],
+                "mouth_activity": 0.04,
+                "confidence": 0.92,
+            },
+        ]
+    else:
+        wave = _speaker_band_wave(1 if unit_index % 2 == 0 else 0)
+        az = bob_az if unit_index % 2 == 0 else alice_az
+        detections = [
+            {
+                "kind": "face",
+                "embedding": _ALICE_FACE_VEC,
+                "bbox": [0.78, 0.25, 0.92, 0.65],
+                "mouth_activity": 0.1,
+                "confidence": 0.92,
+            },
+            {
+                "kind": "face",
+                "embedding": _BOB_FACE_VEC,
+                "bbox": [0.08, 0.25, 0.22, 0.65],
+                "mouth_activity": 0.1,
+                "confidence": 0.92,
+            },
+        ]
+
+    mc = synthesize_multichannel_tdoa(
+        wave, ROBOT_MIC_GEOMETRY, az, noise_std=0.002, seed=unit_index + 7
+    )
+    now_mono = time.monotonic_ns() if mono_ns is None else mono_ns
+    now_wall = time.time_ns() if wall_ns is None else wall_ns
+    face_frame = StreamFrame(
+        stream_id="studio-robot-doa",
+        channel_id="face.detections",
+        mono_ns=now_mono,
+        mono_end_ns=now_mono + 250_000_000,
+        wall_utc_ns=now_wall,
+        media_type="sensor/face_detections",
+        payload=json.dumps({"detections": detections}).encode("utf-8"),
+        metadata={"detections": detections, "unit_index": unit_index},
+    )
+    return DuplexUnitInput(
+        unit_index=unit_index,
+        audio_pcm_f32=mc[:, 0].astype("<f4").tobytes(),
+        multichannel_audio_pcm_f32=mc.astype("<f4").tobytes(),
+        audio_channels=4,
+        mic_geometry=ROBOT_MIC_GEOMETRY,
+        head_yaw_deg=0.0,
+        video_frames_jpeg=(_FRAME_PLACEHOLDER,),
+        sensor_frames=(face_frame,),
+        mono_ns=now_mono,
+        wall_utc_ns=now_wall,
+    )
+
+
 def scene_caption(scenario_id: str, unit_index: int) -> tuple[str, str]:
     """Return `(label, visual_detail)` describing what the simulated camera sees."""
     frames: tuple[tuple[str, str], ...]
@@ -232,8 +355,11 @@ def scene_caption(scenario_id: str, unit_index: int) -> tuple[str, str]:
         )
     elif scenario_id == "robot_who_is_who_doa":
         frames = (
-            ("Robot 4-mic + cam, unit 0", "Alice (-35 deg, in-FoV): 'Hi, I am Alice.'"),
-            ("Robot 4-mic + cam, unit 1", "Bob (+35 deg, in-FoV) stays silent while Alice speaks"),
+            ("Robot 4-mic + cam, unit 0", "Alice (-31.5 deg, in-FoV): 'Hi, I am Alice.'"),
+            (
+                "Robot 4-mic + cam, unit 1",
+                "Bob (+31.5 deg, in-FoV) speaks while Alice stays silent",
+            ),
             (
                 "Robot 4-mic + cam, unit 2",
                 "Charlie (+130 deg, off-screen behind robot) asks a question",
@@ -298,7 +424,7 @@ def _think_turn(unit: int, text: str) -> list[dict[str, object]]:
 
 
 async def _send_batch(
-    conn: ws_server.ServerConnection, events: Sequence[dict[str, object]], pause_s: float = 0.08
+    conn: ws_server.ServerConnection, events: Sequence[dict[str, object]], pause_s: float = 0.015
 ) -> None:
     for event in events:
         await conn.send(json.dumps(event, ensure_ascii=False))
@@ -329,6 +455,7 @@ def make_simulator_handler(
             )
         )
         unit_counter = 0
+        tool_results: dict[str, dict[str, object]] = {}
         async for raw in conn:
             msg = json.loads(raw)
             msg_type = msg.get("type")
@@ -338,9 +465,15 @@ def make_simulator_handler(
                 await on_wire_note("standalone", str(msg.get("content", "")))
                 continue
             if msg_type == "input.tool_result":
-                await on_wire_note(
-                    f"tool_result:{msg.get('tool_call_id', '')}", str(msg.get("content", ""))
-                )
+                tc_id = str(msg.get("tool_call_id", ""))
+                raw_content = str(msg.get("content", ""))
+                try:
+                    parsed = json.loads(raw_content)
+                    if isinstance(parsed, dict):
+                        tool_results[tc_id] = parsed
+                except json.JSONDecodeError:
+                    pass
+                await on_wire_note(f"tool_result:{tc_id}", raw_content)
                 continue
             if msg_type != "input.append":
                 continue
@@ -363,6 +496,7 @@ def make_simulator_handler(
                 find_first_span_id,
                 find_target_claim_id,
                 on_trigger_contradiction,
+                tool_results,
             )
             await conn.send(json.dumps({"type": "response.unit.committed", "unit_index": u}))
 
@@ -376,13 +510,14 @@ async def _dispatch_scenario_unit(
     find_first_span_id: Callable[[], str | None],
     find_target_claim_id: Callable[[], str | None],
     on_trigger_contradiction: Callable[[], Awaitable[None]],
+    tool_results: dict[str, dict[str, object]],
 ) -> None:
     if scenario_id == "kv_eviction_workshop":
         await _handle_workshop_unit(conn, u, find_first_span_id)
     elif scenario_id == "belief_revision_lab":
         await _handle_revision_unit(conn, u, find_target_claim_id, on_trigger_contradiction)
     elif scenario_id == "robot_who_is_who_doa":
-        await _handle_robot_doa_unit(conn, u)
+        await _handle_robot_doa_unit(conn, u, tool_results)
     else:
         await _handle_concurrent_unit(conn, u)
 
@@ -647,36 +782,126 @@ async def _handle_concurrent_unit(conn: ws_server.ServerConnection, u: int) -> N
         )
 
 
-async def _handle_robot_doa_unit(conn: ws_server.ServerConnection, u: int) -> None:
+def _extract_probe_entry(
+    tool_results: dict[str, dict[str, object]],
+    probe_call_id: str,
+    *,
+    prefer_off_screen: bool = False,
+) -> tuple[str | None, str | None]:
+    raw_roster = tool_results.get(probe_call_id, {}).get("roster")
+    if not isinstance(raw_roster, list):
+        return None, None
+    entries = [row for row in raw_roster if isinstance(row, dict)]
+    if prefer_off_screen:
+        off = [row for row in entries if row.get("in_fov") is False and row.get("voice_cluster_id")]
+        if off:
+            return None, str(off[0]["voice_cluster_id"])
+        for row in entries:
+            if row.get("voice_cluster_id") and not row.get("face_cluster_id"):
+                return None, str(row["voice_cluster_id"])
+    for row in entries:
+        face_id = row.get("face_cluster_id")
+        voice_id = row.get("voice_cluster_id")
+        if face_id and voice_id:
+            return str(face_id), str(voice_id)
+    if entries:
+        f_id = entries[0].get("face_cluster_id")
+        v_id = entries[0].get("voice_cluster_id")
+        return (str(f_id) if f_id else None), (str(v_id) if v_id else None)
+    return None, None
+
+
+async def _handle_robot_doa_unit(
+    conn: ws_server.ServerConnection,
+    u: int,
+    tool_results: dict[str, dict[str, object]],
+) -> None:
     if u == 0:
         await _send_batch(
             conn,
             [
-                *_think_turn(u, "Voice at -35 deg aligns with left face; binding Alice."),
+                *_think_turn(u, "Running 4-mic DoA and lazy Face/Voice/DoA probe for unit 0."),
                 _tool_event(
                     u,
-                    "tc_id_bind_alice",
-                    "identity_bind",
-                    {
-                        "target_id": "face_cluster_0",
-                        "voice_cluster_id": "voice_cluster_0",
-                        "display_name": "Alice",
-                        "confidence": 0.94,
-                    },
+                    "tc_doa_u0",
+                    "doa_localize",
+                    {"unit_start": 0, "unit_end": 0, "max_sources": 2},
                 ),
-                *_spoken_turn(u, "Nice to meet you, Alice."),
+                _tool_event(
+                    u,
+                    "tc_id_probe_u0",
+                    "identity_probe",
+                    {"unit_start": 0, "unit_end": 0, "cues": ["face", "voice", "doa"]},
+                ),
+                *_spoken_turn(u, "Let me check who is speaking on the right."),
             ],
         )
-    elif u == 2:
+    elif u == 1:
+        alice_face, alice_voice = _extract_probe_entry(tool_results, "tc_id_probe_u0")
+        bind_alice_args: dict[str, object] = {
+            "target_id": alice_face or "face_cluster_0",
+            "display_name": "Alice",
+            "confidence": 0.94,
+        }
+        if alice_voice:
+            bind_alice_args["voice_cluster_id"] = alice_voice
         await _send_batch(
             conn,
             [
-                *_think_turn(u, "DoA detected speech at +130 deg behind the robot (off-screen)."),
-                _tool_event(u, "tc_id_probe", "identity_probe", {"cues": ["face", "voice", "doa"]}),
-                *_spoken_turn(u, "I heard someone behind me; let me check who is speaking."),
+                *_think_turn(u, "Binding Alice from unit 0 probe; probing speaker on the left."),
+                _tool_event(u, "tc_id_bind_alice", "identity_bind", bind_alice_args),
+                _tool_event(
+                    u,
+                    "tc_doa_u1",
+                    "doa_localize",
+                    {"unit_start": 1, "unit_end": 1, "max_sources": 2},
+                ),
+                _tool_event(
+                    u,
+                    "tc_id_probe_u1",
+                    "identity_probe",
+                    {"unit_start": 1, "unit_end": 1, "cues": ["face", "voice", "doa"]},
+                ),
+                *_spoken_turn(u, "Nice to meet you, Alice. Checking the second speaker now."),
+            ],
+        )
+    elif u == 2:
+        bob_face, bob_voice = _extract_probe_entry(tool_results, "tc_id_probe_u1")
+        bind_bob_args: dict[str, object] = {
+            "target_id": bob_face or "face_cluster_1",
+            "display_name": "David",
+            "confidence": 0.80,
+        }
+        if bob_voice:
+            bind_bob_args["voice_cluster_id"] = bob_voice
+        await _send_batch(
+            conn,
+            [
+                *_think_turn(
+                    u,
+                    "Speech behind the robot (+130 deg, off-screen); binding unit 1 speaker "
+                    "and probing unit 2 cues.",
+                ),
+                _tool_event(u, "tc_id_bind_david_wrong", "identity_bind", bind_bob_args),
+                _tool_event(
+                    u,
+                    "tc_doa_u2",
+                    "doa_localize",
+                    {"unit_start": 2, "unit_end": 2, "max_sources": 2},
+                ),
+                _tool_event(
+                    u,
+                    "tc_id_probe_u2",
+                    "identity_probe",
+                    {"unit_start": 2, "unit_end": 2, "cues": ["face", "voice", "doa"]},
+                ),
+                *_spoken_turn(u, "Hi David. Also I heard someone behind me; checking who."),
             ],
         )
     elif u == 3:
+        _, charlie_voice = _extract_probe_entry(
+            tool_results, "tc_id_probe_u2", prefer_off_screen=True
+        )
         await _send_batch(
             conn,
             [
@@ -685,7 +910,7 @@ async def _handle_robot_doa_unit(conn: ws_server.ServerConnection, u: int) -> No
                     "tc_id_bind_charlie",
                     "identity_bind",
                     {
-                        "target_id": "voice_cluster_2",
+                        "target_id": charlie_voice or "voice_cluster_2",
                         "display_name": "Charlie",
                         "confidence": 0.91,
                     },
@@ -693,6 +918,32 @@ async def _handle_robot_doa_unit(conn: ws_server.ServerConnection, u: int) -> No
                 *_spoken_turn(u, "Got it, Charlie is behind me to the left-rear."),
             ],
         )
+    elif u == 4:
+        wrong_res = tool_results.get("tc_id_bind_david_wrong", {})
+        wrong_ids = wrong_res.get("claim_ids")
+        target_ids = (
+            [str(cid) for cid in wrong_ids] if isinstance(wrong_ids, list) and wrong_ids else []
+        )
+        bob_face, _ = _extract_probe_entry(tool_results, "tc_id_probe_u1")
+        events: list[dict[str, object]] = [
+            *_think_turn(u, "User corrected David -> Bob; executing ClaimGraph BFS rollback."),
+        ]
+        if target_ids:
+            events.append(
+                _tool_event(
+                    u,
+                    "tc_id_correct_bob",
+                    "identity_correct",
+                    {
+                        "target_id": bob_face or "face_cluster_1",
+                        "wrong_claim_ids": target_ids,
+                        "replacement_name": "Bob",
+                        "reason": "user_correction_not_david",
+                    },
+                )
+            )
+        events.extend(_spoken_turn(u, "Sorry about that, Bob. I corrected your name in memory."))
+        await _send_batch(conn, events)
     elif u == 5:
         await _send_batch(
             conn,

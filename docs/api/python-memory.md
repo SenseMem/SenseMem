@@ -10,7 +10,7 @@ See [construction and content](python-sdk.md) for related APIs.
 | Search and answer | [search](#search), [ask](#ask), [ask_stream](#ask_stream) |
 | Unified 4-axis context recall | [search_context](#search_context), [ask_context](#ask_context), [associative_recall](#associative_recall) |
 | EvidenceAxis streaming & windows | [ingest_frame](#ingest_frame), [flush_evidence](#flush_evidence), [seal_evidence_span](#seal_evidence_span), [load_evidence_window](#load_evidence_window), [evidence_clock_report](#evidence_clock_report), [configure_channel_backpressure](#configure_channel_backpressure), [backpressure_stats](#backpressure_stats) |
-| ClaimGraph beliefs & identity | [query_claims](#query_claims), [claim_view](#claim_view), [entity_clusters](#entity_clusters), [inject_counter_evidence](#inject_counter_evidence), [revoke_plugin_claims](#revoke_plugin_claims) |
+| ClaimGraph beliefs & identity | [query_claims](#query_claims), [claim_view](#claim_view), [claim_views_for_key](#claim_views_for_key), [entity_clusters](#entity_clusters), [inject_counter_evidence](#inject_counter_evidence), [revoke_plugin_claims](#revoke_plugin_claims) |
 | PluginRuntime & read policies | [register_plugin](#register_plugin), [register_read_policy](#register_read_policy), [unregister_plugin](#unregister_plugin), [discover_mcp_plugins](#discover_mcp_plugins), [attach_mcp_discovery](#attach_mcp_discovery), [list_plugins](#list_plugins), [plugin_breaker](#plugin_breaker), [run_plugin](#run_plugin), [run_plugin_on_span](#run_plugin_on_span) |
 | Salience & retention scheduling | [step_backfill](#step_backfill), [zoom_evidence_span](#zoom_evidence_span), [boost_span_salience](#boost_span_salience), [apply_evidence_retention](#apply_evidence_retention) |
 | Read, stats, or maintain | [get](#get), [read_asset](#read_asset), [list](#list), [stats](#stats), [delete](#delete), [reindex](#reindex), [optimize](#optimize), [close](#close) |
@@ -66,6 +66,8 @@ search(
     occurred_until: datetime | None = None,
     scope: RetrievalScope | None = None,
     explain: bool = False,
+    max_tier: RecallTier = "L2",
+    deadline_ms: float | None = None,
 ) -> SearchResult
 ```
 
@@ -90,6 +92,8 @@ ask(
     answer_policy: AnswerPolicy = "strict",
     writeback: bool | None = None,
     progressive_zoom: ProgressiveZoomMode | None = None,
+    max_tier: RecallTier = "L2",
+    deadline_ms: float | None = None,
 ) -> AnswerResult
 ```
 
@@ -169,18 +173,20 @@ associative_recall(
     *,
     span_embeddings: Mapping[str, tuple[float, ...]] | None = None,
     span_texts: Mapping[str, str] | None = None,
+    include_history: bool | None = None,
+    valid_at_ns: int | None = None,
 ) -> tuple[RecallHit, ...]
 ```
 
-Executes 4-axis (semantic, temporal, spatiotemporal context, entity) recall directly on `ClaimGraph` (using native `claims_fts` and optional caller-supplied `span_embeddings` / `span_texts`). Allows zero-keyword queries whenever at least one temporal, spatial (`place`, `trajectory`, `activity`), or entity cue is supplied.
+Executes 4-axis (semantic, temporal, spatiotemporal context, entity) recall directly on `ClaimGraph` (using native `claims_fts` and optional caller-supplied `span_embeddings` / `span_texts`). Allows zero-keyword queries whenever at least one temporal, spatial (`place`, `trajectory`, `activity`), or entity cue is supplied. `include_history` and `valid_at_ns` override the corresponding fields on `AssociativeQuery`.
 
 ### ingest_frame
 
 ```text
-ingest_frame(frame: StreamFrame) -> None
+ingest_frame(frame: StreamFrame, *, auto_seal: bool = True) -> None
 ```
 
-Appends one dual-clock open-MIME or packed numeric `StreamFrame` into `EvidenceAxis` without blocking on model inference.
+Appends one dual-clock open-MIME or packed numeric `StreamFrame` into `EvidenceAxis` without blocking on model inference. When `auto_seal=True` (the default) and adaptive span segmentation is enabled, `AdaptiveSpanCutter` may automatically seal a completed `EventSpan`.
 
 ### flush_evidence
 
@@ -261,10 +267,12 @@ query_claims(
     subject_id: str | None = None,
     plugin_id: str | None = None,
     status: ClaimStatus | None = None,
+    span_id: str | None = None,
+    since_epoch: int | None = None,
 ) -> tuple[ClaimView, ...]
 ```
 
-Queries provenanced claims in `ClaimGraph` filtered by `kind`, `subject_id`, `plugin_id`, or `status` (`"active"`, `"contested"`, `"retracted"`, or `"plugin_revoked"`).
+Queries provenanced claims in `ClaimGraph` filtered by `kind`, `subject_id`, `plugin_id`, `status` (`"active"`, `"contested"`, `"pending_confirmation"`, `"retracted"`, or `"plugin_revoked"`), `span_id`, or `since_epoch`.
 
 ### claim_view
 
@@ -273,6 +281,19 @@ claim_view(subject_id: str, predicate: str) -> object | None
 ```
 
 Returns the active materialized `ClaimGraph` value for `(subject_id, predicate)`, or `None` if absent or non-active.
+
+### claim_views_for_key
+
+```text
+claim_views_for_key(
+    subject_id: str,
+    predicate: str,
+    *,
+    include_history: bool = False,
+) -> tuple[ClaimView, ...]
+```
+
+Returns all active and `pending_confirmation` `ClaimView` entries for `(subject_id, predicate)`, or all historical statuses when `include_history=True`.
 
 ### entity_clusters
 

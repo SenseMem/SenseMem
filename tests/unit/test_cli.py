@@ -152,12 +152,16 @@ UNEXPOSED_OPERATIONS: dict[str, str] = {
         "returns the same answer"
     ),
     "backpressure_stats": "stream backpressure telemetry reflects host-local EvidenceAxis queues",
+    "active_policy": "returns an in-process PolicyPlugin instance outside CLI serialization",
+    "claim_views_for_key": "internal key-level ClaimView history lookup; use `claims` for CLI queries",
     "configure_channel_backpressure": "per-channel backpressure configuration alters in-process ingestion policy",
     "discover_mcp_plugins": "MCP capability discovery instantiates local plugin callables in the owning process",
     "attach_mcp_discovery": "attaching live MCP capability discovery registers local plugin callables in the owning process",
+    "get_claims_by_ids": "batch internal primary-key lookup used by in-process tool plugins",
     "read_asset": "returns retained media bytes rather than the descriptor JSON printed by commands",
     "register_plugin": "OmniPlugin code registration grants host callables outside a single CLI invocation",
     "register_read_policy": "ReadPolicyPlugin code registration grants host callables outside a single CLI invocation",
+    "tool_projector": "returns an in-process PluginToolProjector handle outside CLI serialization",
     "unregister_plugin": "OmniPlugin removal stays in the owning Python process",
     "run_plugin": "direct ad-hoc OmniPlugin invocation takes Python objects rather than stored span IDs",
 }
@@ -717,7 +721,7 @@ def test_doctor_publishes_the_capability_document_without_opening_a_store(
         capabilities
         == declared_capabilities(embedder=_Embedder(), vision_describer=_Describer()).document()
     )
-    assert "describe_vision" in cast(list[str], capabilities["operations"])
+    assert "describe_vision" not in cast(list[str], capabilities["operations"])
 
 
 def test_doctor_declares_no_capabilities_for_an_application_it_must_not_call(
@@ -1158,10 +1162,16 @@ def test_defer_add_and_microkernel_local_commands(
         for entry in cast(list[dict[str, object]], cast(dict[str, object], plugins)["plugins"])
     }
     assert {
-        "sensemem.builtin.face",
-        "sensemem.builtin.identity_linker",
         "sensemem.model.embedding",
+        "sensemem.policy.span_cutter",
+        "sensemem.policy.conflict_resolution",
+        "sensemem.policy.proactive_gate",
+        "sensemem.policy.kv_paging",
     } <= plugin_ids
+    assert not (
+        {"sensemem.builtin.face", "sensemem.builtin.doa", "sensemem.builtin.agentic_identity"}
+        & plugin_ids
+    )
 
     status, ctx_hits, _ = _run(capsys, "--app", app, "-q", "search-context", "--text", "red wrench")
     assert status == 0 and "hits" in cast(dict[str, object], ctx_hits)

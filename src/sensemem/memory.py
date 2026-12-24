@@ -9,11 +9,12 @@ from __future__ import annotations
 import builtins
 import errno
 import json
-import logging
+import shutil
 from collections.abc import Generator, Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from threading import RLock
+from threading import Event, RLock, Thread
 from typing import Protocol, runtime_checkable
 
 from opentelemetry import trace
@@ -26,6 +27,14 @@ from sensemem._validation import strict_bool
 from sensemem.builtin_plugins import (
     MCPCapabilityDiscovery,
     default_builtin_plugins,
+)
+from sensemem.builtin_plugins.policies import (
+    AdaptiveSpanCutter,
+    AdaptiveSpanCutterPolicyPlugin,
+    BLCICMRConsolidationPlugin,
+    PhaseVoIGatePolicyPlugin,
+    PredicateTieredConflictPolicyPlugin,
+    SalienceKVPagerPolicyPlugin,
 )
 from sensemem.capabilities import MemoryCapabilities
 from sensemem.configuration import (
@@ -46,17 +55,11 @@ from sensemem.infrastructure.local.store.rows import IndexDocument, StoredEmbedd
 from sensemem.infrastructure.local.zvec_index import ZvecIndex, validate_index_configuration
 from sensemem.kernel.claim_graph import ClaimGraph
 from sensemem.kernel.contracts import resolve_backends
-from sensemem.kernel.evidence_axis import AdaptiveSpanCutter, EvidenceAxis
+from sensemem.kernel.evidence_axis import EvidenceAxis
 from sensemem.kernel.execution import Execution, StreamWorkers
-from sensemem.kernel.latent_cause import LatentCauseIndex
 from sensemem.kernel.lifecycle import Lifecycle
 from sensemem.kernel.memory_bridge import MemoryBridge
 from sensemem.kernel.plugin_runtime import PluginRuntime, run_wave_tasks
-from sensemem.kernel.policies import (
-    AdaptiveSpanCutterPolicyPlugin,
-    BLCICMRConsolidationPlugin,
-    PredicateTieredConflictPolicyPlugin,
-)
 from sensemem.kernel.runtime import Index, Storage, open_store
 from sensemem.kernel.salience_scheduler import SalienceBudgetScheduler
 from sensemem.kernel.settings import resolve_settings
@@ -84,6 +87,7 @@ from sensemem.plugin_abi import (
     ClaimView,
     ClockReport,
     ConflictPolicy,
+    ConsolidationIndex,
     ConsolidationPolicy,
     DeviceProfileConfig,
     EventSpan,
@@ -97,6 +101,7 @@ from sensemem.plugin_abi import (
     PolicyPlugin,
     ReadPolicyPlugin,
     RecallHit,
+    RecallTier,
     RetentionOutcome,
     RevocationReport,
     RuntimePlugin,
@@ -127,11 +132,6 @@ from sensemem.types import (
 )
 
 __all__ = ["Memory"]
-
-LOGGER = logging.getLogger(__name__)
-_GLASSES_LIGHTWEIGHT_BUILTIN_IDS = frozenset(
-    {"sensemem.builtin.grounding", "sensemem.builtin.visual_surprise"}
-)
 
 
 @runtime_checkable
@@ -189,10 +189,13 @@ class Memory:
                 transcriber=plugins.transcriber,
                 face_analyzer=plugins.face_analyzer,
             ):
-                pid = builtin_plugin.manifest.plugin_id
+                manifest = builtin_plugin.manifest
+                pid = manifest.plugin_id
+                is_heavy_biometric = pid == "sensemem.builtin.doa" or any(
+                    cap.startswith("identity.") for cap in manifest.capabilities
+                )
                 if pid in explicit_ids or (
-                    self._device_profile.profile == "glasses"
-                    and pid not in _GLASSES_LIGHTWEIGHT_BUILTIN_IDS
+                    self._device_profile.profile == "glasses" and is_heavy_biometric
                 ):
                     close_quietly(builtin_plugin)
                     continue
@@ -248,6 +251,8 @@ class Memory:
             raise
 
         self._default_plugin_ids: set[str] = set()
+        self._span_cutter_policy: SpanCutterPolicy
+        self._latent_cause: ConsolidationIndex | None = None
         self._index = self._open_index(owned_plugins)
         self._wire_planes(tracer)
         self._lifecycle.mark_open()
@@ -258,12 +263,38 @@ class Memory:
             self._close_resources()
             raise
 
+    def _apply_policy_plugin(self, plugin: RuntimePlugin, manifest: PluginManifest) -> None:
+        if manifest.role != "policy":
+            return
+        if manifest.policy_kind == "span_cutter" and isinstance(plugin, SpanCutterPolicy):
+            self._span_cutter_policy = plugin
+        elif manifest.policy_kind == "conflict_resolution" and isinstance(plugin, ConflictPolicy):
+            self._claim_graph.set_conflict_policy(plugin)
+        elif (
+            manifest.policy_kind == "consolidation"
+            and isinstance(plugin, ConsolidationPolicy)
+            and self._backends.embedder is not None
+        ):
+            new_index = plugin.create_index(dimension=self._backends.embedding_dimension)
+            if isinstance(new_index, ConsolidationIndex):
+                self._latent_cause = new_index
+                self._unified_recall._latent_cause = new_index
+                self._bridge._latent_cause = new_index
+                self._bridge._rebuild_latent_cause(self._store.embeddings.list_documents())
+            else:
+                self._latent_cause = None
+                self._unified_recall._latent_cause = None
+                self._bridge._latent_cause = None
+
     def _register_unified_plugin_at_open(self, plugin: RuntimePlugin) -> None:
-        manifest = self._plugin_runtime.register_plugin(plugin)
+        replace_existing = plugin.manifest.role == "policy"
+        manifest = self._plugin_runtime.register_plugin(plugin, replace=replace_existing)
+        self._apply_policy_plugin(plugin, manifest)
         if (
             self._device_profile.backfill_rate_ms_per_s > 0.0
             and manifest.role == "stream"
-            and (manifest.trigger_tiers & {"seal_time", "idle_backfill"})
+            and (manifest.trigger_tiers & {"idle_backfill"})
+            and "seal_time" not in manifest.trigger_tiers
         ):
             spans = self._all_evidence_spans()
             if spans:
@@ -277,8 +308,8 @@ class Memory:
         if self._backends.embedder is None:
             return None
         index_path = self.data_dir / "zvec"
+        existing_spaces = dict(self._store.read_embedding_spaces())
         try:
-            existing_spaces = dict(self._store.read_embedding_spaces())
             return ZvecIndex(
                 index_path,
                 dimension=self._backends.embedding_dimension,
@@ -287,16 +318,36 @@ class Memory:
                 spaces=existing_spaces,
             )
         except (OSError, RuntimeError, ValueError) as error:
-            close_quietly(*owned_plugins, self._execution, self._store)
             if isinstance(error, OSError) and error.errno in {errno.EMFILE, errno.ENFILE}:
+                close_quietly(*owned_plugins, self._execution, self._store)
                 raise StorageError(
                     "local file descriptor capacity exceeded",
                     stage="open",
                     reason="capacity_exceeded",
                 ) from error
-            raise IndexUnavailableError(
-                "failed to open the local search index", stage="open", reason="index_missing"
-            ) from error
+            # Zvec is a disposable projection of authoritative SQLite embeddings:
+            # wipe and rebuild cleanly on corruption or incompatible index format.
+            if index_path.exists():
+                shutil.rmtree(index_path, ignore_errors=True)
+            try:
+                rebuilt = ZvecIndex(
+                    index_path,
+                    dimension=self._backends.embedding_dimension,
+                    quantization=self._settings.index_quantization,
+                    primary_space_id=self._backends.space_id,
+                    spaces=existing_spaces,
+                )
+                stored_docs = self._store.embeddings.list_documents()
+                if stored_docs:
+                    rebuilt.rebuild(stored_docs)
+                return rebuilt
+            except BaseException as rebuild_error:
+                close_quietly(*owned_plugins, self._execution, self._store)
+                raise IndexUnavailableError(
+                    "failed to open the local search index",
+                    stage="open",
+                    reason="index_missing",
+                ) from rebuild_error
         except BaseException:
             close_quietly(*owned_plugins, self._execution, self._store)
             raise
@@ -308,26 +359,58 @@ class Memory:
             batch_window_ns=profile.batch_window_ns,
         )
         self._span_cutter = AdaptiveSpanCutter()
-        self._span_cutter_policy: SpanCutterPolicy = AdaptiveSpanCutterPolicyPlugin(
-            self._span_cutter
-        )
+        self._span_cutter_policy = AdaptiveSpanCutterPolicyPlugin(self._span_cutter)
         self._plugin_runtime = PluginRuntime(
             store=self._store.evidence_axis,
             profile=profile,
         )
         self._conflict_policy_plugin = PredicateTieredConflictPolicyPlugin()
+        self._proactive_gate_policy = PhaseVoIGatePolicyPlugin()
+        self._kv_paging_policy = SalienceKVPagerPolicyPlugin()
         self._plugin_runtime.register_plugin(self._span_cutter_policy, replace=True)
         self._plugin_runtime.register_plugin(self._conflict_policy_plugin, replace=True)
+        self._plugin_runtime.register_plugin(self._proactive_gate_policy, replace=True)
+        self._plugin_runtime.register_plugin(self._kv_paging_policy, replace=True)
+        self._default_plugin_ids.update(
+            {
+                self._span_cutter_policy.manifest.plugin_id,
+                self._conflict_policy_plugin.manifest.plugin_id,
+                self._proactive_gate_policy.manifest.plugin_id,
+                self._kv_paging_policy.manifest.plugin_id,
+            }
+        )
+
+        def _runtime_conflict_classifier(kind: str, predicate: str) -> str:
+            ok, out, _res = self._plugin_runtime.invoke_policy(
+                "conflict_resolution",
+                lambda p: p.classify(kind, predicate),  # type: ignore[attr-defined]
+                tier="hot_path",
+                method_name="classify",
+                args=(kind, predicate),
+                validator=lambda v: (
+                    v
+                    if v in {"evolvable_single", "multi_valued", "conservative_identity"}
+                    else "multi_valued"
+                ),
+            )
+            if ok and isinstance(out, str):
+                return out
+            from sensemem.kernel.claim_graph import classify_conflict_policy
+
+            return classify_conflict_policy(kind, predicate)
+
         self._claim_graph = ClaimGraph(
             store=self._store.claim_graph,
-            conflict_policy=self._conflict_policy_plugin,
+            conflict_classifier=_runtime_conflict_classifier,  # type: ignore[arg-type]
+            verify_evidence_refs=True,
         )
         self._salience = SalienceBudgetScheduler(
             store=self._store.salience,
             rate_ms_per_s=profile.backfill_rate_ms_per_s,
             capacity_ms=profile.backfill_capacity_ms,
+            max_retries=2,
         )
-        self._latent_cause: LatentCauseIndex | None = None
+        self._latent_cause = None
         if (
             self._settings.latent_cause_max_causes is not None
             and self._backends.embedder is not None
@@ -357,7 +440,14 @@ class Memory:
             latent_cause=self._latent_cause,
             latent_cause_page_budget=self._settings.latent_cause_page_budget,
             latent_cause_thread_chronologically=self._settings.latent_cause_thread_chronologically,
+            zoom_fn=self._zoom_evidence_span_impl,
         )
+
+        def _evict_invalidated_l0(sids: frozenset[str]) -> None:
+            for sid in sids:
+                self._unified_recall.evict_l0_entry(sid)
+
+        self._claim_graph.set_invalidation_callback(_evict_invalidated_l0)
         self._bridge = MemoryBridge(
             tracer=tracer,
             storage=self._storage,
@@ -376,8 +466,41 @@ class Memory:
             ),
             backfill_enabled=profile.backfill_rate_ms_per_s > 0.0,
         )
+        self._reconcile_index_and_start_backfill()
+
+    def _reconcile_index_and_start_backfill(self) -> None:
         if self._latent_cause is not None:
             self._bridge._rebuild_latent_cause(self._store.embeddings.list_documents())
+        if self._index is not None:
+            raw_count = getattr(self._index, "doc_count", None)
+            doc_count = raw_count() if callable(raw_count) else raw_count
+            stored_count = self._store.embeddings.count()
+            if stored_count == 0 and doc_count and doc_count > 0:
+                self._index.rebuild(())
+            elif stored_count > 0 and (doc_count == 0 or doc_count != stored_count):
+                stored_docs = self._store.embeddings.list_documents()
+                if stored_docs:
+                    self._index.rebuild(stored_docs)
+        self._backfill_stop = Event()
+        self._backfill_thread: Thread | None = None
+        if self._device_profile.backfill_rate_ms_per_s > 0.0:
+            self._backfill_thread = Thread(
+                target=self._idle_backfill_loop,
+                name="sensemem-idle-backfill",
+                daemon=True,
+            )
+            self._backfill_thread.start()
+
+    def _idle_backfill_loop(self) -> None:
+        while not self._backfill_stop.wait(0.5):
+            try:
+                self._lifecycle.require_open()
+                if self._salience.pending_count() > 0:
+                    self.step_backfill(max_steps=1, respect_budget=True)
+            except StorageError:
+                return
+            except Exception:
+                continue
 
     @classmethod
     def from_plugins(
@@ -438,18 +561,19 @@ class Memory:
         defer: bool = False,
     ) -> MemoryRecord:
         """Add one memory; defer=True stores raw evidence and claims without model calls."""
-        record = self._bridge.add(
-            content,
-            occurred_at=occurred_at,
-            occurred_end=occurred_end,
-            metadata=metadata,
-            memory_type=memory_type,
-            context=context,
-            defer=defer,
-        )
-        if record.content.strip():
-            self._unified_recall.record_l0_entry(record.id, record.content, score_hint=0.85)
-        return record
+        with self._salience.foreground():
+            record = self._bridge.add(
+                content,
+                occurred_at=occurred_at,
+                occurred_end=occurred_end,
+                metadata=metadata,
+                memory_type=memory_type,
+                context=context,
+                defer=defer,
+            )
+            if record.content.strip():
+                self._unified_recall.record_l0_entry(record.id, record.content, score_hint=0.85)
+            return record
 
     def add_many(
         self,
@@ -463,15 +587,20 @@ class Memory:
         defer: bool = False,
     ) -> tuple[MemoryRecord, ...]:
         """Add memories in one batch over EvidenceAxis, ClaimGraph, embeddings, and ZvecIndex."""
-        return self._bridge.add_many(
-            contents,
-            occurred_at=occurred_at,
-            occurred_end=occurred_end,
-            metadata=metadata,
-            memory_type=memory_type,
-            context=context,
-            defer=defer,
-        )
+        with self._salience.foreground():
+            records = self._bridge.add_many(
+                contents,
+                occurred_at=occurred_at,
+                occurred_end=occurred_end,
+                metadata=metadata,
+                memory_type=memory_type,
+                context=context,
+                defer=defer,
+            )
+            for rec in records:
+                if rec.content.strip():
+                    self._unified_recall.record_l0_entry(rec.id, rec.content, score_hint=0.85)
+            return records
 
     def search(
         self,
@@ -484,18 +613,23 @@ class Memory:
         occurred_until: datetime | None = None,
         scope: RetrievalScope | None = None,
         explain: bool = False,
+        deadline_ms: float | None = None,
+        max_tier: RecallTier = "L2",
     ) -> SearchResult:
         """Return ranked memories for a native or mixed-modal query."""
-        return self._bridge.search(
-            query,
-            limit=limit,
-            memory_type=memory_type,
-            reference_at=reference_at,
-            occurred_from=occurred_from,
-            occurred_until=occurred_until,
-            scope=scope,
-            explain=explain,
-        )
+        with self._salience.foreground():
+            return self._bridge.search(
+                query,
+                limit=limit,
+                memory_type=memory_type,
+                reference_at=reference_at,
+                occurred_from=occurred_from,
+                occurred_until=occurred_until,
+                scope=scope,
+                explain=explain,
+                deadline_ms=deadline_ms,
+                max_tier=max_tier,
+            )
 
     def ask(
         self,
@@ -508,18 +642,23 @@ class Memory:
         answer_policy: AnswerPolicy = "strict",
         writeback: bool | None = None,
         progressive_zoom: ProgressiveZoomMode | None = None,
+        max_tier: RecallTier = "L2",
+        deadline_ms: float | None = None,
     ) -> AnswerResult:
         """Answer a native or mixed-modal question only from retrieved memories."""
-        return self._bridge.ask(
-            question,
-            limit=limit,
-            memory_type=memory_type,
-            reference_at=reference_at,
-            scope=scope,
-            answer_policy=answer_policy,
-            writeback=writeback,
-            progressive_zoom=progressive_zoom,
-        )
+        with self._salience.foreground():
+            return self._bridge.ask(
+                question,
+                limit=limit,
+                memory_type=memory_type,
+                reference_at=reference_at,
+                scope=scope,
+                answer_policy=answer_policy,
+                writeback=writeback,
+                progressive_zoom=progressive_zoom,
+                max_tier=max_tier,
+                deadline_ms=deadline_ms,
+            )
 
     def ask_stream(
         self,
@@ -532,53 +671,54 @@ class Memory:
         answer_policy: AnswerPolicy = "strict",
         writeback: bool | None = None,
         progressive_zoom: ProgressiveZoomMode | None = None,
+        max_tier: RecallTier = "L2",
+        deadline_ms: float | None = None,
     ) -> Generator[AnswerChunk, None, AnswerResult]:
         """Answer as ask() does, yielding deltas while the model generates."""
-        return self._bridge.ask_stream(
-            question,
-            limit=limit,
-            memory_type=memory_type,
-            reference_at=reference_at,
-            scope=scope,
-            answer_policy=answer_policy,
-            writeback=writeback,
-            progressive_zoom=progressive_zoom,
-        )
+        with self._salience.foreground():
+            return (
+                yield from self._bridge.ask_stream(
+                    question,
+                    limit=limit,
+                    memory_type=memory_type,
+                    reference_at=reference_at,
+                    scope=scope,
+                    answer_policy=answer_policy,
+                    writeback=writeback,
+                    progressive_zoom=progressive_zoom,
+                    max_tier=max_tier,
+                    deadline_ms=deadline_ms,
+                )
+            )
 
     def _embed_unified_query(self, text: str) -> tuple[float, ...]:
         emb_plugins = self._plugin_runtime.plugins_by_role("embedding")
-        if emb_plugins:
-            manifest = emb_plugins[0]
-            pid = manifest.plugin_id
-            tier: TriggerTier = (
-                "hot_path"
-                if "hot_path" in manifest.trigger_tiers
-                else next(iter(sorted(manifest.trigger_tiers)))
-            )
-            ok, vectors, res = self._plugin_runtime.invoke_embedding(
-                pid,
-                (ModelInput(text=text),),
-                task=EmbedTask.QUERY.value,
-                tier=tier,
-            )
-            if ok and vectors:
-                return vectors[0]
-            if not ok:
-                plugin = self._plugin_runtime.get_plugin(pid)
-                if isinstance(plugin, _ErrorCapturingPlugin):
-                    captured = plugin.pop_last_error()
-                    if captured is not None:
-                        raise captured
-                reason = "timeout" if res.error_code == "timeout" else "model_failed"
-                raise ModelError("embedding plugin failed", reason=reason, stage="embed")
+        if not emb_plugins:
             return ()
-        snap = self._plugin_runtime.breaker_snapshot(EMBEDDING_PLUGIN_ID)
-        if snap is not None and snap.state == "open":
-            raise ModelError("embedding circuit open", reason="model_failed", stage="embed")
-        if self._backends.embedder is None:
-            return ()
-        vectors_fb = self._backends.embedder.embed((ModelInput(text=text),), task=EmbedTask.QUERY)
-        return tuple(float(v) for v in vectors_fb[0]) if vectors_fb else ()
+        manifest = emb_plugins[0]
+        pid = manifest.plugin_id
+        tier: TriggerTier = (
+            "hot_path"
+            if "hot_path" in manifest.trigger_tiers
+            else next(iter(sorted(manifest.trigger_tiers)))
+        )
+        ok, vectors, res = self._plugin_runtime.invoke_embedding(
+            pid,
+            (ModelInput(text=text),),
+            task=EmbedTask.QUERY.value,
+            tier=tier,
+        )
+        if ok and vectors:
+            return vectors[0]
+        if not ok:
+            plugin = self._plugin_runtime.get_plugin(pid)
+            if isinstance(plugin, _ErrorCapturingPlugin):
+                captured = plugin.pop_last_error()
+                if captured is not None:
+                    raise captured
+            reason = "timeout" if res.error_code == "timeout" else "model_failed"
+            raise ModelError("embedding plugin failed", reason=reason, stage="embed")
+        return ()
 
     def _all_evidence_spans(self) -> tuple[EventSpan, ...]:
         limit = 10_000
@@ -620,24 +760,7 @@ class Memory:
             self._salience.drop_plugin(pid)
             self._default_plugin_ids.discard(pid)
         manifest = self._plugin_runtime.register_plugin(plugin, replace=effective_replace)
-        if manifest.role == "policy":
-            if manifest.policy_kind == "span_cutter" and isinstance(plugin, SpanCutterPolicy):
-                self._span_cutter_policy = plugin
-            elif manifest.policy_kind == "conflict_resolution" and isinstance(
-                plugin, ConflictPolicy
-            ):
-                self._claim_graph.set_conflict_policy(plugin)
-            elif (
-                manifest.policy_kind == "consolidation"
-                and isinstance(plugin, ConsolidationPolicy)
-                and self._backends.embedder is not None
-            ):
-                new_index = plugin.create_index(dimension=self._backends.embedding_dimension)
-                if isinstance(new_index, LatentCauseIndex):
-                    self._latent_cause = new_index
-                    self._unified_recall._latent_cause = new_index
-                    self._bridge._latent_cause = new_index
-                    self._bridge._rebuild_latent_cause(self._store.embeddings.list_documents())
+        self._apply_policy_plugin(plugin, manifest)
         if (
             enqueue_backfill
             and self._device_profile.backfill_rate_ms_per_s > 0.0
@@ -697,6 +820,41 @@ class Memory:
         self._lifecycle.require_open()
         return self._plugin_runtime.register_plugin(plugin, replace=replace)
 
+    def _delete_embeddings_for_report(
+        self,
+        report: RevocationReport,
+        *,
+        root_plugin_id: str | None = None,
+        root_plugin_version: str | None = None,
+    ) -> None:
+        deleted_ids: list[str] = []
+        if root_plugin_id is not None:
+            deleted_ids.extend(
+                self._store.embeddings.delete_for_plugin_derived_views(
+                    root_plugin_id, plugin_version=root_plugin_version
+                )
+            )
+        affected_claim_ids = (
+            *report.revoked_claim_ids,
+            *report.retracted_claim_ids,
+        )
+        if affected_claim_ids:
+            affected = self._claim_graph.get_claims_by_ids(affected_claim_ids)
+            span_plugins = list(
+                {
+                    (claim.subject_id, claim.plugin_id)
+                    for claim in affected
+                    if claim.kind == "derived_view" and claim.subject_id
+                }
+            )
+            if span_plugins:
+                deleted_ids.extend(self._store.embeddings.delete_for_span_plugins(span_plugins))
+        unique_deleted = tuple(dict.fromkeys(deleted_ids))
+        if unique_deleted and self._index is not None:
+            self._index.delete(unique_deleted)
+        if unique_deleted and self._latent_cause is not None:
+            self._latent_cause.remove(unique_deleted)
+
     def _revoke_plugin_claims_and_views(
         self,
         plugin_id: str,
@@ -710,11 +868,9 @@ class Memory:
         report = self._claim_graph.revoke_plugin(
             plugin_id, plugin_version=plugin_version, reason=reason
         )
-        deleted_ids = self._store.embeddings.delete_for_plugin_derived_views(plugin_id)
-        if deleted_ids and self._index is not None:
-            self._index.delete(deleted_ids)
-        if deleted_ids and self._latent_cause is not None:
-            self._latent_cause.remove(deleted_ids)
+        self._delete_embeddings_for_report(
+            report, root_plugin_id=plugin_id, root_plugin_version=plugin_version
+        )
         return report
 
     def unregister_plugin(self, plugin_id: str, *, revoke_claims: bool = False) -> bool:
@@ -722,11 +878,24 @@ class Memory:
         self._lifecycle.require_open()
         self._default_plugin_ids.discard(plugin_id)
         live_plugin = self._plugin_runtime.get_plugin(plugin_id)
+        removed_policy_kind = (
+            live_plugin.manifest.policy_kind
+            if live_plugin is not None and live_plugin.manifest.role == "policy"
+            else None
+        )
         if isinstance(live_plugin, _PlanInvalidatingPlugin):
             live_plugin.invalidate_cached_plan()
         removed = self._plugin_runtime.unregister_plugin(plugin_id)
         if removed:
             self._salience.drop_plugin(plugin_id)
+            if removed_policy_kind == "consolidation":
+                fallback = self._plugin_runtime.active_policy("consolidation")
+                if fallback is not None:
+                    self._apply_policy_plugin(fallback, fallback.manifest)
+                else:
+                    self._latent_cause = None
+                    self._unified_recall._latent_cause = None
+                    self._bridge._latent_cause = None
             if revoke_claims:
                 self._revoke_plugin_claims_and_views(plugin_id, reason="plugin_unloaded")
             else:
@@ -953,26 +1122,7 @@ class Memory:
                 by_id[claim.claim_id] = claim
 
     def _latest_prior_place_claim(self, span_id: str, mono_start_ns: int) -> ClaimView | None:
-        with self._store.claim_graph.read_transaction() as conn:
-            row = conn.execute(
-                """
-                SELECT claim_id
-                FROM claims
-                WHERE kind = 'context_primitive'
-                  AND status = 'active'
-                  AND predicate IN ('Place', 'place', 'context.place', 'at_place', 'location')
-                  AND subject_id != ?
-                  AND valid_from_ns <= ?
-                ORDER BY valid_from_ns DESC, known_at_ns DESC, claim_id DESC
-                LIMIT 1
-                """,
-                (span_id, mono_start_ns),
-            ).fetchone()
-            if row is None:
-                return None
-            prior_id = str(row["claim_id"])
-            claims = self._store.claim_graph.fetch_claims((prior_id,), connection=conn)
-            return claims[0] if claims else None
+        return self._claim_graph.fetch_latest_prior_place_claim(span_id, mono_start_ns)
 
     def _index_derived_views_for_span(
         self,
@@ -1080,6 +1230,9 @@ class Memory:
                         supersede_targets.append(target)
             else:
                 normal_drafts.append(draft)
+        shared_deps = tuple(
+            dict.fromkeys(dep for draft in normal_drafts for dep in draft.depends_on)
+        )
         for view in derived_views:
             refs = view.evidence_refs if view.evidence_refs else (span.span_id,)
             normal_drafts.append(
@@ -1096,6 +1249,7 @@ class Memory:
                     evidence_refs=refs,
                     valid_from_ns=span.mono_start_ns,
                     valid_until_ns=span.mono_end_ns,
+                    depends_on=shared_deps,
                 )
             )
         return normal_drafts, contradiction_drafts, supersede_targets
@@ -1200,6 +1354,8 @@ class Memory:
         with self._lifecycle.operation(model_work=True):
 
             def _execute(span_id: str, plugin_id: str, _plugin_version: str) -> bool:
+                if plugin_id == EMBEDDING_PLUGIN_ID:
+                    return self._bridge.backfill_span_embedding(span_id)
                 manifests = {m.plugin_id: m for m in self._plugin_runtime.list_plugins()}
                 manifest = manifests.get(plugin_id)
                 if manifest is None:
@@ -1210,11 +1366,68 @@ class Memory:
                 res = self._run_plugin_on_span_impl(
                     plugin_id, span_id, tier=tier, env_bucket="default"
                 )
+                if res.ok and res.output is not None and not res.output.is_empty:
+                    self._index_span_l0(span_id, 0.5)
                 return res.ok
 
             return self._salience.step_backfill(
                 _execute, max_steps=max_steps, respect_budget=respect_budget
             )
+
+    def _zoom_evidence_span_impl(
+        self,
+        span_id: str,
+        *,
+        plugin_ids: Sequence[str] | None = None,
+    ) -> tuple[PluginExecutionResult, ...]:
+        span = self._evidence_axis.get_span(span_id)
+        if span is None:
+            return ()
+        slices = self._evidence_axis.load_window(
+            span.stream_id, span.mono_start_ns, span.mono_end_ns
+        )
+        media_types = frozenset(sl.media_type for sl in slices.values())
+        if plugin_ids is not None:
+            target_ids = tuple(plugin_ids)
+            results = tuple(
+                self._run_plugin_on_span_impl(
+                    pid, span_id, tier="lazy_read_time", env_bucket="default"
+                )
+                for pid in target_ids
+            )
+        else:
+            waves = self._plugin_runtime.execution_waves(
+                "lazy_read_time", media_types, role="stream"
+            )
+            collected: list[PluginExecutionResult] = []
+            for wave in waves:
+                if len(wave) == 1:
+                    collected.append(
+                        self._run_plugin_on_span_impl(
+                            wave[0].plugin_id,
+                            span_id,
+                            tier="lazy_read_time",
+                            env_bucket="default",
+                        )
+                    )
+                else:
+                    collected.extend(
+                        run_wave_tasks(
+                            wave,
+                            lambda m: self._run_plugin_on_span_impl(
+                                m.plugin_id,
+                                span_id,
+                                tier="lazy_read_time",
+                                env_bucket="default",
+                            ),
+                            max_workers=self._device_profile.max_concurrency,
+                        )
+                    )
+            results = tuple(collected)
+        if any(r.ok and r.output is not None and not r.output.is_empty for r in results):
+            self._index_span_l0(span_id, 0.6)
+        self._salience.record_access(span_id)
+        return results
 
     def zoom_evidence_span(
         self,
@@ -1222,21 +1435,9 @@ class Memory:
         *,
         plugin_ids: Sequence[str] | None = None,
     ) -> tuple[PluginExecutionResult, ...]:
-        """Run lazy_read_time plugins on an EventSpan and reinforce span salience."""
-        with self._lifecycle.operation(model_work=True):
-            target_ids = (
-                tuple(plugin_ids)
-                if plugin_ids is not None
-                else tuple(m.plugin_id for m in self._plugin_runtime.plugins_for("lazy_read_time"))
-            )
-            results = tuple(
-                self._run_plugin_on_span_impl(
-                    pid, span_id, tier="lazy_read_time", env_bucket="default"
-                )
-                for pid in target_ids
-            )
-            self._salience.record_access(span_id)
-            return results
+        """Run eligible lazy_read_time stream plugins on an EventSpan in DAG waves."""
+        with self._lifecycle.operation(model_work=True), self._salience.foreground():
+            return self._zoom_evidence_span_impl(span_id, plugin_ids=plugin_ids)
 
     def boost_span_salience(
         self,
@@ -1290,12 +1491,24 @@ class Memory:
         replacement_drafts: Sequence[ClaimDraft] = (),
         *,
         reason: str = "counter_evidence",
+        trusted_authority: bool = True,
     ) -> RevocationReport:
         """Contest target claims, propagate dependency closure, and optionally replace them."""
         with self._lifecycle.operation():
-            return self._claim_graph.inject_counter_evidence(
-                source_id, target_claim_ids, replacement_drafts, reason=reason
+            report = self._claim_graph.inject_counter_evidence(
+                source_id,
+                target_claim_ids,
+                replacement_drafts,
+                reason=reason,
+                trusted_authority=trusted_authority,
             )
+            self._delete_embeddings_for_report(report)
+            return report
+
+    def get_claims_by_ids(self, claim_ids: Sequence[str]) -> tuple[ClaimView, ...]:
+        """Fetch claims directly by primary key without scanning the claims table."""
+        with self._lifecycle.operation():
+            return self._claim_graph.get_claims_by_ids(claim_ids)
 
     def query_claims(
         self,
@@ -1323,6 +1536,17 @@ class Memory:
         with self._lifecycle.operation():
             return self._claim_graph.view(subject_id, predicate)
 
+    def claim_views_for_key(
+        self, subject_id: str, predicate: str, *, include_history: bool = False
+    ) -> tuple[ClaimView, ...]:
+        """Return active (or historical) ClaimGraph claims for `(subject_id, predicate)`."""
+        with self._lifecycle.operation():
+            claims = self._claim_graph.query_claims(subject_id=subject_id)
+            matched = [c for c in claims if c.predicate == predicate]
+            if not include_history:
+                matched = [c for c in matched if c.status in {"active", "pending_confirmation"}]
+            return tuple(matched)
+
     def entity_clusters(self) -> tuple[dict[str, object], ...]:
         """Return resolved identity connected-component clusters from ClaimGraph."""
         with self._lifecycle.operation():
@@ -1334,11 +1558,17 @@ class Memory:
         *,
         span_embeddings: Mapping[str, tuple[float, ...]] | None = None,
         span_texts: Mapping[str, str] | None = None,
+        include_history: bool = False,
+        valid_at_ns: int | None = None,
     ) -> tuple[RecallHit, ...]:
         """Execute 4-axis spatiotemporal/semantic/entity recall over ClaimGraph."""
         with self._lifecycle.operation():
             return self._claim_graph.recall(
-                query, span_embeddings=span_embeddings, span_texts=span_texts
+                query,
+                span_embeddings=span_embeddings,
+                span_texts=span_texts,
+                include_history=include_history or query.include_history,
+                valid_at_ns=query.valid_at_ns if valid_at_ns is None else valid_at_ns,
             )
 
     def search_context(
@@ -1349,7 +1579,7 @@ class Memory:
         read_policy_id: str | None = None,
     ) -> tuple[RecallHit, ...]:
         """Run unified 4-axis, FTS5, dense ANN, salience, and ReadPolicyPlugin recall."""
-        with self._lifecycle.operation(model_work=True):
+        with self._lifecycle.operation(model_work=True), self._salience.foreground():
             return self._unified_recall.search(
                 query,
                 query_embedding=query_embedding,
@@ -1365,7 +1595,7 @@ class Memory:
         read_policy_id: str | None = None,
     ) -> dict[str, object]:
         """Answer a question strictly grounded in active unified recall hits and ClaimViews."""
-        with self._lifecycle.operation(model_work=True):
+        with self._lifecycle.operation(model_work=True), self._salience.foreground():
             return self._unified_recall.ask(
                 question,
                 query=query,
@@ -1373,13 +1603,48 @@ class Memory:
                 read_policy_id=read_policy_id,
             )
 
-    def ingest_frame(self, frame: StreamFrame) -> None:
-        """Ingest one dual-clock StreamFrame, run hot_path plugins, and auto-segment spans."""
+    def _observe_span_cutter(
+        self, frame: StreamFrame, max_surprise: float | None, *, auto_seal: bool
+    ) -> tuple[int, int] | None:
+        effective_surprise = max_surprise
+        if effective_surprise is not None:
+            ok_g, shaking, _ = self._plugin_runtime.invoke_policy(
+                "span_cutter",
+                lambda p: p.is_gyro_shaking(frame.stream_id),  # type: ignore[attr-defined]
+                tier="hot_path",
+                method_name="is_gyro_shaking",
+                args=(frame.stream_id,),
+                validator=lambda v: bool(v),
+            )
+            if ok_g and shaking:
+                effective_surprise = None
+        if not (auto_seal and self._settings.auto_span_segmentation):
+            return None
+        ok_c, cut_res, _ = self._plugin_runtime.invoke_policy(
+            "span_cutter",
+            lambda p: p.observe(frame, surprise_signal=effective_surprise),  # type: ignore[attr-defined]
+            tier="hot_path",
+            method_name="observe",
+            args=(frame,),
+            kwargs={"surprise_signal": effective_surprise},
+        )
+        if (
+            ok_c
+            and isinstance(cut_res, tuple)
+            and len(cut_res) == 2
+            and isinstance(cut_res[0], int)
+            and isinstance(cut_res[1], int)
+        ):
+            return (cut_res[0], cut_res[1])
+        return None
+
+    def ingest_frame(self, frame: StreamFrame, *, auto_seal: bool = True) -> None:
+        """Ingest one dual-clock StreamFrame, run hot_path plugins, and optionally auto-seal."""
         cut: tuple[int, int] | None = None
         max_surprise: float | None = None
         with self._lifecycle.operation(), self._salience.foreground():
-            self._evidence_axis.ingest(frame)
             self._maybe_discover_mcp_for_media((frame.media_type,))
+            self._evidence_axis.ingest(frame)
             hot_waves = self._plugin_runtime.execution_waves(
                 "hot_path", frozenset({frame.media_type}), role="stream"
             )
@@ -1413,6 +1678,7 @@ class Memory:
                             lambda manifest: self._plugin_runtime.invoke(
                                 manifest.plugin_id, "hot_path", hot_input
                             ),
+                            max_workers=self._device_profile.max_concurrency,
                         )
                     else:
                         wave_results = tuple(
@@ -1427,20 +1693,21 @@ class Memory:
                         ):
                             sig = max(0.0, float(res.output.surprise_signal))
                             max_surprise = sig if max_surprise is None else max(max_surprise, sig)
-            if max_surprise is not None and self._span_cutter_policy.is_gyro_shaking(
-                frame.stream_id
-            ):
-                max_surprise = None
-            if self._settings.auto_span_segmentation:
-                cut = self._span_cutter_policy.observe(frame, surprise_signal=max_surprise)
+            cut = self._observe_span_cutter(frame, max_surprise, auto_seal=auto_seal)
         if cut is not None:
-            self.seal_evidence_span(
-                frame.stream_id,
-                cut[0],
-                cut[1],
-                initial_surprise=0.0 if max_surprise is None else max_surprise,
-                run_plugins=True,
-            )
+            with self._salience.foreground():
+                has_seal_plugins = bool(
+                    self._plugin_runtime.execution_waves(
+                        "seal_time", frozenset({frame.media_type}), role="stream"
+                    )
+                )
+                self.seal_evidence_span(
+                    frame.stream_id,
+                    cut[0],
+                    cut[1],
+                    initial_surprise=0.0 if max_surprise is None else max_surprise,
+                    run_plugins=has_seal_plugins,
+                )
 
     def flush_evidence(
         self,
@@ -1451,6 +1718,18 @@ class Memory:
         """Flush buffered EvidenceAxis frames to SQLite WAL and return durable watermarks."""
         with self._lifecycle.operation():
             return self._evidence_axis.flush(stream_id, before_mono_ns=before_mono_ns)
+
+    @staticmethod
+    def _filter_eligible_wave(
+        wave: Sequence[PluginManifest], failed_caps: set[str]
+    ) -> tuple[PluginManifest, ...]:
+        eligible: list[PluginManifest] = []
+        for manifest in wave:
+            if manifest.depends_on_capabilities & failed_caps:
+                failed_caps.update(manifest.capabilities)
+            else:
+                eligible.append(manifest)
+        return tuple(eligible)
 
     def _run_seal_waves(
         self,
@@ -1466,7 +1745,11 @@ class Memory:
             c.claim_id: c
             for c in self._scoped_existing_claims_for_span(span, slices, plugin_id=None)
         }
+        failed_caps: set[str] = set()
         for wave in waves:
+            eligible = self._filter_eligible_wave(wave, failed_caps)
+            if not eligible:
+                continue
             snapshot = base_claims
 
             def _run_manifest(
@@ -1483,11 +1766,18 @@ class Memory:
                     preloaded_base_claims=claims_snap,
                 )
 
-            if len(wave) >= 2:
-                wave_res = run_wave_tasks(wave, _run_manifest)
+            if len(eligible) >= 2:
+                wave_res = run_wave_tasks(
+                    eligible,
+                    _run_manifest,
+                    max_workers=self._device_profile.max_concurrency,
+                )
             else:
-                wave_res = tuple(_run_manifest(manifest) for manifest in wave)
-            executed_seal_ids.update(m.plugin_id for m in wave)
+                wave_res = tuple(_run_manifest(manifest) for manifest in eligible)
+            for manifest, res in zip(eligible, wave_res, strict=True):
+                if not res.ok:
+                    failed_caps.update(manifest.capabilities)
+            executed_seal_ids.update(m.plugin_id for m in eligible)
             if any(r.ok and r.output and r.output.claims for r in wave_res):
                 base_claims = {
                     c.claim_id: c
@@ -1506,36 +1796,59 @@ class Memory:
         run_plugins: bool = False,
     ) -> EventSpan:
         """Seal an immutable EventSpan, record salience, and optionally run seal_time DAG waves."""
-        with self._lifecycle.operation(model_work=run_plugins):
+        with self._lifecycle.operation(model_work=run_plugins), self._salience.foreground():
             span = self._evidence_axis.seal_span(
                 stream_id, mono_start_ns, mono_end_ns, span_id=span_id
             )
             self._salience.record_span_salience(span.span_id, initial_surprise)
-            self._unified_recall.record_l0_entry(
-                span.span_id,
-                f"stream {span.stream_id} span {span.span_id}",
-                score_hint=min(1.0, max(0.2, initial_surprise)),
+            executed_seal_ids: set[str] = set()
+            slices = self._evidence_axis.load_window(
+                span.stream_id, span.mono_start_ns, span.mono_end_ns
             )
+            media_types = frozenset(sl.media_type for sl in slices.values())
             if run_plugins:
-                slices = self._evidence_axis.load_window(
-                    span.stream_id, span.mono_start_ns, span.mono_end_ns
-                )
-                media_types = frozenset(sl.media_type for sl in slices.values())
                 self._maybe_discover_mcp_for_media(tuple(media_types))
                 executed_seal_ids = self._run_seal_waves(span, slices, media_types)
-                if self._device_profile.backfill_rate_ms_per_s > 0.0:
-                    for manifest in self._plugin_runtime.plugins_for(
-                        "idle_backfill", media_types, role="stream"
-                    ):
-                        if manifest.plugin_id in executed_seal_ids:
-                            continue
-                        self._salience.enqueue_backfill(
-                            (span.span_id,), manifest.plugin_id, manifest.version
-                        )
+            if self._device_profile.backfill_rate_ms_per_s > 0.0:
+                for manifest in self._plugin_runtime.plugins_for(
+                    "idle_backfill", media_types, role="stream"
+                ):
+                    if manifest.plugin_id in executed_seal_ids:
+                        continue
+                    self._salience.enqueue_backfill(
+                        (span.span_id,), manifest.plugin_id, manifest.version
+                    )
+            self._index_span_l0(span.span_id, initial_surprise)
+            if run_plugins:
                 updated = self._evidence_axis.get_span(span.span_id)
                 if updated is not None:
                     return updated
             return span
+
+    def _index_span_l0(self, span_id: str, initial_surprise: float) -> None:
+        span_claims = self._claim_graph.query_claims(span_id=span_id, status="active")
+        summary_parts: list[str] = []
+        entity_ids: list[str] = []
+        for claim in span_claims:
+            if claim.predicate in {"speech_transcript", "ocr_text", "visual_description"}:
+                val = claim.object_value
+                text_val = (
+                    str(val.get("text", "")).strip()
+                    if isinstance(val, Mapping)
+                    else str(val).strip()
+                )
+                if text_val:
+                    summary_parts.append(text_val)
+            elif claim.predicate in {"face_observed", "voice_observed"}:
+                entity_ids.append(claim.subject_id)
+        if summary_parts or entity_ids:
+            dedup_entities = tuple(dict.fromkeys(entity_ids))
+            self._unified_recall.record_l0_entry(
+                span_id,
+                " ".join(summary_parts[:3]) or f"entities: {', '.join(dedup_entities)}",
+                entity_ids=dedup_entities,
+                score_hint=min(1.0, max(0.3, initial_surprise)),
+            )
 
     def load_evidence_window(
         self,
@@ -1558,12 +1871,16 @@ class Memory:
 
     @property
     def capabilities(self) -> MemoryCapabilities:
-        """What this composition supports, from the same declarations routing reads."""
-        return self._backends.capabilities
+        """What this composition supports, including dynamically registered plugin capabilities."""
+        dynamic = frozenset(
+            cap for manifest in self._plugin_runtime.list_plugins() for cap in manifest.capabilities
+        )
+        return replace(self._backends.capabilities, dynamic_capabilities=dynamic)
 
     def get(self, memory_id: str) -> MemoryRecord:
         """Return one memory or raise MemoryNotFoundError."""
-        return self._bridge.get(memory_id)
+        with self._salience.foreground():
+            return self._bridge.get(memory_id)
 
     def read_asset(self, memory_id: str, asset_id: str) -> Blob:
         """Read and verify original media belonging to a retained memory."""
@@ -1571,11 +1888,13 @@ class Memory:
 
     def list(self, *, limit: int = 100, cursor: str | None = None) -> Page:
         """List newest memories with an opaque stable keyset cursor."""
-        return self._bridge.list(limit=limit, cursor=cursor)
+        with self._salience.foreground():
+            return self._bridge.list(limit=limit, cursor=cursor)
 
     def delete(self, memory_id: str) -> bool:
         """Delete one memory and remove its embeddings and active claims."""
-        return self._bridge.delete(memory_id)
+        with self._salience.foreground():
+            return self._bridge.delete(memory_id)
 
     def stats(self) -> dict[str, object]:
         """Return live counts across EvidenceAxis, ClaimGraph, PluginRuntime, embeddings, and Zvec."""
@@ -1597,6 +1916,12 @@ class Memory:
     def _finish_close(self) -> None:
         failures: builtins.list[Exception] = []
         try:
+            backfill_stop = getattr(self, "_backfill_stop", None)
+            if backfill_stop is not None:
+                backfill_stop.set()
+            backfill_thread = getattr(self, "_backfill_thread", None)
+            if backfill_thread is not None and backfill_thread.is_alive():
+                backfill_thread.join(timeout=2.0)
             try:
                 self._evidence_axis.close()
             except Exception as error:

@@ -10,7 +10,7 @@ import json
 import math
 import re
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 
 from sensemem.exceptions import ValidationError
@@ -389,13 +389,24 @@ def _apply_arg_mapping(
 def _coerce_refs(
     raw_refs: object, allowed: frozenset[str], fallback: tuple[str, ...]
 ) -> tuple[str, ...]:
-    if isinstance(raw_refs, Sequence) and not isinstance(raw_refs, str | bytes | bytearray):
-        filtered = tuple(
-            dict.fromkeys(str(ref) for ref in raw_refs if isinstance(ref, str) and ref in allowed)
+    if raw_refs is None:
+        return fallback
+    if not isinstance(raw_refs, Sequence) or isinstance(raw_refs, str | bytes | bytearray):
+        raise ValidationError("MCP tool evidence_refs must be a sequence of strings")
+    if not raw_refs:
+        return fallback
+    resolved: list[str] = []
+    invalid: list[str] = []
+    for ref in raw_refs:
+        if not isinstance(ref, str) or ref not in allowed:
+            invalid.append(repr(ref))
+        elif ref not in resolved:
+            resolved.append(ref)
+    if invalid:
+        raise ValidationError(
+            f"MCP tool returned forged or unknown evidence_refs: {', '.join(invalid)}"
         )
-        if filtered:
-            return filtered
-    return fallback
+    return tuple(resolved)
 
 
 def _coerce_confidence(raw: object) -> float:
@@ -576,9 +587,13 @@ class MCPPluginAdapter:
         max_repair_attempts: int = 1,
         input_schema: Mapping[str, object] | None = None,
         schema_hash: str | None = None,
+        description: str | None = None,
         close_fn: Callable[[], None] | None = None,
     ) -> None:
-        if not isinstance(manifest, PluginManifest) or manifest.role != "stream":
+        if not isinstance(manifest, PluginManifest) or manifest.role not in {
+            "stream",
+            "agent_tool",
+        }:
             raise ValidationError("MCPPluginAdapter requires a PluginManifest with role='stream'")
         if not callable(call_fn):
             raise ValidationError("call_fn must be callable")
@@ -601,11 +616,16 @@ class MCPPluginAdapter:
                 if input_schema is not None
                 else {"type": "object", "properties": {}, "additionalProperties": True}
             )
+            tool_description = (
+                description.strip()
+                if isinstance(description, str) and description.strip()
+                else f"Invoke external MCP plugin tool {manifest.plugin_id}."
+            )
             manifest = manifest.with_tool_specs(
                 (
                     ToolSpec(
                         name=f"mcp_{safe_name}",
-                        description=f"Invoke external MCP plugin tool {manifest.plugin_id}.",
+                        description=tool_description,
                         input_schema=default_schema,
                         latency_sla_ms=manifest.timeout_ms,
                         cost_units=manifest.cost_units,
@@ -835,11 +855,14 @@ class MCPToolDescriptor:
     accepted_media_types: frozenset[str]
     capabilities: frozenset[str]
     input_schema: Mapping[str, object]
+    description: str = ""
     schema_hash: str = ""
     version: str = "1.0.0"
     call_fn: MCPToolCallable | None = None
     repair_fn: RepairFn | None = None
-    trigger_tiers: frozenset[TriggerTier] = frozenset({"seal_time", "idle_backfill"})
+    trigger_tiers: frozenset[TriggerTier] = frozenset(
+        {"seal_time", "idle_backfill", "lazy_read_time"}
+    )
     isolation: IsolationMode = "thread"
     timeout_ms: int = 500
     arg_mapping: Mapping[str, str] | None = None
@@ -849,6 +872,9 @@ class MCPToolDescriptor:
         if not isinstance(self.tool_id, str) or not self.tool_id.strip():
             raise ValidationError("tool_id must be a non-empty string")
         object.__setattr__(self, "tool_id", self.tool_id.strip())
+        if not isinstance(self.description, str):
+            raise ValidationError("description must be a string")
+        object.__setattr__(self, "description", self.description.strip())
         if not isinstance(self.version, str) or not self.version.strip():
             raise ValidationError("version must be a non-empty string")
         object.__setattr__(self, "version", self.version.strip())
@@ -1081,10 +1107,28 @@ def _extract_session_tools(raw_list: object) -> list[object]:
     raise ValidationError("session.list_tools() must return a sequence or an object with .tools")
 
 
+def _run_coro_on_loop(
+    coro: Coroutine[object, object, Mapping[str, object]],
+    origin_loop: asyncio.AbstractEventLoop,
+    timeout_s: float,
+) -> Mapping[str, object]:
+    future = asyncio.run_coroutine_threadsafe(coro, origin_loop)
+    try:
+        return future.result(timeout=timeout_s)
+    except TimeoutError:
+        future.cancel()
+        raise
+
+
 def _make_sync_session_caller(
     call_tool_fn: Callable[[str, dict[str, object]], object],
     origin_loop: asyncio.AbstractEventLoop,
+    *,
+    timeout_s: float = 30.0,
 ) -> Callable[[str, Mapping[str, object]], Mapping[str, object]]:
+    if isinstance(timeout_s, bool) or not math.isfinite(timeout_s) or timeout_s <= 0.0:
+        raise ValidationError("timeout_s must be a positive finite float")
+
     def _sync_call_tool(tool_name: str, arguments: Mapping[str, object]) -> Mapping[str, object]:
         async def _invoke() -> Mapping[str, object]:
             res = call_tool_fn(tool_name, dict(arguments))
@@ -1097,14 +1141,19 @@ def _make_sync_session_caller(
         except RuntimeError:
             running_loop = None
 
+        if origin_loop.is_running():
+            if running_loop is origin_loop:
+                raise ValidationError(
+                    "cannot synchronously invoke a loop-bound MCP session on its own event loop; "
+                    "use isolation='thread' or await the async API"
+                )
+            return _run_coro_on_loop(_invoke(), origin_loop, timeout_s)
         if running_loop is None:
-            if origin_loop.is_running():
-                return asyncio.run_coroutine_threadsafe(_invoke(), origin_loop).result()
-            return asyncio.run(_invoke())
-        if origin_loop.is_running() and origin_loop is not running_loop:
-            return asyncio.run_coroutine_threadsafe(_invoke(), origin_loop).result()
+            return asyncio.run(asyncio.wait_for(_invoke(), timeout=timeout_s))
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(asyncio.run, _invoke()).result()
+            return pool.submit(asyncio.run, asyncio.wait_for(_invoke(), timeout=timeout_s)).result(
+                timeout=timeout_s
+            )
 
     return _sync_call_tool
 
@@ -1127,7 +1176,9 @@ class MCPCapabilityDiscovery:
         repair_fn: RepairFn | None = None,
         media_types_by_tool: Mapping[str, Sequence[str]] | None = None,
         capabilities_by_tool: Mapping[str, Sequence[str]] | None = None,
-        trigger_tiers: frozenset[TriggerTier] = frozenset({"seal_time", "idle_backfill"}),
+        trigger_tiers: frozenset[TriggerTier] = frozenset(
+            {"seal_time", "idle_backfill", "lazy_read_time"}
+        ),
         isolation: IsolationMode = "thread",
         timeout_ms: int = 500,
     ) -> MCPCapabilityDiscovery:
@@ -1164,6 +1215,7 @@ class MCPCapabilityDiscovery:
                     accepted_media_types=accepted_media,
                     capabilities=capabilities,
                     input_schema=input_schema,
+                    description=description,
                     call_fn=_make_bound_tool_caller(call_tool, tool_name),
                     repair_fn=repair_fn,
                     trigger_tiers=trigger_tiers,
@@ -1182,9 +1234,12 @@ class MCPCapabilityDiscovery:
         repair_fn: RepairFn | None = None,
         media_types_by_tool: Mapping[str, Sequence[str]] | None = None,
         capabilities_by_tool: Mapping[str, Sequence[str]] | None = None,
-        trigger_tiers: frozenset[TriggerTier] = frozenset({"seal_time", "idle_backfill"}),
+        trigger_tiers: frozenset[TriggerTier] = frozenset(
+            {"seal_time", "idle_backfill", "lazy_read_time"}
+        ),
         isolation: IsolationMode = "thread",
         timeout_ms: int = 500,
+        timeout_s: float | None = None,
     ) -> MCPCapabilityDiscovery:
         """Introspect an async MCP ClientSession via ``list_tools()`` and bridge ``call_tool()``."""
         list_tools_fn = getattr(session, "list_tools", None)
@@ -1199,7 +1254,10 @@ class MCPCapabilityDiscovery:
         if inspect.isawaitable(raw_list):
             raw_list = await raw_list
         tools = _extract_session_tools(raw_list)
-        sync_call_tool = _make_sync_session_caller(call_tool_fn, origin_loop)
+        resolved_timeout_s = max(1.0, timeout_ms / 1000.0) if timeout_s is None else timeout_s
+        sync_call_tool = _make_sync_session_caller(
+            call_tool_fn, origin_loop, timeout_s=resolved_timeout_s
+        )
 
         return cls.from_mcp_tools(
             tools,
@@ -1226,6 +1284,50 @@ class MCPCapabilityDiscovery:
         else:
             self._by_id[descriptor.tool_id] = len(self._descriptors)
             self._descriptors.append(descriptor)
+
+    def _build_adapter(self, desc: MCPToolDescriptor) -> MCPPluginAdapter:
+        if desc.call_fn is None:
+            raise ValidationError(
+                f"MCPToolDescriptor {desc.tool_id!r} requires call_fn for instantiation"
+            )
+        preds = (
+            desc.produces_predicates | frozenset({"crystallized_mapping"})
+            if desc.produces_predicates
+            else frozenset()
+        )
+        manifest = PluginManifest(
+            plugin_id=desc.tool_id,
+            version=desc.version,
+            capabilities=desc.capabilities,
+            accepted_media_types=desc.accepted_media_types,
+            trigger_tiers=desc.trigger_tiers,
+            isolation=desc.isolation,
+            timeout_ms=desc.timeout_ms,
+            produces_predicates=preds,
+        )
+        return MCPPluginAdapter(
+            manifest,
+            desc.call_fn,
+            arg_mapping=desc.arg_mapping,
+            repair_fn=desc.repair_fn,
+            input_schema=desc.input_schema,
+            schema_hash=desc.schema_hash,
+            description=desc.description,
+        )
+
+    def discover_all(
+        self,
+        existing_plugins: Sequence[OmniPlugin] = (),
+    ) -> tuple[MCPPluginAdapter, ...]:
+        """Build adapters for all registered descriptors not already in ``existing_plugins``."""
+        existing_ids = {plugin.manifest.plugin_id for plugin in existing_plugins}
+        discovered: list[MCPPluginAdapter] = []
+        for desc in self._descriptors:
+            if desc.tool_id in existing_ids:
+                continue
+            discovered.append(self._build_adapter(desc))
+            existing_ids.add(desc.tool_id)
+        return tuple(discovered)
 
     def discover_for_media_types(
         self,
@@ -1262,30 +1364,7 @@ class MCPCapabilityDiscovery:
                 for pattern in desc.accepted_media_types
             ):
                 continue
-            if desc.call_fn is None:
-                raise ValidationError(
-                    f"MCPToolDescriptor {desc.tool_id!r} requires call_fn for instantiation"
-                )
-            manifest = PluginManifest(
-                plugin_id=desc.tool_id,
-                version=desc.version,
-                capabilities=desc.capabilities,
-                accepted_media_types=desc.accepted_media_types,
-                trigger_tiers=desc.trigger_tiers,
-                isolation=desc.isolation,
-                timeout_ms=desc.timeout_ms,
-                produces_predicates=desc.produces_predicates,
-            )
-            discovered.append(
-                MCPPluginAdapter(
-                    manifest,
-                    desc.call_fn,
-                    arg_mapping=desc.arg_mapping,
-                    repair_fn=desc.repair_fn,
-                    input_schema=desc.input_schema,
-                    schema_hash=desc.schema_hash,
-                )
-            )
+            discovered.append(self._build_adapter(desc))
             existing_ids.add(desc.tool_id)
         return tuple(discovered)
 

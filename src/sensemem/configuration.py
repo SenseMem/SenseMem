@@ -27,6 +27,19 @@ from pydantic import (
 
 from sensemem._resources import Closable, close_quietly, present_resources, unique_resources
 from sensemem._validation import absolute_http_url, server_base_url
+from sensemem.builtin_plugins.agentic_identity import AgenticIdentityPlugin
+from sensemem.builtin_plugins.doa import DoAPlugin
+from sensemem.builtin_plugins.grounding import GroundingPlugin
+from sensemem.builtin_plugins.ocr import OCRPlugin
+from sensemem.builtin_plugins.policies import (
+    AdaptiveSpanCutter,
+    AdaptiveSpanCutterPolicyPlugin,
+    BLCICMRConsolidationPlugin,
+    PhaseVoIGatePolicyPlugin,
+    PredicateTieredConflictPolicyPlugin,
+    SalienceKVPagerPolicyPlugin,
+)
+from sensemem.builtin_plugins.visual_surprise import VisualSurprisePlugin
 from sensemem.exceptions import ValidationError
 from sensemem.infrastructure.local.gazetteer import (
     DEFAULT_GAZETTEER_BUDGET_CHARS,
@@ -64,17 +77,20 @@ from sensemem.models.sentence_transformers import (
 )
 from sensemem.models.vllm_reranking import VLLMReranker
 from sensemem.plugin_abi import (
+    DEFAULT_DEVICE_PROFILE,
+    AgentToolPlugin,
     DeviceProfile,
     DeviceProfileConfig,
     EmbeddingPlugin,
     GenerationPlugin,
     OmniPlugin,
+    PolicyPlugin,
     ReadPolicyPlugin,
     RuntimePlugin,
 )
 from sensemem.plugins import MemoryPlugins
 from sensemem.settings import MemorySettings
-from sensemem.types import Modality
+from sensemem.types import ConsolidationMode, Modality
 
 MAX_IMAGE_PIXELS = 64_000_000
 DEFAULT_GENERATION_ANSWER_STYLE: Literal["default", "concise"] = "default"
@@ -494,7 +510,14 @@ def build_memory_composition(
                 _registered_plugin(
                     item,
                     catalog,
-                    (OmniPlugin, ReadPolicyPlugin, EmbeddingPlugin, GenerationPlugin),
+                    (
+                        OmniPlugin,
+                        AgentToolPlugin,
+                        PolicyPlugin,
+                        ReadPolicyPlugin,
+                        EmbeddingPlugin,
+                        GenerationPlugin,
+                    ),
                     resources,
                 ),
             )
@@ -512,6 +535,14 @@ def build_memory_composition(
             plugins=runtime_plugins,
         )
         cleanup.pop_all()
+    if (
+        config.device_profile is not None
+        and config.settings.device_profile != DEFAULT_DEVICE_PROFILE
+        and config.settings.device_profile != config.device_profile
+    ):
+        raise ValidationError(
+            "conflicting device_profile specified on both MemorySpec and MemorySpec.settings"
+        )
     resolved_settings = (
         replace(config.settings, device_profile=config.device_profile)
         if config.device_profile is not None
@@ -557,6 +588,71 @@ def _registered_plugin(
     return plugin
 
 
+def _opt_int(opts: Mapping[str, object], key: str, default: int) -> int:
+    if key not in opts:
+        return default
+    raw = opts[key]
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValidationError(f"{key} must be an integer")
+    return raw
+
+
+def _opt_float(opts: Mapping[str, object], key: str, default: float) -> float:
+    if key not in opts:
+        return default
+    raw = opts[key]
+    if isinstance(raw, bool) or not isinstance(raw, int | float):
+        raise ValidationError(f"{key} must be a number")
+    return float(raw)
+
+
+def _opt_bool(opts: Mapping[str, object], key: str, default: bool) -> bool:
+    if key not in opts:
+        return default
+    raw = opts[key]
+    if not isinstance(raw, bool):
+        raise ValidationError(f"{key} must be a boolean")
+    return raw
+
+
+def _opt_consolidation_mode(opts: Mapping[str, object]) -> ConsolidationMode:
+    if "mode" not in opts:
+        return "fan_ward"
+    raw = opts["mode"]
+    if raw == "fan_ward":
+        return "fan_ward"
+    if raw == "ward":
+        return "ward"
+    if raw == "cosine":
+        return "cosine"
+    raise ValidationError("mode must be one of 'fan_ward', 'ward', or 'cosine'")
+
+
+def _build_span_cutter_policy(opts: Mapping[str, object]) -> AdaptiveSpanCutterPolicyPlugin:
+    cutter = AdaptiveSpanCutter(
+        min_window_ns=_opt_int(opts, "min_window_ns", 2_000_000_000),
+        max_window_ns=_opt_int(opts, "max_window_ns", 15_000_000_000),
+        soft_cut_min_ns=_opt_int(opts, "soft_cut_min_ns", 5_000_000_000),
+        visual_z_threshold=_opt_float(opts, "visual_z_threshold", 8.0),
+    )
+    return AdaptiveSpanCutterPolicyPlugin(cutter)
+
+
+def _build_consolidation_policy(opts: Mapping[str, object]) -> BLCICMRConsolidationPlugin:
+    return BLCICMRConsolidationPlugin(
+        max_causes=_opt_int(opts, "max_causes", 64),
+        mode=_opt_consolidation_mode(opts),
+        context_rho=_opt_float(opts, "context_rho", 0.65),
+        context_weight=_opt_float(opts, "context_weight", 0.20),
+        transition_weight=_opt_float(opts, "transition_weight", 0.12),
+        contiguity_radius=_opt_int(opts, "contiguity_radius", 1),
+        contiguity_anchors=_opt_int(opts, "contiguity_anchors", 6),
+        lag_window=_opt_int(opts, "lag_window", 5),
+        lag_decay=_opt_float(opts, "lag_decay", 0.7),
+        backward_ratio=_opt_float(opts, "backward_ratio", 0.6),
+    )
+
+
 def _builtin_factories() -> dict[str, PluginFactory]:
     """Create an instance-local catalog; bundled factories follow the application contract."""
 
@@ -594,6 +690,35 @@ def _builtin_factories() -> dict[str, PluginFactory]:
             Qwen3VLRerankingConfig, _build_reranking, "qwen3-vl"
         ),
         "sensemem.reranking.vllm": configured(VLLMRerankingConfig, _build_reranking, "vllm"),
+        "sensemem.policy.span_cutter": _build_span_cutter_policy,
+        "sensemem.policy.consolidation": _build_consolidation_policy,
+        "sensemem.policy.conflict_resolution": lambda _opts: PredicateTieredConflictPolicyPlugin(),
+        "sensemem.policy.proactive_gate": lambda opts: PhaseVoIGatePolicyPlugin(
+            listening_threshold=_opt_float(opts, "listening_threshold", 0.45),
+            speaking_threshold=_opt_float(opts, "speaking_threshold", 0.80),
+        ),
+        "sensemem.policy.kv_paging": lambda opts: SalienceKVPagerPolicyPlugin(
+            strategy="salience_aware" if opts.get("strategy") == "salience_aware" else "fifo",
+        ),
+        "sensemem.plugin.doa": lambda _opts: DoAPlugin(),
+        "sensemem.plugin.agentic_identity": lambda _opts: AgenticIdentityPlugin(),
+        "sensemem.plugin.ocr": lambda opts: OCRPlugin(
+            min_confidence=_opt_float(opts, "min_confidence", 0.0),
+            default_confidence=_opt_float(opts, "default_confidence", 0.85),
+            timeout_ms=_opt_int(opts, "timeout_ms", 2000),
+            max_concurrency=_opt_int(opts, "max_concurrency", 2),
+            cost_units=_opt_float(opts, "cost_units", 1.5),
+        ),
+        "sensemem.plugin.grounding": lambda opts: GroundingPlugin(
+            radius_m=_opt_float(opts, "radius_m", 200.0),
+            imu_sample_rate_hz=_opt_float(opts, "imu_sample_rate_hz", 50.0),
+            max_gps_accuracy_m=_opt_float(opts, "max_gps_accuracy_m", 100.0),
+            emit_derived_view=_opt_bool(opts, "emit_derived_view", True),
+        ),
+        "sensemem.plugin.visual_surprise": lambda opts: VisualSurprisePlugin(
+            gyro_gate_rad_s=_opt_float(opts, "gyro_gate_rad_s", 2.8),
+            max_cached_channels=_opt_int(opts, "max_cached_channels", 128),
+        ),
     }
 
 

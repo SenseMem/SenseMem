@@ -7,7 +7,6 @@ from sensemem.infrastructure.local.store.embeddings import EmbeddingProjectionSt
 from sensemem.infrastructure.local.store.errors import (
     LocalStoreCapacityError,
     LocalStoreClosedError,
-    StaleOperationError,
     StoredDataError,
     UnsupportedSchemaError,
 )
@@ -31,7 +30,6 @@ __all__ = [
     "LocalStoreCapacityError",
     "LocalStoreClosedError",
     "SalienceSchedulerStore",
-    "StaleOperationError",
     "StoredAsset",
     "StoredDataError",
     "StoredEmbedding",

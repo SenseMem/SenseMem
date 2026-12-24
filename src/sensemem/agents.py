@@ -10,6 +10,11 @@ from typing import Protocol, runtime_checkable
 from sensemem._validation import nonempty_text, positive_int
 from sensemem.exceptions import ModelError, SenseMemError, ValidationError
 from sensemem.models.base import ModelInput
+from sensemem.redaction import (
+    is_remote_plugin,
+    redact_biometric_mapping,
+    redact_biometric_text,
+)
 from sensemem.tools import ToolCall, ToolDefinition, ToolRegistry, ToolResult
 
 
@@ -101,6 +106,33 @@ class AgentBackend(Protocol):
     def close(self) -> None: ...
 
 
+def _redact_turn_for_remote(turn: AgentTurn) -> AgentTurn:
+    redacted_results: list[ToolResult] = []
+    for result in turn.results:
+        if result.output is not None:
+            redacted_results.append(
+                ToolResult(
+                    call_id=result.call_id,
+                    name=result.name,
+                    output=redact_biometric_mapping(result.output),
+                    media=result.media,
+                )
+            )
+        else:
+            redacted_results.append(result)
+    return AgentTurn(step=turn.step, results=tuple(redacted_results))
+
+
+def _redact_input_for_remote(input: ModelInput) -> ModelInput:
+    clean_text = redact_biometric_text(input.text) if input.text else input.text
+    clean_meta = (
+        {k: redact_biometric_mapping(v) for k, v in input.source_metadata.items()}
+        if input.source_metadata
+        else input.source_metadata
+    )
+    return ModelInput(text=clean_text, assets=input.assets, source_metadata=clean_meta)
+
+
 class AgentRunner:
     """Run optional tool reasoning without storage authority or resource ownership.
 
@@ -151,9 +183,16 @@ class AgentRunner:
         history: list[AgentTurn] = []
         called: set[str] = set()
         definitions = self._tools.definitions
+        remote = is_remote_plugin(self._backend)
+        backend_input = _redact_input_for_remote(input) if remote else input
         for index in range(self._max_steps):
+            backend_history = (
+                tuple(_redact_turn_for_remote(turn) for turn in history)
+                if remote
+                else tuple(history)
+            )
             try:
-                step = self._backend.step(input, tools=definitions, history=tuple(history))
+                step = self._backend.step(backend_input, tools=definitions, history=backend_history)
             except ValidationError:
                 raise ModelError(
                     "agent returned invalid output", reason="response_invalid", stage="agent"

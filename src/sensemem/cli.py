@@ -20,7 +20,7 @@ from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import ClassVar, Protocol, TextIO, TypeAlias, cast
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlparse
 
 from pydantic import BaseModel
 from pydantic import ValidationError as PydanticValidationError
@@ -116,7 +116,20 @@ _TRIGGER_TIERS: tuple[TriggerTier, ...] = (
     "idle_backfill",
     "lazy_read_time",
 )
-_CLAIM_STATUSES: tuple[ClaimStatus, ...] = ("active", "contested", "retracted", "plugin_revoked")
+_CLAIM_STATUSES: tuple[ClaimStatus, ...] = (
+    "active",
+    "contested",
+    "pending_confirmation",
+    "retracted",
+    "plugin_revoked",
+)
+_SECRET_KEY_PARTS: tuple[str, ...] = (
+    "api_key",
+    "token",
+    "secret",
+    "password",
+    "authorization",
+)
 
 _Atom: TypeAlias = tuple[str, str]
 
@@ -187,7 +200,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             subject=error.subject,
         )
     except Exception as error:
-        message = " ".join(str(error).split()) or type(error).__name__
+        message = f"unexpected {type(error).__name__}"
         return _fail("internal_error", message, reason="unexpected")
     json.dump(document, sys.stdout, ensure_ascii=False)
     sys.stdout.write("\n")
@@ -200,7 +213,7 @@ def _dispatch(arguments: argparse.Namespace) -> _Document:
     if arguments.explain_composition:
         return composition
     if not arguments.quiet:
-        print(json.dumps(composition, ensure_ascii=False), file=sys.stderr)
+        print(json.dumps(_redact_secrets(composition), ensure_ascii=False), file=sys.stderr)
     if arguments.url is not None:
         return _run_remote(arguments)
     if arguments.command == DOCTOR:
@@ -229,6 +242,13 @@ def _describe_composition(arguments: argparse.Namespace) -> _Document:
             reason="composition_missing",
         )
     if arguments.url is not None:
+        parsed = urlparse(arguments.url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise _CompositionError(
+                "--url must use http:// or https:// with a host",
+                reason="url_invalid",
+                subject="--url",
+            )
         return {
             "source": f"--url {arguments.url}",
             "url": arguments.url,
@@ -404,8 +424,8 @@ def _doctor_capabilities(plugins: object) -> _Document | None:
         return None
     try:
         capabilities = declared_capabilities(
-            embedder=plugins.embedder,
-            answerer=plugins.answerer,
+            embedder=plugins.effective_embedder(),
+            answerer=plugins.effective_answerer(),
             transcriber=plugins.transcriber,
             vision_describer=plugins.vision_describer,
             face_analyzer=plugins.face_analyzer,
@@ -490,6 +510,8 @@ def _search(memory: Memory, arguments: argparse.Namespace) -> _Document:
         occurred_until=_optional_time(arguments.occurred_until, "occurred_until"),
         scope=_retrieval_scope(_json_source(arguments.scope, _stdin(arguments))),
         explain=arguments.explain,
+        max_tier=arguments.max_tier,
+        deadline_ms=arguments.deadline_ms,
     )
     return {
         "hits": [_memory_document(hit) for hit in result.hits],
@@ -507,6 +529,8 @@ def _ask(memory: Memory, arguments: argparse.Namespace) -> _Document:
         answer_policy=arguments.answer_policy,
         writeback=getattr(arguments, "writeback", None),
         progressive_zoom=getattr(arguments, "progressive_zoom", None),
+        max_tier=getattr(arguments, "max_tier", "L2"),
+        deadline_ms=getattr(arguments, "deadline_ms", None),
     )
     return {
         "answer": result.answer,
@@ -553,7 +577,7 @@ def _ingest_frame(memory: Memory, arguments: argparse.Namespace) -> _Document:
         request = StreamFrameRequest.model_validate(payload)
     except PydanticValidationError as error:
         raise ValidationError(error.errors()[0]["msg"]) from None
-    memory.ingest_frame(request.to_frame())
+    memory.ingest_frame(request.to_frame(), auto_seal=request.auto_seal)
     return {"ok": True}
 
 
@@ -648,6 +672,8 @@ def _claims(memory: Memory, arguments: argparse.Namespace) -> _Document:
         subject_id=arguments.subject_id,
         plugin_id=arguments.plugin_id,
         status=arguments.status,
+        span_id=arguments.span_id,
+        since_epoch=arguments.since_epoch,
     )
     return {"claims": [_dump_model(claim_view_response(c)) for c in claims]}
 
@@ -699,22 +725,36 @@ def _search_context(memory: Memory, arguments: argparse.Namespace) -> _Document:
     return {"hits": [_dump_model(RecallHitResponse.model_validate(hit)) for hit in hits]}
 
 
-def _ask_context(memory: Memory, arguments: argparse.Namespace) -> _Document:
+def _has_ask_context_query(arguments: argparse.Namespace) -> bool:
     has_cues = any(
-        value is not None and value != ()
+        value is not None and value != () and value != [] and value != ""
         for value in (
+            arguments.text,
             arguments.mono_from_ns,
             arguments.mono_until_ns,
             arguments.place,
             arguments.trajectory_from,
+            arguments.trajectory_to,
             arguments.activity,
             arguments.co_present_entities,
             arguments.entity_ids,
+            arguments.valid_at_ns,
         )
     )
+    return (
+        has_cues
+        or arguments.include_history
+        or arguments.max_tier != "L2"
+        or arguments.deadline_ms is not None
+        or arguments.limit != 5
+    )
+
+
+def _ask_context(memory: Memory, arguments: argparse.Namespace) -> _Document:
+    text_override = arguments.text if arguments.text else arguments.question
     query = (
-        _associative_query_from_args(arguments, text_override=arguments.question)
-        if has_cues or arguments.limit != 5
+        _associative_query_from_args(arguments, text_override=text_override)
+        if _has_ask_context_query(arguments)
         else None
     )
     result = memory.ask_context(
@@ -812,6 +852,10 @@ def _associative_query_from_args(
         co_present_entities=frozenset(arguments.co_present_entities),
         entity_ids=frozenset(arguments.entity_ids),
         limit=arguments.limit,
+        max_tier=arguments.max_tier,
+        deadline_ms=arguments.deadline_ms,
+        include_history=arguments.include_history,
+        valid_at_ns=arguments.valid_at_ns,
     )
 
 
@@ -839,6 +883,8 @@ def _stream_frame_payload(arguments: argparse.Namespace) -> _Document:
     _put(body, "samples", _json_source(arguments.samples_json, stdin))
     _put(body, "mono_end_ns", arguments.mono_end_ns)
     _put(body, "sample_rate_hz", arguments.sample_rate_hz)
+    if arguments.auto_seal is not None:
+        body["auto_seal"] = arguments.auto_seal
     return body
 
 
@@ -909,6 +955,9 @@ def _remote_query(field: str, arguments: argparse.Namespace) -> _Document:
     if field == "query":
         _put(body, "occurred_from", _remote_time(arguments.occurred_from, "occurred_from"))
         _put(body, "occurred_until", _remote_time(arguments.occurred_until, "occurred_until"))
+    if arguments.max_tier != "L2":
+        body["max_tier"] = arguments.max_tier
+    _put(body, "deadline_ms", arguments.deadline_ms)
     _put(
         body,
         "scope",
@@ -938,7 +987,9 @@ def _remote_associative_body(
     body: _Document = {
         "text": arguments.text if text_override is None else text_override,
         "limit": arguments.limit,
+        "max_tier": arguments.max_tier,
     }
+    _put(body, "deadline_ms", arguments.deadline_ms)
     _put(body, "mono_from_ns", arguments.mono_from_ns)
     _put(body, "mono_until_ns", arguments.mono_until_ns)
     _put(body, "place", arguments.place)
@@ -950,12 +1001,15 @@ def _remote_associative_body(
         body["co_present_entities"] = list(arguments.co_present_entities)
     if arguments.entity_ids:
         body["entity_ids"] = list(arguments.entity_ids)
+    if arguments.include_history:
+        body["include_history"] = True
+    _put(body, "valid_at_ns", arguments.valid_at_ns)
     return body
 
 
 def _remote_claims(arguments: argparse.Namespace) -> tuple[str, str, _Document | None]:
     params: list[tuple[str, object]] = []
-    for key in ("kind", "subject_id", "plugin_id", "status"):
+    for key in ("kind", "subject_id", "plugin_id", "status", "span_id", "since_epoch"):
         val = getattr(arguments, key)
         if val is not None:
             params.append((key, val))
@@ -985,20 +1039,9 @@ def _remote_counter_evidence(arguments: argparse.Namespace) -> tuple[str, str, _
 def _remote_ask_context(arguments: argparse.Namespace) -> tuple[str, str, _Document | None]:
     body: _Document = {"question": arguments.question}
     _put(body, "read_policy_id", arguments.read_policy_id)
-    has_cues = any(
-        value is not None and value != []
-        for value in (
-            arguments.mono_from_ns,
-            arguments.mono_until_ns,
-            arguments.place,
-            arguments.trajectory_from,
-            arguments.activity,
-            arguments.co_present_entities,
-            arguments.entity_ids,
-        )
-    )
-    if has_cues or arguments.limit != 5:
-        body["query"] = _remote_associative_body(arguments, text_override=arguments.question)
+    if _has_ask_context_query(arguments):
+        text_override = arguments.text if arguments.text else arguments.question
+        body["query"] = _remote_associative_body(arguments, text_override=text_override)
     return "POST", "/v1/context/ask", body
 
 
@@ -1365,6 +1408,23 @@ def _document(value: _DataclassInstance) -> _Document:
     return {key: _json_native(item) for key, item in asdict(value).items()}
 
 
+def _redact_secrets(value: object) -> object:
+    if isinstance(value, Mapping):
+        return {
+            str(key): (
+                "***"
+                if any(part in str(key).lower() for part in _SECRET_KEY_PARTS)
+                else _redact_secrets(item)
+            )
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_secrets(item) for item in value]
+    if isinstance(value, tuple):
+        return [_redact_secrets(item) for item in value]
+    return value
+
+
 def _json_native(value: object) -> object:
     if isinstance(value, datetime):
         return _encode_time(value)
@@ -1534,6 +1594,8 @@ def _core_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]
     search.add_argument("--explain", action="store_true")
     search.add_argument("--occurred-from", metavar="TIME")
     search.add_argument("--occurred-until", metavar="TIME")
+    search.add_argument("--max-tier", choices=("L0", "L1", "L2", "L3"), default="L2")
+    search.add_argument("--deadline-ms", type=float)
 
     ask = _content_command(commands, "ask", "ask memories")
     ask.add_argument("--limit", type=int, default=_default("ask", "limit"))
@@ -1547,6 +1609,8 @@ def _core_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]
     )
     ask.add_argument("--writeback", action=argparse.BooleanOptionalAction, default=None)
     ask.add_argument("--progressive-zoom", choices=("reactive", "plan"), default=None)
+    ask.add_argument("--max-tier", choices=("L0", "L1", "L2", "L3"), default="L2")
+    ask.add_argument("--deadline-ms", type=float)
 
     for name, help_text in (
         ("get", "read one memory"),
@@ -1581,6 +1645,7 @@ def _evidence_commands(commands: argparse._SubParsersAction[argparse.ArgumentPar
     ingest.add_argument("--axis-count", type=int, default=0)
     ingest.add_argument("--sample-rate-hz", type=float)
     ingest.add_argument("--metadata", metavar="JSON")
+    ingest.add_argument("--auto-seal", action=argparse.BooleanOptionalAction, default=True)
 
     flush = commands.add_parser("flush-evidence", help="flush EvidenceAxis frames to SQLite WAL")
     flush.add_argument("--stream-id")
@@ -1634,6 +1699,10 @@ def _add_associative_args(parser: argparse.ArgumentParser, *, default_limit: int
     )
     parser.add_argument("--entity-id", dest="entity_ids", action="append", default=[])
     parser.add_argument("--limit", type=int, default=default_limit)
+    parser.add_argument("--max-tier", choices=("L0", "L1", "L2", "L3"), default="L2")
+    parser.add_argument("--deadline-ms", type=float)
+    parser.add_argument("--include-history", action="store_true", default=False)
+    parser.add_argument("--valid-at-ns", type=int)
 
 
 def _claim_and_recall_commands(
@@ -1644,6 +1713,8 @@ def _claim_and_recall_commands(
     claims.add_argument("--subject-id")
     claims.add_argument("--plugin-id")
     claims.add_argument("--status", choices=_CLAIM_STATUSES)
+    claims.add_argument("--span-id")
+    claims.add_argument("--since-epoch", type=int)
 
     view = commands.add_parser("claim-view", help="read active ClaimView for subject and predicate")
     view.add_argument("subject_id", metavar="SUBJECT_ID")

@@ -50,7 +50,7 @@ class MemorySettings:
     access_reinforcement: _StrictBool = True
     progressive_zoom: ProgressiveZoomMode = "reactive"
     device_profile: DeviceProfile | DeviceProfileConfig = DEFAULT_DEVICE_PROFILE
-    enable_default_plugins: _StrictBool = True
+    enable_default_plugins: _StrictBool = False
     auto_span_segmentation: _StrictBool = True
     redact_biometrics_for_remote: _StrictBool = True
     latent_cause_max_causes: _PositiveInt | None = None

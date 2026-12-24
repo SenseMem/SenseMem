@@ -2,16 +2,20 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 
-from sensemem.content import AssetRef
+from sensemem import Memory, MemorySettings
+from sensemem.content import AssetRef, DerivedView
 from sensemem.evidence import (
     answer_evidence_payloads,
     evidence_aliases,
 )
-from sensemem.records import SearchHit
-from sensemem.types import Modality
+from sensemem.models.base import EmbedTask, ModelInput
+from sensemem.plugin_abi import ClaimDraft, StreamFrame
+from sensemem.records import AnswerResult, SearchHit
+from sensemem.types import AnswerPolicy, Modality
 
 NOW = datetime(2026, 9, 7, tzinfo=timezone.utc)
 
@@ -93,3 +97,99 @@ def test_source_modality_is_the_record_kind_not_derived_text_or_supporting_sourc
         "omni",
     ]
     assert "source_modality" not in payloads[-1]
+
+
+def test_answer_evidence_payloads_include_non_empty_derived_views() -> None:
+    plain = _hit("plain")
+    with_view = SearchHit(
+        id="span-1",
+        content="image span",
+        score=0.9,
+        created_at=NOW,
+        derived_views=(DerivedView(kind="visual_description", text="blue box with keys"),),
+    )
+    payloads = answer_evidence_payloads((plain, with_view))
+    assert "derived_views" not in payloads[0]
+    assert payloads[1]["derived_views"] == [
+        {"kind": "visual_description", "text": "blue box with keys"}
+    ]
+
+
+def test_text_only_answerer_uses_derived_views_for_image_span(tmp_path: Path) -> None:
+    class _TextEmbedder:
+        embedding_capabilities = frozenset({Modality.TEXT})
+        embedding_model = "ev-embed"
+        embedding_space = "ev:4"
+        embedding_dimension = 4
+
+        def embed(
+            self, inputs: Sequence[ModelInput], task: EmbedTask = EmbedTask.DOCUMENT
+        ) -> tuple[tuple[float, ...], ...]:
+            del task
+            return tuple((1.0, 0.0, 0.0, 0.0) for _ in inputs)
+
+        def close(self) -> None:
+            pass
+
+    class _TextOnlyAnswerer:
+        generation_capabilities = frozenset({Modality.TEXT})
+        generation_model = "ev-text-gen"
+        captured_hits: tuple[SearchHit, ...] = ()
+
+        def answer(
+            self,
+            question: ModelInput,
+            hits: Sequence[SearchHit],
+            *,
+            answer_policy: AnswerPolicy = "strict",
+            exhaustive: bool = False,
+        ) -> AnswerResult:
+            del question, answer_policy, exhaustive
+            assert all(not hit.assets for hit in hits)
+            self.captured_hits = tuple(hits)
+            return AnswerResult(answer="keys are in the blue box", hits=tuple(hits))
+
+        def close(self) -> None:
+            pass
+
+    answerer = _TextOnlyAnswerer()
+    with Memory(
+        tmp_path / "text_only_ask",
+        embedder=_TextEmbedder(),
+        answerer=answerer,
+        settings=MemorySettings(enable_default_plugins=False, minimum_relevance=0.0),
+    ) as mem:
+        mem.ingest_frame(
+            StreamFrame(
+                stream_id="cam",
+                channel_id="cam0",
+                mono_ns=0,
+                wall_utc_ns=1_700_000_000_000_000_000,
+                media_type="image/jpeg",
+                payload=b"\xff\xd8\xff\xe0img\xff\xd9",
+            ),
+            auto_seal=False,
+        )
+        span = mem.seal_evidence_span("cam", 0, 1_000_000_000, run_plugins=False)
+        mem._claim_graph.append_claims(
+            "sensemem.builtin.ocr",
+            "1.0.0",
+            (
+                ClaimDraft(
+                    kind="observation",
+                    subject_id=span.span_id,
+                    predicate="ocr_text",
+                    object_value={"text": "KEYS IN BLUE BOX"},
+                    confidence=0.95,
+                    evidence_refs=(span.span_id,),
+                    valid_from_ns=0,
+                ),
+            ),
+        )
+        res = mem.ask("where are the keys?", limit=3)
+        assert res.answer == "keys are in the blue box"
+        assert answerer.captured_hits
+        assert any(
+            h.id == span.span_id and h.modality is Modality.TEXT and not h.assets
+            for h in answerer.captured_hits
+        )

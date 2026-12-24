@@ -117,3 +117,8 @@ def test_studio_ws_robot_who_is_who_doa() -> None:
     label_values = [str(c["object_value"]) for c in state["claims"] if c["kind"] == "entity_label"]
     assert any("Alice" in val for val in label_values)
     assert any("Charlie" in val for val in label_values)
+    assert any("Bob" in val for val in label_values)
+    assert any(
+        "David" in str(c["object_value"]) and c["status"] == "retracted" for c in state["claims"]
+    )
+    assert len(state["roster"]) >= 1

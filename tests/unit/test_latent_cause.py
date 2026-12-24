@@ -295,12 +295,13 @@ def test_memory_runtime_wiring_add_search_delete_reopen_and_threading(tmp_path: 
     with Memory(data_dir=store_dir, embedder=_TopicEmbedder(), settings=settings) as mem:
         rec_old = mem.add("Atlas launch old draft", occurred_at=t0)
         rec_cook = mem.add("Cooking recipe distractor", occurred_at=t1)
+        rec_keep = mem.add("Cooking pasta keep", occurred_at=t1)
         rec_new = mem.add("Atlas launch new plan", occurred_at=t2)
 
         with pytest.raises(StorageError):
             Memory(data_dir=store_dir, embedder=_TopicEmbedder(), settings=settings)
 
-        page = mem.search("Atlas", limit=3)
+        page = mem.search("Atlas", limit=4)
         hit_ids = [hit.id for hit in page.hits]
         assert rec_old.id in hit_ids
         assert rec_new.id in hit_ids
@@ -311,9 +312,51 @@ def test_memory_runtime_wiring_add_search_delete_reopen_and_threading(tmp_path: 
 
     # Reopen on same directory must hydrate LatentCauseIndex cleanly from SQLite embeddings.
     with Memory(data_dir=store_dir, embedder=_TopicEmbedder(), settings=settings) as reopened:
-        page_reopened = reopened.search("Atlas", limit=3)
+        page_reopened = reopened.search("Atlas", limit=4)
         reopened_ids = [hit.id for hit in page_reopened.hits]
         assert rec_cook.id not in reopened_ids
+        assert rec_keep.id in reopened_ids or len(reopened_ids) >= 2
+        assert reopened._latent_cause is not None
+        assert reopened._latent_cause.cause_of(rec_old.id) == reopened._latent_cause.cause_of(
+            rec_new.id
+        )
         assert [rec_old.id, rec_new.id] == [
             mid for mid in reopened_ids if mid in {rec_old.id, rec_new.id}
         ]
+
+
+def test_incremental_remove_no_tombstone_resurrection_or_trans_mat_corruption(
+    tmp_path: Path,
+) -> None:
+    idx = LatentCauseIndex(
+        max_causes=6,
+        dimension=4,
+        lag_window=3,
+        cold_store_path=tmp_path / "cold_vecs.mmap",
+    )
+    idx.ingest("a1", [1.0, 0.0, 0.0, 0.0], occurred_at_ns=1)
+    idx.ingest("a2", [0.99, 0.05, 0.0, 0.0], occurred_at_ns=2)
+    idx.ingest("b1", [0.0, 1.0, 0.0, 0.0], occurred_at_ns=3)
+    idx.ingest("c1", [0.0, 0.0, 1.0, 0.0], occurred_at_ns=4)
+    idx.ingest("a3", [0.98, 0.08, 0.0, 0.0], occurred_at_ns=5)
+    a3_idx = idx._id_to_idx["a3"]
+
+    assert idx.remove(["a3"]) == 1
+    assert idx.cause_of("a3") is None
+    assert idx.total_items == 4
+    assert a3_idx not in idx._recent_items
+
+    # Slot -1 is unused (max_causes=6), so removing a3 must never corrupt row -1 via tombstone -1.
+    before_last_row = idx._trans_mat[-1].copy()
+    assert np.all(before_last_row == 0.0)
+    idx.ingest("d1", [0.0, 0.0, 0.0, 1.0], occurred_at_ns=6)
+    assert np.allclose(idx._trans_mat[-1], before_last_row)
+
+    singleton = next(
+        key
+        for key in ("a1", "a2", "b1", "c1", "d1")
+        if (cid := idx.cause_of(key)) is not None and len(idx._cause_members[cid]) == 1
+    )
+    idx.remove([singleton])
+    assert idx.cause_of("a3") is None
+    assert idx.total_items == 4

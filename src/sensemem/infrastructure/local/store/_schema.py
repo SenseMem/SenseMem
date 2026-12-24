@@ -1,4 +1,4 @@
-"""The current SQLite schema (v31) and its structural validation for SenseMem."""
+"""The current SQLite schema (v33) and its structural validation for SenseMem."""
 
 from __future__ import annotations
 
@@ -7,13 +7,14 @@ import sqlite3
 from sensemem.infrastructure.local.store._codec import row_text
 from sensemem.infrastructure.local.store.errors import UnsupportedSchemaError
 
-SCHEMA_VERSION = 32
+SCHEMA_VERSION = 33
 
 
 REQUIRED_TABLES = frozenset(
     {
         "store_metadata",
         "evidence_blobs",
+        "stream_blobs",
         "channels",
         "sensor_chunks",
         "event_spans",
@@ -78,6 +79,8 @@ CREATE TABLE sensor_chunks (
 
 CREATE INDEX sensor_chunks_mono_idx
     ON sensor_chunks (stream_id, channel_id, mono_start_ns, mono_end_ns);
+CREATE INDEX sensor_chunks_stream_mono_idx
+    ON sensor_chunks (stream_id, mono_end_ns, mono_start_ns);
 
 CREATE TABLE event_spans (
     span_id TEXT PRIMARY KEY CHECK (length(trim(span_id)) > 0),
@@ -92,6 +95,22 @@ CREATE TABLE event_spans (
 );
 
 CREATE INDEX event_spans_mono_idx ON event_spans (stream_id, mono_start_ns, mono_end_ns);
+CREATE INDEX event_spans_mono_start_idx ON event_spans (mono_start_ns, span_id);
+
+CREATE TABLE stream_blobs (
+    stream_id TEXT NOT NULL CHECK (length(trim(stream_id)) > 0),
+    channel_id TEXT NOT NULL CHECK (length(trim(channel_id)) > 0),
+    blob_id TEXT NOT NULL REFERENCES evidence_blobs (blob_id) ON DELETE RESTRICT,
+    media_type TEXT NOT NULL CHECK (instr(media_type, '/') > 1),
+    mono_start_ns INTEGER NOT NULL CHECK (mono_start_ns >= 0),
+    mono_end_ns INTEGER NOT NULL CHECK (mono_end_ns >= mono_start_ns),
+    wall_start_ns INTEGER NOT NULL DEFAULT 0 CHECK (wall_start_ns >= 0),
+    wall_end_ns INTEGER NOT NULL DEFAULT 0 CHECK (wall_end_ns >= 0),
+    PRIMARY KEY (stream_id, channel_id, mono_start_ns, blob_id)
+);
+
+CREATE INDEX stream_blobs_window_idx
+    ON stream_blobs (stream_id, mono_start_ns, mono_end_ns);
 
 CREATE TABLE span_blobs (
     span_id TEXT NOT NULL REFERENCES event_spans (span_id) ON DELETE CASCADE,
@@ -100,6 +119,8 @@ CREATE TABLE span_blobs (
     channel_id TEXT NOT NULL DEFAULT '',
     mono_start_ns INTEGER NOT NULL CHECK (mono_start_ns >= 0),
     mono_end_ns INTEGER NOT NULL CHECK (mono_end_ns >= mono_start_ns),
+    wall_start_ns INTEGER NOT NULL DEFAULT 0 CHECK (wall_start_ns >= 0),
+    wall_end_ns INTEGER NOT NULL DEFAULT 0 CHECK (wall_end_ns >= 0),
     PRIMARY KEY (span_id, position)
 );
 
@@ -145,19 +166,25 @@ CREATE TABLE claims (
     plugin_version TEXT NOT NULL CHECK (length(trim(plugin_version)) > 0),
     confidence REAL NOT NULL CHECK (confidence >= 0.0 AND confidence <= 1.0),
     evidence_refs TEXT NOT NULL CHECK (json_valid(evidence_refs)),
+    event_time_ns INTEGER CHECK (event_time_ns IS NULL OR event_time_ns >= 0),
     valid_from_ns INTEGER NOT NULL CHECK (valid_from_ns >= 0),
     valid_until_ns INTEGER CHECK (valid_until_ns IS NULL OR valid_until_ns >= valid_from_ns),
     known_at_ns INTEGER NOT NULL CHECK (known_at_ns >= 0),
     status TEXT NOT NULL DEFAULT 'active'
-        CHECK (status IN ('active', 'contested', 'retracted', 'plugin_revoked')),
+        CHECK (
+            status IN ('active', 'contested', 'pending_confirmation', 'retracted', 'plugin_revoked')
+        ),
     epoch INTEGER NOT NULL CHECK (epoch >= 1)
 );
 
 CREATE INDEX claims_plugin_idx ON claims (plugin_id, plugin_version, status);
+CREATE INDEX claims_plugin_status_idx ON claims (plugin_id, status);
 CREATE INDEX claims_key_idx ON claims (subject_id, predicate, status, valid_from_ns);
+CREATE INDEX claims_subject_status_kind_idx ON claims (subject_id, status, kind);
 CREATE INDEX claims_kind_valid_idx ON claims (kind, status, valid_from_ns, valid_until_ns);
 CREATE INDEX claims_status_valid_idx ON claims (status, valid_from_ns, valid_until_ns);
 CREATE INDEX claims_predicate_status_valid_idx ON claims (predicate, status, valid_from_ns, valid_until_ns);
+CREATE INDEX claims_event_time_idx ON claims (event_time_ns);
 CREATE INDEX claims_epoch_idx ON claims (epoch);
 
 CREATE TABLE claim_span_refs (
@@ -188,10 +215,15 @@ CREATE VIRTUAL TABLE claims_fts USING fts5(
 CREATE TABLE claim_status_log (
     log_id INTEGER PRIMARY KEY AUTOINCREMENT,
     claim_id TEXT NOT NULL REFERENCES claims (claim_id),
-    status TEXT NOT NULL CHECK (status IN ('active', 'contested', 'retracted', 'plugin_revoked')),
+    status TEXT NOT NULL CHECK (
+        status IN ('active', 'contested', 'pending_confirmation', 'retracted', 'plugin_revoked')
+    ),
     epoch INTEGER NOT NULL CHECK (epoch >= 1),
     reason TEXT NOT NULL
 );
+
+CREATE INDEX claim_status_log_epoch_idx ON claim_status_log (epoch);
+CREATE INDEX claim_status_log_claim_idx ON claim_status_log (claim_id);
 
 CREATE TABLE claim_views (
     subject_id TEXT NOT NULL,
@@ -199,10 +231,15 @@ CREATE TABLE claim_views (
     kind TEXT NOT NULL,
     value_json TEXT NOT NULL CHECK (json_valid(value_json)),
     winning_claim_id TEXT NOT NULL REFERENCES claims (claim_id),
-    status TEXT NOT NULL CHECK (status IN ('active', 'contested', 'retracted', 'plugin_revoked')),
+    status TEXT NOT NULL CHECK (
+        status IN ('active', 'contested', 'pending_confirmation', 'retracted', 'plugin_revoked')
+    ),
     epoch INTEGER NOT NULL CHECK (epoch >= 1),
     PRIMARY KEY (subject_id, predicate)
 );
+
+CREATE INDEX claim_views_epoch_idx ON claim_views (epoch);
+CREATE INDEX claim_views_status_idx ON claim_views (status, kind, predicate);
 
 CREATE TABLE span_salience (
     span_id TEXT PRIMARY KEY CHECK (length(trim(span_id)) > 0),
@@ -226,6 +263,10 @@ CREATE TABLE backfill_queue (
 
 CREATE INDEX backfill_queue_ready_idx
     ON backfill_queue (status, priority DESC, enqueued_at_ns);
+CREATE INDEX backfill_queue_plugin_status_idx
+    ON backfill_queue (plugin_id, status);
+CREATE INDEX backfill_queue_span_status_idx
+    ON backfill_queue (span_id, status);
 """
 
 
@@ -253,10 +294,14 @@ CREATE TABLE embeddings (
     occurred_at INTEGER,
     occurred_end INTEGER,
     place_id TEXT,
+    entity_ids_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(entity_ids_json)),
+    object_part INTEGER NOT NULL DEFAULT 0 CHECK (object_part >= 0),
+    plugin_id TEXT,
     created_at_ns INTEGER NOT NULL
 );
 
 CREATE INDEX embeddings_span_idx ON embeddings (span_id);
+CREATE INDEX embeddings_plugin_idx ON embeddings (plugin_id);
 
 {_EVIDENCE_AXIS_SCHEMA}
 

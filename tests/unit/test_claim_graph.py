@@ -25,7 +25,7 @@ def _open_graph(tmp_path: Path) -> Iterator[tuple[Connections, ClaimGraphStore, 
     connections = Connections(tmp_path)
     try:
         store = ClaimGraphStore(connections)
-        graph = ClaimGraph(store)
+        graph = ClaimGraph(store, verify_evidence_refs=False)
         yield connections, store, graph
     finally:
         connections.close()
@@ -177,7 +177,13 @@ def test_store_status_lattice_forbids_downgrade(tmp_path: Path) -> None:
             [_draft(subject_id="s1", predicate="p1", object_value="v1", evidence_refs=("e1",))],
             known_at_ns=100,
         )
-        assert STATUS_RANK == {"active": 0, "contested": 1, "retracted": 2, "plugin_revoked": 3}
+        assert STATUS_RANK == {
+            "active": 0,
+            "pending_confirmation": 1,
+            "contested": 1,
+            "retracted": 2,
+            "plugin_revoked": 3,
+        }
 
         step1 = store.update_statuses({claim.claim_id: "contested"}, reason="disputed")
         assert step1 == ((claim.claim_id, "contested"),)
@@ -460,7 +466,9 @@ def test_slice_c_counter_evidence_without_replacement_contests_and_retracts_chil
                 )
             ],
         )
-        report = graph.inject_counter_evidence("user", [root.claim_id], reason="gps_drift")
+        report = graph.inject_counter_evidence(
+            "user", [root.claim_id], reason="gps_drift", trusted_authority=True
+        )
         assert report.contested_claim_ids == (root.claim_id,)
         assert report.retracted_claim_ids == (child.claim_id,)
         assert graph.view("span_9", "Place") is None
@@ -1097,7 +1105,7 @@ def test_label_conflict_marks_contested_and_candidate_link_does_not_merge(
         )
         contested_view = store.read_claim_view("ent_1", "label")
         assert contested_view is not None
-        assert contested_view.status == "contested"
+        assert contested_view.status == "pending_confirmation"
         assert graph.view("ent_1", "label") is None
         assert graph.view("ent_1", "label", include_contested=True) == {"name": "Alicia"}
 
@@ -1169,16 +1177,17 @@ def test_classify_conflict_policy_tiers() -> None:
     assert classify_conflict_policy("observation", "observed_as") == "conservative_identity"
 
     assert classify_conflict_policy("fact", "favorite_color") == "evolvable_single"
-    assert classify_conflict_policy("state", "mood") == "evolvable_single"
+    assert classify_conflict_policy("state", "mood") == "multi_valued"
+    assert classify_conflict_policy("feeling", "mood") == "multi_valued"
     assert classify_conflict_policy("skill_plan", "step_1") == "evolvable_single"
-    assert classify_conflict_policy("preference", "drink") == "evolvable_single"
+    assert classify_conflict_policy("preference", "drink") == "multi_valued"
     assert classify_conflict_policy("observation", "lives_in") == "evolvable_single"
     assert classify_conflict_policy("observation", "location") == "evolvable_single"
     assert classify_conflict_policy("observation", "meeting_room") == "evolvable_single"
     assert classify_conflict_policy("observation", "crystallized_mapping") == "evolvable_single"
     assert classify_conflict_policy("observation", "current_place") == "evolvable_single"
     assert classify_conflict_policy("observation", "status") == "evolvable_single"
-    assert classify_conflict_policy("observation", "preference") == "evolvable_single"
+    assert classify_conflict_policy("observation", "preference") == "multi_valued"
     assert classify_conflict_policy("observation", "Current_Project") == "evolvable_single"
 
     assert classify_conflict_policy("observation", "speech_transcript") == "multi_valued"
@@ -1439,7 +1448,7 @@ def test_option_c_conservative_identity_contests_and_multi_valued_coexists(
         assert store.fetch_claims([label_1.claim_id])[0].status == "active"
         assert store.fetch_claims([label_2.claim_id])[0].status == "active"
         label_view = store.read_claim_view("person_x", "label")
-        assert label_view is not None and label_view.status == "contested"
+        assert label_view is not None and label_view.status == "pending_confirmation"
         assert graph.view("person_x", "label") is None
         assert graph.view("person_x", "label", include_contested=True) == "Alex"
 
@@ -1908,7 +1917,7 @@ def test_duplicate_span_entity_label_stays_active_and_identity_conflict_contests
         )
         contested_label = store.read_claim_view("ent_alice", "label")
         assert contested_label is not None
-        assert contested_label.status == "contested"
+        assert contested_label.status == "pending_confirmation"
         assert graph.view("ent_alice", "label") is None
 
         # Disagreeing active target IDs on same_as or identity_binding contest; agreeing ones stay active.
@@ -1964,9 +1973,13 @@ def test_duplicate_span_entity_label_stays_active_and_identity_conflict_contests
         agree_view = store.read_claim_view("obs_agree", "same_as")
         assert agree_view is not None and agree_view.status == "active"
         conflict_same_view = store.read_claim_view("obs_conflict_same", "same_as")
-        assert conflict_same_view is not None and conflict_same_view.status == "contested"
+        assert (
+            conflict_same_view is not None and conflict_same_view.status == "pending_confirmation"
+        )
         conflict_bind_view = store.read_claim_view("obs_conflict_bind", "identity_binding")
-        assert conflict_bind_view is not None and conflict_bind_view.status == "contested"
+        assert (
+            conflict_bind_view is not None and conflict_bind_view.status == "pending_confirmation"
+        )
 
 
 def test_late_older_evolvable_single_does_not_leak_into_fts_or_active_claims(

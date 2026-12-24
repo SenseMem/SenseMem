@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import importlib
+import io
 import math
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 
 import numpy as np
 from numpy.typing import NDArray
@@ -257,6 +260,53 @@ def _extract_rollup_patch_pairs(
     return [], None
 
 
+def _decode_image_patch(raw: bytes) -> NDArray[np.float32] | None:
+    if not raw:
+        return None
+    try:
+        pil_image = importlib.import_module("PIL.Image")
+    except ImportError:
+        return None
+    open_fn = getattr(pil_image, "open", None)
+    if not callable(open_fn):
+        return None
+    try:
+        with open_fn(io.BytesIO(raw)) as img:
+            gray = img.convert("L").resize((32, 32))
+            arr = np.asarray(gray, dtype=np.float32)
+    except Exception:
+        return None
+    if arr.size == 0 or not bool(np.all(np.isfinite(arr))):
+        return None
+    return arr
+
+
+def _raw_image_bytes_from_container(container: Mapping[str, object]) -> bytes | None:
+    for key in ("image_bytes", "raw_bytes", "bytes"):
+        raw = container.get(key)
+        if isinstance(raw, bytes | bytearray):
+            return bytes(raw)
+    for key in ("asset_path", "path"):
+        raw_path = container.get(key)
+        if isinstance(raw_path, str | Path):
+            path = Path(raw_path)
+            if path.is_file():
+                return path.read_bytes()
+    return None
+
+
+def _decode_slice_image_patch(sl: ChannelSlice) -> NDArray[np.float32] | None:
+    if sl.media_type.startswith("image/") and sl.sample_count == 0 and sl.samples_bytes:
+        patch = _decode_image_patch(sl.samples_bytes)
+        if patch is not None:
+            return patch
+    for container in _rollup_containers(sl.rollup):
+        raw = _raw_image_bytes_from_container(container)
+        if raw is not None and (patch := _decode_image_patch(raw)) is not None:
+            return patch
+    return None
+
+
 def _extract_slice_patch_pairs(
     channel_id: str,
     sl: ChannelSlice,
@@ -272,6 +322,9 @@ def _extract_slice_patch_pairs(
     if arr.shape[0] == 0 or arr.shape[1] < 1:
         if rollup_last is not None:
             return [], (sl.mono_start_ns, channel_id, rollup_last), rollup_last
+        decoded = _decode_slice_image_patch(sl)
+        if decoded is not None:
+            return [], (sl.mono_start_ns, channel_id, decoded), decoded
         return [], None, None
     shape = _patch_shape_from_rollup(sl.rollup, arr.shape[1])
     if arr.shape[0] == 1:
@@ -331,7 +384,7 @@ class VisualSurprisePlugin:
         max_cached_channels: int = 128,
         version: str = "1.0.0",
         trigger_tiers: frozenset[TriggerTier] = _DEFAULT_TIERS,
-        isolation: IsolationMode = "thread",
+        isolation: IsolationMode = "inline",
         timeout_ms: int = 500,
         max_concurrency: int = 2,
         cost_units: float = 0.5,

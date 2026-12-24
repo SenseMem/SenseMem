@@ -213,6 +213,7 @@ class ClaimViewResponse(_ResponseModel):
     plugin_version: str
     confidence: float
     evidence_refs: tuple[str, ...]
+    event_time_ns: int | None = None
     valid_from_ns: int
     valid_until_ns: int | None
     known_at_ns: int
@@ -305,8 +306,10 @@ class PluginManifestResponse(_ResponseModel):
     embedding_space_id: str | None = None
     max_standby: int = 0
     role: PluginRole = "stream"
+    policy_kind: str | None = None
     depends_on_capabilities: tuple[str, ...] = ()
     produces_predicates: tuple[str, ...] = ()
+    tool_specs: tuple[dict[str, JsonValue], ...] = ()
 
 
 class PluginManifestListResponse(_ResponseModel):
@@ -334,6 +337,7 @@ class ClaimDraftResponse(_ResponseModel):
     object_value: JsonValue
     confidence: float
     evidence_refs: tuple[str, ...]
+    event_time_ns: int | None = None
     valid_from_ns: int
     valid_until_ns: int | None = None
     depends_on: tuple[str, ...] = ()
@@ -454,6 +458,7 @@ def claim_view_response(claim: ClaimView) -> ClaimViewResponse:
         plugin_version=claim.plugin_version,
         confidence=claim.confidence,
         evidence_refs=claim.evidence_refs,
+        event_time_ns=claim.event_time_ns,
         valid_from_ns=claim.valid_from_ns,
         valid_until_ns=claim.valid_until_ns,
         known_at_ns=claim.known_at_ns,
@@ -477,8 +482,20 @@ def plugin_manifest_response(manifest: PluginManifest) -> PluginManifestResponse
         embedding_space_id=manifest.embedding_space_id,
         max_standby=manifest.max_standby,
         role=manifest.role,
+        policy_kind=manifest.policy_kind,
         depends_on_capabilities=tuple(sorted(manifest.depends_on_capabilities)),
         produces_predicates=tuple(sorted(manifest.produces_predicates)),
+        tool_specs=tuple(
+            {
+                "name": spec.name,
+                "description": spec.description,
+                "latency_sla_ms": spec.latency_sla_ms,
+                "allowed_phases": cast("JsonValue", sorted(spec.allowed_phases)),
+                "mutates_state": spec.mutates_state,
+                "always_visible": spec.always_visible,
+            }
+            for spec in manifest.tool_specs
+        ),
     )
 
 
@@ -490,6 +507,7 @@ def _claim_draft_response(draft: ClaimDraft) -> ClaimDraftResponse:
         object_value=cast("JsonValue", json_ready_value(draft.object_value)),
         confidence=draft.confidence,
         evidence_refs=draft.evidence_refs,
+        event_time_ns=draft.event_time_ns,
         valid_from_ns=draft.valid_from_ns,
         valid_until_ns=draft.valid_until_ns,
         depends_on=draft.depends_on,

@@ -2,7 +2,6 @@
 
 from collections.abc import Generator, Sequence
 from dataclasses import replace
-from datetime import datetime
 
 from sensemem._resources import unique_resources
 from sensemem.evidence import answer_evidence_payloads, retain_source_complete_hits
@@ -14,7 +13,6 @@ from sensemem.models.base import (
     GenerationRoutingBackend,
     MediaSelectionBackend,
     ModelInput,
-    RecallPlanningBackend,
     SourceMetadataBackend,
     StreamingGenerationBackend,
 )
@@ -176,18 +174,6 @@ class EvidenceGeneration:
                     )
                 )
         return question, retain_source_complete_hits(routed, hits)
-
-    def plan_recall(
-        self, question: str, *, reference_at: datetime, corpus_digest: str, attempted: str = ""
-    ) -> str | None:
-        if isinstance(self._backend, RecallPlanningBackend):
-            return self._backend.plan_recall(
-                question,
-                reference_at=reference_at,
-                corpus_digest=corpus_digest,
-                attempted=attempted,
-            )
-        return None
 
     def resources(
         self,

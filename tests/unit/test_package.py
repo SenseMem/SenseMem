@@ -56,12 +56,10 @@ def test_full_modal_contract_is_exported_from_the_package_root() -> None:
         "ClaimView",
         "ContentAtom",
         "ContentInput",
-        "CrossModalIdentityPlugin",
         "EmbedTask",
         "EmbeddingBackend",
         "EventSpan",
         "FaceBackend",
-        "FaceObservation",
         "FacePlugin",
         "GenerationBackend",
         "GroundingPlugin",
@@ -122,6 +120,7 @@ def test_shared_components_do_not_address_runtime_implementations() -> None:
         "async_memory.py",
         "configuration.py",
         "cli.py",
+        "duplex.py",
         "streams.py",
     }
     violations = {

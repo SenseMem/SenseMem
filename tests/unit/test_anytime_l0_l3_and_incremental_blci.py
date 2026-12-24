@@ -149,7 +149,7 @@ def test_anytime_l0_l1_l2_and_deadline_stopping(tmp_path: Path) -> None:
 
 def test_incremental_latent_cause_remove_upsert_and_float16_cold_vecs() -> None:
     idx = LatentCauseIndex(max_causes=4, dimension=8, mode="fan_ward")
-    assert idx._item_vecs.dtype == np.float16
+    assert idx._item_vecs is not None and idx._item_vecs.dtype == np.float16
     rng = np.random.default_rng(123)
     base_a = np.array([1, 1, 0, 0, 0, 0, 0, 0], dtype=np.float32)
     base_b = np.array([0, 0, 0, 0, 1, 1, 0, 0], dtype=np.float32)
@@ -179,3 +179,24 @@ def test_incremental_latent_cause_remove_upsert_and_float16_cold_vecs() -> None:
     res = idx.reinstate(base_a, limit=4, page_budget=6)
     assert res.items
     assert all(item.item_id != "a_0" for item in res.items)
+
+
+def test_l0_add_many_population_delete_eviction_and_l3_zoom(tmp_path: Path) -> None:
+    embedder = _CountingEmbedder()
+    with Memory(tmp_path / "l0_l3", embedder=embedder) as memory:
+        recs = memory.add_many(["Spare key is in the blue toolbox."])
+        rid = recs[0].id
+        l0_hits = memory.search_context(AssociativeQuery(text="blue toolbox", max_tier="L0"))
+        assert any(h.span_id == rid for h in l0_hits)
+
+        # Delete must evict from L0 immediately
+        assert memory.delete(rid) is True
+        after_del = memory.search_context(AssociativeQuery(text="blue toolbox", max_tier="L0"))
+        assert all(h.span_id != rid for h in after_del)
+
+        # L3 zoom executes lazy read-time plugins under remaining budget
+        memory.add("Workshop note about torque wrench.")
+        l3_hits = memory.search_context(AssociativeQuery(text="torque wrench", max_tier="L3"))
+        assert l3_hits
+        tel = memory._unified_recall.last_search_telemetry
+        assert tel is not None and tel.stopped_at_tier == "L3"

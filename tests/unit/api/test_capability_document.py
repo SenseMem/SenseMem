@@ -106,7 +106,7 @@ def _operations(document: dict[str, object]) -> frozenset[str]:
 
 
 def test_no_network_surface_advertises_sdk_only_perceive() -> None:
-    assert EVERYTHING.operations >= _SDK_ONLY
+    assert not (_SDK_ONLY & EVERYTHING.operations)
     assert not (_SDK_ONLY & _operations(_healthz()))
     assert not (_SDK_ONLY & _operations(_greeting()))
 
@@ -115,7 +115,7 @@ def test_only_the_operation_list_is_narrowed() -> None:
     published = _healthz()
     declared = EVERYTHING.document()
 
-    assert published["operations"] != declared["operations"]
+    assert published["operations"] == declared["operations"]
     assert {name: value for name, value in published.items() if name != "operations"} == {
         name: value for name, value in declared.items() if name != "operations"
     }
@@ -140,4 +140,5 @@ def test_doctor_still_publishes_the_whole_derivation() -> None:
     probed = cli._doctor_capabilities(MemoryPlugins(embedder=_Embedder(), transcriber=_Speech()))
 
     assert probed is not None
-    assert "perceive" in cast(list[str], probed["operations"])
+    assert "search_context" in cast(list[str], probed["operations"])
+    assert "perceive" not in cast(list[str], probed["operations"])

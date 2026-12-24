@@ -1559,14 +1559,17 @@ def test_delete_retires_claims_and_removes_embeddings_while_keeping_immutable_ev
         assert memory.delete(heard.id) is True
         assert memory.delete(echoed.id) is True
         assert memory.delete(seen.id) is True
+        assert memory.delete(heard.id) is False
 
         assert {
             path.name for path in (tmp_path / "evidence_blobs").rglob("*") if path.is_file()
         } == blobs
         remaining = _table_counts(tmp_path)
-        assert remaining["event_spans"] == 0
+        assert remaining["event_spans"] == populated["event_spans"]
         assert remaining["embeddings"] == 0
         assert memory.list().items == ()
+        with pytest.raises(MemoryNotFoundError):
+            memory.get(heard.id)
 
 
 def test_duplicate_asset_names_return_authoritative_cas_metadata(tmp_path: Path) -> None:

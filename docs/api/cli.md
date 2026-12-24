@@ -56,8 +56,8 @@ Local `--app` and `--config` commands open one `Memory`, perform one operation, 
 | --- | --- | --- | --- |
 | `add` | content; `--occurred-at`; `--occurred-end`; `--metadata`; `--context`; `--defer`; `--memory-type` | memory object | yes |
 | `add-many` | optional JSONL source (`@PATH` or `-`); `--defer`; `--memory-type` | `{"memories":[...]}` | yes |
-| `search` | content; `--limit`; `--memory-type`; `--reference-at`; `--scope`; `--explain`; `--occurred-from`; `--occurred-until` | `{"hits":[...],"trace":null}` | yes |
-| `ask` | content; `--limit`; `--memory-type`; `--reference-at`; `--scope`; `--answer-policy`; `--writeback`/`--no-writeback`; `--progressive-zoom` | answer object | yes |
+| `search` | content; `--limit`; `--memory-type`; `--reference-at`; `--scope`; `--explain`; `--occurred-from`; `--occurred-until`; `--max-tier`; `--deadline-ms` | `{"hits":[...],"trace":null}` | yes |
+| `ask` | content; `--limit`; `--memory-type`; `--reference-at`; `--scope`; `--answer-policy`; `--writeback`/`--no-writeback`; `--progressive-zoom`; `--max-tier`; `--deadline-ms` | answer object | yes |
 | `get` | `MEMORY_ID` | memory object | yes |
 | `list` | `--limit`; `--cursor` | `{"items":[...],"next_cursor":...}` | yes |
 | `delete` | `MEMORY_ID` | `{"deleted":bool}` | yes |
@@ -70,7 +70,7 @@ Local `--app` and `--config` commands open one `Memory`, perform one operation, 
 
 | Command | Operands and options | JSON result | `--url` |
 | --- | --- | --- | --- |
-| `ingest-frame` | `--stream-id`; `--channel-id`; `--mono-ns`; `--wall-utc-ns`; `--media-type`; `--payload-base64` or `--samples-json`; `--mono-end-ns`; `--sample-count`; `--axis-count`; `--sample-rate-hz`; `--metadata` | `{"ok":true}` | yes |
+| `ingest-frame` | `--stream-id`; `--channel-id`; `--mono-ns`; `--wall-utc-ns`; `--media-type`; `--payload-base64` or `--samples-json`; `--mono-end-ns`; `--sample-count`; `--axis-count`; `--sample-rate-hz`; `--metadata`; `--auto-seal` / `--no-auto-seal` | `{"ok":true}` | yes |
 | `flush-evidence` | `--stream-id`; `--before-mono-ns` | flush report | yes |
 | `clocks` | none | `{"clocks":{...}}` | yes |
 | `seal-span` | `--stream-id`; `--mono-start-ns`; `--mono-end-ns`; `--span-id`; `--initial-surprise`; `--run-plugins` | event span object | yes |
@@ -84,11 +84,11 @@ Local `--app` and `--config` commands open one `Memory`, perform one operation, 
 
 | Command | Operands and options | JSON result | `--url` |
 | --- | --- | --- | --- |
-| `claims` | `--kind`; `--subject-id`; `--plugin-id`; `--status` | `{"claims":[...]}` | yes |
+| `claims` | `--kind`; `--subject-id`; `--plugin-id`; `--status` (`active`, `contested`, `pending_confirmation`, `retracted`, `plugin_revoked`); `--span-id`; `--since-epoch` | `{"claims":[...]}` | yes |
 | `claim-view` | `SUBJECT_ID` `PREDICATE` | `{"subject_id":...,"predicate":...,"value":...}` | yes |
 | `counter-evidence` | `--source-id`; repeatable `--target-claim-id`; `--replacement-drafts`; `--reason` | revocation report | yes |
 | `clusters` | none | `{"clusters":[...]}` | yes |
-| `associative-recall` | `--text`; `--mono-from-ns`; `--mono-until-ns`; `--place`; `--trajectory-from`; `--trajectory-to`; `--activity`; repeatable `--co-present-entity`; repeatable `--entity-id`; `--limit` | `{"hits":[...]}` | yes |
+| `associative-recall` | `--text`; `--mono-from-ns`; `--mono-until-ns`; `--place`; `--trajectory-from`; `--trajectory-to`; `--activity`; repeatable `--co-present-entity`; repeatable `--entity-id`; `--limit`; `--max-tier`; `--deadline-ms`; `--include-history`; `--valid-at-ns` | `{"hits":[...]}` | yes |
 | `search-context` | associative recall options + `--read-policy-id` | `{"hits":[...]}` | yes |
 | `ask-context` | `QUESTION`; associative recall options + `--read-policy-id` | `{"abstained":bool,"answer":...,"hits":[...]}` | yes |
 | `plugins` | none | `{"plugins":[...]}` | yes |
@@ -125,7 +125,7 @@ sensemem --app my_application:build_memory search "Where is the mug?" \
 
 ### Output
 
-On success, stdout receives one JSON document and a trailing newline matching the [REST response vocabulary](rest.md#response-objects), with UTC timestamps rendered with a trailing `Z`. Unless `--quiet` is passed, stderr prints the resolved composition JSON before execution. Runtime failures write one [shared error envelope](rest.md#error-envelope) to stderr and nothing to stdout.
+On success, stdout receives one JSON document and a trailing newline matching the [REST response vocabulary](rest.md#response-objects), with UTC timestamps rendered with a trailing `Z`. Unless `--quiet` is passed, stderr prints the resolved composition JSON before execution with secret-like keys (`api_key`, `token`, `secret`, `password`, `authorization`) masked as `***`. Runtime failures write one [shared error envelope](rest.md#error-envelope) to stderr and nothing to stdout. `--url` must use `http://` or `https://` with a host.
 
 ### Doctor and explain
 

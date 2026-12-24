@@ -135,8 +135,8 @@ def test_store_secures_existing_directory_and_created_files(tmp_path: Path) -> N
 
 
 def test_schema_v31_has_required_17_tables_and_enforces_foreign_keys(tmp_path: Path) -> None:
-    assert SCHEMA_VERSION == 32
-    assert len(REQUIRED_TABLES) == 18
+    assert SCHEMA_VERSION == 33
+    assert len(REQUIRED_TABLES) == 19
 
     with LocalStore(tmp_path) as store:
         with closing(sqlite3.connect(store.database_path)) as connection:
@@ -253,3 +253,72 @@ def test_metadata_and_embedding_spaces_round_trip_and_rollback(tmp_path: Path) -
             )
         assert store.get_metadata("retired.marker") == "pending"
         assert store.get_metadata("embedding.dimension") == "2"
+
+
+def test_list_active_identity_claims_uses_indexes_not_full_scan(tmp_path: Path) -> None:
+    from sensemem.infrastructure.local.store.claim_graph import ClaimGraphStore
+    from sensemem.infrastructure.local.store.evidence_axis import EvidenceAxisStore
+
+    with LocalStore(tmp_path / "plan_check") as store:
+        cg = ClaimGraphStore(store._connections)
+        with store._connections.read_transaction() as conn:
+            plan = conn.execute(
+                """
+                EXPLAIN QUERY PLAN
+                SELECT claim_id FROM (
+                    SELECT claim_id FROM claims
+                    WHERE status = 'active' AND kind = 'identity_binding'
+                      AND predicate NOT IN ('candidate_link', 'candidate_same_as')
+                    UNION
+                    SELECT claim_id FROM claims
+                    WHERE status = 'active' AND predicate IN ('same_as', 'face_observed')
+                )
+                """
+            ).fetchall()
+        details = " ".join(str(row["detail"]) for row in plan)
+        assert "claims_kind_valid_idx" in details
+        assert "SCAN claims" not in details
+        assert "claims_predicate_status_valid_idx" in details
+        assert cg.get_claims_by_ids([]) == ()
+        axis_store = EvidenceAxisStore(
+            connections=store._connections, data_dir=tmp_path / "plan_check"
+        )
+        assert axis_store.list_spans(limit=5) == ()
+
+
+def test_process_executor_releases_slot_on_spawn_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sensemem.builtin_plugins.doa import DoAPlugin
+    from sensemem.kernel import plugin_runtime
+
+    attempts = 0
+
+    class _FlakyWorkerHandle:
+        def __init__(self, plugin: object) -> None:
+            nonlocal attempts
+            del plugin
+            attempts += 1
+            if attempts == 2:
+                raise RuntimeError("spawn failed")
+
+        def call(self, message: object, timeout_s: float) -> tuple[str, object, bool]:
+            del message, timeout_s
+            return "ok", {"ok": True}, False
+
+        def kill(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(plugin_runtime, "_WorkerHandle", _FlakyWorkerHandle)
+    executor = plugin_runtime._ProcessExecutor(DoAPlugin(), max_standby=0, max_concurrency=1)
+    try:
+        # Drain the initial idle handle so the next call hits the cold-spawn path.
+        executor._idle.clear()
+        with pytest.raises(RuntimeError, match="spawn failed"):
+            executor.call(("ping",), timeout_s=0.5)
+        kind, payload, killed = executor.call(("ping",), timeout_s=0.5)
+        assert (kind, payload, killed) == ("ok", {"ok": True}, False)
+        assert attempts == 3
+    finally:
+        executor.close()

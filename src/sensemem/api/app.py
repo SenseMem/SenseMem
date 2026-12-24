@@ -71,6 +71,7 @@ from sensemem.api.schemas import (
     FlushEvidenceRequest,
     LoadWindowRequest,
     MemoryBatchCreate,
+    MemoryCaptureCreate,
     MemoryCreate,
     QueryRequest,
     RevokePluginRequest,
@@ -465,7 +466,7 @@ def _add_memory_routes(
         operation_id="captureMemory",
         responses=model_errors,
     )
-    def capture_memory(request: MemoryCreate) -> MemoryResponse:
+    def capture_memory(request: MemoryCaptureCreate) -> MemoryResponse:
         record = memory.add(
             content_input(request.content),
             occurred_at=request.occurred_at,
@@ -473,7 +474,7 @@ def _add_memory_routes(
             metadata=request.metadata,
             memory_type=request.memory_type,
             context=request.context,
-            defer=True,
+            defer=request.defer,
         )
         return MemoryResponse.model_validate(record)
 
@@ -557,6 +558,8 @@ def _add_search_and_ask_routes(
             occurred_until=request.occurred_until,
             scope=request.scope,
             explain=request.explain,
+            max_tier=request.max_tier,
+            deadline_ms=request.deadline_ms,
         )
         return SearchResponse.model_validate(result)
 
@@ -577,6 +580,8 @@ def _add_search_and_ask_routes(
                 answer_policy=request.answer_policy,
                 writeback=request.writeback,
                 progressive_zoom=request.progressive_zoom,
+                max_tier=request.max_tier,
+                deadline_ms=request.deadline_ms,
             )
         )
 
@@ -596,6 +601,8 @@ def _add_search_and_ask_routes(
             answer_policy=request.answer_policy,
             writeback=request.writeback,
             progressive_zoom=request.progressive_zoom,
+            max_tier=request.max_tier,
+            deadline_ms=request.deadline_ms,
         )
         return await stream_answer_response(
             chunks,
@@ -618,7 +625,7 @@ def _add_evidence_axis_routes(
         responses=standard_errors,
     )
     def ingest_stream_frame(request: StreamFrameRequest) -> StatusResponse:
-        memory.ingest_frame(request.to_frame())
+        memory.ingest_frame(request.to_frame(), auto_seal=request.auto_seal)
         return StatusResponse(ok=True)
 
     @router.post(
@@ -762,12 +769,16 @@ def _add_claim_and_recall_routes(
         subject_id: Annotated[str | None, Query(min_length=1)] = None,
         plugin_id: Annotated[str | None, Query(min_length=1)] = None,
         status: ClaimStatus | None = None,
+        span_id: Annotated[str | None, Query(min_length=1)] = None,
+        since_epoch: Annotated[int | None, Query(ge=0)] = None,
     ) -> ClaimListResponse:
         claims = memory.query_claims(
             kind=kind,
             subject_id=subject_id,
             plugin_id=plugin_id,
             status=status,
+            span_id=span_id,
+            since_epoch=since_epoch,
         )
         return ClaimListResponse(claims=tuple(claim_view_response(c) for c in claims))
 

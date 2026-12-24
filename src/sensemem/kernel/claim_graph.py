@@ -194,7 +194,7 @@ _CONSERVATIVE_IDENTITY_KINDS = frozenset({"entity_label", "identity_binding"})
 _CONSERVATIVE_IDENTITY_PREDICATES = frozenset(
     {"label", "name", "same_as", "observed_as", "identity_binding"}
 )
-_EVOLVABLE_SINGLE_KINDS = frozenset({"fact", "state", "skill_plan", "preference"})
+_EVOLVABLE_SINGLE_KINDS = frozenset({"fact", "state", "skill_plan"})
 _EVOLVABLE_SINGLE_PREDICATES = frozenset(
     {
         "lives_in",
@@ -203,18 +203,23 @@ _EVOLVABLE_SINGLE_PREDICATES = frozenset(
         "crystallized_mapping",
         "current_place",
         "status",
-        "preference",
+        "schedule",
+        "plan_date",
     }
 )
+_MULTI_VALUED_PREDICATES = frozenset({"feeling", "emotion", "mood", "felt", "preference"})
 
 
 def classify_conflict_policy(kind: str, predicate: str) -> ConflictPolicyTier:
     """Classify a claim `(kind, predicate)` into its Option C conflict convergence tier."""
+    norm_kind = kind.strip().casefold()
     norm_pred = predicate.strip().casefold()
-    if kind in _CONSERVATIVE_IDENTITY_KINDS or norm_pred in _CONSERVATIVE_IDENTITY_PREDICATES:
+    if norm_kind in _CONSERVATIVE_IDENTITY_KINDS or norm_pred in _CONSERVATIVE_IDENTITY_PREDICATES:
         return "conservative_identity"
+    if norm_kind in _MULTI_VALUED_PREDICATES or norm_pred in _MULTI_VALUED_PREDICATES:
+        return "multi_valued"
     if (
-        kind in _EVOLVABLE_SINGLE_KINDS
+        norm_kind in _EVOLVABLE_SINGLE_KINDS
         or norm_pred in _EVOLVABLE_SINGLE_PREDICATES
         or norm_pred.startswith("current_")
     ):
@@ -250,17 +255,45 @@ def _identity_target_key(value: object) -> str:
     return f"json:{_canonical_object_key(value)}"
 
 
+_TRUSTED_SYSTEM_PLUGIN_PREFIXES = ("sensemem.sdk.", "sensemem.system.")
+
+
+def combine_log_odds(confidences: Sequence[float]) -> float:
+    """Combine independent evidence probabilities via additive Bayesian log-odds."""
+    if not confidences:
+        return 0.0
+    total_log_odds = 0.0
+    for raw in confidences:
+        p = max(1e-4, min(1.0 - 1e-4, float(raw)))
+        total_log_odds += math.log(p / (1.0 - p))
+    if total_log_odds >= 30.0:
+        return 1.0 - 1e-4
+    if total_log_odds <= -30.0:
+        return 1e-4
+    return 1.0 / (1.0 + math.exp(-total_log_odds))
+
+
+def _can_overwrite_plugin(incoming_plugin_id: str, existing_plugin_id: str) -> bool:
+    if incoming_plugin_id == existing_plugin_id:
+        return True
+    return incoming_plugin_id.startswith(_TRUSTED_SYSTEM_PLUGIN_PREFIXES)
+
+
 def _is_superseded_by_any(
     *,
     obj_key: str,
     recency: tuple[int, int],
     incoming_items: Sequence[PendingClaim],
     pending_obj_keys: Mapping[str, str],
+    existing_plugin_id: str | None = None,
 ) -> bool:
     return any(
         item.status == "active"
         and pending_obj_keys[item.claim_id] != obj_key
         and (item.valid_from_ns, item.known_at_ns) > recency
+        and (
+            existing_plugin_id is None or _can_overwrite_plugin(item.plugin_id, existing_plugin_id)
+        )
         for item in incoming_items
     )
 
@@ -272,9 +305,15 @@ def _is_superseded_by_existing(
     existing_active: Sequence[ClaimView],
 ) -> bool:
     item_recency = (item.valid_from_ns, item.known_at_ns)
+    item_trusted = item.plugin_id.startswith(_TRUSTED_SYSTEM_PLUGIN_PREFIXES)
     return any(
         _canonical_object_key(existing.object_value) != obj_key
         and (existing.valid_from_ns, existing.known_at_ns) > item_recency
+        and (
+            not item_trusted
+            or existing.plugin_id.startswith(_TRUSTED_SYSTEM_PLUGIN_PREFIXES)
+            or existing.plugin_id == item.plugin_id
+        )
         for existing in existing_active
     )
 
@@ -330,6 +369,7 @@ def _find_superseded_evolvable_claims(
                 recency=(existing.valid_from_ns, existing.known_at_ns),
                 incoming_items=incoming_items,
                 pending_obj_keys=pending_obj_keys,
+                existing_plugin_id=existing.plugin_id,
             ):
                 superseded_existing[existing.claim_id] = existing
         if len(incoming_items) > 1:
@@ -403,19 +443,17 @@ def _build_cluster(
     claim_ids: Sequence[str],
     label_claims: Sequence[ClaimView],
 ) -> _IdentityCluster:
-    votes: dict[str, float] = {}
+    by_label: dict[str, list[float]] = {}
     for claim in label_claims:
         label = _extract_label(claim.object_value)
         if label is not None:
-            votes[label] = votes.get(label, 0.0) + claim.confidence
+            by_label.setdefault(label, []).append(claim.confidence)
+    votes = {label: combine_log_odds(confs) for label, confs in by_label.items()}
     ranked = sorted(votes.items(), key=lambda kv: (-kv[1], kv[0]))
     top_label: str | None = ranked[0][0] if ranked else None
     status = "unlabeled"
     if ranked:
-        if len(ranked) > 1 and ranked[1][1] >= 0.5 * ranked[0][1]:
-            status = "conflict"
-        else:
-            status = "resolved"
+        status = "pending_confirmation" if len(ranked) > 1 else "resolved"
     return _IdentityCluster(
         cluster_id=members[0],
         members=tuple(members),
@@ -708,9 +746,17 @@ class ClaimGraph:
         store: ClaimGraphStore,
         *,
         conflict_policy: ConflictPolicy | None = None,
+        conflict_classifier: Callable[[str, str], ConflictPolicyTier] | None = None,
+        verify_evidence_refs: bool = True,
+        on_invalidate_spans: Callable[[frozenset[str]], None] | None = None,
     ) -> None:
         self._store = store
         self._conflict_policy: ConflictPolicy | None = conflict_policy
+        self._conflict_classifier: Callable[[str, str], ConflictPolicyTier] | None = (
+            conflict_classifier
+        )
+        self._verify_evidence_refs = verify_evidence_refs
+        self._on_invalidate_spans: Callable[[frozenset[str]], None] | None = on_invalidate_spans
         self._lock = threading.RLock()
         self._identity_epoch: int = -1
         self._identity_edges: dict[str, tuple[str, str]] = {}
@@ -718,6 +764,55 @@ class ClaimGraph:
         self._identity_node_claims: dict[str, set[str]] = {}
         self._clusters_by_id: dict[str, _IdentityCluster] = {}
         self._member_cluster_id: dict[str, str] = {}
+
+    def set_invalidation_callback(self, callback: Callable[[frozenset[str]], None] | None) -> None:
+        """Register a hook notified with affected span IDs on revocation or retraction."""
+        self._on_invalidate_spans = callback
+
+    def _notify_invalidated_claims(
+        self, claim_ids: Sequence[str], claims: Sequence[ClaimView] = ()
+    ) -> None:
+        callback = self._on_invalidate_spans
+        if callback is None:
+            return
+        span_ids: set[str] = set()
+        for claim in claims:
+            if claim.subject_id:
+                span_ids.add(claim.subject_id)
+            for ref in claim.evidence_refs:
+                stripped = ref[5:] if ref.startswith("span:") else ref
+                span_ids.add(stripped.split(":", 1)[0] if ":" in stripped else stripped)
+        if claim_ids and not claims:
+            for claim in self._store.fetch_claims(claim_ids):
+                if claim.subject_id:
+                    span_ids.add(claim.subject_id)
+                for ref in claim.evidence_refs:
+                    stripped = ref[5:] if ref.startswith("span:") else ref
+                    span_ids.add(stripped.split(":", 1)[0] if ":" in stripped else stripped)
+        if span_ids:
+            callback(frozenset(span_ids))
+
+    def _validate_evidence_refs_conn(
+        self,
+        conn: sqlite3.Connection,
+        drafts: Sequence[ClaimDraft],
+        batch_ids: set[str],
+    ) -> None:
+        if not self._verify_evidence_refs or not drafts:
+            return
+        all_refs = tuple(
+            dict.fromkeys(
+                ref for draft in drafts for ref in draft.evidence_refs if ref not in batch_ids
+            )
+        )
+        if not all_refs:
+            return
+        existing = self._store.evidence_refs_exist(all_refs, connection=conn)
+        missing = [ref for ref in all_refs if ref not in existing]
+        if missing:
+            raise ValidationError(
+                f"claim evidence_refs do not exist in EvidenceAxis or ClaimGraph: {missing}"
+            )
 
     def append_claims(
         self,
@@ -808,12 +903,15 @@ class ClaimGraph:
                         conn, affected_claims, epoch=epoch
                     )
                     self._identity_epoch = epoch
-                    return RevocationReport(
+                    report = RevocationReport(
                         revoked_claim_ids=revoked_ids,
                         contested_claim_ids=contested_ids,
                         retracted_claim_ids=retracted_ids,
                         reduce_stats=stats,
                     )
+                    invalidated_claims = affected_claims
+                self._notify_invalidated_claims((), invalidated_claims)
+                return report
             except BaseException:
                 self._invalidate_identity_cache()
                 raise
@@ -827,6 +925,7 @@ class ClaimGraph:
         plugin_version: str = "1.0.0",
         reason: str = "counter_evidence",
         known_at_ns: int | None = None,
+        trusted_authority: bool = False,
     ) -> RevocationReport:
         """Contest or retract targeted claims, propagate BFS, append replacements, and reduce."""
         clean_source = nonempty_text(source_id, "source_id")
@@ -840,6 +939,27 @@ class ClaimGraph:
                 with self._store.transaction() as conn:
                     self._ensure_identity_index_conn(conn)
                     targets = self._store.fetch_claims(target_claim_ids, connection=conn)
+                    if not trusted_authority:
+                        can_counter_identity = (
+                            clean_source == "user"
+                            or clean_source == "sensemem.builtin.agentic_identity"
+                            or clean_source.startswith(_TRUSTED_SYSTEM_PLUGIN_PREFIXES)
+                        )
+                        for target in targets:
+                            allowed_identity = can_counter_identity and target.kind in {
+                                "identity_binding",
+                                "candidate_link",
+                                "entity_label",
+                            }
+                            if (
+                                not _can_overwrite_plugin(clean_source, target.plugin_id)
+                                and not allowed_identity
+                            ):
+                                raise ValidationError(
+                                    f"plugin {clean_source!r} cannot counter claim "
+                                    f"{target.claim_id!r} of kind {target.kind!r} "
+                                    f"authored by {target.plugin_id!r}"
+                                )
                     if not targets and not replacement_drafts:
                         current = self._store.current_epoch(connection=conn)
                         return RevocationReport(
@@ -897,12 +1017,15 @@ class ClaimGraph:
                             | (set(changed_root_ids) if root_status == "retracted" else set())
                         )
                     )
-                    return RevocationReport(
+                    report = RevocationReport(
                         revoked_claim_ids=(),
                         contested_claim_ids=contested_all,
                         retracted_claim_ids=retracted_all,
                         reduce_stats=stats,
                     )
+                    invalidated_claims = affected_claims
+                self._notify_invalidated_claims((), invalidated_claims)
+                return report
             except BaseException:
                 self._invalidate_identity_cache()
                 raise
@@ -957,15 +1080,36 @@ class ClaimGraph:
                     )
                     self._identity_epoch = epoch
                     retracted_all = tuple(sorted(set(changed_root_ids) | set(dep_retracted)))
-                    return RevocationReport(
+                    report = RevocationReport(
                         revoked_claim_ids=(),
                         contested_claim_ids=dep_contested,
                         retracted_claim_ids=retracted_all,
                         reduce_stats=stats,
                     )
+                    invalidated_claims = affected_claims
+                self._notify_invalidated_claims((), invalidated_claims)
+                return report
             except BaseException:
                 self._invalidate_identity_cache()
                 raise
+
+    def views_for_key(
+        self,
+        subject_id: str,
+        predicate: str,
+        *,
+        include_contested: bool = False,
+    ) -> tuple[ClaimView, ...]:
+        """Return all active (and optionally contested) claims for `(subject_id, predicate)`."""
+        clean_subject = nonempty_text(subject_id, "subject_id")
+        clean_predicate = nonempty_text(predicate, "predicate")
+        allowed = {"active", "contested"} if include_contested else {"active"}
+        fetched = self._store.fetch_claims_for_keys([(clean_subject, clean_predicate)])
+        return tuple(claim for claim in fetched if claim.status in allowed)
+
+    def fetch_latest_prior_place_claim(self, span_id: str, mono_start_ns: int) -> ClaimView | None:
+        """Return the most recent active Place claim at or before ``mono_start_ns``."""
+        return self._store.fetch_latest_prior_place_claim(span_id, mono_start_ns)
 
     def view(
         self,
@@ -982,7 +1126,7 @@ class ClaimGraph:
             return None
         if stored.status == "active":
             return stored.value
-        if include_contested and stored.status == "contested":
+        if include_contested and stored.status in {"contested", "pending_confirmation"}:
             return stored.value
         return None
 
@@ -1024,14 +1168,28 @@ class ClaimGraph:
             since_epoch=since_epoch,
         )
 
+    def get_claims_by_ids(self, claim_ids: Sequence[str]) -> tuple[ClaimView, ...]:
+        """Fetch claims by primary key without scanning the claims table."""
+        return self._store.get_claims_by_ids(claim_ids)
+
+    def list_active_identity_claims(self) -> tuple[ClaimView, ...]:
+        """Fetch active identity claims via indexed UNION queries."""
+        return self._store.list_active_identity_claims()
+
     def recall(
         self,
         query: AssociativeQuery,
         *,
         span_embeddings: Mapping[str, tuple[float, ...]] | None = None,
         span_texts: Mapping[str, str] | None = None,
+        include_history: bool = False,
+        valid_at_ns: int | None = None,
     ) -> tuple[RecallHit, ...]:
-        """Run M4_no_spread four-axis associative recall over active claims without spreading."""
+        """Run M4_no_spread four-axis associative recall over claims without spreading.
+
+        When ``include_history=True`` or ``valid_at_ns`` is specified, superseded
+        ``evolvable_single`` claims retained in ``claims_fts`` are also eligible.
+        """
         embeddings = {} if span_embeddings is None else span_embeddings
         texts = {} if span_texts is None else span_texts
         use_fts_only = (
@@ -1044,6 +1202,8 @@ class ClaimGraph:
             query,
             use_fts_only=use_fts_only,
             span_embeddings=embeddings,
+            include_history=include_history,
+            valid_at_ns=valid_at_ns,
         )
         max_fts_score = max(fts_scores_by_span.values(), default=0.0)
         known_spans: set[str] = set(embeddings) | set(texts) | set(fts_scores_by_span)
@@ -1116,14 +1276,56 @@ class ClaimGraph:
             kinds = ["context_primitive", "observation", "state"]
         return sorted(subjects), kinds
 
+    def _load_history_claims_conn(
+        self,
+        conn: sqlite3.Connection,
+        query: AssociativeQuery,
+        *,
+        fts_hits: Sequence[tuple[str, str, float]],
+        fts_claim_ids: Sequence[str],
+        expanded_entities: Mapping[str, frozenset[str]],
+        span_embeddings: Mapping[str, tuple[float, ...]] | None,
+        valid_at_ns: int | None,
+    ) -> tuple[ClaimView, ...]:
+        if fts_claim_ids:
+            fetched = self._store.fetch_claims(fts_claim_ids, connection=conn)
+        else:
+            subjects, kinds = self._recall_subjects_and_kinds(
+                query,
+                fts_hits=fts_hits,
+                expanded_entities=expanded_entities,
+                span_embeddings=span_embeddings,
+            )
+            fetched_list: list[ClaimView] = []
+            for subj in subjects:
+                fetched_list.extend(self._store.query_claims(subject_id=subj, connection=conn))
+            for k in kinds:
+                fetched_list.extend(self._store.query_claims(kind=k, connection=conn))
+            if not fetched_list and not subjects and not kinds:
+                fetched_list.extend(self._store.query_claims(connection=conn))
+            fetched = tuple({c.claim_id: c for c in fetched_list}.values())
+        allowed_statuses = {"active", "retracted", "contested", "pending_confirmation"}
+        if valid_at_ns is not None:
+            return tuple(
+                c
+                for c in fetched
+                if c.status in allowed_statuses
+                and c.valid_from_ns <= valid_at_ns
+                and (c.valid_until_ns is None or valid_at_ns <= c.valid_until_ns)
+            )
+        return tuple(c for c in fetched if c.status in allowed_statuses)
+
     def _load_recall_inputs(
         self,
         query: AssociativeQuery,
         *,
         use_fts_only: bool,
         span_embeddings: Mapping[str, tuple[float, ...]] | None = None,
+        include_history: bool = False,
+        valid_at_ns: int | None = None,
     ) -> tuple[tuple[ClaimView, ...], dict[str, frozenset[str]], dict[str, float]]:
         query_text_present = bool(query.text.strip())
+        want_history = include_history or valid_at_ns is not None
         with self._lock, self._store.read_transaction() as conn:
             self._ensure_identity_index_conn(conn)
             expanded_entities = self._expand_query_entities(query)
@@ -1137,7 +1339,17 @@ class ClaimGraph:
                 else []
             )
             fts_claim_ids = [cid for cid, _sid, _score in fts_hits]
-            if use_fts_only:
+            if want_history:
+                active_claims = self._load_history_claims_conn(
+                    conn,
+                    query,
+                    fts_hits=fts_hits,
+                    fts_claim_ids=fts_claim_ids,
+                    expanded_entities=expanded_entities,
+                    span_embeddings=span_embeddings,
+                    valid_at_ns=valid_at_ns,
+                )
+            elif use_fts_only:
                 active_claims = self._store.fetch_active_claims_for_recall(
                     fts_claim_ids=fts_claim_ids,
                     connection=conn,
@@ -1157,8 +1369,13 @@ class ClaimGraph:
                     fts_claim_ids=fts_claim_ids,
                     connection=conn,
                 )
+        eligible_ids = {claim.claim_id for claim in active_claims}
         fts_scores_by_span: dict[str, float] = {}
-        for _cid, fts_span_id, fts_score in fts_hits:
+        for cid, fts_span_id, fts_score in fts_hits:
+            if not want_history and cid not in eligible_ids:
+                continue
+            if want_history and cid not in eligible_ids:
+                continue
             if fts_score > fts_scores_by_span.get(fts_span_id, 0.0):
                 fts_scores_by_span[fts_span_id] = fts_score
         return active_claims, expanded_entities, fts_scores_by_span
@@ -1283,6 +1500,7 @@ class ClaimGraph:
             return (), set(), set()
 
         self._validate_dependencies_conn(conn, external_deps, set(batch_ids))
+        self._validate_evidence_refs_conn(conn, drafts, set(batch_ids))
         pending, arrival_retracted_ids = _mark_arrival_superseded_evolvable(
             pending=pending,
             pending_obj_keys=pending_obj_keys,
@@ -1356,6 +1574,12 @@ class ClaimGraph:
         batch_ids: list[str] = []
         external_deps: set[str] = set()
         for index, draft in enumerate(drafts):
+            if (
+                draft.kind == "memory_record" or draft.predicate == "memory.record"
+            ) and not plugin_id.startswith(_TRUSTED_SYSTEM_PLUGIN_PREFIXES):
+                raise ValidationError(
+                    f"plugin {plugin_id!r} cannot emit reserved memory_record claim"
+                )
             obj_key = _canonical_object_key(draft.object_value)
             key_val = (draft.subject_id, draft.predicate, obj_key)
             incoming_refs = frozenset(draft.evidence_refs)
@@ -1383,6 +1607,7 @@ class ClaimGraph:
                     plugin_version=plugin_version,
                     confidence=draft.confidence,
                     evidence_refs=draft.evidence_refs,
+                    event_time_ns=draft.event_time_ns,
                     valid_from_ns=draft.valid_from_ns,
                     valid_until_ns=draft.valid_until_ns,
                     known_at_ns=known_at_ns,
@@ -1393,6 +1618,31 @@ class ClaimGraph:
                 edges.append((dep, claim_id))
                 external_deps.add(dep)
         return pending, pending_obj_keys, edges, batch_ids, external_deps
+
+    @staticmethod
+    def _build_superseded_until_map(
+        inserted: Sequence[ClaimView],
+        superseded_existing: Mapping[str, ClaimView],
+        superseded_pending_ids: set[str],
+    ) -> dict[str, int]:
+        winning_by_key: dict[tuple[str, str], int] = {}
+        for claim in inserted:
+            if claim.claim_id not in superseded_pending_ids and claim.status == "active":
+                key = (claim.subject_id, claim.predicate)
+                prev = winning_by_key.get(key)
+                if prev is None or claim.valid_from_ns < prev:
+                    winning_by_key[key] = claim.valid_from_ns
+        until_map: dict[str, int] = {}
+        for cid, existing in superseded_existing.items():
+            win_from = winning_by_key.get((existing.subject_id, existing.predicate))
+            if win_from is not None:
+                until_map[cid] = max(existing.valid_from_ns, win_from - 1)
+        for claim in inserted:
+            if claim.claim_id in superseded_pending_ids:
+                win_from = winning_by_key.get((claim.subject_id, claim.predicate))
+                if win_from is not None:
+                    until_map[claim.claim_id] = max(claim.valid_from_ns, win_from - 1)
+        return until_map
 
     def _apply_temporal_supersede_conn(
         self,
@@ -1407,6 +1657,11 @@ class ClaimGraph:
         all_superseded_ids = set(superseded_existing) | superseded_pending_ids
         retracted_root_ids: list[str] = []
         if all_superseded_ids:
+            until_map = self._build_superseded_until_map(
+                inserted, superseded_existing, superseded_pending_ids
+            )
+            if until_map:
+                self._store.close_valid_until(until_map, connection=conn)
             changed_superseded = self._store.update_statuses(
                 dict.fromkeys(all_superseded_ids, "retracted"),
                 reason="temporal_supersede",
@@ -1432,6 +1687,7 @@ class ClaimGraph:
         affected_dep_claims = self._collect_affected_claims_conn(
             conn, superseded_roots, dep_contested, dep_retracted
         )
+        self._notify_invalidated_claims((), affected_dep_claims)
         return self._drop_invalidated_identity_edges(affected_dep_claims)
 
     def _register_inserted_claims(
@@ -1608,11 +1864,37 @@ class ClaimGraph:
         with self._lock:
             self._conflict_policy = policy
 
+    def set_conflict_classifier(
+        self, classifier: Callable[[str, str], ConflictPolicyTier] | None
+    ) -> None:
+        """Install or clear a runtime-governed conflict policy classifier callable."""
+        with self._lock:
+            self._conflict_classifier = classifier
+
     def _classify(self, kind: str, predicate: str) -> ConflictPolicyTier:
+        classifier = self._conflict_classifier
+        if classifier is not None:
+            return classifier(kind, predicate)
         policy = self._conflict_policy
         if policy is not None:
             return policy.classify(kind, predicate)
         return classify_conflict_policy(kind, predicate)
+
+    @staticmethod
+    def _select_evolvable_winner(ordered: Sequence[ClaimView]) -> ClaimView:
+        winner = ordered[0]
+        if winner.status != "active":
+            return winner
+        active_claims = [claim for claim in ordered if claim.status == "active"]
+        earliest_owner = min(
+            active_claims, key=lambda c: (c.valid_from_ns, c.known_at_ns, c.claim_id)
+        )
+        authorized = [
+            claim
+            for claim in active_claims
+            if _can_overwrite_plugin(claim.plugin_id, earliest_owner.plugin_id)
+        ]
+        return authorized[0] if authorized else winner
 
     @staticmethod
     def _reduce_single_key(
@@ -1635,21 +1917,27 @@ class ClaimGraph:
             if tier == "evolvable_single"
             else _reduction_sort_key,
         )
-        winner = ordered[0]
+        winner = (
+            ClaimGraph._select_evolvable_winner(ordered)
+            if tier == "evolvable_single"
+            else ordered[0]
+        )
         status = winner.status
-        if status == "active":
+        if status == "active" and tier == "conservative_identity":
             active_claims = [claim for claim in ordered if claim.status == "active"]
             norm_pred = key[1].strip().casefold()
             if norm_pred in _LABEL_PREDICATES or any(
                 claim.kind == "entity_label" for claim in active_claims
             ):
                 if len({_semantic_label_key(claim.object_value) for claim in active_claims}) > 1:
-                    status = "contested"
-            elif (
-                norm_pred in {"same_as", "observed_as", "identity_binding"}
-                or any(_is_identity_claim(claim.kind, claim.predicate) for claim in active_claims)
-            ) and len({_identity_target_key(claim.object_value) for claim in active_claims}) > 1:
-                status = "contested"
+                    status = "pending_confirmation"
+            elif norm_pred in {"same_as", "observed_as", "identity_binding"} or any(
+                _is_identity_claim(claim.kind, claim.predicate) for claim in active_claims
+            ):
+                if len({_identity_target_key(claim.object_value) for claim in active_claims}) > 1:
+                    status = "pending_confirmation"
+            elif len({_semantic_label_key(claim.object_value) for claim in active_claims}) > 1:
+                status = "pending_confirmation"
         return StoredClaimView(
             subject_id=key[0],
             predicate=key[1],
@@ -1784,6 +2072,8 @@ class ClaimGraph:
             folded = frozenset(recall_fold(member) for member in cluster.members)
             for item in folded:
                 by_folded_member[item] = folded
+            if cluster.label is not None and cluster.label.strip():
+                by_folded_member[recall_fold(cluster.label)] = folded
         return {
             entity: by_folded_member.get(recall_fold(entity), frozenset({recall_fold(entity)}))
             for entity in requested

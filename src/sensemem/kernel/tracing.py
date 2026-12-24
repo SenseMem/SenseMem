@@ -2,18 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 
 from opentelemetry.trace import Span, Tracer
 from opentelemetry.util.types import AttributeValue
 
 from sensemem._telemetry import (
-    IDENTITY_CACHED,
-    IDENTITY_CREATED,
-    IDENTITY_IDENTITIES,
-    IDENTITY_MATCHED,
-    IDENTITY_OBSERVATIONS,
     MODEL_MODULE,
     SPAN_KIND,
     model_span,
@@ -95,27 +90,3 @@ class Traced:
             model_span(self._tracer, f"sensemem.model.{module}", attributes=attributes),
             _MODEL_STAGES[module],
         )
-
-
-def record_identity_yield(
-    span: Span,
-    resolved: Sequence[tuple[str | None, float | None]],
-    *,
-    cached: bool,
-) -> None:
-    """Record recognizer results on the speech or vision stage that produced them.
-
-    Observation and match counts include every observation; identity and creation counts
-    deduplicate IDs. Emit all five attributes even for an empty result, distinguishing an
-    empty detection from an unconfigured recognizer. A missing match score marks a new ID.
-    """
-    identities = {identity for identity, _ in resolved if identity is not None}
-    created = {identity for identity, score in resolved if identity is not None and score is None}
-    span.set_attribute(IDENTITY_OBSERVATIONS, len(resolved))
-    span.set_attribute(IDENTITY_IDENTITIES, len(identities))
-    span.set_attribute(
-        IDENTITY_MATCHED,
-        sum(1 for _, score in resolved if score is not None),
-    )
-    span.set_attribute(IDENTITY_CREATED, len(created))
-    span.set_attribute(IDENTITY_CACHED, cached)

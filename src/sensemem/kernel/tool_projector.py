@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from sensemem.kernel.plugin_runtime import PluginRuntime
 from sensemem.plugin_abi import (
     AgentToolContext,
+    AgentToolMemoryView,
+    AgentToolPlugin,
     PluginManifest,
     ToolPhase,
     ToolSpec,
@@ -46,6 +48,11 @@ def _meta_discover_definition() -> dict[str, object]:
             "properties": {
                 "query": {"type": "string", "description": "Keyword or capability filter."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 30, "default": 10},
+                "include_schema": {
+                    "type": "boolean",
+                    "description": "Set true (or query exact tool name) to load full JSON schema.",
+                    "default": False,
+                },
             },
         },
     }
@@ -66,6 +73,48 @@ def _meta_invoke_definition() -> dict[str, object]:
     }
 
 
+def _matches_json_type(value: object, expected: str) -> bool:
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected == "number":
+        return isinstance(value, int | float) and not isinstance(value, bool)
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "object":
+        return isinstance(value, Mapping)
+    if expected == "array":
+        return isinstance(value, list | tuple)
+    if expected == "null":
+        return value is None
+    return True
+
+
+def _validate_tool_arguments(
+    arguments: Mapping[str, object], schema: Mapping[str, object]
+) -> str | None:
+    required = schema.get("required")
+    if isinstance(required, list | tuple):
+        for req_key in required:
+            if isinstance(req_key, str) and req_key not in arguments:
+                return f"missing required argument: {req_key}"
+    props = schema.get("properties")
+    if isinstance(props, Mapping):
+        for arg_name, arg_val in arguments.items():
+            prop_schema = props.get(arg_name)
+            if not isinstance(prop_schema, Mapping):
+                continue
+            expected_type = prop_schema.get("type")
+            if isinstance(expected_type, str) and not _matches_json_type(arg_val, expected_type):
+                return f"argument {arg_name!r} must be of type {expected_type}"
+            if isinstance(expected_type, list | tuple) and not any(
+                isinstance(t, str) and _matches_json_type(arg_val, t) for t in expected_type
+            ):
+                return f"argument {arg_name!r} has invalid type"
+    return None
+
+
 class PluginToolProjector:
     """Projects registered PluginRuntime tools with KV-prefix-stable progressive disclosure."""
 
@@ -73,12 +122,19 @@ class PluginToolProjector:
         self,
         plugin_runtime: PluginRuntime,
         *,
+        local_plugins: Sequence[AgentToolPlugin] = (),
         progressive_disclosure_threshold: int = 12,
-        always_visible_prefixes: tuple[str, ...] = ("sensemem_", "identity_", "doa_"),
+        always_visible_prefixes: tuple[str, ...] = (),
+        always_expose_discovery: bool = False,
     ) -> None:
         self._runtime = plugin_runtime
+        self._local_plugins: dict[str, AgentToolPlugin] = {
+            plugin.manifest.plugin_id: plugin for plugin in local_plugins
+        }
         self._threshold = max(1, progressive_disclosure_threshold)
         self._prefixes = always_visible_prefixes
+        self._always_expose_discovery = bool(always_expose_discovery)
+        self._progressive_disclosure_active = False
 
     def _collect_bindings(
         self,
@@ -86,18 +142,39 @@ class PluginToolProjector:
         active_media_types: frozenset[str] | None = None,
         phase: ToolPhase | None = None,
     ) -> tuple[ProjectedTool, ...]:
+        candidates: list[ProjectedTool] = []
+        for plugin in self._local_plugins.values():
+            manifest = plugin.manifest
+            for spec in manifest.tool_specs:
+                if phase is not None and phase not in spec.allowed_phases:
+                    continue
+                candidates.append(ProjectedTool(plugin_id=manifest.plugin_id, spec=spec))
         pairs = self._runtime.list_tool_specs(
             active_media_types=active_media_types,
             phase=phase,
         )
+        for manifest, spec in pairs:
+            candidates.append(ProjectedTool(plugin_id=manifest.plugin_id, spec=spec))
+        # Sort by (plugin_id, spec.name) BEFORE deduplicating so collision resolution
+        # and tool-prefix ordering are deterministic regardless of registration order.
+        candidates.sort(key=lambda b: (b.plugin_id, b.spec.name))
         bindings: list[ProjectedTool] = []
         seen_names: set[str] = set()
-        for manifest, spec in pairs:
-            if spec.name in seen_names:
+        for item in candidates:
+            if item.spec.name in seen_names:
                 continue
-            seen_names.add(spec.name)
-            bindings.append(ProjectedTool(plugin_id=manifest.plugin_id, spec=spec))
+            seen_names.add(item.spec.name)
+            bindings.append(item)
         return tuple(bindings)
+
+    def should_defer(self, tool_name: str, phase: ToolPhase) -> bool:
+        """Return True when ``tool_name`` must be deferred during ``phase``."""
+        binding = self.resolve_binding(tool_name)
+        if binding is None:
+            return False
+        if phase not in binding.spec.allowed_phases:
+            return True
+        return phase == "speaking" and binding.spec.mutates_state
 
     def resolve_binding(self, tool_name: str) -> ProjectedTool | None:
         """Resolve an exposed tool name to its owning `(plugin_id, ToolSpec)`."""
@@ -114,9 +191,20 @@ class PluginToolProjector:
     ) -> tuple[dict[str, object], ...]:
         """Return OpenAI-schema tool definitions, switching to progressive disclosure above threshold."""
         bindings = self._collect_bindings(active_media_types=active_media_types, phase=phase)
-        if len(bindings) <= self._threshold:
+        if len(bindings) > self._threshold:
+            self._progressive_disclosure_active = True
+        if not self._progressive_disclosure_active and not self._always_expose_discovery:
             return tuple(b.to_definition() for b in bindings)
-        core = [b for b in bindings if b.spec.name.startswith(self._prefixes)]
+        if not self._progressive_disclosure_active:
+            defs = [b.to_definition() for b in bindings]
+            defs.append(_meta_discover_definition())
+            defs.append(_meta_invoke_definition())
+            return tuple(defs)
+        core = [
+            b
+            for b in bindings
+            if b.spec.always_visible or (self._prefixes and b.spec.name.startswith(self._prefixes))
+        ]
         # Keep the exposed tool list bounded and stable for KV prefix cache reuse.
         visible = core[: self._threshold]
         defs = [b.to_definition() for b in visible]
@@ -124,13 +212,17 @@ class PluginToolProjector:
         defs.append(_meta_invoke_definition())
         return tuple(defs)
 
-    def discover_tools(self, query: str = "", *, limit: int = 10) -> dict[str, object]:
-        """Return compact catalog entries matching `query` across all registered plugin tools."""
+    def discover_tools(
+        self, query: str = "", *, limit: int = 10, include_schema: bool = False
+    ) -> dict[str, object]:
+        """Return compact catalog entries matching `query` (lazy schema load on demand)."""
         q = query.strip().casefold()
         matches: list[dict[str, object]] = []
         manifests: dict[str, PluginManifest] = {
             m.plugin_id: m for m in self._runtime.list_plugins()
         }
+        for pid, lp in self._local_plugins.items():
+            manifests.setdefault(pid, lp.manifest)
         for binding in self._collect_bindings():
             manifest = manifests.get(binding.plugin_id)
             haystack = " ".join(
@@ -143,20 +235,60 @@ class PluginToolProjector:
             ).casefold()
             if q and q not in haystack:
                 continue
-            matches.append(
-                {
-                    "tool_name": binding.spec.name,
-                    "plugin_id": binding.plugin_id,
-                    "description": binding.spec.description,
-                    "parameters": json_ready_value(binding.spec.input_schema),
-                    "allowed_phases": sorted(binding.spec.allowed_phases),
-                    "mutates_state": binding.spec.mutates_state,
-                    "latency_sla_ms": binding.spec.latency_sla_ms,
-                }
-            )
+            entry: dict[str, object] = {
+                "tool_name": binding.spec.name,
+                "plugin_id": binding.plugin_id,
+                "description": binding.spec.description,
+                "allowed_phases": sorted(binding.spec.allowed_phases),
+                "mutates_state": binding.spec.mutates_state,
+                "latency_sla_ms": binding.spec.latency_sla_ms,
+            }
+            if include_schema or (q and q == binding.spec.name.casefold()):
+                entry["parameters"] = json_ready_value(binding.spec.input_schema)
+            matches.append(entry)
             if len(matches) >= max(1, limit):
                 break
         return {"tools": matches, "count": len(matches)}
+
+    def _execute_local_tool(
+        self,
+        local_plugin: AgentToolPlugin,
+        plugin_id: str,
+        tool_name: str,
+        arguments: Mapping[str, object],
+        context: AgentToolContext,
+    ) -> tuple[bool, dict[str, object]]:
+        raw_mem = (
+            object.__getattribute__(context.memory, "_memory")
+            if isinstance(context.memory, AgentToolMemoryView)
+            else context.memory
+        )
+        bound_ctx = (
+            AgentToolContext(
+                memory=AgentToolMemoryView(
+                    raw_mem,
+                    caller_plugin_id=plugin_id,
+                    caller_plugin_version=local_plugin.manifest.version,
+                ),
+                stream_id=context.stream_id,
+                active_unit_index=context.active_unit_index,
+                span_lookup=context.span_lookup,
+                phase=context.phase,
+                metadata=context.metadata,
+                cancel_event=context.cancel_event,
+            )
+            if raw_mem is not None
+            else context
+        )
+        try:
+            raw_out = local_plugin.invoke_tool(tool_name, arguments, bound_ctx)
+        except Exception:
+            return False, {
+                "status": "error",
+                "code": "execution_failed",
+                "message": "plugin tool execution failed",
+            }
+        return True, {str(k): json_ready_value(v) for k, v in raw_out.items()}
 
     def execute_tool(
         self,
@@ -164,7 +296,7 @@ class PluginToolProjector:
         arguments: Mapping[str, object],
         context: AgentToolContext,
     ) -> tuple[bool, dict[str, object]]:
-        """Execute a direct or meta-invoked plugin tool through PluginRuntime isolation."""
+        """Execute a direct or meta-invoked plugin tool through local or PluginRuntime isolation."""
         if tool_name == DISCOVER_TOOLS_NAME:
             raw_q = arguments.get("query", "")
             raw_limit = arguments.get("limit", 10)
@@ -173,7 +305,8 @@ class PluginToolProjector:
                 if isinstance(raw_limit, int) and not isinstance(raw_limit, bool)
                 else 10
             )
-            return True, self.discover_tools(str(raw_q), limit=limit)
+            include_schema = bool(arguments.get("include_schema", False))
+            return True, self.discover_tools(str(raw_q), limit=limit, include_schema=include_schema)
 
         target_name = tool_name
         target_args: Mapping[str, object] = arguments
@@ -202,6 +335,27 @@ class PluginToolProjector:
                 "code": "unknown_tool",
                 "message": f"unknown plugin tool: {target_name}",
             }
+        if context.phase not in binding.spec.allowed_phases or (
+            context.phase == "speaking" and binding.spec.mutates_state
+        ):
+            return False, {
+                "status": "deferred",
+                "code": "phase_deferred",
+                "message": f"tool {target_name!r} is deferred during {context.phase!r} phase",
+            }
+        schema_error = _validate_tool_arguments(target_args, binding.spec.input_schema)
+        if schema_error is not None:
+            return False, {
+                "status": "error",
+                "code": "invalid_input",
+                "message": schema_error,
+            }
+
+        local_plugin = self._local_plugins.get(binding.plugin_id)
+        if local_plugin is not None:
+            return self._execute_local_tool(
+                local_plugin, binding.plugin_id, target_name, target_args, context
+            )
 
         ok, output, exec_res = self._runtime.invoke_tool(
             binding.plugin_id,

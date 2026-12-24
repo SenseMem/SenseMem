@@ -18,6 +18,7 @@ import threading
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 from numpy.typing import NDArray
@@ -167,6 +168,7 @@ class LatentCauseIndex:
         lag_window: int = 5,
         lag_decay: float = 0.7,
         backward_ratio: float = 0.6,
+        cold_store_path: Path | None = None,
     ) -> None:
         self._max_causes = positive_int(max_causes, "max_causes")
         self._dimension = positive_int(dimension, "dimension")
@@ -181,11 +183,34 @@ class LatentCauseIndex:
         self._lag_window = non_negative_int(lag_window, "lag_window")
         self._lag_decay = unit_interval(lag_decay, "lag_decay")
         self._backward_ratio = unit_interval(backward_ratio, "backward_ratio")
+        self._cold_store_path = cold_store_path
 
         self._lock = threading.RLock()
+        self._item_vecs: NDArray[np.float16] | None = None
         self._reset_state()
 
+    def _close_cold_vecs_locked(self) -> None:
+        vecs = self._item_vecs
+        if isinstance(vecs, np.memmap):
+            mm = getattr(vecs, "_mmap", None)
+            if mm is not None:
+                mm.close()
+        self._item_vecs = None
+
+    def _alloc_cold_vecs(self, rows: int) -> NDArray[np.float16]:
+        if self._cold_store_path is None:
+            return np.zeros((rows, self._dimension), dtype=np.float16)
+        self._cold_store_path.parent.mkdir(parents=True, exist_ok=True)
+        mm: NDArray[np.float16] = np.memmap(
+            self._cold_store_path,
+            dtype=np.float16,
+            mode="w+",
+            shape=(rows, self._dimension),
+        )
+        return mm
+
     def _reset_state(self) -> None:
+        self._close_cold_vecs_locked()
         cap = self._max_causes
         dim = self._dimension
         self._cause_sum: NDArray[np.float32] = np.zeros((cap, dim), dtype=np.float32)
@@ -207,11 +232,13 @@ class LatentCauseIndex:
         self._recent_items: list[int] = []
 
         init_cap = max(64, cap)
-        self._item_vecs: NDArray[np.float16] = np.zeros((init_cap, dim), dtype=np.float16)
+        self._item_vecs = self._alloc_cold_vecs(init_cap)
+        self._item_ctxs: NDArray[np.float16] = np.zeros((init_cap, dim), dtype=np.float16)
         self._item_ids: list[str] = []
         self._item_times: list[int] = []
         self._item_causes: list[int] = []
         self._id_to_idx: dict[str, int] = {}
+        self._tombstone_count = 0
 
     @property
     def max_causes(self) -> int:
@@ -233,11 +260,12 @@ class LatentCauseIndex:
     @property
     def total_items(self) -> int:
         with self._lock:
-            return len(self._item_ids)
+            return len(self._id_to_idx)
 
     @property
     def max_cause_size(self) -> int:
         with self._lock:
+            assert self._item_vecs is not None
             if self._m == 0:
                 return 0
             return max(len(members) for members in self._cause_members)
@@ -246,6 +274,8 @@ class LatentCauseIndex:
         key = nonempty_text(item_id, "item_id")
         with self._lock:
             idx = self._id_to_idx.get(key)
+            if idx is None and not key.endswith(":0"):
+                idx = self._id_to_idx.get(f"{key}:0")
             return None if idx is None else self._item_causes[idx]
 
     def causes(self) -> tuple[LatentCauseSummary, ...]:
@@ -270,9 +300,14 @@ class LatentCauseIndex:
         with self._lock:
             self._reset_state()
 
+    def close(self) -> None:
+        """Close any open memmap handle backing cold vectors."""
+        with self._lock:
+            self._close_cold_vecs_locked()
+
     def rebuild(
         self,
-        items: Sequence[
+        items: Iterable[
             tuple[str, Sequence[float] | NDArray[np.float32] | NDArray[np.float64], int]
         ],
     ) -> int:
@@ -295,6 +330,21 @@ class LatentCauseIndex:
                 self._ingest_normalized(clean_id, unit_vec, ts_ns)
             return len(validated)
 
+    def _compact_live_items_locked(self, excluded: set[int] | frozenset[int] = frozenset()) -> None:
+        assert self._item_vecs is not None
+        kept = [
+            (
+                self._item_ids[idx],
+                self._item_vecs[idx].astype(np.float32),
+                self._item_times[idx],
+            )
+            for idx in range(len(self._item_ids))
+            if idx not in excluded and self._item_causes[idx] >= 0
+        ]
+        self._reset_state()
+        for clean_id, unit_vec, ts_ns in kept:
+            self._ingest_normalized(clean_id, unit_vec, ts_ns)
+
     def remove(self, item_ids: Iterable[str]) -> int:
         """Remove items incrementally in O(K) when causes stay non-empty; compact only on empty slot."""
         targets = {nonempty_text(item_id, "item_id") for item_id in item_ids}
@@ -311,33 +361,29 @@ class LatentCauseIndex:
                 all(m_idx in hit_set for m_idx in self._cause_members[cid])
                 for cid in affected_causes
             ):
-                kept = [
-                    (
-                        self._item_ids[idx],
-                        self._item_vecs[idx].astype(np.float32),
-                        self._item_times[idx],
-                    )
-                    for idx in range(len(self._item_ids))
-                    if idx not in hit_set
-                ]
                 removed = len(hit_indices)
-                self._reset_state()
-                for clean_id, unit_vec, ts_ns in kept:
-                    self._ingest_normalized(clean_id, unit_vec, ts_ns)
+                self._compact_live_items_locked(hit_set)
                 return removed
 
             for idx in hit_indices:
+                assert self._item_vecs is not None
                 cid = self._item_causes[idx]
                 old_vec = self._item_vecs[idx].astype(np.float32)
+                old_ctx = self._item_ctxs[idx].astype(np.float32)
                 self._cause_sum[cid] -= old_vec
+                self._ctx_sum[cid] -= old_ctx
                 self._cause_cnt[cid] -= 1.0
                 self._id_to_idx.pop(self._item_ids[idx], None)
                 self._item_causes[idx] = -1
+                self._tombstone_count += 1
+            if self._recent_items:
+                self._recent_items = [i for i in self._recent_items if i not in hit_set]
             for cid in affected_causes:
                 self._cause_members[cid] = [
                     m_idx for m_idx in self._cause_members[cid] if m_idx not in hit_set
                 ]
                 self._cause_mu[cid] = _l2_normalize_vec(self._cause_sum[cid])
+                self._ctx_mu[cid] = _l2_normalize_vec(self._ctx_sum[cid])
                 times = [self._item_times[m_idx] for m_idx in self._cause_members[cid]]
                 self._cause_earliest_ns[cid] = min(times)
                 self._cause_latest_ns[cid] = max(times)
@@ -345,6 +391,8 @@ class LatentCauseIndex:
             for cid in affected_causes:
                 self._refresh_stale_partners(cid)
                 self._update_row_costs(cid)
+            if self._tombstone_count > max(64, len(self._item_ids) // 4):
+                self._compact_live_items_locked()
             return len(hit_indices)
 
     def ingest(
@@ -373,14 +421,21 @@ class LatentCauseIndex:
         unit_vec: NDArray[np.float32],
         ts_ns: int,
     ) -> int:
+        assert self._item_vecs is not None
         idx = self._id_to_idx[clean_id]
         cid = self._item_causes[idx]
         old_vec = self._item_vecs[idx].astype(np.float32)
+        old_ctx = self._item_ctxs[idx].astype(np.float32)
         self._item_vecs[idx] = unit_vec.astype(np.float16)
         self._item_times[idx] = ts_ns
         if cid >= 0:
+            blend_weight = 1.0 if idx == 0 else (1.0 - self._context_rho)
+            new_ctx = _l2_normalize_vec(old_ctx + blend_weight * (unit_vec - old_vec))
+            self._item_ctxs[idx] = new_ctx.astype(np.float16)
             self._cause_sum[cid] += unit_vec - old_vec
             self._cause_mu[cid] = _l2_normalize_vec(self._cause_sum[cid])
+            self._ctx_sum[cid] += new_ctx - old_ctx
+            self._ctx_mu[cid] = _l2_normalize_vec(self._ctx_sum[cid])
             times = [self._item_times[m_idx] for m_idx in self._cause_members[cid]]
             self._cause_earliest_ns[cid] = min(times)
             self._cause_latest_ns[cid] = max(times)
@@ -398,6 +453,7 @@ class LatentCauseIndex:
                 self._item_times[pos],
             )
             for pos in range(len(self._item_ids))
+            if self._item_causes[pos] >= 0 or self._item_ids[pos] == clean_id
         ]
         self._reset_state()
         for entry_id, entry_vec, entry_ts in rebuilt_stream:
@@ -412,6 +468,7 @@ class LatentCauseIndex:
     ) -> int:
         item_idx = self._append_item(clean_id, unit_vec, ts_ns)
         ctx_vec = self._advance_tcm_context(item_idx, unit_vec)
+        self._item_ctxs[item_idx] = ctx_vec.astype(np.float16)
         cid = self._assign_slot(item_idx, unit_vec, ctx_vec, ts_ns)
         self._item_causes[item_idx] = cid
         self._record_transitions(item_idx, cid)
@@ -460,7 +517,7 @@ class LatentCauseIndex:
         if self._lag_window > 0:
             for dist_back, prev_idx in enumerate(reversed(self._recent_items), 1):
                 prev_cid = self._item_causes[prev_idx]
-                if prev_cid == cid:
+                if prev_cid < 0 or prev_cid == cid:
                     continue
                 weight = float(self._lag_decay ** (dist_back - 1))
                 self._trans_mat[prev_cid, cid] += weight
@@ -484,6 +541,7 @@ class LatentCauseIndex:
         q_vec = _normalize_vector(query_vector, self._dimension)
 
         with self._lock:
+            assert self._item_vecs is not None
             if self._m == 0:
                 return ReinstatementResult(
                     items=(),
@@ -597,6 +655,7 @@ class LatentCauseIndex:
         q_vec: NDArray[np.float32],
         page_budget: int,
     ) -> None:
+        assert self._item_vecs is not None
         v_scores = self._item_vecs[paged].astype(np.float32) @ q_vec
         anchor_ord = np.argsort(-v_scores, kind="mergesort")[: self._contiguity_anchors]
         anchors = [paged[int(pos)] for pos in anchor_ord]
@@ -616,11 +675,24 @@ class LatentCauseIndex:
                         return
 
     def _append_item(self, item_id: str, unit_vec: NDArray[np.float32], ts_ns: int) -> int:
+        assert self._item_vecs is not None
         idx = len(self._item_ids)
         if idx >= self._item_vecs.shape[0]:
-            grown = np.zeros((self._item_vecs.shape[0] * 2, self._dimension), dtype=np.float16)
-            grown[:idx] = self._item_vecs[:idx]
-            self._item_vecs = grown
+            new_rows = self._item_vecs.shape[0] * 2
+            if self._cold_store_path is None:
+                grown: NDArray[np.float16] = np.zeros((new_rows, self._dimension), dtype=np.float16)
+                grown[:idx] = self._item_vecs[:idx]
+                self._item_vecs = grown
+            else:
+                existing = np.array(self._item_vecs[:idx], dtype=np.float16, copy=True)
+                self._close_cold_vecs_locked()
+                self._item_vecs = self._alloc_cold_vecs(new_rows)
+                self._item_vecs[:idx] = existing
+            grown_ctxs: NDArray[np.float16] = np.zeros(
+                (new_rows, self._dimension), dtype=np.float16
+            )
+            grown_ctxs[:idx] = self._item_ctxs[:idx]
+            self._item_ctxs = grown_ctxs
         self._item_vecs[idx] = unit_vec.astype(np.float16)
         self._item_ids.append(item_id)
         self._item_times.append(ts_ns)

@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
+import re
+import tempfile
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
+from sensemem.content import AssetRef
 from sensemem.exceptions import ValidationError
+from sensemem.models.base import ModelInput, VisionDescriptionBackend
 from sensemem.plugin_abi import (
     ChannelSlice,
     ClaimDraft,
@@ -19,6 +24,7 @@ from sensemem.plugin_abi import (
     PluginOutput,
     TriggerTier,
 )
+from sensemem.types import Modality
 
 OCRReader = Callable[[PluginInput], Sequence[tuple[str, float]]]
 AssetResolver = Callable[[PluginInput], Sequence[object]]
@@ -34,18 +40,52 @@ class _VisionDescribeBackend(Protocol):
     def describe(self, assets: Sequence[object]) -> Sequence[object]: ...
 
 
-@dataclass(frozen=True, slots=True)
-class _SliceAsset:
-    """Lightweight structural asset descriptor constructed from a ChannelSlice."""
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 
-    id: str
-    media_type: str
-    modality: str
-    path: Path | None = None
 
-    @property
-    def is_resolved(self) -> bool:
-        return self.path is not None
+def _image_suffix(media_type: str) -> str:
+    lower = media_type.lower()
+    if "png" in lower:
+        return ".png"
+    if "webp" in lower:
+        return ".webp"
+    if "bmp" in lower:
+        return ".bmp"
+    return ".jpg"
+
+
+def _build_asset_ref(
+    asset_id: str,
+    *,
+    media_type: str,
+    modality: Modality,
+    path: Path | None = None,
+) -> AssetRef:
+    prefix = "video/" if modality is Modality.VIDEO else "image/"
+    resolved_mt = (
+        media_type
+        if media_type.lower().startswith(prefix)
+        else ("video/mp4" if modality is Modality.VIDEO else "image/jpeg")
+    )
+    size_bytes: int | None = None
+    sha256: str | None = None
+    if path is not None and path.is_file():
+        digest = hashlib.sha256()
+        total = 0
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65_536), b""):
+                total += len(chunk)
+                digest.update(chunk)
+        size_bytes = total
+        sha256 = digest.hexdigest()
+    return AssetRef(
+        id=asset_id,
+        modality=modality,
+        media_type=resolved_mt,
+        size_bytes=size_bytes,
+        sha256=sha256,
+        path=path,
+    )
 
 
 _DEFAULT_TIERS: frozenset[TriggerTier] = frozenset({"idle_backfill", "lazy_read_time"})
@@ -134,47 +174,81 @@ def _extract_rollup_regions(
     return []
 
 
-def _rollup_asset_hints(sl: ChannelSlice) -> tuple[list[object], Path | None]:
+def _rollup_asset_hints(
+    sl: ChannelSlice,
+) -> tuple[list[object], dict[str, Path], Path | None]:
     explicit: list[object] = []
+    path_map: dict[str, Path] = {}
     fallback_path: Path | None = None
     if not isinstance(sl.rollup, Mapping):
-        return explicit, fallback_path
+        return explicit, path_map, fallback_path
     summary = sl.rollup.get("summary")
     containers = (summary, sl.rollup) if isinstance(summary, Mapping) else (sl.rollup,)
     for container in containers:
         raw_assets = container.get("assets")
         if isinstance(raw_assets, Sequence) and not isinstance(raw_assets, str | bytes | bytearray):
             explicit.extend(raw_assets)
+        raw_paths = container.get("asset_paths", container.get("paths"))
+        if isinstance(raw_paths, Mapping):
+            for key, val in raw_paths.items():
+                if isinstance(key, str) and isinstance(val, str | Path):
+                    path_map[key] = Path(val)
         raw_path = container.get("asset_path", container.get("path"))
         if isinstance(raw_path, str | Path) and fallback_path is None:
             fallback_path = Path(raw_path)
-    return explicit, fallback_path
+    return explicit, path_map, fallback_path
 
 
 def _extract_ocr_assets(
     plugin_input: PluginInput,
     asset_resolver: AssetResolver | None,
+    stack: ExitStack,
 ) -> tuple[object, ...]:
     if asset_resolver is not None:
         return tuple(asset_resolver(plugin_input))
     assets: list[object] = []
+    tmp_dir: Path | None = None
     for channel_id, sl in plugin_input.channel_slices.items():
         if not _is_ocr_slice(channel_id, sl):
             continue
-        explicit, fallback_path = _rollup_asset_hints(sl)
+        explicit, path_map, fallback_path = _rollup_asset_hints(sl)
         if explicit:
             assets.extend(explicit)
             continue
-        modality = "video" if sl.media_type.startswith("video/") else "image"
+        modality = Modality.VIDEO if sl.media_type.startswith("video/") else Modality.IMAGE
         if sl.blob_ids:
             assets.extend(
-                _SliceAsset(id=bid, media_type=sl.media_type, modality=modality, path=fallback_path)
+                _build_asset_ref(
+                    bid,
+                    media_type=sl.media_type,
+                    modality=modality,
+                    path=path_map.get(bid, fallback_path),
+                )
                 for bid in sl.blob_ids
+            )
+        elif (
+            sl.media_type.startswith("image/")
+            and sl.sample_count == 0
+            and sl.samples_bytes
+            and fallback_path is None
+        ):
+            if tmp_dir is None:
+                tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="sm_ocr_")))
+            safe = _SAFE_FILENAME_RE.sub("_", f"{plugin_input.span_id}_{channel_id}").strip("_")
+            img_path = tmp_dir / f"{safe or 'frame'}{_image_suffix(sl.media_type)}"
+            img_path.write_bytes(sl.samples_bytes)
+            assets.append(
+                _build_asset_ref(
+                    f"{plugin_input.span_id}:{channel_id}",
+                    media_type=sl.media_type,
+                    modality=Modality.IMAGE,
+                    path=img_path,
+                )
             )
         elif sl.sample_count > 0 or sl.rollup is not None or fallback_path is not None:
             assets.append(
-                _SliceAsset(
-                    id=f"{plugin_input.span_id}:{channel_id}",
+                _build_asset_ref(
+                    f"{plugin_input.span_id}:{channel_id}",
                     media_type=sl.media_type,
                     modality=modality,
                     path=fallback_path,
@@ -302,17 +376,29 @@ class OCRPlugin:
     ) -> None:
         assert self._backend is not None
         refs = self._default_refs(plugin_input)
-        if isinstance(self._backend, _OCRReadBackend):
-            raw_entries = self._backend.read(plugin_input)
-        else:
-            assets = _extract_ocr_assets(plugin_input, self._asset_resolver)
-            if not assets:
-                return
-            raw_entries = self._backend.describe(assets)
-        for entry in raw_entries:
-            parsed = _parse_region_entry(entry, self._default_confidence)
-            if parsed is not None and parsed[1] >= self._min_confidence:
-                out.append((parsed[0], parsed[1], refs))
+        with ExitStack() as stack:
+            if isinstance(self._backend, _OCRReadBackend):
+                raw_entries = self._backend.read(plugin_input)
+            else:
+                assets = _extract_ocr_assets(plugin_input, self._asset_resolver, stack)
+                if isinstance(self._backend, VisionDescriptionBackend):
+                    resolved_inputs = [
+                        ModelInput(assets=(asset,))
+                        for asset in assets
+                        if isinstance(asset, AssetRef) and asset.is_resolved
+                    ]
+                    if not resolved_inputs:
+                        self._extract_from_slices(plugin_input, out)
+                        return
+                    raw_entries = self._backend.describe(resolved_inputs)
+                else:
+                    if not assets:
+                        return
+                    raw_entries = self._backend.describe(assets)
+            for entry in raw_entries:
+                parsed = _parse_region_entry(entry, self._default_confidence)
+                if parsed is not None and parsed[1] >= self._min_confidence:
+                    out.append((parsed[0], parsed[1], refs))
 
     def _default_refs(self, plugin_input: PluginInput) -> tuple[str, ...]:
         refs: list[str] = []

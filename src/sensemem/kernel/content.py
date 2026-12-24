@@ -20,25 +20,13 @@ from sensemem.exceptions import ValidationError
 from sensemem.infrastructure.local.store._codec import datetime_text, optional_datetime_text
 from sensemem.infrastructure.local.store.rows import (
     StoredAsset,
-    StoredTextSelector,
-    StoredTextSpanPiece,
     searchable_document,
 )
 from sensemem.kernel.validation import validated_occurred_at, validated_occurred_end
-from sensemem.models.base import ModelInput
 from sensemem.spatial import ObservationContext, SpatialContext
 from sensemem.types import MemoryCategory, Modality, SpatialAnchor
 
 _MAX_METADATA_BYTES = 262_144
-
-
-_TEXT_KEY_CHARACTERS = 2_048
-
-
-_TEXT_KEY_OVERLAP = 256
-
-
-_TEXT_KEY_CONTEXT = 256
 
 
 _MEDIA_TYPES = {
@@ -301,9 +289,9 @@ def media_hint(name: str | None, media_type: str | None) -> tuple[Modality, str]
     try:
         modality = Modality(top_level)
     except ValueError:
-        raise ValidationError("media_type must be image, video, or audio") from None
-    if modality not in {Modality.IMAGE, Modality.VIDEO, Modality.AUDIO}:
-        raise ValidationError("media_type must be image, video, or audio")
+        modality = Modality.OMNI
+    if modality not in {Modality.IMAGE, Modality.VIDEO, Modality.AUDIO, Modality.OMNI}:
+        modality = Modality.OMNI
     return modality, normalized
 
 
@@ -314,132 +302,6 @@ def memory_modality(assets: Sequence[StoredAsset]) -> Modality:
     if len(kinds) == 1:
         return Modality(next(iter(kinds)))
     return Modality.OMNI
-
-
-def text_content(text: str) -> PreparedContent:
-    return PreparedContent(
-        text=text,
-        assets=(),
-        modality=Modality.TEXT,
-        canonical_parts=(("text", text),),
-    )
-
-
-def contextual_text_keys(text: str) -> tuple[str, ...]:
-    return tuple(descriptor.key for descriptor in contextual_text_key_descriptors(text))
-
-
-_TEXT_SELECTOR_RECIPE = "sensemem-contextual-text-key-v1"
-
-
-def _stripped_span(text: str, start: int, end: int) -> tuple[int, int] | None:
-    """Return the exact source interval retained by text[start:end].strip()."""
-    source = text[start:end]
-    stripped_left = source.lstrip()
-    if not stripped_left:
-        return None
-    left = len(source) - len(stripped_left)
-    stripped = stripped_left.rstrip()
-    return start + left, start + left + len(stripped)
-
-
-def contextual_text_key_descriptors(text: str) -> tuple[_TextKeyDescriptor, ...]:
-    """Compose retrieval text keys and their exact source ranges together."""
-    if len(text) <= _TEXT_KEY_CHARACTERS:
-        return (
-            _TextKeyDescriptor(
-                key=text,
-                spans=(_TextKeySpan("body", 0, len(text)),),
-            ),
-        )
-    first_line_end = len(text.splitlines()[0])
-    context_interval = _stripped_span(text, 0, min(first_line_end, _TEXT_KEY_CONTEXT))
-    context = "" if context_interval is None else text[context_interval[0] : context_interval[1]]
-    step = _TEXT_KEY_CHARACTERS - _TEXT_KEY_OVERLAP
-    descriptors = []
-    for start in range(0, len(text), step):
-        interval = _stripped_span(text, start, min(len(text), start + _TEXT_KEY_CHARACTERS))
-        if interval is None:
-            continue
-        chunk = text[interval[0] : interval[1]]
-        spans: tuple[_TextKeySpan, ...] = (_TextKeySpan("body", *interval),)
-        key = chunk
-        if context_interval is not None and not chunk.startswith(context):
-            key = f"{context}\n\n{chunk}"
-            spans = (_TextKeySpan("context", *context_interval), *spans)
-        descriptors.append(_TextKeyDescriptor(key=key, spans=spans))
-        if start + _TEXT_KEY_CHARACTERS >= len(text):
-            break
-    return tuple(descriptors)
-
-
-def text_selector_map(
-    content: PreparedContent,
-) -> dict[ModelInput, tuple[StoredTextSelector, ...]]:
-    """Return selectors only when a new raw key is an exact projection of stored text."""
-    if (
-        not content.text
-        or content.modality is not Modality.TEXT
-        or content.assets
-        or content.derived_views
-        or content.canonical_parts != (("text", content.text),)
-    ):
-        return {}
-    parent_digest = hashlib.sha256(content.text.encode("utf-8")).hexdigest()
-    aggregate_input = ModelInput(text=content.text, assets=())
-    grouped: dict[ModelInput, list[StoredTextSelector]] = {}
-    for descriptor in contextual_text_key_descriptors(content.text):
-        model_input = ModelInput(text=descriptor.key)
-        # _embedding_inputs removes atomic keys equal to its aggregate. Preserve that exact
-        # behavior and never attach a selector to the unsliced aggregate route.
-        if model_input == aggregate_input:
-            continue
-        selector = StoredTextSelector(
-            parent_content_sha256=parent_digest,
-            embedding_input_sha256=hashlib.sha256(descriptor.key.encode("utf-8")).hexdigest(),
-            recipe_version=_TEXT_SELECTOR_RECIPE,
-            pieces=tuple(
-                StoredTextSpanPiece(
-                    role=span.role,
-                    start_codepoint=span.start_codepoint,
-                    end_codepoint=span.end_codepoint,
-                    piece_sha256=hashlib.sha256(
-                        content.text[span.start_codepoint : span.end_codepoint].encode("utf-8")
-                    ).hexdigest(),
-                )
-                for span in descriptor.spans
-            ),
-        )
-        selectors = grouped.setdefault(model_input, [])
-        if selector not in selectors:
-            selectors.append(selector)
-    return {model_input: tuple(selectors) for model_input, selectors in grouped.items()}
-
-
-def asset_content(asset: StoredAsset) -> PreparedContent:
-    return PreparedContent(
-        text="",
-        assets=(asset,),
-        modality=Modality(asset.modality),
-        canonical_parts=(("asset", asset.sha256),),
-    )
-
-
-def prepared_modalities(prepared: PreparedContent) -> frozenset[Modality]:
-    values = {Modality(asset.modality) for asset in prepared.assets}
-    if prepared.text:
-        values.add(Modality.TEXT)
-    return frozenset(values)
-
-
-def is_derived_only_text(prepared: PreparedContent) -> bool:
-    """Whether prepared content carries media plus derived views, with no original caller text."""
-    return bool(prepared.assets) and bool(prepared.derived_views) and not prepared.text.strip()
-
-
-def validated_metadata(metadata: Mapping[str, object]) -> dict[str, object]:
-    """Validate metadata keys, JSON serializability, and UTF-8 byte budget."""
-    return _validate_metadata(metadata)[0]
 
 
 def encode_metadata(metadata: Mapping[str, object] | None) -> str:
@@ -467,12 +329,6 @@ def _validate_metadata(metadata: Mapping[str, object]) -> tuple[dict[str, object
     if len(serialized.encode("utf-8")) > _MAX_METADATA_BYTES:
         raise ValidationError(f"metadata must not exceed {_MAX_METADATA_BYTES} UTF-8 bytes")
     return copied, serialized
-
-
-def decode_metadata(value: str) -> dict[str, object]:
-    decoded = json.loads(value)
-    assert isinstance(decoded, dict)
-    return decoded
 
 
 def embedding_row_id(memory_id: str, object_part: int) -> str:

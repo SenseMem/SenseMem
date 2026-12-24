@@ -55,9 +55,9 @@ from sensemem.api.responses import (
     plugin_manifest_response,
 )
 from sensemem.capabilities import MemoryCapabilities
-from sensemem.exceptions import SenseMemError, StorageError
+from sensemem.exceptions import SenseMemError, StorageError, ValidationError
 from sensemem.memory import Memory
-from sensemem.plugin_abi import AssociativeQuery, ClaimStatus, json_ready_value
+from sensemem.plugin_abi import AssociativeQuery, ClaimStatus, RecallTier, json_ready_value
 from sensemem.prompts import mcp as prompts
 from sensemem.settings import ProgressiveZoomMode
 from sensemem.spatial import ObservationContext, RetrievalScope
@@ -176,7 +176,7 @@ def build_mcp_server(
         return memory.read_asset(memory_id, asset_id).data
 
     annotations = _annotations()
-    _register_recall_tools(server, memory, annotations)
+    _register_recall_tools(server, memory, annotations, write_operations=write_operations)
     _register_read_tools(server, memory, annotations)
     _register_write_tools(server, memory, annotations, enabled=write_operations)
     tool_arguments.update(
@@ -199,6 +199,10 @@ def _build_associative_query(
     co_present_entities: Sequence[str] = (),
     entity_ids: Sequence[str] = (),
     limit: int = 10,
+    max_tier: RecallTier = "L2",
+    deadline_ms: float | None = None,
+    include_history: bool = False,
+    valid_at_ns: int | None = None,
 ) -> AssociativeQuery:
     return AssociativeQuery(
         text=text,
@@ -210,6 +214,10 @@ def _build_associative_query(
         co_present_entities=frozenset(co_present_entities),
         entity_ids=frozenset(entity_ids),
         limit=limit,
+        max_tier=max_tier,
+        deadline_ms=deadline_ms,
+        include_history=include_history,
+        valid_at_ns=valid_at_ns,
     )
 
 
@@ -217,9 +225,11 @@ def _register_recall_tools(
     server: MCPServer[None],
     memory: Memory,
     annotations: Mapping[str, ToolAnnotations],
+    *,
+    write_operations: bool = True,
 ) -> None:
     read_only = annotations["read_only"]
-    non_idempotent = annotations["non_idempotent_write"]
+    mutable_annotation = annotations["non_idempotent_write"] if write_operations else read_only
 
     @server.tool(description=prompts.SEARCH_DESCRIPTION, annotations=read_only)
     @_stable_errors
@@ -244,6 +254,13 @@ def _register_recall_tools(
         explain: Annotated[
             bool, Field(strict=True, description=prompts.EXPLAIN_DESCRIPTION)
         ] = False,
+        max_tier: Annotated[
+            RecallTier, Field(description="Highest recall tier to run (L0, L1, L2, or L3).")
+        ] = "L2",
+        deadline_ms: Annotated[
+            float | None,
+            Field(gt=0.0, allow_inf_nan=False, description="Anytime latency budget in ms."),
+        ] = None,
     ) -> SearchResponse:
         result = memory.search(
             content_input(query),
@@ -254,6 +271,8 @@ def _register_recall_tools(
             occurred_until=occurred_until,
             scope=scope,
             explain=explain,
+            max_tier=max_tier,
+            deadline_ms=deadline_ms,
         )
         return SearchResponse.model_validate(result)
 
@@ -287,6 +306,20 @@ def _register_recall_tools(
         read_policy_id: Annotated[
             Identifier | None, Field(description=prompts.READ_POLICY_ID_DESCRIPTION)
         ] = None,
+        max_tier: Annotated[
+            RecallTier, Field(description="Highest recall tier to run (L0, L1, L2, or L3).")
+        ] = "L2",
+        deadline_ms: Annotated[
+            float | None,
+            Field(gt=0.0, allow_inf_nan=False, description="Anytime latency budget in ms."),
+        ] = None,
+        include_history: Annotated[
+            bool, Field(strict=True, description="Include historical/non-active claims.")
+        ] = False,
+        valid_at_ns: Annotated[
+            _NonNegInt | None,
+            Field(description="Evaluate claim validity at this monotonic timestamp (ns)."),
+        ] = None,
     ) -> RecallHitListResponse:
         query = _build_associative_query(
             text=text,
@@ -298,6 +331,10 @@ def _register_recall_tools(
             co_present_entities=co_present_entities,
             entity_ids=entity_ids,
             limit=limit,
+            max_tier=max_tier,
+            deadline_ms=deadline_ms,
+            include_history=include_history,
+            valid_at_ns=valid_at_ns,
         )
         hits = memory.search_context(query, read_policy_id=read_policy_id)
         return RecallHitListResponse.model_validate({"hits": hits})
@@ -329,6 +366,20 @@ def _register_recall_tools(
             tuple[Identifier, ...], Field(description=prompts.CONTEXT_ENTITY_IDS_DESCRIPTION)
         ] = (),
         limit: Annotated[Limit, Field(description=prompts.SEARCH_LIMIT_DESCRIPTION)] = 10,
+        max_tier: Annotated[
+            RecallTier, Field(description="Highest recall tier to run (L0, L1, L2, or L3).")
+        ] = "L2",
+        deadline_ms: Annotated[
+            float | None,
+            Field(gt=0.0, allow_inf_nan=False, description="Anytime latency budget in ms."),
+        ] = None,
+        include_history: Annotated[
+            bool, Field(strict=True, description="Include historical/non-active claims.")
+        ] = False,
+        valid_at_ns: Annotated[
+            _NonNegInt | None,
+            Field(description="Evaluate claim validity at this monotonic timestamp (ns)."),
+        ] = None,
     ) -> RecallHitListResponse:
         query = _build_associative_query(
             text=text,
@@ -340,11 +391,15 @@ def _register_recall_tools(
             co_present_entities=co_present_entities,
             entity_ids=entity_ids,
             limit=limit,
+            max_tier=max_tier,
+            deadline_ms=deadline_ms,
+            include_history=include_history,
+            valid_at_ns=valid_at_ns,
         )
         hits = memory.associative_recall(query)
         return RecallHitListResponse.model_validate({"hits": hits})
 
-    @server.tool(description=prompts.ASK_MEMORY_DESCRIPTION, annotations=non_idempotent)
+    @server.tool(description=prompts.ASK_MEMORY_DESCRIPTION, annotations=mutable_annotation)
     @_stable_errors
     def ask(
         question: Annotated[Content, Field(description=prompts.ASK_MEMORY_QUESTION_DESCRIPTION)],
@@ -364,7 +419,18 @@ def _register_recall_tools(
         progressive_zoom: Annotated[
             ProgressiveZoomMode | None, Field(description=prompts.PROGRESSIVE_ZOOM_DESCRIPTION)
         ] = None,
+        writeback: Annotated[
+            bool | None, Field(strict=True, description="Whether to write back grounded answers.")
+        ] = None,
+        max_tier: Annotated[
+            RecallTier, Field(description="Highest recall tier to run (L0, L1, L2, or L3).")
+        ] = "L2",
+        deadline_ms: Annotated[
+            float | None,
+            Field(gt=0.0, allow_inf_nan=False, description="Anytime latency budget in ms."),
+        ] = None,
     ) -> AnswerResponse:
+        effective_writeback = False if not write_operations else writeback
         result = memory.ask(
             content_input(question),
             limit=limit,
@@ -373,6 +439,9 @@ def _register_recall_tools(
             scope=scope,
             answer_policy=answer_policy,
             progressive_zoom=progressive_zoom,
+            writeback=effective_writeback,
+            max_tier=max_tier,
+            deadline_ms=deadline_ms,
         )
         return AnswerResponse.model_validate(result)
 
@@ -381,34 +450,82 @@ def _register_recall_tools(
     def ask_context(
         question: Annotated[_NonEmptyText, Field(description=prompts.CONTEXT_QUESTION_DESCRIPTION)],
         limit: Annotated[Limit, Field(description=prompts.ASK_MEMORY_LIMIT_DESCRIPTION)] = 5,
+        mono_from_ns: Annotated[
+            _NonNegInt | None, Field(description=prompts.CONTEXT_MONO_FROM_DESCRIPTION)
+        ] = None,
+        mono_until_ns: Annotated[
+            _NonNegInt | None, Field(description=prompts.CONTEXT_MONO_UNTIL_DESCRIPTION)
+        ] = None,
         place: Annotated[
             Identifier | None, Field(description=prompts.CONTEXT_PLACE_DESCRIPTION)
+        ] = None,
+        trajectory: Annotated[
+            tuple[Identifier, Identifier] | None,
+            Field(description=prompts.CONTEXT_TRAJECTORY_DESCRIPTION),
         ] = None,
         activity: Annotated[
             Identifier | None, Field(description=prompts.CONTEXT_ACTIVITY_DESCRIPTION)
         ] = None,
+        co_present_entities: Annotated[
+            tuple[Identifier, ...], Field(description=prompts.CONTEXT_CO_PRESENT_DESCRIPTION)
+        ] = (),
         entity_ids: Annotated[
             tuple[Identifier, ...], Field(description=prompts.CONTEXT_ENTITY_IDS_DESCRIPTION)
         ] = (),
         read_policy_id: Annotated[
             Identifier | None, Field(description=prompts.READ_POLICY_ID_DESCRIPTION)
         ] = None,
+        max_tier: Annotated[
+            RecallTier, Field(description="Highest recall tier to run (L0, L1, L2, or L3).")
+        ] = "L2",
+        deadline_ms: Annotated[
+            float | None,
+            Field(gt=0.0, allow_inf_nan=False, description="Anytime latency budget in ms."),
+        ] = None,
+        include_history: Annotated[
+            bool, Field(strict=True, description="Include historical/non-active claims.")
+        ] = False,
+        valid_at_ns: Annotated[
+            _NonNegInt | None,
+            Field(description="Evaluate claim validity at this monotonic timestamp (ns)."),
+        ] = None,
     ) -> ContextAskResponse:
         query = (
             _build_associative_query(
                 text=question,
+                mono_from_ns=mono_from_ns,
+                mono_until_ns=mono_until_ns,
                 place=place,
+                trajectory=trajectory,
                 activity=activity,
+                co_present_entities=co_present_entities,
                 entity_ids=entity_ids,
                 limit=limit,
+                max_tier=max_tier,
+                deadline_ms=deadline_ms,
+                include_history=include_history,
+                valid_at_ns=valid_at_ns,
             )
-            if (place is not None or activity is not None or entity_ids or limit != 5)
+            if (
+                mono_from_ns is not None
+                or mono_until_ns is not None
+                or place is not None
+                or trajectory is not None
+                or activity is not None
+                or co_present_entities
+                or entity_ids
+                or limit != 5
+                or max_tier != "L2"
+                or deadline_ms is not None
+                or include_history
+                or valid_at_ns is not None
+            )
             else None
         )
         result = memory.ask_context(question, query=query, read_policy_id=read_policy_id)
         return ContextAskResponse.model_validate(result)
 
-    @server.tool(description=prompts.ZOOM_EVIDENCE_SPAN_DESCRIPTION, annotations=non_idempotent)
+    @server.tool(description=prompts.ZOOM_EVIDENCE_SPAN_DESCRIPTION, annotations=mutable_annotation)
     @_stable_errors
     def zoom_evidence_span(
         span_id: Annotated[Identifier, Field(description=prompts.SPAN_ID_DESCRIPTION)],
@@ -416,6 +533,13 @@ def _register_recall_tools(
             tuple[Identifier, ...] | None, Field(description=prompts.PLUGIN_IDS_DESCRIPTION)
         ] = None,
     ) -> PluginExecutionListResponse:
+        if not write_operations:
+            raise ValidationError(
+                "zoom_evidence_span requires write_operations=True because executing "
+                "lazy_read_time plugins and recording access salience mutates durable state",
+                reason="input_invalid",
+                stage="mcp.read_only",
+            )
         results = memory.zoom_evidence_span(span_id, plugin_ids=plugin_ids)
         return PluginExecutionListResponse(
             results=tuple(plugin_execution_response(res) for res in results)
@@ -461,12 +585,20 @@ def _register_read_tools(
         status: Annotated[
             ClaimStatus | None, Field(description=prompts.CLAIM_STATUS_DESCRIPTION)
         ] = None,
+        span_id: Annotated[
+            Identifier | None, Field(description="Filter claims referencing this EventSpan ID.")
+        ] = None,
+        since_epoch: Annotated[
+            _NonNegInt | None, Field(description="Return claims with epoch >= since_epoch.")
+        ] = None,
     ) -> ClaimListResponse:
         claims = memory.query_claims(
             kind=kind,
             subject_id=subject_id,
             plugin_id=plugin_id,
             status=status,
+            span_id=span_id,
+            since_epoch=since_epoch,
         )
         return ClaimListResponse(claims=tuple(claim_view_response(claim) for claim in claims))
 
@@ -804,7 +936,7 @@ def _error_json(error: Exception) -> str:
 def _tool_error(error: Exception) -> ErrorEnvelope:
     return exception_envelope(
         error,
-        redact_private_subject=False,
+        redact_private_subject=True,
         unexpected_message="the memory operation failed unexpectedly",
         log_label="MCP tool",
         logger=LOGGER,

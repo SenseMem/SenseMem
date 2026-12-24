@@ -85,10 +85,6 @@ def test_validated_media_source_cannot_be_reassigned() -> None:
             {"type": "input_image", "image_url": "data:image/png;base64,"},
             "Blob data must be non-empty bytes",
         ),
-        (
-            {"type": "input_file", "file_url": "data:application/pdf;base64,cGRm"},
-            "media_type must be an image, video, or audio media type",
-        ),
     ],
 )
 def test_blob_errors_keep_their_conversion_boundary(part: dict[str, str], message: str) -> None:

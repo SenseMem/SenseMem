@@ -90,6 +90,14 @@ def _record_payload(hit: SearchHit, label: str) -> dict[str, object]:
     if hit.occurred_end is not None:
         payload["occurred_end"] = hit.occurred_end.isoformat()
     payload["metadata"] = dict(hit.metadata)
+    if hit.derived_views:
+        rendered_views = [
+            {"kind": view.kind, "text": view.text}
+            for view in hit.derived_views
+            if view.text.strip()
+        ]
+        if rendered_views:
+            payload["derived_views"] = rendered_views
     if hit.place_id is not None:
         payload["place_id"] = hit.place_id
     return payload

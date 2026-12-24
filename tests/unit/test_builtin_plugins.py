@@ -15,7 +15,6 @@ import pytest
 
 from sensemem.builtin_plugins import (
     ASRPlugin,
-    CrossModalIdentityPlugin,
     FacePlugin,
     GroundingPlugin,
     MCPCapabilityDiscovery,
@@ -159,7 +158,7 @@ def test_default_builtin_plugins_manifests_protocol_and_pickling() -> None:
         voice_gallery_f0={"person:alice": 220.0},
         gazetteer=_GAZETTEER,
     )
-    assert len(plugins) == 7
+    assert len(plugins) == 8
     by_id = {p.manifest.plugin_id: p for p in plugins}
     assert set(by_id) == {
         "sensemem.builtin.face",
@@ -168,14 +167,15 @@ def test_default_builtin_plugins_manifests_protocol_and_pickling() -> None:
         "sensemem.builtin.ocr",
         "sensemem.builtin.grounding",
         "sensemem.builtin.visual_surprise",
-        "sensemem.builtin.identity_linker",
+        "sensemem.builtin.doa",
+        "sensemem.builtin.agentic_identity",
     }
 
     face_m = by_id["sensemem.builtin.face"].manifest
     assert face_m.version == "1.0.0"
     assert face_m.capabilities == frozenset({"identity.face"})
     assert face_m.accepted_media_types == frozenset({"image/*", "video/*"})
-    assert face_m.trigger_tiers == frozenset({"seal_time", "idle_backfill", "lazy_read_time"})
+    assert face_m.trigger_tiers == frozenset({"idle_backfill", "lazy_read_time"})
     assert face_m.isolation == "thread"
     assert face_m.timeout_ms == 500
     assert face_m.embedding_space_id == "builtin-face-v1"
@@ -185,7 +185,7 @@ def test_default_builtin_plugins_manifests_protocol_and_pickling() -> None:
     voice_m = by_id["sensemem.builtin.voiceprint"].manifest
     assert voice_m.capabilities == frozenset({"identity.voiceprint"})
     assert voice_m.accepted_media_types == frozenset({"audio/*", "video/*"})
-    assert voice_m.trigger_tiers == frozenset({"seal_time", "idle_backfill", "lazy_read_time"})
+    assert voice_m.trigger_tiers == frozenset({"idle_backfill", "lazy_read_time"})
     assert voice_m.isolation == "thread"
     assert voice_m.timeout_ms == 500
     assert voice_m.embedding_space_id == "builtin-voiceprint-v1"
@@ -195,7 +195,7 @@ def test_default_builtin_plugins_manifests_protocol_and_pickling() -> None:
     asr_m = by_id["sensemem.builtin.asr"].manifest
     assert asr_m.capabilities == frozenset({"perception.asr"})
     assert asr_m.accepted_media_types == frozenset({"audio/*", "video/*"})
-    assert asr_m.trigger_tiers == frozenset({"seal_time", "idle_backfill", "lazy_read_time"})
+    assert asr_m.trigger_tiers == frozenset({"idle_backfill", "lazy_read_time"})
     assert asr_m.isolation == "thread"
     assert asr_m.timeout_ms == 3000
     assert asr_m.depends_on_capabilities == frozenset()
@@ -220,7 +220,7 @@ def test_default_builtin_plugins_manifests_protocol_and_pickling() -> None:
     assert ground_m.trigger_tiers == frozenset({"seal_time", "idle_backfill", "lazy_read_time"})
     assert ground_m.isolation == "inline"
     assert ground_m.timeout_ms == 300
-    assert ground_m.depends_on_capabilities == frozenset({"identity.cross_modal"})
+    assert ground_m.depends_on_capabilities == frozenset({"identity.face", "identity.voiceprint"})
     assert ground_m.produces_predicates == frozenset(
         {"Place", "Trajectory", "Activity", "CoPresence"}
     )
@@ -231,19 +231,20 @@ def test_default_builtin_plugins_manifests_protocol_and_pickling() -> None:
     assert surprise_m.depends_on_capabilities == frozenset()
     assert surprise_m.produces_predicates == frozenset({"surprise_signal"})
 
-    linker_m = by_id["sensemem.builtin.identity_linker"].manifest
-    assert linker_m.capabilities == frozenset({"identity.cross_modal"})
-    assert linker_m.depends_on_capabilities == frozenset(
-        {"identity.face", "identity.voiceprint", "perception.asr"}
-    )
-    assert linker_m.produces_predicates == frozenset({"same_as", "candidate_same_as", "label"})
+    doa_m = by_id["sensemem.builtin.doa"].manifest
+    assert doa_m.capabilities == frozenset({"spatial.doa"})
+    assert doa_m.trigger_tiers == frozenset({"lazy_read_time"})
+
+    id_m = by_id["sensemem.builtin.agentic_identity"].manifest
+    assert id_m.role == "agent_tool"
+    assert id_m.capabilities == frozenset({"identity.agentic_binding"})
 
     for plugin in plugins:
-        assert isinstance(plugin, OmniPlugin)
-        roundtripped = pickle.loads(pickle.dumps(plugin))
-        assert isinstance(roundtripped, OmniPlugin)
-        assert roundtripped.manifest == plugin.manifest
-        roundtripped.close()
+        if isinstance(plugin, OmniPlugin):
+            roundtripped = pickle.loads(pickle.dumps(plugin))
+            assert isinstance(roundtripped, OmniPlugin)
+            assert roundtripped.manifest == plugin.manifest
+            roundtripped.close()
         plugin.close()
 
 
@@ -704,6 +705,8 @@ def test_builtin_plugins_empty_inputs_and_validation_errors() -> None:
         voice_gallery_f0={"person:alice": 220.0},
         gazetteer=_GAZETTEER,
     ):
+        if not isinstance(plugin, OmniPlugin):
+            continue
         out = validate_plugin_output(plugin.process("seal_time", empty_pin), empty_pin)
         assert out.is_empty
 
@@ -758,19 +761,39 @@ def test_builtin_plugins_empty_inputs_and_validation_errors() -> None:
         GroundingPlugin(gazetteer={"bad": (95.0, 0.0)})
 
 
+def _check_builtin_import(
+    path: Path, mod: str, allowed_sensemem: set[str], *, is_from: bool, node: ast.AST
+) -> None:
+    top = mod.split(".", 1)[0]
+    if path.name != "policies.py":
+        assert not mod.startswith("sensemem.kernel"), (path, mod)
+    assert not mod.startswith("sensemem.infrastructure"), (path, mod)
+    if is_from and mod == "typing" and isinstance(node, ast.ImportFrom):
+        imported = {alias.name for alias in node.names}
+        assert "Any" not in imported, (path, imported)
+    if top == "sensemem":
+        if path.name != "policies.py":
+            assert mod in allowed_sensemem, (path, mod)
+    else:
+        assert top in sys.stdlib_module_names or top == "numpy", (path, mod)
+
+
 def test_builtin_plugins_zero_kernel_or_store_imports_ast() -> None:
     allowed_sensemem = {
         "sensemem.plugin_abi",
         "sensemem.exceptions",
+        "sensemem.content",
+        "sensemem.types",
+        "sensemem.models.base",
         "sensemem.builtin_plugins",
         "sensemem.builtin_plugins.agentic_identity",
         "sensemem.builtin_plugins.asr",
         "sensemem.builtin_plugins.doa",
         "sensemem.builtin_plugins.face",
         "sensemem.builtin_plugins.grounding",
-        "sensemem.builtin_plugins.identity_linker",
         "sensemem.builtin_plugins.mcp_adapter",
         "sensemem.builtin_plugins.ocr",
+        "sensemem.builtin_plugins.policies",
         "sensemem.builtin_plugins.visual_surprise",
         "sensemem.builtin_plugins.voiceprint",
     }
@@ -781,26 +804,11 @@ def test_builtin_plugins_zero_kernel_or_store_imports_ast() -> None:
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    top = alias.name.split(".", 1)[0]
-                    assert not alias.name.startswith("sensemem.kernel"), (path, alias.name)
-                    assert not alias.name.startswith("sensemem.infrastructure"), (path, alias.name)
-                    if top == "sensemem":
-                        assert alias.name in allowed_sensemem, (path, alias.name)
-                    else:
-                        assert top in sys.stdlib_module_names or top == "numpy", (path, alias.name)
-            elif isinstance(node, ast.ImportFrom):
-                if node.module is None:
-                    continue
-                top = node.module.split(".", 1)[0]
-                assert not node.module.startswith("sensemem.kernel"), (path, node.module)
-                assert not node.module.startswith("sensemem.infrastructure"), (path, node.module)
-                if node.module == "typing":
-                    imported = {alias.name for alias in node.names}
-                    assert "Any" not in imported, (path, imported)
-                if top == "sensemem":
-                    assert node.module in allowed_sensemem, (path, node.module)
-                else:
-                    assert top in sys.stdlib_module_names or top == "numpy", (path, node.module)
+                    _check_builtin_import(
+                        path, alias.name, allowed_sensemem, is_from=False, node=node
+                    )
+            elif isinstance(node, ast.ImportFrom) and node.module is not None:
+                _check_builtin_import(path, node.module, allowed_sensemem, is_from=True, node=node)
 
 
 @dataclass(frozen=True, slots=True)
@@ -906,22 +914,25 @@ class _FakeTranscriptionBackend:
 
 
 def test_builtin_exports_and_structural_backend_adapters() -> None:
-    linker = CrossModalIdentityPlugin()
-    assert isinstance(linker, OmniPlugin)
+    from sensemem.builtin_plugins.agentic_identity import AgenticIdentityPlugin
+
+    identity = AgenticIdentityPlugin()
     assert isinstance(VisualSurprisePlugin(), OmniPlugin)
     mcp_adapter = MCPPluginAdapter(
-        manifest=linker.manifest,
+        manifest=PluginManifest(
+            plugin_id="test.mcp.adapter",
+            version="1.0.0",
+            capabilities=frozenset({"test.mcp"}),
+            accepted_media_types=frozenset({"*/*"}),
+            trigger_tiers=frozenset({"idle_backfill", "lazy_read_time"}),
+        ),
         call_fn=lambda args: {"ok": True, "span_id": args["span_id"]},
     )
     assert isinstance(mcp_adapter, OmniPlugin)
-    assert linker.manifest.plugin_id == "sensemem.builtin.identity_linker"
-    assert linker.manifest.capabilities == frozenset({"identity.cross_modal"})
-    assert linker.manifest.accepted_media_types == frozenset({"*/*"})
-    assert linker.manifest.trigger_tiers == frozenset(
-        {"seal_time", "idle_backfill", "lazy_read_time"}
-    )
-    linker_rt = pickle.loads(pickle.dumps(linker))
-    assert linker_rt.manifest == linker.manifest
+    assert identity.manifest.role == "agent_tool"
+    assert identity.manifest.capabilities == frozenset({"identity.agentic_binding"})
+    identity_rt = pickle.loads(pickle.dumps(identity))
+    assert identity_rt.manifest == identity.manifest
 
     pin = PluginInput(
         span_id="span_adapters",
@@ -1016,236 +1027,6 @@ def _obs_claim(
         status="active",
         epoch=1,
     )
-
-
-def test_cross_modal_identity_linker_active_speaker_and_candidate_gates() -> None:
-    linker = CrossModalIdentityPlugin()
-
-    # 1. Multi-person active speaker gate passes: top_mouth=0.85 >= 0.70, margin=0.70 >= 0.35 -> same_as
-    pin_active = PluginInput(
-        span_id="span_multi_ok",
-        mono_window_ns=(0, 2 * _NS),
-        wall_window_ns=(0, 2 * _NS),
-        channel_slices={},
-        existing_claims=(
-            _obs_claim(
-                claim_id="clm_f_alice",
-                subject_id="face:alice",
-                predicate="face_observed",
-                span_id="span_multi_ok",
-                mouth_activity=0.85,
-            ),
-            _obs_claim(
-                claim_id="clm_f_bob",
-                subject_id="face:bob",
-                predicate="face_observed",
-                span_id="span_multi_ok",
-                mouth_activity=0.15,
-            ),
-            _obs_claim(
-                claim_id="clm_v_1",
-                subject_id="voice:v1",
-                predicate="voice_observed",
-                span_id="span_multi_ok",
-            ),
-            # Claim from another span must be ignored
-            _obs_claim(
-                claim_id="clm_other_span",
-                subject_id="face:intruder",
-                predicate="face_observed",
-                span_id="span_other",
-                mouth_activity=0.99,
-            ),
-        ),
-    )
-    out_active = validate_plugin_output(linker.process("seal_time", pin_active), pin_active)
-    assert len(out_active.claims) == 1
-    claim_ok = out_active.claims[0]
-    assert claim_ok.kind == "identity_binding"
-    assert claim_ok.subject_id == "face:alice"
-    assert claim_ok.predicate == "same_as"
-    assert isinstance(claim_ok.object_value, Mapping)
-    assert claim_ok.object_value["target"] == "voice:v1"
-    assert claim_ok.depends_on == ("clm_f_alice", "clm_v_1")
-
-    # 2. Multi-person ambiguous (margin < 0.35): emits non-merging candidate_link / candidate_same_as
-    pin_ambig = PluginInput(
-        span_id="span_ambig",
-        mono_window_ns=(0, 2 * _NS),
-        wall_window_ns=(0, 2 * _NS),
-        channel_slices={},
-        existing_claims=(
-            _obs_claim(
-                claim_id="clm_f1",
-                subject_id="face:p1",
-                predicate="face_observed",
-                span_id="span_ambig",
-                mouth_activity=0.75,
-            ),
-            _obs_claim(
-                claim_id="clm_f2",
-                subject_id="face:p2",
-                predicate="face_observed",
-                span_id="span_ambig",
-                mouth_activity=0.50,
-            ),
-            _obs_claim(
-                claim_id="clm_v2",
-                subject_id="voice:v2",
-                predicate="voice_observed",
-                span_id="span_ambig",
-            ),
-        ),
-    )
-    out_ambig = validate_plugin_output(linker.process("seal_time", pin_ambig), pin_ambig)
-    assert len(out_ambig.claims) == 2
-    assert all(
-        c.kind == "candidate_link" and c.predicate == "candidate_same_as" for c in out_ambig.claims
-    )
-    assert {c.depends_on for c in out_ambig.claims} == {
-        ("clm_f1", "clm_v2"),
-        ("clm_f2", "clm_v2"),
-    }
-
-    # 3. Off-screen voice (max_mouth < 0.30 even for single visible face) -> candidate_link
-    pin_offscreen = PluginInput(
-        span_id="span_off",
-        mono_window_ns=(0, 2 * _NS),
-        wall_window_ns=(0, 2 * _NS),
-        channel_slices={
-            "cam0": ChannelSlice(
-                channel_id="cam0",
-                media_type="image/jpeg",
-                mono_start_ns=0,
-                mono_end_ns=2 * _NS,
-                wall_start_ns=0,
-                wall_end_ns=2 * _NS,
-                rollup={"summary": {"mouth_activity": {"face:silent": 0.12}}},
-            )
-        },
-        existing_claims=(
-            _obs_claim(
-                claim_id="clm_f_silent",
-                subject_id="face:silent",
-                predicate="face_observed",
-                span_id="span_off",
-                mouth_activity=None,
-            ),
-            _obs_claim(
-                claim_id="clm_v_off",
-                subject_id="voice:offscreen",
-                predicate="voice_observed",
-                span_id="span_off",
-            ),
-        ),
-    )
-    out_off = validate_plugin_output(linker.process("seal_time", pin_offscreen), pin_offscreen)
-    assert len(out_off.claims) == 1
-    assert out_off.claims[0].kind == "candidate_link"
-    assert out_off.claims[0].predicate == "candidate_same_as"
-    assert out_off.claims[0].depends_on == ("clm_f_silent", "clm_v_off")
-
-    # 4. Strict single-face gate: missing mouth telemetry -> candidate_same_as by default
-    pin_single = PluginInput(
-        span_id="span_single_ok",
-        mono_window_ns=(0, 2 * _NS),
-        wall_window_ns=(0, 2 * _NS),
-        channel_slices={},
-        existing_claims=(
-            _obs_claim(
-                claim_id="clm_f_one",
-                subject_id="face:one",
-                predicate="face_observed",
-                span_id="span_single_ok",
-                mouth_activity=None,
-            ),
-            _obs_claim(
-                claim_id="clm_v_one",
-                subject_id="voice:one",
-                predicate="voice_observed",
-                span_id="span_single_ok",
-            ),
-        ),
-    )
-    out_single = validate_plugin_output(linker.process("seal_time", pin_single), pin_single)
-    assert len(out_single.claims) == 1
-    assert out_single.claims[0].kind == "candidate_link"
-    assert out_single.claims[0].predicate == "candidate_same_as"
-    assert isinstance(out_single.claims[0].object_value, Mapping)
-    assert out_single.claims[0].object_value["reason"] == "missing_mouth_telemetry"
-    assert out_single.claims[0].depends_on == ("clm_f_one", "clm_v_one")
-
-    # 5. Single face with strong mouth_activity >= 0.70 -> same_as (single_face_active_speaker)
-    pin_single_active = PluginInput(
-        span_id="span_single_active",
-        mono_window_ns=(0, 2 * _NS),
-        wall_window_ns=(0, 2 * _NS),
-        channel_slices={},
-        existing_claims=(
-            _obs_claim(
-                claim_id="clm_f_act",
-                subject_id="face:act",
-                predicate="face_observed",
-                span_id="span_single_active",
-                mouth_activity=0.82,
-            ),
-            _obs_claim(
-                claim_id="clm_v_act",
-                subject_id="voice:act",
-                predicate="voice_observed",
-                span_id="span_single_active",
-            ),
-        ),
-    )
-    out_single_active = validate_plugin_output(
-        linker.process("seal_time", pin_single_active), pin_single_active
-    )
-    assert len(out_single_active.claims) == 1
-    assert out_single_active.claims[0].kind == "identity_binding"
-    assert out_single_active.claims[0].predicate == "same_as"
-    assert isinstance(out_single_active.claims[0].object_value, Mapping)
-    assert out_single_active.claims[0].object_value["reason"] == "single_face_active_speaker"
-
-    # 6. Single face with weak mouth_activity in [0.30, 0.70) -> candidate_same_as (weak_mouth_activity)
-    pin_single_weak = PluginInput(
-        span_id="span_single_weak",
-        mono_window_ns=(0, 2 * _NS),
-        wall_window_ns=(0, 2 * _NS),
-        channel_slices={},
-        existing_claims=(
-            _obs_claim(
-                claim_id="clm_f_weak",
-                subject_id="face:weak",
-                predicate="face_observed",
-                span_id="span_single_weak",
-                mouth_activity=0.45,
-            ),
-            _obs_claim(
-                claim_id="clm_v_weak",
-                subject_id="voice:weak",
-                predicate="voice_observed",
-                span_id="span_single_weak",
-            ),
-        ),
-    )
-    out_single_weak = validate_plugin_output(
-        linker.process("seal_time", pin_single_weak), pin_single_weak
-    )
-    assert len(out_single_weak.claims) == 1
-    assert out_single_weak.claims[0].kind == "candidate_link"
-    assert out_single_weak.claims[0].predicate == "candidate_same_as"
-    assert isinstance(out_single_weak.claims[0].object_value, Mapping)
-    assert out_single_weak.claims[0].object_value["reason"] == "weak_mouth_activity"
-
-    # 7. Opting out of strict single-face mouth gate preserves single_face_cooccurrence
-    relaxed_linker = CrossModalIdentityPlugin(require_mouth_for_single_face=False)
-    out_relaxed = validate_plugin_output(
-        relaxed_linker.process("seal_time", pin_single), pin_single
-    )
-    assert len(out_relaxed.claims) == 1
-    assert out_relaxed.claims[0].predicate == "same_as"
-    assert isinstance(out_relaxed.claims[0].object_value, Mapping)
-    assert out_relaxed.claims[0].object_value["reason"] == "single_face_cooccurrence"
 
 
 def test_grounding_plugin_100hz_imu_and_stateless_out_of_order_trajectory() -> None:
@@ -1393,7 +1174,7 @@ def test_default_builtin_plugins_forwarding_transcriber_and_face_analyzer() -> N
         transcriber=speech_backend,
         face_analyzer=face_backend,
     )
-    assert len(plugins) == 7
+    assert len(plugins) == 8
     by_id = {p.manifest.plugin_id: p for p in plugins}
     assert by_id["sensemem.builtin.face"].manifest.embedding_space_id == "fake-face-space-v1"
     assert (
@@ -1425,11 +1206,15 @@ def test_default_builtin_plugins_forwarding_transcriber_and_face_analyzer() -> N
             ),
         },
     )
-    face_out = validate_plugin_output(by_id["sensemem.builtin.face"].process("seal_time", pin), pin)
-    vp_out = validate_plugin_output(
-        by_id["sensemem.builtin.voiceprint"].process("seal_time", pin), pin
-    )
-    asr_out = validate_plugin_output(by_id["sensemem.builtin.asr"].process("seal_time", pin), pin)
+    face_p = by_id["sensemem.builtin.face"]
+    vp_p = by_id["sensemem.builtin.voiceprint"]
+    asr_p = by_id["sensemem.builtin.asr"]
+    assert isinstance(face_p, OmniPlugin)
+    assert isinstance(vp_p, OmniPlugin)
+    assert isinstance(asr_p, OmniPlugin)
+    face_out = validate_plugin_output(face_p.process("seal_time", pin), pin)
+    vp_out = validate_plugin_output(vp_p.process("seal_time", pin), pin)
+    asr_out = validate_plugin_output(asr_p.process("seal_time", pin), pin)
     assert face_out.claims[0].subject_id == "person:alice"
     assert vp_out.claims[0].subject_id == "voice:spk_a"
     assert isinstance(asr_out.claims[0].object_value, Mapping)
@@ -1441,361 +1226,15 @@ def test_default_builtin_plugins_forwarding_transcriber_and_face_analyzer() -> N
         face_analyzer=_top_level_face_detector,
     )
     by_id_fn = {p.manifest.plugin_id: p for p in plugins_fn}
-    asr_fn_out = validate_plugin_output(
-        by_id_fn["sensemem.builtin.asr"].process("seal_time", pin), pin
-    )
+    asr_fn_p = by_id_fn["sensemem.builtin.asr"]
+    assert isinstance(asr_fn_p, OmniPlugin)
+    asr_fn_out = validate_plugin_output(asr_fn_p.process("seal_time", pin), pin)
     assert len(asr_fn_out.claims) == 2
 
     with pytest.raises(ValidationError):
         default_builtin_plugins(transcriber=12345)
     with pytest.raises(ValidationError):
         default_builtin_plugins(face_analyzer=12345)
-
-
-def test_cross_modal_identity_linker_accumulated_promotion_and_contradiction() -> None:
-    linker = CrossModalIdentityPlugin(min_candidate_hits=2)
-
-    prior_cand = ClaimView(
-        claim_id="clm_cand_1",
-        kind="candidate_link",
-        subject_id="face:one",
-        predicate="candidate_same_as",
-        object_value={"target": "voice:one", "reason": "missing_mouth_telemetry"},
-        plugin_id="sensemem.builtin.identity_linker",
-        plugin_version="1.0.0",
-        confidence=0.45,
-        evidence_refs=("span_prev",),
-        valid_from_ns=0,
-        valid_until_ns=_NS,
-        known_at_ns=_NS,
-        status="active",
-        epoch=1,
-    )
-    pin_promote = PluginInput(
-        span_id="span_promote",
-        mono_window_ns=(2 * _NS, 4 * _NS),
-        wall_window_ns=(2 * _NS, 4 * _NS),
-        channel_slices={},
-        existing_claims=(
-            prior_cand,
-            _obs_claim(
-                claim_id="clm_f_p",
-                subject_id="face:one",
-                predicate="face_observed",
-                span_id="span_promote",
-                mouth_activity=None,
-            ),
-            _obs_claim(
-                claim_id="clm_v_p",
-                subject_id="voice:one",
-                predicate="voice_observed",
-                span_id="span_promote",
-            ),
-        ),
-    )
-    out_promote = validate_plugin_output(linker.process("seal_time", pin_promote), pin_promote)
-    assert len(out_promote.claims) == 1
-    promoted = out_promote.claims[0]
-    assert promoted.kind == "identity_binding"
-    assert promoted.predicate == "same_as"
-    assert isinstance(promoted.object_value, Mapping)
-    assert promoted.object_value["reason"] == "accumulated_cooccurrence"
-    assert "clm_cand_1" in promoted.depends_on
-
-    # Conflicting candidate blocks promotion even with prior hit.
-    conflicting_cand = ClaimView(
-        claim_id="clm_cand_conflict",
-        kind="candidate_link",
-        subject_id="face:other",
-        predicate="candidate_same_as",
-        object_value={"target": "voice:one", "reason": "missing_mouth_telemetry"},
-        plugin_id="sensemem.builtin.identity_linker",
-        plugin_version="1.0.0",
-        confidence=0.45,
-        evidence_refs=("span_other",),
-        valid_from_ns=0,
-        valid_until_ns=_NS,
-        known_at_ns=_NS,
-        status="active",
-        epoch=1,
-    )
-    pin_blocked = PluginInput(
-        span_id="span_blocked",
-        mono_window_ns=(2 * _NS, 4 * _NS),
-        wall_window_ns=(2 * _NS, 4 * _NS),
-        channel_slices={},
-        existing_claims=(*pin_promote.existing_claims, conflicting_cand),
-    )
-    # Use span_blocked evidence refs on obs claims so _claim_matches_span finds them.
-    pin_blocked = PluginInput(
-        span_id="span_blocked",
-        mono_window_ns=(2 * _NS, 4 * _NS),
-        wall_window_ns=(2 * _NS, 4 * _NS),
-        channel_slices={},
-        existing_claims=(
-            prior_cand,
-            conflicting_cand,
-            _obs_claim(
-                claim_id="clm_f_b",
-                subject_id="face:one",
-                predicate="face_observed",
-                span_id="span_blocked",
-                mouth_activity=None,
-            ),
-            _obs_claim(
-                claim_id="clm_v_b",
-                subject_id="voice:one",
-                predicate="voice_observed",
-                span_id="span_blocked",
-            ),
-        ),
-    )
-    out_blocked = validate_plugin_output(linker.process("seal_time", pin_blocked), pin_blocked)
-    assert len(out_blocked.claims) == 1
-    assert out_blocked.claims[0].predicate == "candidate_same_as"
-
-    # Contradiction / Rollback metadata: superseding an existing active same_as for voice:v1.
-    old_same_as = ClaimView(
-        claim_id="clm_old_sa",
-        kind="identity_binding",
-        subject_id="face:wrong",
-        predicate="same_as",
-        object_value={"target": "voice:v1"},
-        plugin_id="sensemem.builtin.identity_linker",
-        plugin_version="1.0.0",
-        confidence=0.85,
-        evidence_refs=("span_old",),
-        valid_from_ns=0,
-        valid_until_ns=_NS,
-        known_at_ns=_NS,
-        status="active",
-        epoch=1,
-    )
-    pin_contradict = PluginInput(
-        span_id="span_contra",
-        mono_window_ns=(5 * _NS, 7 * _NS),
-        wall_window_ns=(5 * _NS, 7 * _NS),
-        channel_slices={},
-        existing_claims=(
-            old_same_as,
-            _obs_claim(
-                claim_id="clm_f_new",
-                subject_id="face:alice",
-                predicate="face_observed",
-                span_id="span_contra",
-                mouth_activity=0.90,
-            ),
-            _obs_claim(
-                claim_id="clm_v_new",
-                subject_id="voice:v1",
-                predicate="voice_observed",
-                span_id="span_contra",
-            ),
-        ),
-    )
-    out_contra = validate_plugin_output(linker.process("seal_time", pin_contradict), pin_contradict)
-    assert len(out_contra.claims) == 1
-    assert out_contra.claims[0].predicate == "same_as"
-    assert isinstance(out_contra.claims[0].object_value, Mapping)
-    assert out_contra.claims[0].object_value["supersedes_claim_ids"] == ("clm_old_sa",)
-
-
-def test_cross_modal_identity_linker_three_way_discourse_and_delayed_names() -> None:
-    linker = CrossModalIdentityPlugin(delayed_name_window_ns=30 * _NS)
-
-    # 1. Same-span 3-way binding: self-intro binds to active speaker, direct address binds to listener,
-    #    and third-person mention is strictly ignored.
-    pin_same_span = PluginInput(
-        span_id="span_3way",
-        mono_window_ns=(10 * _NS, 12 * _NS),
-        wall_window_ns=(10 * _NS, 12 * _NS),
-        channel_slices={},
-        existing_claims=(
-            _obs_claim(
-                claim_id="clm_f_alice",
-                subject_id="face:alice",
-                predicate="face_observed",
-                span_id="span_3way",
-                mouth_activity=0.91,
-            ),
-            _obs_claim(
-                claim_id="clm_f_bob",
-                subject_id="face:bob",
-                predicate="face_observed",
-                span_id="span_3way",
-                mouth_activity=0.05,
-            ),
-            _obs_claim(
-                claim_id="clm_v_a",
-                subject_id="voice:a",
-                predicate="voice_observed",
-                span_id="span_3way",
-            ),
-            _transcript_claim(
-                claim_id="clm_tx_1",
-                span_id="span_3way",
-                text="Hey Bob, I'm Alice. Carol called me earlier.",
-                valid_from_ns=10 * _NS,
-                valid_until_ns=12 * _NS,
-            ),
-        ),
-    )
-    out_3way = validate_plugin_output(linker.process("seal_time", pin_same_span), pin_same_span)
-    same_as_claims = [c for c in out_3way.claims if c.predicate == "same_as"]
-    label_claims = {c.subject_id: c for c in out_3way.claims if c.kind == "entity_label"}
-    assert len(same_as_claims) == 1
-    assert set(label_claims) == {"face:alice", "face:bob"}
-    assert isinstance(label_claims["face:alice"].object_value, Mapping)
-    assert label_claims["face:alice"].object_value == {
-        "name": "Alice",
-        "discourse_role": "self_intro",
-        "span_id": "span_3way",
-    }
-    assert "clm_tx_1" in label_claims["face:alice"].depends_on
-    assert isinstance(label_claims["face:bob"].object_value, Mapping)
-    assert label_claims["face:bob"].object_value == {
-        "name": "Bob",
-        "discourse_role": "direct_address",
-        "span_id": "span_3way",
-    }
-
-    # 2. Chinese self-intro + direct address + third-person rejection
-    pin_zh = PluginInput(
-        span_id="span_zh",
-        mono_window_ns=(10 * _NS, 12 * _NS),
-        wall_window_ns=(10 * _NS, 12 * _NS),
-        channel_slices={},
-        existing_claims=(
-            _obs_claim(
-                claim_id="clm_f_zs",
-                subject_id="face:zs",
-                predicate="face_observed",
-                span_id="span_zh",
-                mouth_activity=0.88,
-            ),
-            _obs_claim(
-                claim_id="clm_f_xm",
-                subject_id="face:xm",
-                predicate="face_observed",
-                span_id="span_zh",
-                mouth_activity=0.05,
-            ),
-            _obs_claim(
-                claim_id="clm_v_zs",
-                subject_id="voice:zs",
-                predicate="voice_observed",
-                span_id="span_zh",
-            ),
-            _transcript_claim(
-                claim_id="clm_tx_zh",
-                span_id="span_zh",
-                text="你好小明\uff0c我叫张三。",
-                valid_from_ns=10 * _NS,
-                valid_until_ns=12 * _NS,
-            ),
-        ),
-    )
-    out_zh = validate_plugin_output(linker.process("seal_time", pin_zh), pin_zh)
-    zh_labels = {c.subject_id: c for c in out_zh.claims if c.kind == "entity_label"}
-    assert isinstance(zh_labels["face:zs"].object_value, Mapping)
-    assert zh_labels["face:zs"].object_value["name"] == "张三"
-    assert isinstance(zh_labels["face:xm"].object_value, Mapping)
-    assert zh_labels["face:xm"].object_value["name"] == "小明"
-
-    # 3. Delayed transcript within delayed_name_window_ns binds to sole prior speaker;
-    #    expired transcript outside window is ignored.
-    prior_face = ClaimView(
-        claim_id="clm_prior_f",
-        kind="identity_binding",
-        subject_id="face:alice",
-        predicate="face_observed",
-        object_value={"entity_id": "face:alice", "mouth_activity": 0.9},
-        plugin_id="sensemem.builtin.face",
-        plugin_version="1.0.0",
-        confidence=0.92,
-        evidence_refs=("span_t1",),
-        valid_from_ns=20 * _NS,
-        valid_until_ns=22 * _NS,
-        known_at_ns=22 * _NS,
-        status="active",
-        epoch=1,
-    )
-    prior_voice = ClaimView(
-        claim_id="clm_prior_v",
-        kind="identity_binding",
-        subject_id="voice:a",
-        predicate="voice_observed",
-        object_value={"entity_id": "voice:a"},
-        plugin_id="sensemem.builtin.voiceprint",
-        plugin_version="1.0.0",
-        confidence=0.90,
-        evidence_refs=("span_t1",),
-        valid_from_ns=20 * _NS,
-        valid_until_ns=22 * _NS,
-        known_at_ns=22 * _NS,
-        status="active",
-        epoch=1,
-    )
-    prior_sa = ClaimView(
-        claim_id="clm_prior_sa",
-        kind="identity_binding",
-        subject_id="face:alice",
-        predicate="same_as",
-        object_value={"target": "voice:a"},
-        plugin_id="sensemem.builtin.identity_linker",
-        plugin_version="1.0.0",
-        confidence=0.90,
-        evidence_refs=("span_t1",),
-        valid_from_ns=20 * _NS,
-        valid_until_ns=22 * _NS,
-        known_at_ns=22 * _NS,
-        status="active",
-        epoch=1,
-    )
-    delayed_tx = _transcript_claim(
-        claim_id="clm_delayed_tx",
-        span_id="span_t2",
-        text="My name is Alice.",
-        valid_from_ns=35 * _NS,
-        valid_until_ns=37 * _NS,
-    )
-    pin_delayed = PluginInput(
-        span_id="span_t2",
-        mono_window_ns=(35 * _NS, 37 * _NS),
-        wall_window_ns=(35 * _NS, 37 * _NS),
-        channel_slices={},
-        existing_claims=(prior_face, prior_voice, prior_sa, delayed_tx),
-    )
-    out_delayed = validate_plugin_output(linker.process("seal_time", pin_delayed), pin_delayed)
-    assert len(out_delayed.claims) == 1
-    assert out_delayed.claims[0].kind == "entity_label"
-    assert out_delayed.claims[0].subject_id == "face:alice"
-    assert isinstance(out_delayed.claims[0].object_value, Mapping)
-    assert out_delayed.claims[0].object_value["name"] == "Alice"
-
-    # Out-of-window transcript + third-person mention produce empty output.
-    expired_tx = _transcript_claim(
-        claim_id="clm_old_tx",
-        span_id="span_t0",
-        text="I'm Alice.",
-        valid_from_ns=0,
-        valid_until_ns=2 * _NS,
-    )
-    third_person_tx = _transcript_claim(
-        claim_id="clm_3p_tx",
-        span_id="span_t3",
-        text="Alice called me at noon.",
-        valid_from_ns=100 * _NS,
-        valid_until_ns=102 * _NS,
-    )
-    pin_expired = PluginInput(
-        span_id="span_t3",
-        mono_window_ns=(100 * _NS, 102 * _NS),
-        wall_window_ns=(100 * _NS, 102 * _NS),
-        channel_slices={},
-        existing_claims=(expired_tx, third_person_tx),
-    )
-    assert validate_plugin_output(linker.process("seal_time", pin_expired), pin_expired).is_empty
 
 
 def test_mcp_capability_discovery_and_claimgraph_persistence_with_drift() -> None:
@@ -1837,7 +1276,7 @@ def test_mcp_capability_discovery_and_claimgraph_persistence_with_drift() -> Non
     assert descriptor.schema_hash
 
     discovery = MCPCapabilityDiscovery([descriptor])
-    existing = default_builtin_plugins()
+    existing = [p for p in default_builtin_plugins() if isinstance(p, OmniPlugin)]
     # Grounding/Identity have '*/*' but must NOT mask uncovered 'application/x-lidar';
     # 'image/jpeg' IS covered by FacePlugin/OCRPlugin.
     assert discovery.discover_for_media_types(["image/jpeg"], existing) == ()
@@ -1957,316 +1396,6 @@ def test_mcp_capability_discovery_and_claimgraph_persistence_with_drift() -> Non
     drifted_skill = next(c for c in out7.claims if c.kind == "skill_plan")
     assert isinstance(drifted_skill.object_value, Mapping)
     assert drifted_skill.object_value["supersedes_claim_ids"] == ("clm_skill_v1",)
-
-
-def test_cross_modal_identity_linker_candidate_span_dedup_occlusion_symmetric_and_discourse() -> (
-    None
-):
-    # 1. Candidate accumulation counts DISTINCT span_ids and only reason=='missing_mouth_telemetry'
-    linker_3 = CrossModalIdentityPlugin(min_candidate_hits=3)
-    same_span_dup_1 = ClaimView(
-        claim_id="clm_dup_1",
-        kind="candidate_link",
-        subject_id="face:one",
-        predicate="candidate_same_as",
-        object_value={"target": "voice:one", "reason": "missing_mouth_telemetry", "span_id": "sp1"},
-        plugin_id="sensemem.builtin.identity_linker",
-        plugin_version="1.0.0",
-        confidence=0.45,
-        evidence_refs=("sp1",),
-        valid_from_ns=0,
-        valid_until_ns=_NS,
-        known_at_ns=_NS,
-        status="active",
-        epoch=1,
-    )
-    same_span_dup_2 = ClaimView(
-        claim_id="clm_dup_2",
-        kind="candidate_link",
-        subject_id="face:one",
-        predicate="candidate_same_as",
-        object_value={"target": "voice:one", "reason": "missing_mouth_telemetry"},
-        plugin_id="sensemem.builtin.identity_linker",
-        plugin_version="1.0.0",
-        confidence=0.45,
-        evidence_refs=("sp1:cam0", "sp1"),
-        valid_from_ns=0,
-        valid_until_ns=_NS,
-        known_at_ns=_NS + 1,
-        status="active",
-        epoch=1,
-    )
-    pin_same_span_dups = PluginInput(
-        span_id="sp2",
-        mono_window_ns=(2 * _NS, 4 * _NS),
-        wall_window_ns=(2 * _NS, 4 * _NS),
-        channel_slices={},
-        existing_claims=(
-            same_span_dup_1,
-            same_span_dup_2,
-            _obs_claim(
-                claim_id="clm_f_sp2",
-                subject_id="face:one",
-                predicate="face_observed",
-                span_id="sp2",
-                mouth_activity=None,
-            ),
-            _obs_claim(
-                claim_id="clm_v_sp2",
-                subject_id="voice:one",
-                predicate="voice_observed",
-                span_id="sp2",
-            ),
-        ),
-    )
-    out_no_premature = validate_plugin_output(
-        linker_3.process("seal_time", pin_same_span_dups), pin_same_span_dups
-    )
-    assert len(out_no_premature.claims) == 1
-    assert out_no_premature.claims[0].predicate == "candidate_same_as"
-
-    # Non-missing_mouth_telemetry candidates (off_screen_voice, ambiguous_speaker, multiple_voices)
-    # must NEVER promote to same_as.
-    linker_2 = CrossModalIdentityPlugin(min_candidate_hits=2)
-    for bad_reason in ("off_screen_voice", "ambiguous_speaker", "multiple_voices"):
-        prior_non_promotable = ClaimView(
-            claim_id=f"clm_{bad_reason}",
-            kind="candidate_link",
-            subject_id="face:one",
-            predicate="candidate_same_as",
-            object_value={"target": "voice:one", "reason": bad_reason, "span_id": "sp_prev"},
-            plugin_id="sensemem.builtin.identity_linker",
-            plugin_version="1.0.0",
-            confidence=0.45,
-            evidence_refs=("sp_prev",),
-            valid_from_ns=0,
-            valid_until_ns=_NS,
-            known_at_ns=_NS,
-            status="active",
-            epoch=1,
-        )
-        pin_non_promotable = PluginInput(
-            span_id="sp_curr",
-            mono_window_ns=(2 * _NS, 4 * _NS),
-            wall_window_ns=(2 * _NS, 4 * _NS),
-            channel_slices={},
-            existing_claims=(
-                prior_non_promotable,
-                _obs_claim(
-                    claim_id="clm_f_np",
-                    subject_id="face:one",
-                    predicate="face_observed",
-                    span_id="sp_curr",
-                    mouth_activity=None,
-                ),
-                _obs_claim(
-                    claim_id="clm_v_np",
-                    subject_id="voice:one",
-                    predicate="voice_observed",
-                    span_id="sp_curr",
-                ),
-            ),
-        )
-        out_np = validate_plugin_output(
-            linker_2.process("seal_time", pin_non_promotable), pin_non_promotable
-        )
-        assert len(out_np.claims) == 1
-        assert out_np.claims[0].predicate == "candidate_same_as"
-
-    # 2. Multi-face with occluded second face (mouth_activity=None) emits candidate_same_as, not same_as
-    pin_occluded = PluginInput(
-        span_id="sp_occ",
-        mono_window_ns=(0, 2 * _NS),
-        wall_window_ns=(0, 2 * _NS),
-        channel_slices={},
-        existing_claims=(
-            _obs_claim(
-                claim_id="clm_f_vis",
-                subject_id="face:visible",
-                predicate="face_observed",
-                span_id="sp_occ",
-                mouth_activity=0.92,
-            ),
-            _obs_claim(
-                claim_id="clm_f_occ",
-                subject_id="face:occluded",
-                predicate="face_observed",
-                span_id="sp_occ",
-                mouth_activity=None,
-            ),
-            _obs_claim(
-                claim_id="clm_v_occ",
-                subject_id="voice:v_occ",
-                predicate="voice_observed",
-                span_id="sp_occ",
-            ),
-        ),
-    )
-    out_occ = validate_plugin_output(linker_2.process("seal_time", pin_occluded), pin_occluded)
-    assert len(out_occ.claims) == 2
-    assert all(c.predicate == "candidate_same_as" for c in out_occ.claims)
-    by_subj_occ = {c.subject_id: c for c in out_occ.claims}
-    assert isinstance(by_subj_occ["face:visible"].object_value, Mapping)
-    assert by_subj_occ["face:visible"].object_value["reason"] == "ambiguous_speaker"
-    assert isinstance(by_subj_occ["face:occluded"].object_value, Mapping)
-    assert "mouth_activity" not in by_subj_occ["face:occluded"].object_value
-
-    # 3. Symmetric contradiction detection (same face, different voice) + dependent label retraction
-    old_sa_face = ClaimView(
-        claim_id="clm_sa_old_face",
-        kind="identity_binding",
-        subject_id="face:alice",
-        predicate="same_as",
-        object_value={"target": "voice:old", "span_id": "sp_s1"},
-        plugin_id="sensemem.builtin.identity_linker",
-        plugin_version="1.0.0",
-        confidence=0.9,
-        evidence_refs=("sp_s1", "clm_f_s1", "clm_v_old"),
-        valid_from_ns=0,
-        valid_until_ns=_NS,
-        known_at_ns=_NS,
-        status="active",
-        epoch=1,
-    )
-    old_label_same_span = ClaimView(
-        claim_id="clm_lbl_same_span",
-        kind="entity_label",
-        subject_id="face:alice",
-        predicate="label",
-        object_value={"name": "WrongAlice", "discourse_role": "self_intro", "span_id": "sp_s1"},
-        plugin_id="sensemem.builtin.identity_linker",
-        plugin_version="1.0.0",
-        confidence=0.9,
-        evidence_refs=("sp_s1", "clm_tx_s1", "clm_f_s1", "clm_v_old"),
-        valid_from_ns=0,
-        valid_until_ns=_NS,
-        known_at_ns=_NS,
-        status="active",
-        epoch=1,
-    )
-    old_label_via_sa = ClaimView(
-        claim_id="clm_lbl_via_sa",
-        kind="entity_label",
-        subject_id="face:alice",
-        predicate="label",
-        object_value={"name": "AliasAlice", "discourse_role": "self_intro", "span_id": "sp_s2"},
-        plugin_id="sensemem.builtin.identity_linker",
-        plugin_version="1.0.0",
-        confidence=0.9,
-        evidence_refs=("sp_s2", "clm_tx_s2", "clm_v_old", "clm_sa_old_face"),
-        valid_from_ns=_NS,
-        valid_until_ns=2 * _NS,
-        known_at_ns=2 * _NS,
-        status="active",
-        epoch=1,
-    )
-    unrelated_direct_label = ClaimView(
-        claim_id="clm_lbl_direct_bob",
-        kind="entity_label",
-        subject_id="face:bob",
-        predicate="label",
-        object_value={"name": "Bob", "discourse_role": "direct_address", "span_id": "sp_s1"},
-        plugin_id="sensemem.builtin.identity_linker",
-        plugin_version="1.0.0",
-        confidence=0.9,
-        evidence_refs=("sp_s1", "clm_tx_s1", "clm_f_bob_s1"),
-        valid_from_ns=0,
-        valid_until_ns=_NS,
-        known_at_ns=_NS,
-        status="active",
-        epoch=1,
-    )
-    pin_sym = PluginInput(
-        span_id="sp_s3",
-        mono_window_ns=(5 * _NS, 7 * _NS),
-        wall_window_ns=(5 * _NS, 7 * _NS),
-        channel_slices={},
-        existing_claims=(
-            old_sa_face,
-            old_label_same_span,
-            old_label_via_sa,
-            unrelated_direct_label,
-            _obs_claim(
-                claim_id="clm_f_alice_new",
-                subject_id="face:alice",
-                predicate="face_observed",
-                span_id="sp_s3",
-                mouth_activity=0.91,
-            ),
-            _obs_claim(
-                claim_id="clm_v_new",
-                subject_id="voice:new",
-                predicate="voice_observed",
-                span_id="sp_s3",
-            ),
-        ),
-    )
-    out_sym = validate_plugin_output(linker_2.process("seal_time", pin_sym), pin_sym)
-    assert len(out_sym.claims) == 1
-    assert out_sym.claims[0].predicate == "same_as"
-    assert isinstance(out_sym.claims[0].object_value, Mapping)
-    assert set(out_sym.claims[0].object_value["supersedes_claim_ids"]) == {
-        "clm_sa_old_face",
-        "clm_lbl_same_span",
-        "clm_lbl_via_sa",
-    }
-
-    # Same-span entity_label on existing same_as includes same_as claim_id in depends_on
-    pin_dep = PluginInput(
-        span_id="sp_dep",
-        mono_window_ns=(0, 2 * _NS),
-        wall_window_ns=(0, 2 * _NS),
-        channel_slices={},
-        existing_claims=(
-            old_sa_face,
-            _obs_claim(
-                claim_id="clm_v_dep",
-                subject_id="voice:old",
-                predicate="voice_observed",
-                span_id="sp_dep",
-            ),
-            _transcript_claim(
-                claim_id="clm_tx_dep",
-                span_id="sp_dep",
-                text="Hey, Alice, I'm Alice.",
-                valid_from_ns=0,
-                valid_until_ns=2 * _NS,
-            ),
-        ),
-    )
-    out_dep = validate_plugin_output(linker_2.process("seal_time", pin_dep), pin_dep)
-    assert len(out_dep.claims) == 1
-    assert "clm_sa_old_face" in out_dep.claims[0].depends_on
-
-    # 4. Discourse extraction hardening: stopwords, reported/quoted speech, optional comma
-    from sensemem.builtin_plugins.identity_linker import _extract_discourse_names
-
-    assert (
-        _extract_discourse_names(
-            "I'm sorry. I'm fine. I'm good. I'm here. My name is not Bob. I'm back. I'm ready. I'm okay. I'm busy."
-        )
-        == []
-    )
-    assert (
-        _extract_discourse_names(
-            "我是学生\uff0c我是工程师\uff0c我是老师\uff0c我是医生\uff0c我是人类\uff0c我是助手\uff0c我是朋友\uff0c你好大家。"
-        )
-        == []
-    )
-    assert (
-        _extract_discourse_names(
-            "Bob said \"I'm Alice\". Carol told me I'm Dave. Eve asked, hey Frank. "
-            "Grace wrote: My name is Heidi. Ivan says I'm Judy. "
-            "张三说“我是李四”。他讲你好小红。她问我是王五。他写「我叫赵六」。"
-        )
-        == []
-    )
-    assert _extract_discourse_names("Hey, Alice! Hi, Bob. Hey, I'm Carol.") == [
-        ("Carol", "self_intro"),
-        ("Alice", "direct_address"),
-        ("Bob", "direct_address"),
-    ]
-    assert _extract_discourse_names("Bob said hello. I'm Alice.") == [("Alice", "self_intro")]
 
 
 def test_mcp_adapter_spoofing_invalidation_and_steady_drift() -> None:
@@ -2686,230 +1815,3 @@ def test_visual_surprise_hot_path_rolling_cache_and_bounds() -> None:
     assert roundtripped.manifest == plugin.manifest
     roundtripped.close()
     plugin.close()
-
-
-def test_cross_modal_identity_linker_contradiction_does_not_rebind_retracted_label() -> None:
-    linker = CrossModalIdentityPlugin(delayed_name_window_ns=30 * _NS)
-
-    # Adversarial scenario:
-    # Span 1: face_alice + voice_v1 + "Hi, my name is Alice" -> same_as(face_alice -> voice_v1) + label(face_alice -> "Alice")
-    # Span 2: face_bob + voice_v1 (no speech) -> supersedes face_alice's same_as & label, must NOT bind "Alice" onto face_bob!
-    sp1_face = _obs_claim(
-        claim_id="clm_sp1_f_alice",
-        subject_id="face_alice",
-        predicate="face_observed",
-        span_id="span_adv_1",
-        mouth_activity=0.92,
-    )
-    sp1_voice = _obs_claim(
-        claim_id="clm_sp1_v1",
-        subject_id="voice_v1",
-        predicate="voice_observed",
-        span_id="span_adv_1",
-    )
-    sp1_tx = _transcript_claim(
-        claim_id="clm_sp1_tx",
-        span_id="span_adv_1",
-        text="Hi, my name is Alice.",
-        valid_from_ns=0,
-        valid_until_ns=2 * _NS,
-    )
-    sp1_sa = ClaimView(
-        claim_id="clm_sp1_sa",
-        kind="identity_binding",
-        subject_id="face_alice",
-        predicate="same_as",
-        object_value={"target": "voice_v1", "span_id": "span_adv_1"},
-        plugin_id="sensemem.builtin.identity_linker",
-        plugin_version="1.0.0",
-        confidence=0.9,
-        evidence_refs=("span_adv_1", "clm_sp1_f_alice", "clm_sp1_v1"),
-        valid_from_ns=0,
-        valid_until_ns=2 * _NS,
-        known_at_ns=2 * _NS,
-        status="active",
-        epoch=1,
-    )
-    sp1_lbl = ClaimView(
-        claim_id="clm_sp1_lbl",
-        kind="entity_label",
-        subject_id="face_alice",
-        predicate="label",
-        object_value={"name": "Alice", "discourse_role": "self_intro", "span_id": "span_adv_1"},
-        plugin_id="sensemem.builtin.identity_linker",
-        plugin_version="1.0.0",
-        confidence=0.88,
-        evidence_refs=("span_adv_1", "clm_sp1_tx", "clm_sp1_f_alice", "clm_sp1_v1"),
-        valid_from_ns=0,
-        valid_until_ns=2 * _NS,
-        known_at_ns=2 * _NS,
-        status="active",
-        epoch=1,
-    )
-    sp2_face_bob = ClaimView(
-        claim_id="clm_sp2_f_bob",
-        kind="identity_binding",
-        subject_id="face_bob",
-        predicate="face_observed",
-        object_value={"entity_id": "face_bob", "mouth_activity": 0.91},
-        plugin_id="sensemem.builtin.face",
-        plugin_version="1.0.0",
-        confidence=0.92,
-        evidence_refs=("span_adv_2:cam0", "span_adv_2"),
-        valid_from_ns=5 * _NS,
-        valid_until_ns=7 * _NS,
-        known_at_ns=7 * _NS,
-        status="active",
-        epoch=2,
-    )
-    sp2_voice = ClaimView(
-        claim_id="clm_sp2_v1",
-        kind="identity_binding",
-        subject_id="voice_v1",
-        predicate="voice_observed",
-        object_value={"entity_id": "voice_v1"},
-        plugin_id="sensemem.builtin.voiceprint",
-        plugin_version="1.0.0",
-        confidence=0.91,
-        evidence_refs=("span_adv_2:mic0", "span_adv_2"),
-        valid_from_ns=5 * _NS,
-        valid_until_ns=7 * _NS,
-        known_at_ns=7 * _NS,
-        status="active",
-        epoch=2,
-    )
-    pin_adv_2 = PluginInput(
-        span_id="span_adv_2",
-        mono_window_ns=(5 * _NS, 7 * _NS),
-        wall_window_ns=(5 * _NS, 7 * _NS),
-        channel_slices={},
-        existing_claims=(
-            sp1_face,
-            sp1_voice,
-            sp1_tx,
-            sp1_sa,
-            sp1_lbl,
-            sp2_face_bob,
-            sp2_voice,
-        ),
-    )
-    out_adv_2 = validate_plugin_output(
-        linker.process("seal_time", pin_adv_2),
-        pin_adv_2,
-        plugin_id=linker.manifest.plugin_id,
-    )
-    assert len(out_adv_2.claims) == 1
-    assert out_adv_2.claims[0].predicate == "same_as"
-    assert out_adv_2.claims[0].subject_id == "face_bob"
-    assert isinstance(out_adv_2.claims[0].object_value, Mapping)
-    assert set(out_adv_2.claims[0].object_value["supersedes_claim_ids"]) == {
-        "clm_sp1_sa",
-        "clm_sp1_lbl",
-    }
-    assert not any(c.kind == "entity_label" or c.predicate == "label" for c in out_adv_2.claims)
-
-    # Benign delayed naming Direction A: face_lin + voice_lin in Span 1 -> "Hi, my name is Lin" in Span 2
-    lin_f1 = _obs_claim(
-        claim_id="clm_lin_f1",
-        subject_id="face_lin",
-        predicate="face_observed",
-        span_id="span_lin_1",
-        mouth_activity=0.9,
-    )
-    lin_v1 = _obs_claim(
-        claim_id="clm_lin_v1",
-        subject_id="voice_lin",
-        predicate="voice_observed",
-        span_id="span_lin_1",
-    )
-    lin_sa1 = ClaimView(
-        claim_id="clm_lin_sa1",
-        kind="identity_binding",
-        subject_id="face_lin",
-        predicate="same_as",
-        object_value={"target": "voice_lin", "span_id": "span_lin_1"},
-        plugin_id="sensemem.builtin.identity_linker",
-        plugin_version="1.0.0",
-        confidence=0.9,
-        evidence_refs=("span_lin_1", "clm_lin_f1", "clm_lin_v1"),
-        valid_from_ns=0,
-        valid_until_ns=2 * _NS,
-        known_at_ns=2 * _NS,
-        status="active",
-        epoch=1,
-    )
-    lin_tx2 = _transcript_claim(
-        claim_id="clm_lin_tx2",
-        span_id="span_lin_2",
-        text="Hi, my name is Lin.",
-        valid_from_ns=5 * _NS,
-        valid_until_ns=7 * _NS,
-    )
-    pin_dir_a = PluginInput(
-        span_id="span_lin_2",
-        mono_window_ns=(5 * _NS, 7 * _NS),
-        wall_window_ns=(5 * _NS, 7 * _NS),
-        channel_slices={},
-        existing_claims=(lin_f1, lin_v1, lin_sa1, lin_tx2),
-    )
-    out_dir_a = validate_plugin_output(linker.process("seal_time", pin_dir_a), pin_dir_a)
-    assert len(out_dir_a.claims) == 1
-    assert out_dir_a.claims[0].kind == "entity_label"
-    assert out_dir_a.claims[0].subject_id == "face_lin"
-    assert isinstance(out_dir_a.claims[0].object_value, Mapping)
-    assert out_dir_a.claims[0].object_value["name"] == "Lin"
-
-    # Benign delayed naming Direction B: "Hi, my name is Lin" in Span 1 (no faces) -> face_lin + voice_lin in Span 2
-    lin_tx1 = _transcript_claim(
-        claim_id="clm_lin_tx1",
-        span_id="span_lin_b1",
-        text="Hi, my name is Lin.",
-        valid_from_ns=0,
-        valid_until_ns=2 * _NS,
-    )
-    lin_f2 = ClaimView(
-        claim_id="clm_lin_f2",
-        kind="identity_binding",
-        subject_id="face_lin",
-        predicate="face_observed",
-        object_value={"entity_id": "face_lin", "mouth_activity": 0.9},
-        plugin_id="sensemem.builtin.face",
-        plugin_version="1.0.0",
-        confidence=0.92,
-        evidence_refs=("span_lin_b2:cam0", "span_lin_b2"),
-        valid_from_ns=5 * _NS,
-        valid_until_ns=7 * _NS,
-        known_at_ns=7 * _NS,
-        status="active",
-        epoch=2,
-    )
-    lin_v2 = ClaimView(
-        claim_id="clm_lin_v2",
-        kind="identity_binding",
-        subject_id="voice_lin",
-        predicate="voice_observed",
-        object_value={"entity_id": "voice_lin"},
-        plugin_id="sensemem.builtin.voiceprint",
-        plugin_version="1.0.0",
-        confidence=0.9,
-        evidence_refs=("span_lin_b2:mic0", "span_lin_b2"),
-        valid_from_ns=5 * _NS,
-        valid_until_ns=7 * _NS,
-        known_at_ns=7 * _NS,
-        status="active",
-        epoch=2,
-    )
-    pin_dir_b = PluginInput(
-        span_id="span_lin_b2",
-        mono_window_ns=(5 * _NS, 7 * _NS),
-        wall_window_ns=(5 * _NS, 7 * _NS),
-        channel_slices={},
-        existing_claims=(lin_tx1, lin_f2, lin_v2),
-    )
-    out_dir_b = validate_plugin_output(linker.process("seal_time", pin_dir_b), pin_dir_b)
-    by_pred_b = {c.predicate: c for c in out_dir_b.claims}
-    assert set(by_pred_b) == {"same_as", "label"}
-    assert by_pred_b["same_as"].subject_id == "face_lin"
-    assert by_pred_b["label"].subject_id == "face_lin"
-    assert isinstance(by_pred_b["label"].object_value, Mapping)
-    assert by_pred_b["label"].object_value["name"] == "Lin"

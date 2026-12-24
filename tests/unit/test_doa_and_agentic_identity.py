@@ -22,7 +22,7 @@ from sensemem.builtin_plugins.doa import (
 )
 from sensemem.builtin_plugins.face import FacePlugin
 from sensemem.builtin_plugins.voiceprint import VoiceprintPlugin, compute_voice_signature
-from sensemem.plugin_abi import AgentToolContext, MicArrayGeometry
+from sensemem.plugin_abi import AgentToolContext, MicArrayGeometry, StreamFrame
 
 
 def _speech_like_signal(
@@ -156,6 +156,18 @@ def test_agentic_identity_offscreen_isolation_and_reversible_rollback(tmp_path: 
             doa_sources=doa_alice,
         )
         ctx = AgentToolContext(memory=memory, stream_id="robot-s1")
+        memory.ingest_frame(
+            StreamFrame(
+                stream_id="robot-s1",
+                channel_id="mic.0",
+                mono_ns=0,
+                wall_utc_ns=1_700_000_000_000_000_000,
+                media_type="text/plain",
+                payload=b"alice speaking",
+            ),
+            auto_seal=False,
+        )
+        span = memory.seal_evidence_span("robot-s1", 0, 1_000_000_000, run_plugins=False)
         bind_res = id_plugin.invoke_tool(
             "identity_bind",
             {
@@ -163,6 +175,7 @@ def test_agentic_identity_offscreen_isolation_and_reversible_rollback(tmp_path: 
                 "voice_cluster_id": "voice_cluster_0",
                 "display_name": "WrongName",
                 "confidence": 0.92,
+                "evidence_span_id": span.span_id,
             },
             ctx,
         )
@@ -190,3 +203,118 @@ def test_agentic_identity_offscreen_isolation_and_reversible_rollback(tmp_path: 
         )
         assert len(active_labels) == 1
         assert active_labels[0].object_value == {"name": "Alice"}
+        # Paired same_as claim was linked via depends_on and retracted by BFS closure.
+        assert (
+            memory.query_claims(
+                kind="identity_binding", subject_id="voice_cluster_0", status="active"
+            )
+            == ()
+        )
+
+
+def test_doa_rejects_uncorrelated_noise_and_open_set_plugins_emit_azimuth_and_voice_clusters(
+    tmp_path: Path,
+) -> None:
+    import numpy as np
+
+    from sensemem.builtin_plugins.face import FacePlugin
+    from sensemem.builtin_plugins.voiceprint import VoiceprintPlugin
+    from sensemem.plugin_abi import ChannelSlice, PluginInput, StreamFrame
+
+    geometry = MicArrayGeometry.desktop_circular_4mic(radius_m=0.045, camera_fov_deg=90.0)
+    rng = np.random.default_rng(7)
+    noise = rng.normal(0.0, 0.05, size=(4000, 4)).astype(np.float32)
+    assert estimate_doa(noise, geometry) == ()
+
+    # Open-set FacePlugin clusters without pre-enrollment and computes visual_azimuth_deg.
+    face_plugin = FacePlugin(open_set_clustering=True, camera_fov_deg=90.0)
+    face_slice = ChannelSlice(
+        channel_id="face.detections",
+        media_type="sensor/face_detections",
+        mono_start_ns=0,
+        mono_end_ns=1_000_000_000,
+        wall_start_ns=0,
+        wall_end_ns=1_000_000_000,
+        rollup={
+            "detections": [
+                {
+                    "kind": "face",
+                    "embedding": [1.0, 0.0, 0.0, 0.0],
+                    "bbox": [0.78, 0.2, 0.14, 0.4],
+                    "confidence": 0.95,
+                }
+            ]
+        },
+    )
+    face_out = face_plugin.process(
+        "lazy_read_time",
+        PluginInput(
+            span_id="s1",
+            mono_window_ns=(0, 1_000_000_000),
+            wall_window_ns=(0, 1_000_000_000),
+            channel_slices={"face.detections": face_slice},
+            env_bucket="test",
+            existing_claims=(),
+        ),
+    )
+    from collections.abc import Mapping
+
+    assert len(face_out.claims) == 1
+    assert face_out.claims[0].subject_id == "face_cluster_0"
+    assert isinstance(face_out.claims[0].object_value, Mapping)
+    assert "visual_azimuth_deg" in face_out.claims[0].object_value
+
+    # Open-set VoiceprintPlugin clusters multichannel PCM without misclassifying as embeddings.
+    voice_plugin = VoiceprintPlugin(open_set_clustering=True)
+    t = np.arange(4000, dtype=np.float64) / 16000.0
+    mono = (0.2 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    mc = np.column_stack([mono, mono, mono, mono]).astype("<f4")
+    voice_slice = ChannelSlice(
+        channel_id="mic_array_pcm16k_f32",
+        media_type="audio/pcm",
+        mono_start_ns=0,
+        mono_end_ns=250_000_000,
+        wall_start_ns=0,
+        wall_end_ns=250_000_000,
+        sample_count=4000,
+        axis_count=4,
+        samples_bytes=mc.tobytes(),
+    )
+    voice_out = voice_plugin.process(
+        "lazy_read_time",
+        PluginInput(
+            span_id="s1",
+            mono_window_ns=(0, 250_000_000),
+            wall_window_ns=(0, 250_000_000),
+            channel_slices={"mic_array_pcm16k_f32": voice_slice},
+            env_bucket="test",
+            existing_claims=(),
+        ),
+    )
+    assert len(voice_out.claims) == 1
+    assert voice_out.claims[0].subject_id == "voice_cluster_0"
+
+    # Durable EvidenceAxis.load_window() preserves mic_geometry & head_yaw_deg.
+    with Memory(tmp_path / "durable_meta") as mem:
+        mem.ingest_frame(
+            StreamFrame(
+                stream_id="st",
+                channel_id="mic_array",
+                mono_ns=0,
+                mono_end_ns=250_000_000,
+                wall_utc_ns=100,
+                media_type="audio/pcm",
+                payload=mc.tobytes(),
+                sample_count=4000,
+                axis_count=4,
+                sample_rate_hz=16000.0,
+                metadata={"mic_geometry": geometry.to_metadata(), "head_yaw_deg": 15.0},
+            ),
+            auto_seal=False,
+        )
+        mem.seal_evidence_span("st", 0, 250_000_000, run_plugins=False)
+        loaded = mem.load_evidence_window("st", 0, 250_000_000)
+        rollup = loaded["mic_array"].rollup
+        assert isinstance(rollup, dict)
+        assert rollup.get("head_yaw_deg") == 15.0
+        assert isinstance(rollup.get("mic_geometry"), Mapping)

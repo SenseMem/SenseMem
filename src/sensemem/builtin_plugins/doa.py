@@ -7,7 +7,7 @@ write-path compute. Exposes `doa_localize` as an async agent-callable tool.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -174,7 +174,10 @@ def estimate_doa(
     for _ in range(max(1, max_sources)):
         peak_idx = int(np.argmax(remaining))
         peak_val = float(remaining[peak_idx])
-        if peak_val <= median_val + 0.5 * spread and estimates:
+        # Reject uncorrelated diffuse noise even before emitting the first peak.
+        if peak_val < 0.08 or peak_val <= median_val + 2.0 * spread:
+            break
+        if estimates and peak_val <= median_val + 2.5 * spread:
             break
         rel_az = float(azimuths[peak_idx])
         world_az = ((rel_az + head_yaw_deg + 180.0) % 360.0) - 180.0
@@ -194,9 +197,38 @@ def estimate_doa(
     return tuple(estimates)
 
 
+def _imu_yaw_from_slices(slices: Mapping[str, ChannelSlice]) -> float | None:
+    """Extract head yaw (deg) from a `sensor/imu` slice metadata or quaternion if present."""
+    for channel_id, sl in slices.items():
+        if "imu" not in channel_id.casefold() and not sl.media_type.startswith("sensor/imu"):
+            continue
+        meta = sl.rollup if isinstance(sl.rollup, Mapping) else {}
+        summary = meta.get("summary") if isinstance(meta.get("summary"), Mapping) else {}
+        for container in (meta, summary):
+            if not isinstance(container, Mapping):
+                continue
+            for key in ("head_yaw_deg", "yaw_deg"):
+                raw = container.get(key)
+                if isinstance(raw, int | float) and not isinstance(raw, bool):
+                    return float(raw)
+            quat = container.get("imu_quat")
+            if (
+                isinstance(quat, Sequence)
+                and not isinstance(quat, str | bytes)
+                and len(quat) == 4
+                and all(isinstance(v, int | float) and not isinstance(v, bool) for v in quat)
+            ):
+                w, x, y, z = (float(quat[0]), float(quat[1]), float(quat[2]), float(quat[3]))
+                siny_cosp = 2.0 * (w * z + x * y)
+                cosy_cosp = 1.0 - 2.0 * (y * y + z * z)
+                return math.degrees(math.atan2(siny_cosp, cosy_cosp))
+    return None
+
+
 def _extract_array_slice(
     slices: Mapping[str, ChannelSlice],
 ) -> tuple[NDArray[np.float32], MicArrayGeometry | None, float] | None:
+    imu_yaw = _imu_yaw_from_slices(slices)
     for sl in slices.values():
         if not sl.media_type.startswith("audio/") or sl.axis_count < 2 or not sl.samples_bytes:
             continue
@@ -213,14 +245,17 @@ def _extract_array_slice(
         geometry = (
             MicArrayGeometry.from_metadata(geom_raw) if isinstance(geom_raw, Mapping) else None
         )
-        yaw_raw = meta.get("head_yaw_deg", 0.0)
-        if not isinstance(yaw_raw, int | float) or isinstance(yaw_raw, bool):
-            yaw_raw = summary.get("head_yaw_deg", 0.0) if isinstance(summary, Mapping) else 0.0
-        yaw = (
-            float(yaw_raw)
-            if isinstance(yaw_raw, int | float) and not isinstance(yaw_raw, bool)
-            else 0.0
-        )
+        if imu_yaw is not None:
+            yaw = imu_yaw
+        else:
+            yaw_raw = meta.get("head_yaw_deg", 0.0)
+            if not isinstance(yaw_raw, int | float) or isinstance(yaw_raw, bool):
+                yaw_raw = summary.get("head_yaw_deg", 0.0) if isinstance(summary, Mapping) else 0.0
+            yaw = (
+                float(yaw_raw)
+                if isinstance(yaw_raw, int | float) and not isinstance(yaw_raw, bool)
+                else 0.0
+            )
         return arr, geometry, yaw
     return None
 
@@ -245,7 +280,7 @@ class DoAPlugin:
             capabilities=frozenset({"spatial.doa"}),
             accepted_media_types=frozenset({"audio/*"}),
             trigger_tiers=trigger_tiers,
-            isolation="inline",
+            isolation="thread",
             timeout_ms=500,
             max_concurrency=4,
             cost_units=0.5,

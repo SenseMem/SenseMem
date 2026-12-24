@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 import re
 import threading
@@ -10,7 +11,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import Literal, cast
 
 from sensemem._validation import nonempty_text, optional_text
 from sensemem.exceptions import ModelError, ValidationError
@@ -18,23 +19,28 @@ from sensemem.infrastructure.local.store.claim_graph import tokenize_unicode_tex
 from sensemem.infrastructure.local.zvec_index import IndexHit
 from sensemem.kernel.claim_graph import ClaimGraph
 from sensemem.kernel.evidence_axis import EvidenceAxis
-from sensemem.kernel.latent_cause import (
-    LatentCauseIndex,
-    ReinstatedItem,
-    linearize_by_cause_threads,
-)
+from sensemem.kernel.latent_cause import ReinstatedItem, linearize_by_cause_threads
 from sensemem.kernel.plugin_runtime import PluginRuntime
 from sensemem.kernel.runtime import Index
 from sensemem.kernel.salience_scheduler import SalienceBudgetScheduler
 from sensemem.plugin_abi import (
     AssociativeQuery,
     ClaimView,
+    ConsolidationIndex,
+    ConsolidationResult,
+    PluginExecutionResult,
     PluginManifest,
     ReadCandidate,
     ReadContext,
     ReadProposal,
     RecallHit,
     TriggerTier,
+)
+from sensemem.redaction import (
+    BIOMETRIC_FIELD_KEYS,
+    REDACTED_PERSON,
+    is_remote_plugin,
+    redact_biometric_text,
 )
 from sensemem.types import RetrievalMode
 
@@ -43,6 +49,7 @@ _SALIENCE_WEIGHT = 0.1
 _LEXICAL_RERANK_BONUS = 0.15
 _LEXICAL_ONLY_SCALE = 0.65
 _LEXICAL_FULL_COVERAGE_FLOOR = 0.75
+
 _BIOMETRIC_KINDS = frozenset({"identity_binding", "candidate_link", "entity_label"})
 _BIOMETRIC_PREDICATES = frozenset(
     {
@@ -58,73 +65,12 @@ _BIOMETRIC_PREDICATES = frozenset(
         "name",
     }
 )
-_BIOMETRIC_OBJECT_KEYS = frozenset(
-    {
-        "face_embedding",
-        "voice_embedding",
-        "speaker_embedding",
-        "embedding",
-        "f0_hz",
-        "pitch",
-        "biometrics",
-        "face_id",
-        "voice_id",
-        "identity_id",
-        "descriptor",
-    }
-)
-_BIOMETRIC_METADATA_KEYS = _BIOMETRIC_OBJECT_KEYS | frozenset(
-    {"label", "name", "speaker_name", "person_name"}
-)
-_BIOMETRIC_TEXT_RE = re.compile(
-    r"\b(?:f0_hz|f0|pitch|face_embedding|voice_embedding|speaker_embedding|embedding)\s*[=:]\s*\[?[^;,\]]+\]?",
-    re.IGNORECASE,
-)
-_BIOMETRIC_ENTITY_RE = re.compile(r"\b(?:face|voice|speaker|person)_[A-Za-z0-9_-]+\b")
-_REDACTED_PERSON = "[person_redacted]"
-
-
-def _is_remote_instance(current: object) -> bool:
-    cls = type(current)
-    if cls.__module__.startswith("sensemem.models.openai_") or cls.__name__.startswith("OpenAI"):
-        return True
-    if getattr(current, "is_remote", False) is True:
-        return True
-    base_url = getattr(current, "base_url", None)
-    if isinstance(base_url, str) and base_url.strip():
-        return True
-    sdk = getattr(current, "_sdk", None)
-    sdk_url = getattr(sdk, "base_url", None) if sdk is not None else None
-    return sdk_url is not None and bool(str(sdk_url).strip())
-
-
-def _wrapped_backends(current: object) -> list[object]:
-    children: list[object] = []
-    for attr in ("_backend", "_answerer", "backend", "_plugin"):
-        inner = getattr(current, attr, None)
-        if inner is not None:
-            children.append(inner)
-    for attr in ("_backends", "backends"):
-        inner_routes = getattr(current, attr, None)
-        if isinstance(inner_routes, Sequence) and not isinstance(inner_routes, str | bytes):
-            children.extend(inner_routes)
-    return children
+_BIOMETRIC_OBJECT_KEYS = BIOMETRIC_FIELD_KEYS
+_REDACTED_PERSON = REDACTED_PERSON
 
 
 def _looks_remote_backend(backend: object) -> bool:
-    if backend is None:
-        return False
-    seen: set[int] = set()
-    stack: list[object] = [backend]
-    while stack:
-        current = stack.pop()
-        if current is None or id(current) in seen:
-            continue
-        seen.add(id(current))
-        if _is_remote_instance(current):
-            return True
-        stack.extend(_wrapped_backends(current))
-    return False
+    return is_remote_plugin(backend)
 
 
 def _is_biometric_claim(claim: ClaimView) -> bool:
@@ -133,7 +79,7 @@ def _is_biometric_claim(claim: ClaimView) -> bool:
     if claim.subject_id.startswith(("face_", "voice_", "speaker_", "person_")):
         return True
     if isinstance(claim.object_value, Mapping):
-        return any(k in _BIOMETRIC_OBJECT_KEYS for k in claim.object_value)
+        return any(k.casefold() in _BIOMETRIC_OBJECT_KEYS for k in claim.object_value)
     return False
 
 
@@ -152,14 +98,9 @@ def _extract_alias_from_claim(claim: ClaimView) -> str | None:
 
 
 def _redact_biometric_text(text: str, aliases: Sequence[str]) -> str:
-    redacted = _BIOMETRIC_TEXT_RE.sub(_REDACTED_PERSON, text)
-    redacted = _BIOMETRIC_ENTITY_RE.sub(_REDACTED_PERSON, redacted)
-    for alias in sorted((a for a in aliases if len(a) >= 2), key=len, reverse=True):
-        pattern = re.compile(rf"(?<!\w){re.escape(alias)}(?!\w)")
-        redacted = pattern.sub(_REDACTED_PERSON, redacted)
-    # Collapse repeated semicolon/whitespace artifacts left after stripping.
-    cleaned = re.sub(r"\s{2,}", " ", redacted).strip()
-    return cleaned or _REDACTED_PERSON
+    cleaned = redact_biometric_text(text, aliases)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    return cleaned or REDACTED_PERSON
 
 
 def _claim_entity_targets(claim: ClaimView) -> tuple[str, ...]:
@@ -181,49 +122,87 @@ def _claim_mentions_span(claim: ClaimView, span_id: str) -> bool:
     )
 
 
-def _collect_linked_biometrics(
-    claim_graph: ClaimGraph,
+def _expand_entity_links(
+    link_claims: Sequence[ClaimView],
     span_id: str,
     entity_ids: set[str],
 ) -> bool:
     found = False
-    obs_preds = {"face_observed", "face_obs", "voice_observed", "voice_obs"}
-    obs_claims = [c for c in claim_graph.query_claims(status="active") if c.predicate in obs_preds]
-    for obs_claim in obs_claims:
-        if _claim_mentions_span(obs_claim, span_id) or obs_claim.subject_id in entity_ids:
-            found = True
-            entity_ids.add(obs_claim.subject_id)
-
-    link_claims = [
-        *claim_graph.query_claims(kind="identity_binding", status="active"),
-        *claim_graph.query_claims(kind="candidate_link", status="active"),
-    ]
     changed = True
     while changed:
         changed = False
         for link_claim in link_claims:
             targets = _claim_entity_targets(link_claim)
-            if (
+            if not (
                 _claim_mentions_span(link_claim, span_id)
                 or link_claim.subject_id in entity_ids
                 or any(target in entity_ids for target in targets)
             ):
-                found = True
-                for candidate in (link_claim.subject_id, *targets):
-                    if candidate not in entity_ids:
-                        entity_ids.add(candidate)
-                        changed = True
-
-    for obs_claim in obs_claims:
-        if obs_claim.subject_id in entity_ids:
+                continue
             found = True
+            for candidate in (link_claim.subject_id, *targets):
+                if candidate not in entity_ids:
+                    entity_ids.add(candidate)
+                    changed = True
     return found
+
+
+@dataclass(frozen=True, slots=True)
+class _IdentityLookupCache:
+    identity_claims: tuple[ClaimView, ...]
+    candidate_links: tuple[ClaimView, ...]
+    entity_labels: tuple[ClaimView, ...]
+
+
+def _build_identity_cache(claim_graph: ClaimGraph) -> _IdentityLookupCache:
+    return _IdentityLookupCache(
+        identity_claims=claim_graph.list_active_identity_claims(),
+        candidate_links=claim_graph.query_claims(kind="candidate_link", status="active"),
+        entity_labels=claim_graph.query_claims(kind="entity_label", status="active"),
+    )
+
+
+def _collect_linked_biometrics(
+    claim_graph: ClaimGraph,
+    span_id: str,
+    entity_ids: set[str],
+    identity_cache: _IdentityLookupCache | None = None,
+) -> bool:
+    obs_preds = {"face_observed", "face_obs", "voice_observed", "voice_obs"}
+    span_claims = claim_graph.query_claims(span_id=span_id, status="active")
+    id_claims = (
+        identity_cache.identity_claims
+        if identity_cache is not None
+        else claim_graph.list_active_identity_claims()
+    )
+    cand_links = (
+        identity_cache.candidate_links
+        if identity_cache is not None
+        else claim_graph.query_claims(kind="candidate_link", status="active")
+    )
+    dedup_obs = list(
+        {c.claim_id: c for c in (*span_claims, *id_claims) if c.predicate in obs_preds}.values()
+    )
+    found = False
+    for obs_claim in dedup_obs:
+        if _claim_mentions_span(obs_claim, span_id) or obs_claim.subject_id in entity_ids:
+            found = True
+            entity_ids.add(obs_claim.subject_id)
+
+    link_claims = [
+        *[c for c in id_claims if c.kind == "identity_binding"],
+        *cand_links,
+    ]
+    if _expand_entity_links(link_claims, span_id, entity_ids):
+        found = True
+    return found or any(obs_claim.subject_id in entity_ids for obs_claim in dedup_obs)
 
 
 def _collect_span_biometric_context(
     claim_graph: ClaimGraph,
     span_id: str,
     span_claims: Sequence[ClaimView] = (),
+    identity_cache: _IdentityLookupCache | None = None,
 ) -> tuple[bool, tuple[str, ...]]:
     direct_claims = (
         list(span_claims)
@@ -241,16 +220,15 @@ def _collect_span_biometric_context(
         entity_ids.update(_claim_entity_targets(claim))
         if alias := _extract_alias_from_claim(claim):
             aliases.append(alias)
-    if (
-        not has_biometric
-        and direct_claims
-        and all(c.kind == "memory_record" for c in direct_claims)
-    ):
-        return False, ()
-    if _collect_linked_biometrics(claim_graph, span_id, entity_ids):
+    if _collect_linked_biometrics(claim_graph, span_id, entity_ids, identity_cache):
         has_biometric = True
     if has_biometric:
-        for lbl_claim in claim_graph.query_claims(kind="entity_label", status="active"):
+        label_claims = (
+            identity_cache.entity_labels
+            if identity_cache is not None
+            else claim_graph.query_claims(kind="entity_label", status="active")
+        )
+        for lbl_claim in label_claims:
             if (lbl_claim.subject_id == span_id or lbl_claim.subject_id in entity_ids) and (
                 alias := _extract_alias_from_claim(lbl_claim)
             ):
@@ -284,7 +262,7 @@ class _MergedCandidate:
                     else self.dense_score
                 )
                 lexical_bonus = _LEXICAL_RERANK_BONUS * graph
-                semantic = base + (1.0 - base) * lexical_bonus
+                semantic = base + lexical_bonus
             else:
                 semantic = (
                     _LEXICAL_FULL_COVERAGE_FLOOR * graph
@@ -432,7 +410,7 @@ class _L0Entry:
 class RecallTelemetry:
     """Timing and anytime tier-stop telemetry captured for the most recent UnifiedRecall.search."""
 
-    stopped_at_tier: Literal["L0", "L1", "L2"]
+    stopped_at_tier: Literal["L0", "L1", "L2", "L3"]
     l0_hits: int
     total_ms: float
     stage_timings_ms: dict[str, float]
@@ -453,10 +431,11 @@ class UnifiedRecall:
         space_id: str | None = None,
         answer_fn: Callable[[str, tuple[RecallHit, ...]], str] | None = None,
         redact_biometrics_for_remote: bool = True,
-        latent_cause: LatentCauseIndex | None = None,
+        latent_cause: ConsolidationIndex | None = None,
         latent_cause_page_budget: int | None = None,
         latent_cause_thread_chronologically: bool = False,
         l0_capacity: int = 256,
+        zoom_fn: Callable[[str], Sequence[PluginExecutionResult]] | None = None,
     ) -> None:
         self._evidence_axis = evidence_axis
         self._claim_graph = claim_graph
@@ -470,10 +449,42 @@ class UnifiedRecall:
         self._latent_cause = latent_cause
         self._latent_cause_page_budget = latent_cause_page_budget
         self._latent_cause_thread_chronologically = bool(latent_cause_thread_chronologically)
+        self._zoom_fn = zoom_fn
+        self._zoom_accepts_timeout = False
+        if zoom_fn is not None:
+            try:
+                sig = inspect.signature(zoom_fn)
+                self._zoom_accepts_timeout = "timeout_ms" in sig.parameters or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                self._zoom_accepts_timeout = False
         self._l0_lock = threading.Lock()
         self._l0_capacity = max(16, l0_capacity)
         self._l0_entries: OrderedDict[str, _L0Entry] = OrderedDict()
+        self._l0_by_token: dict[str, set[str]] = {}
+        self._l0_by_entity: dict[str, set[str]] = {}
         self.last_search_telemetry: RecallTelemetry | None = None
+
+    def _remove_l0_indexes_locked(self, entry: _L0Entry) -> None:
+        for tok in entry.tokens:
+            bucket = self._l0_by_token.get(tok)
+            if bucket is not None:
+                bucket.discard(entry.span_id)
+                if not bucket:
+                    self._l0_by_token.pop(tok, None)
+        for ent in entry.entity_ids:
+            bucket = self._l0_by_entity.get(ent)
+            if bucket is not None:
+                bucket.discard(entry.span_id)
+                if not bucket:
+                    self._l0_by_entity.pop(ent, None)
+
+    def _add_l0_indexes_locked(self, entry: _L0Entry) -> None:
+        for tok in entry.tokens:
+            self._l0_by_token.setdefault(tok, set()).add(entry.span_id)
+        for ent in entry.entity_ids:
+            self._l0_by_entity.setdefault(ent, set()).add(entry.span_id)
 
     def record_l0_entry(
         self,
@@ -495,10 +506,27 @@ class UnifiedRecall:
             score_hint=max(0.0, min(1.0, float(score_hint))),
         )
         with self._l0_lock:
+            prev = self._l0_entries.get(clean_id)
+            if prev is not None:
+                self._remove_l0_indexes_locked(prev)
             self._l0_entries[clean_id] = entry
+            self._add_l0_indexes_locked(entry)
             self._l0_entries.move_to_end(clean_id)
             while len(self._l0_entries) > self._l0_capacity:
-                self._l0_entries.popitem(last=False)
+                _evicted_id, evicted = self._l0_entries.popitem(last=False)
+                self._remove_l0_indexes_locked(evicted)
+
+    def evict_l0_entry(self, span_id: str) -> bool:
+        """Remove one invalidated or deleted entry from the L0 working-memory LRU."""
+        clean_id = span_id.strip()
+        if not clean_id:
+            return False
+        with self._l0_lock:
+            evicted = self._l0_entries.pop(clean_id, None)
+            if evicted is None:
+                return False
+            self._remove_l0_indexes_locked(evicted)
+            return True
 
     def l0_entries(self) -> tuple[RecallHit, ...]:
         """Snapshot the current L0 working-memory roster newest-first."""
@@ -515,12 +543,31 @@ class UnifiedRecall:
             for entry in items
         )
 
-    def _search_l0(self, query: AssociativeQuery) -> tuple[RecallHit, ...]:
+    def _l0_candidate_entries(
+        self, q_tokens: frozenset[str], q_entities: frozenset[str]
+    ) -> list[_L0Entry]:
+        with self._l0_lock:
+            if not q_tokens and not q_entities:
+                return list(reversed(self._l0_entries.values()))
+            cand_ids: set[str] = set()
+            for tok in q_tokens:
+                cand_ids.update(self._l0_by_token.get(tok, ()))
+            for ent in q_entities:
+                cand_ids.update(self._l0_by_entity.get(ent, ()))
+            return [entry for sid, entry in reversed(self._l0_entries.items()) if sid in cand_ids]
+
+    def _search_l0(
+        self,
+        query: AssociativeQuery,
+        *,
+        candidate_filter: Callable[[RecallHit], bool] | None = None,
+        minimum_relevance: float = 0.0,
+    ) -> tuple[RecallHit, ...]:
         q_tokens = frozenset(tokenize_unicode_text(query.text))
         q_entities = query.entity_ids | query.co_present_entities
-        with self._l0_lock:
-            entries = list(reversed(self._l0_entries.values()))
+        entries = self._l0_candidate_entries(q_tokens, q_entities)
         scored: list[RecallHit] = []
+        hit_ids: list[str] = []
         for recency_rank, entry in enumerate(entries):
             tok_overlap = len(q_tokens & entry.tokens) if q_tokens else 0
             ent_overlap = len(q_entities & entry.entity_ids) if q_entities else 0
@@ -532,20 +579,29 @@ class UnifiedRecall:
             score = min(
                 1.0, max(0.1, 0.65 * cov + 0.30 * ent_cov + 0.1 * entry.score_hint + recency_bonus)
             )
+            if score < minimum_relevance:
+                continue
             axes: list[str] = ["l0"]
             if ent_overlap > 0:
                 axes.append("entity")
             if tok_overlap > 0:
                 axes.append("semantic")
-            scored.append(
-                RecallHit(
-                    span_id=entry.span_id,
-                    score=score,
-                    matched_axes=tuple(axes),
-                    evidence_refs=(entry.span_id,),
-                    summary=entry.summary,
-                )
+            hit = RecallHit(
+                span_id=entry.span_id,
+                score=score,
+                matched_axes=tuple(axes),
+                evidence_refs=(entry.span_id,),
+                summary=entry.summary,
             )
+            if candidate_filter is not None and not candidate_filter(hit):
+                continue
+            scored.append(hit)
+            hit_ids.append(entry.span_id)
+        if hit_ids:
+            with self._l0_lock:
+                for sid in hit_ids:
+                    if sid in self._l0_entries:
+                        self._l0_entries.move_to_end(sid)
         scored.sort(key=lambda h: (-h.score, h.span_id))
         return tuple(scored[: query.limit])
 
@@ -568,12 +624,33 @@ class UnifiedRecall:
         t0 = time.perf_counter()
         timings: dict[str, float] = {}
 
+        deadline_ns = (
+            None
+            if query.deadline_ms is None
+            else time.perf_counter_ns() + int(max(0.0, query.deadline_ms) * 1_000_000.0)
+        )
+        has_l0_unsupported_filter = bool(
+            query.place
+            or query.trajectory
+            or query.activity
+            or query.mono_from_ns is not None
+            or query.mono_until_ns is not None
+        )
+        can_use_l0 = not has_l0_unsupported_filter and retrieval_mode is not RetrievalMode.DENSE
         t_l0 = time.perf_counter()
-        l0_hits = self._search_l0(query)
+        l0_hits = (
+            self._search_l0(
+                query,
+                candidate_filter=candidate_filter,
+                minimum_relevance=minimum_relevance,
+            )
+            if can_use_l0
+            else ()
+        )
         timings["L0"] = round((time.perf_counter() - t_l0) * 1000.0, 3)
         elapsed_l0 = (time.perf_counter() - t0) * 1000.0
         if query.max_tier == "L0" or (
-            query.deadline_ms is not None and elapsed_l0 >= query.deadline_ms and l0_hits
+            deadline_ns is not None and time.perf_counter_ns() >= deadline_ns
         ):
             self.last_search_telemetry = RecallTelemetry(
                 stopped_at_tier="L0",
@@ -588,7 +665,7 @@ class UnifiedRecall:
         effective_embedding = (
             None
             if retrieval_mode is RetrievalMode.LEXICAL
-            else self._resolve_query_embedding(query, query_embedding)
+            else self._resolve_query_embedding(query, query_embedding, deadline_ns=deadline_ns)
         )
         recall_limit = max(query.limit * 4, 40)
 
@@ -605,9 +682,18 @@ class UnifiedRecall:
             summary_resolver=summary_resolver,
             minimum_relevance=minimum_relevance,
         )
+        if can_use_l0:
+            for l0_hit in l0_hits:
+                if l0_hit.span_id not in candidates:
+                    candidates[l0_hit.span_id] = _MergedCandidate(
+                        span_id=l0_hit.span_id,
+                        graph_score=l0_hit.score,
+                        matched_axes=l0_hit.matched_axes,
+                        evidence_refs=l0_hit.evidence_refs,
+                        summary=l0_hit.summary,
+                    )
         ordered = self._sort_candidates(candidates.values())
         timings["L1"] = round((time.perf_counter() - t_l1) * 1000.0, 3)
-        elapsed_l1 = (time.perf_counter() - t0) * 1000.0
 
         manifests = {m.plugin_id: m for m in self._plugin_runtime.list_plugins()}
         policy_ids = (
@@ -615,12 +701,17 @@ class UnifiedRecall:
             if explicit_policy is not None
             else [m.plugin_id for m in manifests.values() if m.role == "read_policy"]
         )
-        stopped_tier: Literal["L0", "L1", "L2"] = "L1"
-        budget_allows_l2 = query.max_tier == "L2" and (
-            query.deadline_ms is None or elapsed_l1 < query.deadline_ms
+        stopped_tier: Literal["L0", "L1", "L2", "L3"] = "L1"
+        budget_allows_l2 = query.max_tier in {"L2", "L3"} and (
+            deadline_ns is None or time.perf_counter_ns() < deadline_ns
         )
+        identity_cache: _IdentityLookupCache | None = None
         if budget_allows_l2 and policy_ids and (ordered or explicit_policy is not None):
             t_l2 = time.perf_counter()
+            if self._redact_biometrics_for_remote and any(
+                _looks_remote_backend(self._plugin_runtime.get_plugin(pid)) for pid in policy_ids
+            ):
+                identity_cache = _build_identity_cache(self._claim_graph)
             ordered = self._apply_read_policies(
                 query=query,
                 candidates=candidates,
@@ -634,11 +725,13 @@ class UnifiedRecall:
                 raise_reranker_errors=raise_reranker_errors,
                 rerank_span_factory=rerank_span_factory,
                 retrieval_mode=retrieval_mode,
+                deadline_ns=deadline_ns,
+                identity_cache=identity_cache,
             )
             timings["L2"] = round((time.perf_counter() - t_l2) * 1000.0, 3)
             stopped_tier = "L2"
 
-        hits = tuple(
+        merged_hits: list[RecallHit] = [
             RecallHit(
                 span_id=cand.span_id,
                 score=cand.effective_score,
@@ -646,8 +739,22 @@ class UnifiedRecall:
                 evidence_refs=cand.evidence_refs,
                 summary=cand.summary,
             )
-            for cand in ordered[: query.limit]
-        )
+            for cand in ordered
+        ]
+        merged_hits.sort(key=lambda h: (-h.score, h.span_id))
+
+        if (
+            query.max_tier == "L3"
+            and self._zoom_fn is not None
+            and (deadline_ns is None or time.perf_counter_ns() < deadline_ns)
+            and merged_hits
+        ):
+            t_l3 = time.perf_counter()
+            merged_hits = self._run_l3_zoom(merged_hits[: query.limit], query, deadline_ns)
+            timings["L3"] = round((time.perf_counter() - t_l3) * 1000.0, 3)
+            stopped_tier = "L3"
+
+        hits = tuple(merged_hits[: query.limit])
         self.last_search_telemetry = RecallTelemetry(
             stopped_at_tier=stopped_tier,
             l0_hits=len(l0_hits),
@@ -658,25 +765,64 @@ class UnifiedRecall:
             return self._linearize_hits(hits)
         return hits
 
+    def _run_l3_zoom(
+        self,
+        hits: Sequence[RecallHit],
+        query: AssociativeQuery,
+        deadline_ns: int | None,
+    ) -> list[RecallHit]:
+        del query
+        zoomed_hits: list[RecallHit] = []
+        for hit in hits:
+            rem_ms: float | None = None
+            if deadline_ns is not None:
+                rem_ms = (deadline_ns - time.perf_counter_ns()) / 1_000_000.0
+                if rem_ms <= 0.0:
+                    zoomed_hits.append(hit)
+                    continue
+            if self._zoom_fn is None or self._evidence_axis.get_span(hit.span_id) is None:
+                zoomed_hits.append(hit)
+                continue
+            if self._zoom_accepts_timeout and rem_ms is not None:
+                zoom_results = cast(Callable[..., Sequence[PluginExecutionResult]], self._zoom_fn)(
+                    hit.span_id, timeout_ms=max(1.0, rem_ms)
+                )
+            else:
+                zoom_results = self._zoom_fn(hit.span_id)
+            extra_texts = [
+                v.text.strip()
+                for zr in zoom_results
+                if zr.ok and zr.output is not None
+                for v in zr.output.derived_views
+                if v.text.strip()
+            ]
+            if extra_texts:
+                joined = " ".join(extra_texts[:2])
+                new_summary = f"{hit.summary}; {joined}".strip("; ") if hit.summary else joined
+                axes = hit.matched_axes if "l3" in hit.matched_axes else (*hit.matched_axes, "l3")
+                zoomed_hits.append(replace(hit, summary=new_summary, matched_axes=axes))
+            else:
+                zoomed_hits.append(hit)
+        return zoomed_hits
+
     def _collect_grounded_claims(
         self, hits: Sequence[RecallHit]
     ) -> tuple[list[RecallHit], dict[str, tuple[ClaimView, ...]]]:
         grounded_hits: list[RecallHit] = []
         claims_by_span: dict[str, tuple[ClaimView, ...]] = {}
-        identity_claims: tuple[ClaimView, ...] | None = None
         for hit in hits:
             active_claims = self._claim_graph.query_claims(subject_id=hit.span_id, status="active")
             if not active_claims:
-                if identity_claims is None:
-                    identity_claims = self._claim_graph.query_claims(
-                        kind="identity_binding", status="active"
-                    )
-                active_claims = tuple(
-                    claim
-                    for claim in identity_claims
-                    if self._claim_references_span(claim, hit.span_id)
-                )
+                active_claims = self._claim_graph.query_claims(span_id=hit.span_id, status="active")
             if not active_claims:
+                span = self._evidence_axis.get_span(hit.span_id)
+                has_raw_media = (span is not None and bool(span.blob_ids)) or any(
+                    ref != hit.span_id and not ref.startswith("span:") for ref in hit.evidence_refs
+                )
+                if not has_raw_media:
+                    continue
+                grounded_hits.append(hit)
+                claims_by_span[hit.span_id] = ()
                 continue
             grounded_hits.append(hit)
             claims_by_span[hit.span_id] = active_claims
@@ -684,23 +830,34 @@ class UnifiedRecall:
 
     def _redact_recall_hits_for_remote(
         self,
+        question: str,
         hits: tuple[RecallHit, ...],
         claims_by_span: Mapping[str, tuple[ClaimView, ...]],
-    ) -> tuple[RecallHit, ...]:
+        identity_cache: _IdentityLookupCache | None = None,
+    ) -> tuple[str, tuple[RecallHit, ...]]:
+        cache = (
+            identity_cache
+            if identity_cache is not None
+            else _build_identity_cache(self._claim_graph)
+        )
+        all_aliases: list[str] = []
         redacted: list[RecallHit] = []
         for hit in hits:
             span_claims = claims_by_span.get(hit.span_id, ())
             has_bio, aliases = _collect_span_biometric_context(
-                self._claim_graph, hit.span_id, span_claims
+                self._claim_graph, hit.span_id, span_claims, cache
             )
             if not has_bio:
                 redacted.append(hit)
                 continue
+            all_aliases.extend(aliases)
             non_bio_claims = tuple(c for c in span_claims if not _is_biometric_claim(c))
             base_summary = _summarize_claims(non_bio_claims) or hit.summary
             clean_summary = _redact_biometric_text(base_summary, aliases)
             redacted.append(replace(hit, summary=clean_summary))
-        return tuple(redacted)
+        unique_aliases = tuple(dict.fromkeys(all_aliases))
+        clean_question = _redact_biometric_text(question, unique_aliases)
+        return clean_question, tuple(redacted)
 
     def _generate_answer(
         self,
@@ -711,7 +868,13 @@ class UnifiedRecall:
     ) -> tuple[str, bool]:
         effective_answer_fn = answer_fn if answer_fn is not None else self._answer_fn
         if effective_answer_fn is not None:
-            raw = effective_answer_fn(question, final_hits)
+            if self._redact_biometrics_for_remote and _looks_remote_backend(effective_answer_fn):
+                fn_question, fn_hits = self._redact_recall_hits_for_remote(
+                    question, final_hits, claims_by_span
+                )
+            else:
+                fn_question, fn_hits = question, final_hits
+            raw = effective_answer_fn(fn_question, fn_hits)
             abstained = bool(getattr(raw, "abstained", False))
             raw_ans = getattr(raw, "answer", raw)
             return (raw_ans.strip() if isinstance(raw_ans, str) else ""), abstained
@@ -719,14 +882,15 @@ class UnifiedRecall:
         if gen_plugins:
             pid = gen_plugins[0].plugin_id
             gen_plugin = self._plugin_runtime.get_plugin(pid)
-            gen_hits = (
-                self._redact_recall_hits_for_remote(final_hits, claims_by_span)
-                if self._redact_biometrics_for_remote and _looks_remote_backend(gen_plugin)
-                else final_hits
-            )
+            if self._redact_biometrics_for_remote and _looks_remote_backend(gen_plugin):
+                gen_question, gen_hits = self._redact_recall_hits_for_remote(
+                    question, final_hits, claims_by_span
+                )
+            else:
+                gen_question, gen_hits = question, final_hits
             ok, gen_out, _res = self._plugin_runtime.invoke_generation(
                 pid,
-                question,
+                gen_question,
                 gen_hits,
             )
             if ok and gen_out is not None:
@@ -774,19 +938,34 @@ class UnifiedRecall:
         self,
         query: AssociativeQuery,
         query_embedding: Sequence[float] | None,
+        *,
+        deadline_ns: int | None = None,
     ) -> tuple[float, ...] | None:
         if query_embedding is not None:
             return _validate_embedding(query_embedding, "query_embedding")
         if query.embedding is not None:
             return query.embedding
-        if (
-            (self._zvec_index is not None or self._latent_cause is not None)
-            and self._embed_fn is not None
-            and query.text.strip()
-        ):
-            raw = self._embed_fn(query.text)
-            if raw:
-                return _validate_embedding(raw, "embed_fn output")
+        if (self._zvec_index is not None or self._latent_cause is not None) and query.text.strip():
+            if deadline_ns is not None:
+                rem_ms = (deadline_ns - time.perf_counter_ns()) / 1_000_000.0
+                if rem_ms <= 0.0:
+                    return None
+                embed_plugins = self._plugin_runtime.plugins_by_role("embedding")
+                if embed_plugins and "lazy_read_time" in embed_plugins[0].trigger_tiers:
+                    ok, vecs, _res = self._plugin_runtime.invoke_embedding(
+                        embed_plugins[0].plugin_id,
+                        (query.text,),
+                        task="query",
+                        tier="lazy_read_time",
+                        timeout_ms_override=max(1.0, rem_ms),
+                    )
+                    if ok and vecs:
+                        return _validate_embedding(vecs[0], "embedding plugin output")
+                    return None
+            if self._embed_fn is not None:
+                raw = self._embed_fn(query.text)
+                if raw:
+                    return _validate_embedding(raw, "embed_fn output")
         return None
 
     def _merge_dense_hits(
@@ -796,7 +975,7 @@ class UnifiedRecall:
         effective_embedding: tuple[float, ...],
         recall_limit: int,
     ) -> None:
-        dense_hits = self._search_dense(effective_embedding, limit=recall_limit)
+        dense_hits = self._search_dense(effective_embedding, limit=recall_limit, query=query)
         structured = _has_structured_filters(query)
         for dense_hit in dense_hits:
             span_id = self._resolve_dense_span_id(dense_hit.id, candidates)
@@ -824,7 +1003,11 @@ class UnifiedRecall:
     ) -> dict[str, _MergedCandidate]:
         candidates: dict[str, _MergedCandidate] = {}
         if retrieval_mode is not RetrievalMode.DENSE or _has_structured_filters(query):
-            graph_hits = self._claim_graph.recall(replace(query, limit=recall_limit))
+            graph_hits = self._claim_graph.recall(
+                replace(query, limit=recall_limit),
+                include_history=query.include_history,
+                valid_at_ns=query.valid_at_ns,
+            )
             for hit in graph_hits:
                 candidates[hit.span_id] = _MergedCandidate(
                     span_id=hit.span_id,
@@ -900,7 +1083,7 @@ class UnifiedRecall:
         hit_by_span = {hit.span_id: hit for hit in hits}
         reinstated: list[ReinstatedItem] = []
         for hit in hits:
-            cause_id = self._latent_cause.cause_of(f"{hit.span_id}:0")
+            cause_id = self._latent_cause.cause_of(hit.span_id)
             span = self._evidence_axis.get_span(hit.span_id)
             occurred_at_ns = span.wall_start_ns if span is not None else 0
             reinstated.append(
@@ -919,7 +1102,9 @@ class UnifiedRecall:
         embedding: Sequence[float],
         *,
         limit: int,
+        query: AssociativeQuery | None = None,
     ) -> tuple[IndexHit, ...]:
+        lc_hits: list[IndexHit] = []
         if self._latent_cause is not None:
             page_budget = (
                 self._latent_cause_page_budget
@@ -932,23 +1117,46 @@ class UnifiedRecall:
                 limit=limit,
                 thread_chronologically=False,
             )
-            return tuple(
-                IndexHit(
-                    id=item.item_id,
-                    relevance=max(0.0, min(1.0, item.score)),
-                    confidence=max(0.0, min(1.0, 0.5 * (1.0 + item.score))),
+            if isinstance(reinstatement, ConsolidationResult):
+                lc_hits = [
+                    IndexHit(
+                        id=item.item_id,
+                        relevance=max(0.0, min(1.0, item.score)),
+                        confidence=max(0.0, min(1.0, 0.5 * (1.0 + item.score))),
+                    )
+                    for item in reinstatement.items
+                ]
+        zvec_hits: tuple[IndexHit, ...] = ()
+        if self._zvec_index is not None:
+            place_id = query.place if query is not None else None
+            identity_id = (
+                next(iter(query.entity_ids))
+                if query is not None and len(query.entity_ids) == 1
+                else None
+            )
+            try:
+                zvec_hits = self._zvec_index.search(
+                    embedding,
+                    limit=limit,
+                    space_id=self._space_id,
+                    place_id=place_id,
+                    identity_id=identity_id,
                 )
-                for item in reinstatement.items
-            )
-        assert self._zvec_index is not None
-        try:
-            return self._zvec_index.search(
-                embedding,
-                limit=limit,
-                space_id=self._space_id,
-            )
-        except ValueError as error:
-            raise ValidationError(str(error)) from error
+            except ValueError as error:
+                raise ValidationError(str(error)) from error
+        if not lc_hits:
+            return zvec_hits
+        if not zvec_hits:
+            return tuple(lc_hits)
+        merged: dict[str, IndexHit] = {}
+        for hit in lc_hits:
+            merged[hit.id] = hit
+        for hit in zvec_hits:
+            prev = merged.get(hit.id)
+            if prev is None or hit.relevance > prev.relevance:
+                merged[hit.id] = hit
+        ordered = sorted(merged.values(), key=lambda h: (-h.relevance, h.id))
+        return tuple(ordered[:limit])
 
     def _resolve_dense_span_id(
         self,
@@ -1019,6 +1227,60 @@ class UnifiedRecall:
                     cand.summary = resolved_summary
             candidates[sid] = cand
 
+    def _redact_policy_inputs(
+        self,
+        policy_plugin: object,
+        query: AssociativeQuery,
+        current_order: list[_MergedCandidate],
+        identity_cache: _IdentityLookupCache | None = None,
+    ) -> tuple[AssociativeQuery, list[_MergedCandidate]]:
+        if not (self._redact_biometrics_for_remote and _looks_remote_backend(policy_plugin)):
+            return query, current_order
+        cache = (
+            identity_cache
+            if identity_cache is not None
+            else _build_identity_cache(self._claim_graph)
+        )
+        all_aliases: set[str] = set()
+        scrubbed: list[_MergedCandidate] = []
+        for cand in current_order:
+            _, aliases = _collect_span_biometric_context(
+                self._claim_graph, cand.span_id, identity_cache=cache
+            )
+            all_aliases.update(aliases)
+            scrubbed.append(replace(cand, summary=redact_biometric_text(cand.summary, aliases)))
+        policy_query = (
+            replace(query, text=redact_biometric_text(query.text, tuple(all_aliases)))
+            if query.text
+            else query
+        )
+        return policy_query, scrubbed
+
+    @staticmethod
+    def _maybe_raise_reranker_error(
+        res: PluginExecutionResult,
+        *,
+        is_reranker: bool,
+        raise_reranker_errors: bool,
+        timeout_override: float | None,
+    ) -> None:
+        if res.error_code == "timeout" and timeout_override is not None:
+            return
+        if not (
+            raise_reranker_errors
+            and is_reranker
+            and res.error_code in {"execution_failed", "invalid_output", "timeout"}
+        ):
+            return
+        detail = res.error_detail or ""
+        reason = "response_invalid" if "returned invalid scores" in detail else "model_failed"
+        msg = (
+            "reranking model returned invalid scores"
+            if reason == "response_invalid"
+            else "reranking model failed"
+        )
+        raise ModelError(msg, reason=reason, stage="reranking")
+
     def _apply_read_policies(
         self,
         *,
@@ -1034,39 +1296,52 @@ class UnifiedRecall:
         raise_reranker_errors: bool = False,
         rerank_span_factory: Callable[[int], AbstractContextManager[object]] | None = None,
         retrieval_mode: RetrievalMode = RetrievalMode.HYBRID,
+        deadline_ns: int | None = None,
+        identity_cache: _IdentityLookupCache | None = None,
     ) -> list[_MergedCandidate]:
         current_order = ordered
         for pid in policy_ids:
+            timeout_override: float | None = None
+            if deadline_ns is not None:
+                rem_ms = (deadline_ns - time.perf_counter_ns()) / 1_000_000.0
+                if rem_ms <= 0.0:
+                    break
+                timeout_override = max(1.0, rem_ms)
             manifest = manifests.get(pid)
+            is_reranker = manifest is not None and (
+                "reranking" in manifest.capabilities
+                or any(
+                    c.startswith(("read.rerank", "read_policy.rerank"))
+                    for c in manifest.capabilities
+                )
+            )
             tier: TriggerTier = (
                 _select_policy_tier(manifest) if manifest is not None else "lazy_read_time"
             )
-            context = _build_read_context(query, current_order)
+            policy_plugin = self._plugin_runtime.get_plugin(pid)
+            policy_query, policy_order = self._redact_policy_inputs(
+                policy_plugin, query, current_order, identity_cache=identity_cache
+            )
+            context = _build_read_context(policy_query, policy_order)
             span_ctx: AbstractContextManager[object] = nullcontext()
-            if pid == "sensemem.model.reranker" and rerank_span_factory is not None:
+            if is_reranker and rerank_span_factory is not None:
                 batch_count = sum(1 for cand in current_order if cand.summary.strip())
                 if batch_count > 1 and query.text.strip():
                     span_ctx = rerank_span_factory(batch_count)
             with span_ctx:
-                ok, proposal, res = self._plugin_runtime.invoke_read_policy(pid, context, tier=tier)
+                ok, proposal, res = self._plugin_runtime.invoke_read_policy(
+                    pid,
+                    context,
+                    tier=tier,
+                    timeout_ms_override=timeout_override,
+                )
             if not ok or proposal is None:
-                if (
-                    raise_reranker_errors
-                    and pid == "sensemem.model.reranker"
-                    and res.error_code in {"execution_failed", "invalid_output", "timeout"}
-                ):
-                    detail = res.error_detail or ""
-                    reason = (
-                        "response_invalid"
-                        if "returned invalid scores" in detail
-                        else "model_failed"
-                    )
-                    msg = (
-                        "reranking model returned invalid scores"
-                        if reason == "response_invalid"
-                        else "reranking model failed"
-                    )
-                    raise ModelError(msg, reason=reason, stage="reranking")
+                self._maybe_raise_reranker_error(
+                    res,
+                    is_reranker=is_reranker,
+                    raise_reranker_errors=raise_reranker_errors,
+                    timeout_override=timeout_override,
+                )
                 continue
             if (
                 proposal.expanded_query is not None

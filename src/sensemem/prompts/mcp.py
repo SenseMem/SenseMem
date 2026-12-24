@@ -129,13 +129,15 @@ LIST_MEMORIES_CURSOR_DESCRIPTION = (
 )
 
 QUERY_CLAIMS_DESCRIPTION = (
-    "Query provenanced claims in ClaimGraph filtered by kind, subject_id, plugin_id, or status."
+    "Query provenanced claims in ClaimGraph filtered by kind, subject_id, plugin_id, status, "
+    "span_id, or since_epoch."
 )
 CLAIM_KIND_DESCRIPTION = "Optional claim kind filter."
 CLAIM_SUBJECT_ID_DESCRIPTION = "Optional claim subject_id filter."
 CLAIM_PLUGIN_ID_DESCRIPTION = "Optional emitting plugin_id filter."
 CLAIM_STATUS_DESCRIPTION = (
-    "Optional claim status filter (`active`, `contested`, `retracted`, `plugin_revoked`)."
+    "Optional claim status filter (`active`, `contested`, `pending_confirmation`, `retracted`, "
+    "`plugin_revoked`)."
 )
 
 CLAIM_VIEW_DESCRIPTION = (
@@ -154,7 +156,8 @@ STATS_DESCRIPTION = (
 )
 
 ZOOM_EVIDENCE_SPAN_DESCRIPTION = (
-    "Run `lazy_read_time` plugins on a sealed EventSpan and reinforce span salience."
+    "Run `lazy_read_time` plugins on a sealed EventSpan and reinforce span salience. "
+    "Requires `write_operations=True`."
 )
 SPAN_ID_DESCRIPTION = "Identifier of the sealed EventSpan."
 PLUGIN_IDS_DESCRIPTION = "Optional list of `lazy_read_time` plugin IDs to invoke."
@@ -236,11 +239,11 @@ def server_instructions(
             " plugins with `zoom_evidence_span`, and answer grounded questions with `ask` or"
             " `ask_context`.",
             (
-                "This memory is read-only to you: adding, deleting, backfill, and retention stay"
-                " with the process that owns it."
+                "This memory is read-only to you: adding, deleting, backfill, retention, "
+                "answer writeback, and lazy zoom plugins stay with the process that owns it."
                 if not write_operations
                 else "remember, capture, delete_memory, step_backfill, apply_evidence_retention,"
-                " and boost_span_salience change durable state."
+                " zoom_evidence_span, and boost_span_salience change durable state."
             ),
             "Declared capabilities of this composition, the same JSON document GET /healthz"
             " serves. `operations` names the optional operations these backends can serve and"

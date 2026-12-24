@@ -67,7 +67,7 @@ Keep the injected owner in a `with Memory(...)` or `with Memory.from_config(...)
 
 `build_mcp_server` borrows `memory`; it neither opens nor closes it. The host must keep the owner alive for the server lifetime and close it during shutdown. Do not run another `Memory`, REST, or MCP owner against the same physical `data_dir`. Composition and process ownership are defined in [architecture](../architecture.md) and [configuration](../configuration.md).
 
-SenseMem adds no authentication to any MCP transport. Stdio inherits local process permissions; an SSE or streamable-HTTP host must add authentication, authorization, TLS, request limits, and rate limits. MCP error `subject` is unredacted and may contain an owner-local path. See [deployment](../deployment.md) for process and transport boundaries.
+SenseMem adds no authentication to any MCP transport. Stdio inherits local process permissions; an SSE or streamable-HTTP host must add authentication, authorization, TLS, request limits, and rate limits. MCP redacts error `subject` for `storage_error`, `index_unavailable`, and `internal_error` (`redact_private_subject=True`), matching the REST security contract. See [deployment](../deployment.md) for process and transport boundaries.
 
 ## Contract
 
@@ -81,15 +81,15 @@ Remote URLs, local paths, `file:` URLs, unknown nested fields, and `input_image.
 
 | Tool | Arguments and defaults | Structured result | Annotation |
 | --- | --- | --- | --- |
-| `search` | required `query`; `limit=10`; `memory_type=None`; `reference_at=None`; `occurred_from=None`; `occurred_until=None`; `scope=None`; `explain=False` | `SearchResponse` | read-only |
-| `search_context` | `text=""`; `mono_from_ns=None`; `mono_until_ns=None`; `place=None`; `trajectory=None`; `activity=None`; `co_present_entities=()`; `entity_ids=()`; `limit=10`; `read_policy_id=None` | `RecallHitListResponse` | read-only |
-| `associative_recall` | `text=""`; `mono_from_ns=None`; `mono_until_ns=None`; `place=None`; `trajectory=None`; `activity=None`; `co_present_entities=()`; `entity_ids=()`; `limit=10` | `RecallHitListResponse` | read-only |
-| `ask` | required `question`; `limit=5`; `memory_type=None`; `reference_at=None`; `scope=None`; `answer_policy="strict"`; `progressive_zoom=None` | `AnswerResponse` | write, not idempotent |
-| `ask_context` | required `question`; `limit=5`; `place=None`; `activity=None`; `entity_ids=()`; `read_policy_id=None` | `ContextAskResponse` | read-only |
-| `zoom_evidence_span` | required `span_id`; `plugin_ids=None` | `PluginExecutionListResponse` | write, not idempotent |
+| `search` | required `query`; `limit=10`; `memory_type=None`; `reference_at=None`; `occurred_from=None`; `occurred_until=None`; `scope=None`; `explain=False`; `max_tier="L2"`; `deadline_ms=None` | `SearchResponse` | read-only |
+| `search_context` | `text=""`; `mono_from_ns=None`; `mono_until_ns=None`; `place=None`; `trajectory=None`; `activity=None`; `co_present_entities=()`; `entity_ids=()`; `limit=10`; `read_policy_id=None`; `max_tier="L2"`; `deadline_ms=None`; `include_history=False`; `valid_at_ns=None` | `RecallHitListResponse` | read-only |
+| `associative_recall` | `text=""`; `mono_from_ns=None`; `mono_until_ns=None`; `place=None`; `trajectory=None`; `activity=None`; `co_present_entities=()`; `entity_ids=()`; `limit=10`; `max_tier="L2"`; `deadline_ms=None`; `include_history=False`; `valid_at_ns=None` | `RecallHitListResponse` | read-only |
+| `ask` | required `question`; `limit=5`; `memory_type=None`; `reference_at=None`; `scope=None`; `answer_policy="strict"`; `progressive_zoom=None`; `writeback=None`; `max_tier="L2"`; `deadline_ms=None` | `AnswerResponse` | write, not idempotent (read-only when `write_operations=False`) |
+| `ask_context` | required `question`; `limit=5`; `mono_from_ns=None`; `mono_until_ns=None`; `place=None`; `trajectory=None`; `activity=None`; `co_present_entities=()`; `entity_ids=()`; `read_policy_id=None`; `max_tier="L2"`; `deadline_ms=None`; `include_history=False`; `valid_at_ns=None` | `ContextAskResponse` | read-only |
+| `zoom_evidence_span` | required `span_id`; `plugin_ids=None` | `PluginExecutionListResponse` | write, not idempotent (rejected when `write_operations=False`) |
 | `get_memory` | required `memory_id` | `MemoryResponse` | read-only |
 | `list_memories` | `limit=100`; `cursor=None` | `PageResponse` | read-only |
-| `query_claims` | `kind=None`; `subject_id=None`; `plugin_id=None`; `status=None` | `ClaimListResponse` | read-only |
+| `query_claims` | `kind=None`; `subject_id=None`; `plugin_id=None`; `status=None`; `span_id=None`; `since_epoch=None` | `ClaimListResponse` | read-only |
 | `claim_view` | required `subject_id`; required `predicate` | `ClaimViewValueResponse` | read-only |
 | `entity_clusters` | none | `EntityClusterListResponse` | read-only |
 | `list_plugins` | none | `PluginManifestListResponse` | read-only |
@@ -103,9 +103,9 @@ Remote URLs, local paths, `file:` URLs, unknown nested fields, and `input_image.
 
 All timestamps must be timezone-aware. An event end requires a start and must be later than it.
 
-MCP tool calls have one finite response and therefore expose completion latency, not TTFT. The adapter emits a `sensemem.mcp.request` server span with the method, tool name, error status, and total server time. Use Python `ask_stream` or REST `POST /v1/ask/stream` when first-token delivery is part of the performance contract. Search event bounds are a half-open overlap filter; two bounds require `occurred_until > occurred_from`. `memory_type` is `semantic`, `episodic`, or `procedural`. `status` on `query_claims` is `active`, `contested`, `retracted`, or `plugin_revoked`. Pagination cursors are opaque and must be passed back unchanged.
+MCP tool calls have one finite response and therefore expose completion latency, not TTFT. The adapter emits a `sensemem.mcp.request` server span with the method, tool name, error status, and total server time. Use Python `ask_stream` or REST `POST /v1/ask/stream` when first-token delivery is part of the performance contract. Search event bounds are a half-open overlap filter; two bounds require `occurred_until > occurred_from`. `memory_type` is `semantic`, `episodic`, or `procedural`. `status` on `query_claims` is `active`, `contested`, `pending_confirmation`, `retracted`, or `plugin_revoked`. Pagination cursors are opaque and must be passed back unchanged.
 
-`remember` is content-addressed using content, source time, memory type, metadata, and context; retry the same request with all of those inputs unchanged. `capture` calls `add(..., defer=True)` to commit raw evidence and claims immediately without calling a model. `delete_memory` removes active claims and embeddings and reports whether an active record existed. `ask` and `zoom_evidence_span` carry non-idempotent write annotations because `ask` can trigger writeback/telemetry and `zoom_evidence_span` records access salience and derived claims. Every tool has `open_world_hint=false`. `ask` requires an answerer in the injected memory; without one it returns `model_error/backend_not_configured`.
+`remember` is content-addressed using content, source time, memory type, metadata, and context; retry the same request with all of those inputs unchanged. `capture` calls `add(..., defer=True)` to commit raw evidence and claims immediately without calling a model. `delete_memory` removes active claims and embeddings and reports whether an active record existed. In read-write mode (`write_operations=True`), `ask` and `zoom_evidence_span` carry non-idempotent write annotations because `ask` can trigger writeback/telemetry and `zoom_evidence_span` records access salience and derived claims. When `write_operations=False`, `ask` forces `writeback=False` and `zoom_evidence_span` rejects calls with `validation_error/input_invalid` so durable state is never mutated. Every tool has `open_world_hint=false`. `ask` requires an answerer in the injected memory; without one it returns `model_error/backend_not_configured`.
 
 Every tool and every tool argument carries a published description. Read those before guessing at coordinate frames, units, or media sources; they are part of the tool schema, not a separate guide.
 
@@ -122,7 +122,7 @@ Successful calls populate MCP `structuredContent` with the same fields as the [R
 - `EntityClusterListResponse`, `PluginManifestListResponse`, `StatsResponse`
 - `DeleteResponse`, `BackfillReportResponse`, `EvidenceRetentionResponse`, `SalienceSnapshotResponse`
 
-Successful result objects never serialize filesystem paths; error `subject` is the exception described above.
+Successful result objects never serialize filesystem paths, and error `subject` is redacted for `storage_error`, `index_unavailable`, and `internal_error`.
 
 ## Errors and limits
 
@@ -155,7 +155,7 @@ Stable SDK codes are `sensemem_error`, `validation_error`, `memory_not_found`, `
 
 An explicit model refusal is `model_error/model_refused` with `retryable=false`; the provider's refusal text is withheld. Temporary upstream failures use `provider_unavailable` with `retryable=true`, while exhausted credits and spend/usage limits use permanent `quota_exhausted`.
 
-Unlike unauthenticated REST, the MCP adapter retains `subject` for every SDK code to support owner diagnostics. That is safe only for trusted clients; a network host must protect or redact the error envelope at its outer boundary. Provider exceptions, credentials, and unexpected implementation details are still never serialized.
+Like unauthenticated REST, the MCP adapter sets `redact_private_subject=True` and withholds `subject` for `storage_error`, `index_unavailable`, and `internal_error` because it may name local server state or paths. Provider exceptions, credentials, and unexpected implementation details are never serialized.
 
 ### Operations without a tool
 
@@ -180,7 +180,7 @@ Tool calls share the directory's 32 request slots with REST, before framework wo
 | Bound | MCP value |
 | --- | --- |
 | Content parts | 1 through 16 |
-| One data-URL source string | 8,192 characters |
+| One data-URL source string | 11,184,940 characters (`4 * ((8 MiB + 2) // 3) + 128`) |
 | One decoded `file_data` value | 8 MiB |
 | Normalized text, including combined text parts | 65,536 characters |
 | Search, answer, or page `limit` | 1 through 100 |

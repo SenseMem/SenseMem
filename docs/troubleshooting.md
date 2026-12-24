@@ -42,7 +42,7 @@ The error is retryable because the current owner may exit. Python, CLI, and MCP 
 
 ### The schema is unsupported
 
-`reason="schema_unsupported"` means this SenseMem version cannot open the SQLite schema or required tables (`SCHEMA_VERSION = 31`, 17 required tables). Reopen with the matching runtime and replay sources into a fresh directory. Do not edit `state.sqlite3` or `PRAGMA user_version` by hand.
+`reason="schema_unsupported"` means this SenseMem version cannot open the SQLite schema or required tables (`SCHEMA_VERSION = 33`, 19 required tables). Reopen with the matching runtime and replay sources into a fresh directory. Do not edit `state.sqlite3` or `PRAGMA user_version` by hand.
 
 ### Store metadata mismatch
 

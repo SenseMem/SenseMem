@@ -23,7 +23,7 @@ from pydantic import (
 )
 from pydantic import ValidationError as PydanticValidationError
 
-from sensemem._validation import media_type as validate_av_media_type
+from sensemem._validation import open_media_type as validate_open_media_type
 from sensemem.content import AssetRef, Blob, ContentInput
 from sensemem.exceptions import ValidationError
 from sensemem.types import Modality
@@ -62,7 +62,10 @@ Filename = Annotated[
         pattern=r"^[^/\\\x00-\x1f\x7f]+$",
     ),
 ]
-Source = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=8_192)]
+_MAX_DATA_URL_LENGTH = 4 * ((MAX_INLINE_MEDIA_BYTES + 2) // 3) + 128
+Source = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=_MAX_DATA_URL_LENGTH)
+]
 # The numeric bounds the request and tool models share. strict=True keeps a float out of an
 # integer field, which JSON would otherwise round into a silently different request.
 Limit = Annotated[int, Field(strict=True, ge=1, le=100)]
@@ -87,7 +90,7 @@ class _DecodedMedia:
 
     @cached_property
     def blob(self) -> Blob:
-        validated = validate_av_media_type(self.media_type)
+        validated = validate_open_media_type(self.media_type)
         return Blob(data=self.data, media_type=validated, name=self.name)
 
 
@@ -131,12 +134,6 @@ class InputFile(StrictModel):
         if self._value is not None:
             return self
         _one_source(file_url=self.file_url, file_data=self.file_data, file_id=self.file_id)
-        if self.media_type is not None and self.media_type.split("/", 1)[0] not in {
-            "image",
-            "video",
-            "audio",
-        }:
-            raise ValueError("media_type must be image, video, or audio")
         if self.file_url is not None:
             embedded_type, data = _validate_data_url(self.file_url)
             if self.media_type is not None and not _media_type_matches(

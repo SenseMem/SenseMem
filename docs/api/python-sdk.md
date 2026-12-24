@@ -135,6 +135,6 @@ Provider refusals map to `model_refused` without exposing refusal text. Quota ex
 | Search/answer/list limit | 1–100 |
 | Add-many inputs | 1,024 |
 
-For the four-primitive microkernel (`EvidenceAxis`, `ClaimGraph`, `SalienceBudgetScheduler`, `PluginRuntime`) and the built-in `OmniPlugin` implementations (`FacePlugin`, `VoiceprintPlugin`, `ASRPlugin`, `OCRPlugin`, `GroundingPlugin`, `CrossModalIdentityPlugin`, `VisualSurprisePlugin`, and `MCPPluginAdapter`), see [python-memory](python-memory.md) and [architecture](../architecture.md).
+For the four-primitive microkernel (`EvidenceAxis`, `ClaimGraph`, `SalienceBudgetScheduler`, `PluginRuntime`) and the opt-in built-in plugins (`FacePlugin`, `VoiceprintPlugin`, `ASRPlugin`, `OCRPlugin`, `GroundingPlugin`, `DoAPlugin`, `AgenticIdentityPlugin`, `VisualSurprisePlugin`, and `MCPPluginAdapter`), see [python-memory](python-memory.md) and [architecture](../architecture.md).
 
 These are local ceilings; backend and REST/MCP limits may be narrower. One operation/process shares a 512 MiB materialization budget. Oversized input is invalid; contention raises retryable `capacity_exceeded`. [Runtime limits](../runtime-limits.md) defines worker, store, and connection admission and cancellation.

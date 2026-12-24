@@ -18,11 +18,12 @@ from multiprocessing.context import SpawnProcess
 from typing import TypeVar, cast
 
 from sensemem._validation import nonempty_text, positive_finite, positive_int
-from sensemem.exceptions import ValidationError
+from sensemem.exceptions import SenseMemError, ValidationError
 from sensemem.infrastructure.local.store.evidence_axis import EvidenceAxisStore
 from sensemem.plugin_abi import (
     DEFAULT_DEVICE_PROFILE,
     AgentToolContext,
+    AgentToolMemoryView,
     AgentToolPlugin,
     BreakerSnapshot,
     BreakerStatus,
@@ -56,6 +57,16 @@ _ItemT = TypeVar("_ItemT")
 _T = TypeVar("_T")
 
 
+def _sanitize_plugin_error(error: BaseException) -> str:
+    if isinstance(error, SenseMemError):
+        return f"{type(error).__name__}: {error}"
+    if isinstance(error, RuntimeError):
+        msg = str(error)
+        if msg.startswith(("embed_failed:", "generation_failed:")):
+            return msg
+    return f"{type(error).__name__}: plugin execution failed"
+
+
 def run_wave_tasks(
     items: Sequence[_ItemT],
     task: Callable[[_ItemT], _T],
@@ -75,6 +86,46 @@ def run_wave_tasks(
         return tuple(future.result() for future in futures)
 
 
+def _dispatch_worker_op(plugin: RuntimePlugin, message: tuple[object, ...]) -> object:
+    op = message[0]
+    if op == "stream":
+        _, tier, plugin_input = message
+        return cast(OmniPlugin, plugin).process(
+            cast(TriggerTier, tier), cast(PluginInput, plugin_input)
+        )
+    if op == "read_policy":
+        _, context = message
+        return cast(ReadPolicyPlugin, plugin).rank(cast(ReadContext, context))
+    if op == "embedding":
+        _, items, task = message
+        return cast(EmbeddingPlugin, plugin).embed(cast(Sequence[object], items), task=str(task))
+    if op == "generation":
+        _, prompt, hits, answer_policy = message
+        return cast(GenerationPlugin, plugin).generate(
+            prompt, cast(Sequence[object], hits), answer_policy=str(answer_policy)
+        )
+    if op == "agent_tool":
+        _, tool_name, arguments, ctx_data = message
+        ctx_map = cast(Mapping[str, object], ctx_data)
+        phase_val: ToolPhase = "speaking" if ctx_map.get("phase") == "speaking" else "listening"
+        raw_meta = ctx_map.get("metadata")
+        slim_ctx = AgentToolContext(
+            memory=None,
+            stream_id=str(ctx_map.get("stream_id", "")),
+            active_unit_index=cast(int | None, ctx_map.get("active_unit_index")),
+            phase=phase_val,
+            metadata=dict(raw_meta) if isinstance(raw_meta, Mapping) else {},
+        )
+        return cast(AgentToolPlugin, plugin).invoke_tool(
+            str(tool_name), cast(Mapping[str, object], arguments), slim_ctx
+        )
+    if op == "policy":
+        _, method_name, args, kwargs = message
+        target = getattr(plugin, str(method_name))
+        return target(*cast(tuple[object, ...], args), **cast(dict[str, object], kwargs))
+    raise ValidationError(f"unsupported worker op: {op!r}")
+
+
 def _plugin_worker_loop(conn: Connection, plugin: RuntimePlugin) -> None:
     """Top-level spawn worker loop for optional process-level fault recovery."""
     try:
@@ -86,27 +137,11 @@ def _plugin_worker_loop(conn: Connection, plugin: RuntimePlugin) -> None:
                 break
             if message is None:
                 break
-            op = message[0]
             try:
-                if op == "stream":
-                    _, tier, plugin_input = message
-                    output: object = cast(OmniPlugin, plugin).process(tier, plugin_input)
-                elif op == "read_policy":
-                    _, context = message
-                    output = cast(ReadPolicyPlugin, plugin).rank(context)
-                elif op == "embedding":
-                    _, items, task = message
-                    output = cast(EmbeddingPlugin, plugin).embed(items, task=task)
-                elif op == "generation":
-                    _, prompt, hits, answer_policy = message
-                    output = cast(GenerationPlugin, plugin).generate(
-                        prompt, hits, answer_policy=answer_policy
-                    )
-                else:
-                    raise ValidationError(f"unsupported worker op: {op!r}")
+                output = _dispatch_worker_op(plugin, message)
                 conn.send(("ok", output))
             except Exception as error:
-                conn.send(("error", f"{type(error).__name__}: {error}"))
+                conn.send(("error", _sanitize_plugin_error(error)))
     finally:
         with suppress(Exception):
             plugin.close()
@@ -213,6 +248,34 @@ class _CircuitBreaker:
         with self._lock:
             self._probe_in_flight = False
 
+    def reopen_probe(self) -> None:
+        """Return an aborted half-open probe to `open` without incrementing failures."""
+        with self._lock:
+            self._probe_in_flight = False
+            if self._state.state == "half_open":
+                next_state = BreakerSnapshot(
+                    plugin_id=self._plugin_id,
+                    state="open",
+                    consecutive_failures=self._state.consecutive_failures,
+                    opened_at_ns=self._state.opened_at_ns or time.time_ns(),
+                    total_calls=self._state.total_calls,
+                    total_timeouts=self._state.total_timeouts,
+                    latency_ewma_ms=self._state.latency_ewma_ms,
+                )
+                self._state = next_state
+                self._store.save_breaker(next_state)
+
+    def is_currently_open(self, now_ns: int | None = None) -> bool:
+        """Return True only when the breaker is open and its cooldown has not yet expired."""
+        ts = time.time_ns() if now_ns is None else now_ns
+        with self._lock:
+            if self._state.state != "open":
+                return False
+            opened = self._state.opened_at_ns
+            if opened is None or opened > ts:
+                return False
+            return (ts - opened) < self._cooldown_ns
+
     def record(
         self, *, ok: bool, timed_out: bool, elapsed_ms: float, now_ns: int
     ) -> BreakerSnapshot:
@@ -249,7 +312,7 @@ class _CircuitBreaker:
                 )
             self._state = next_state
             state_changed = next_state.state != prev_status
-            if state_changed:
+            if state_changed or not ok:
                 self._store.save_breaker(next_state)
             return next_state
 
@@ -403,15 +466,16 @@ class _ProcessExecutor:
         self._replenish_scheduled = True
         return self._replenish_pool
 
-    def _acquire_handle_locked(self) -> _WorkerHandle:
+    def _pop_existing_handle_locked(self) -> _WorkerHandle | None:
         if self._idle:
             handle = self._idle.popleft()
-        elif self._standby:
+            self._active.add(handle)
+            return handle
+        if self._standby:
             handle = self._standby.popleft()
-        else:
-            handle = _WorkerHandle(self._plugin)
-        self._active.add(handle)
-        return handle
+            self._active.add(handle)
+            return handle
+        return None
 
     def _release_handle(self, handle: _WorkerHandle, *, healthy: bool) -> None:
         close_after = False
@@ -434,28 +498,48 @@ class _ProcessExecutor:
                     self._replenish_scheduled = False
 
     def call(self, message: object, timeout_s: float) -> tuple[str, object, bool]:
+        deadline_ns = time.perf_counter_ns() + int(max(0.0, timeout_s) * 1_000_000_000)
         if not self._slots.acquire(timeout=timeout_s):
             return "timeout", "plugin process pool saturated", False
+        slot_remaining_s = (deadline_ns - time.perf_counter_ns()) / 1_000_000_000.0
         handle: _WorkerHandle | None = None
         healthy = False
         try:
+            if slot_remaining_s <= 0.0:
+                healthy = True
+                return "timeout", "plugin process pool saturated", False
             with self._lock:
                 if self._closed:
-                    self._slots.release()
                     return "unregistered", "plugin was unregistered", False
-                handle = self._acquire_handle_locked()
+                handle = self._pop_existing_handle_locked()
+            if handle is None:
+                # Spawn outside self._lock so cold starts never serialize other workers.
+                spawned = _WorkerHandle(self._plugin)
+                with self._lock:
+                    if self._closed:
+                        discard = True
+                    else:
+                        discard = False
+                        self._active.add(spawned)
+                        handle = spawned
+                if discard:
+                    spawned.close()
+                    return "unregistered", "plugin was unregistered", False
+            assert handle is not None
             try:
-                kind, payload, killed = handle.call(message, timeout_s)
+                kind, payload, killed = handle.call(message, slot_remaining_s)
             except (EOFError, BrokenPipeError, OSError, ValueError) as error:
                 handle.kill()
                 if self._closed:
                     return "unregistered", "plugin was unregistered", False
-                return "error", str(error), False
+                return "error", _sanitize_plugin_error(error), False
             healthy = not killed
             return kind, payload, killed
         finally:
             if handle is not None:
                 self._release_handle(handle, healthy=healthy)
+            else:
+                self._slots.release()
 
     def close(self) -> None:
         with self._lock:
@@ -574,14 +658,26 @@ class _RegisteredPlugin:
         breaker: _CircuitBreaker,
         isolation: IsolationMode,
         max_standby: int,
+        max_concurrency: int | None = None,
     ) -> None:
         self.plugin = plugin
         self.manifest = plugin.manifest
         self.breaker = breaker
         self._isolation: IsolationMode = isolation
+        self._effective_concurrency = max(
+            1,
+            min(self.manifest.max_concurrency, max_concurrency)
+            if max_concurrency is not None
+            else self.manifest.max_concurrency,
+        )
+        self._inline_semaphore: threading.BoundedSemaphore | None = (
+            threading.BoundedSemaphore(self._effective_concurrency)
+            if self._isolation == "inline"
+            else None
+        )
         self._pool: ThreadPoolExecutor | None = (
             ThreadPoolExecutor(
-                max_workers=self.manifest.max_concurrency,
+                max_workers=self._effective_concurrency,
                 thread_name_prefix=f"sensemem-{self.manifest.plugin_id}",
             )
             if self._isolation == "thread"
@@ -591,7 +687,7 @@ class _RegisteredPlugin:
             _ProcessExecutor(
                 plugin,
                 max_standby=max_standby,
-                max_concurrency=self.manifest.max_concurrency,
+                max_concurrency=self._effective_concurrency,
             )
             if self._isolation == "process"
             else None
@@ -603,15 +699,25 @@ class _RegisteredPlugin:
         with self._lifecycle_lock:
             return self._closed
 
-    def invoke(self, tier: TriggerTier, plugin_input: PluginInput) -> PluginExecutionResult:
+    def invoke(
+        self,
+        tier: TriggerTier,
+        plugin_input: PluginInput,
+        *,
+        timeout_ms_override: float | None = None,
+    ) -> PluginExecutionResult:
         stream_plugin = cast(OmniPlugin, self.plugin)
         _, _, result = self._run_isolated(
             tier=tier,
             inline_fn=lambda: stream_plugin.process(tier, plugin_input),
             worker_msg=("stream", tier, plugin_input),
             validator=lambda payload: validate_plugin_output(
-                payload, plugin_input, plugin_id=self.manifest.plugin_id
+                payload,
+                plugin_input,
+                plugin_id=self.manifest.plugin_id,
+                allowed_predicates=self.manifest.produces_predicates,
             ),
+            timeout_ms_override=timeout_ms_override,
         )
         return result
 
@@ -624,15 +730,54 @@ class _RegisteredPlugin:
         tier: TriggerTier = "lazy_read_time",
     ) -> tuple[bool, Mapping[str, object] | None, PluginExecutionResult]:
         tool_plugin = cast(AgentToolPlugin, self.plugin)
+        raw_mem = (
+            object.__getattribute__(context.memory, "_memory")
+            if isinstance(context.memory, AgentToolMemoryView)
+            else context.memory
+        )
+        bound_ctx = (
+            AgentToolContext(
+                memory=AgentToolMemoryView(
+                    raw_mem,
+                    caller_plugin_id=self.manifest.plugin_id,
+                    caller_plugin_version=self.manifest.version,
+                ),
+                stream_id=context.stream_id,
+                active_unit_index=context.active_unit_index,
+                span_lookup=context.span_lookup,
+                phase=context.phase,
+                metadata=context.metadata,
+                cancel_event=context.cancel_event,
+            )
+            if raw_mem is not None
+            else context
+        )
+        picklable_meta = {
+            k: v
+            for k, v in context.metadata.items()
+            if not callable(v)
+            and isinstance(v, str | int | float | bool | type(None) | list | dict)
+        }
+        ctx_data = {
+            "stream_id": context.stream_id,
+            "active_unit_index": context.active_unit_index,
+            "phase": context.phase,
+            "metadata": picklable_meta,
+        }
         return self._run_isolated(
             tier=tier,
-            inline_fn=lambda: tool_plugin.invoke_tool(tool_name, arguments, context),
-            worker_msg=("agent_tool", tool_name, dict(arguments)),
+            inline_fn=lambda: tool_plugin.invoke_tool(tool_name, arguments, bound_ctx),
+            worker_msg=("agent_tool", tool_name, dict(arguments), ctx_data),
             validator=_validate_tool_output,
+            cancel_event=context.cancel_event,
         )
 
     def invoke_read_policy(
-        self, context: ReadContext, *, tier: TriggerTier = "lazy_read_time"
+        self,
+        context: ReadContext,
+        *,
+        tier: TriggerTier = "lazy_read_time",
+        timeout_ms_override: float | None = None,
     ) -> tuple[bool, ReadProposal | None, PluginExecutionResult]:
         policy_plugin = cast(ReadPolicyPlugin, self.plugin)
         return self._run_isolated(
@@ -640,6 +785,7 @@ class _RegisteredPlugin:
             inline_fn=lambda: policy_plugin.rank(context),
             worker_msg=("read_policy", context),
             validator=lambda payload: _validate_read_proposal(payload, context),
+            timeout_ms_override=timeout_ms_override,
         )
 
     def invoke_embedding(
@@ -648,6 +794,7 @@ class _RegisteredPlugin:
         *,
         task: str = "document",
         tier: TriggerTier = "hot_path",
+        timeout_ms_override: float | None = None,
     ) -> tuple[bool, tuple[tuple[float, ...], ...] | None, PluginExecutionResult]:
         embed_plugin = cast(EmbeddingPlugin, self.plugin)
         return self._run_isolated(
@@ -655,6 +802,7 @@ class _RegisteredPlugin:
             inline_fn=lambda: embed_plugin.embed(items, task=task),
             worker_msg=("embedding", items, task),
             validator=lambda payload: _validate_embedding_output(payload, len(items)),
+            timeout_ms_override=timeout_ms_override,
         )
 
     def invoke_generation(
@@ -680,6 +828,8 @@ class _RegisteredPlugin:
         inline_fn: Callable[[], object],
         worker_msg: object,
         validator: Callable[[object], _T],
+        timeout_ms_override: float | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> tuple[bool, _T | None, PluginExecutionResult]:
         if self._is_closed():
             return False, None, self._unregistered_result(tier)
@@ -706,6 +856,8 @@ class _RegisteredPlugin:
             kind, payload, killed = self._dispatch_call(
                 inline_fn=inline_fn,
                 worker_msg=worker_msg,
+                timeout_ms_override=timeout_ms_override,
+                cancel_event=cancel_event,
             )
         except BaseException:
             self.breaker.release_probe()
@@ -714,6 +866,9 @@ class _RegisteredPlugin:
         if kind == "unregistered":
             self.breaker.release_probe()
             return False, None, self._unregistered_result(tier, elapsed_ms=elapsed_ms)
+        tight_caller_budget = (
+            timeout_ms_override is not None and timeout_ms_override < self.manifest.timeout_ms
+        )
         return self._finalize_value(
             tier=tier,
             kind=kind,
@@ -721,6 +876,7 @@ class _RegisteredPlugin:
             killed=killed,
             elapsed_ms=elapsed_ms,
             validator=validator,
+            skip_breaker_on_timeout=tight_caller_budget,
         )
 
     def _unregistered_result(
@@ -738,17 +894,42 @@ class _RegisteredPlugin:
             breaker_state=self.breaker.snapshot().state,
         )
 
-    def _dispatch_call(
-        self, *, inline_fn: Callable[[], object], worker_msg: object
+    def _dispatch_inline(
+        self, inline_fn: Callable[[], object], timeout_s: float
     ) -> tuple[str, object, bool]:
-        timeout_s = self.manifest.timeout_ms / 1_000.0
+        if self._is_closed():
+            return "unregistered", "plugin was unregistered", False
+        deadline_ns = time.perf_counter_ns() + int(max(0.0, timeout_s) * 1_000_000_000)
+        sem = self._inline_semaphore
+        if sem is not None and not sem.acquire(timeout=timeout_s):
+            return "timeout", "inline plugin concurrency limit reached", False
+        try:
+            result = inline_fn()
+            if time.perf_counter_ns() > deadline_ns:
+                return "timeout", "inline plugin exceeded timeout budget", False
+            return "ok", result, False
+        except Exception as error:
+            return "error", _sanitize_plugin_error(error), False
+        finally:
+            if sem is not None:
+                sem.release()
+
+    def _dispatch_call(
+        self,
+        *,
+        inline_fn: Callable[[], object],
+        worker_msg: object,
+        timeout_ms_override: float | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[str, object, bool]:
+        effective_ms = (
+            float(self.manifest.timeout_ms)
+            if timeout_ms_override is None
+            else max(1.0, min(float(self.manifest.timeout_ms), float(timeout_ms_override)))
+        )
+        timeout_s = effective_ms / 1_000.0
         if self._isolation == "inline":
-            if self._is_closed():
-                return "unregistered", "plugin was unregistered", False
-            try:
-                return "ok", inline_fn(), False
-            except Exception as error:
-                return "error", f"{type(error).__name__}: {error}", False
+            return self._dispatch_inline(inline_fn, timeout_s)
         if self._isolation == "thread":
             with self._lifecycle_lock:
                 if self._closed or self._pool is None:
@@ -762,6 +943,9 @@ class _RegisteredPlugin:
             except CancelledError:
                 return "unregistered", "plugin was unregistered", False
             except TimeoutError:
+                if cancel_event is not None:
+                    cancel_event.set()
+                future.cancel()
                 return "timeout", "plugin thread timed out", False
             except Exception as error:
                 return "error", f"{type(error).__name__}: {error}", False
@@ -777,13 +961,19 @@ class _RegisteredPlugin:
         killed: bool,
         elapsed_ms: float,
         validator: Callable[[object], _T],
+        skip_breaker_on_timeout: bool = False,
     ) -> tuple[bool, _T | None, PluginExecutionResult]:
         now_ns = time.time_ns()
         if kind != "ok":
             timed_out = kind == "timeout"
-            snap = self.breaker.record(
-                ok=False, timed_out=timed_out, elapsed_ms=elapsed_ms, now_ns=now_ns
-            )
+            if timed_out and skip_breaker_on_timeout:
+                self.breaker.reopen_probe()
+                breaker_state = self.breaker.snapshot().state
+            else:
+                snap = self.breaker.record(
+                    ok=False, timed_out=timed_out, elapsed_ms=elapsed_ms, now_ns=now_ns
+                )
+                breaker_state = snap.state
             return (
                 False,
                 None,
@@ -796,7 +986,7 @@ class _RegisteredPlugin:
                     error_code="timeout" if timed_out else "execution_failed",
                     error_detail=str(payload),
                     elapsed_ms=elapsed_ms,
-                    breaker_state=snap.state,
+                    breaker_state=breaker_state,
                     killed_on_timeout=killed,
                 ),
             )
@@ -873,6 +1063,28 @@ class PluginRuntime:
         self._cooldown_ns = round(cooldown_seconds * 1_000_000_000)
         self._lock = threading.RLock()
         self._plugins: dict[str, _RegisteredPlugin] = {}
+        self._change_listeners: list[Callable[[str, PluginManifest | None], None]] = []
+
+    def add_change_listener(self, listener: Callable[[str, PluginManifest | None], None]) -> None:
+        """Subscribe to plugin registration (`manifest`) and removal (`None`) notifications."""
+        with self._lock:
+            if listener not in self._change_listeners:
+                self._change_listeners.append(listener)
+
+    def remove_change_listener(
+        self, listener: Callable[[str, PluginManifest | None], None]
+    ) -> None:
+        """Unsubscribe a previously registered plugin change listener."""
+        with self._lock:
+            if listener in self._change_listeners:
+                self._change_listeners.remove(listener)
+
+    def _notify_listeners(self, plugin_id: str, manifest: PluginManifest | None) -> None:
+        with self._lock:
+            listeners = tuple(self._change_listeners)
+        for listener in listeners:
+            with suppress(Exception):
+                listener(plugin_id, manifest)
 
     @property
     def profile(self) -> DeviceProfileConfig:
@@ -929,7 +1141,12 @@ class PluginRuntime:
         manifest: PluginManifest,
         *,
         replace: bool = False,
+        internal: bool = False,
     ) -> PluginManifest:
+        if not internal and manifest.plugin_id.startswith(("sensemem.sdk.", "sensemem.system.")):
+            raise ValidationError(
+                f"plugin_id {manifest.plugin_id!r} uses a reserved kernel namespace"
+            )
         previous: _RegisteredPlugin | None = None
         with self._lock:
             existing = self._plugins.get(manifest.plugin_id)
@@ -946,29 +1163,22 @@ class PluginRuntime:
                 failure_threshold=self._failure_threshold,
                 cooldown_ns=self._cooldown_ns,
             )
-            standby = (
-                min(manifest.max_standby, self._profile.max_standby)
-                if manifest.max_standby > 0
-                else self._profile.max_standby
-            )
+            standby = min(manifest.max_standby, self._profile.max_standby)
             effective_isolation: IsolationMode = manifest.isolation
-            if (
-                self._profile.profile == "glasses"
-                and self._profile.default_isolation == "thread"
-                and self._profile.max_standby == 0
-                and manifest.isolation == "process"
-            ):
+            if self._profile.profile == "glasses" and manifest.isolation == "process":
                 effective_isolation = self._profile.default_isolation
             new_entry = _RegisteredPlugin(
                 plugin=plugin,
                 breaker=breaker,
                 isolation=effective_isolation,
                 max_standby=standby,
+                max_concurrency=self._profile.max_concurrency,
             )
             previous = self._plugins.pop(manifest.plugin_id, None)
             self._plugins[manifest.plugin_id] = new_entry
         if previous is not None:
             previous.close()
+        self._notify_listeners(manifest.plugin_id, manifest)
         return manifest
 
     def unregister_plugin(self, plugin_id: str) -> bool:
@@ -979,6 +1189,7 @@ class PluginRuntime:
         if entry is None:
             return False
         entry.close()
+        self._notify_listeners(pid, None)
         return True
 
     def list_plugins(self) -> tuple[PluginManifest, ...]:
@@ -1018,19 +1229,87 @@ class PluginRuntime:
             ]
         return matched[-1] if matched else None
 
+    def plugins_by_capability(self, capability: str) -> tuple[PluginManifest, ...]:
+        """Return manifests for all currently registered plugins declaring ``capability``."""
+        cap = nonempty_text(capability, "capability")
+        with self._lock:
+            return tuple(
+                entry.manifest
+                for entry in self._plugins.values()
+                if cap in entry.manifest.capabilities
+            )
+
+    def invoke_policy(
+        self,
+        policy_kind: PolicyKind,
+        call: Callable[[PolicyPlugin], object],
+        *,
+        tier: TriggerTier = "hot_path",
+        method_name: str | None = None,
+        args: tuple[object, ...] = (),
+        kwargs: Mapping[str, object] | None = None,
+        validator: Callable[[object], object] | None = None,
+        timeout_ms_override: float | None = None,
+    ) -> tuple[bool, object | None, PluginExecutionResult | None]:
+        """Execute the active PolicyPlugin for ``policy_kind`` through breaker & telemetry."""
+        with self._lock:
+            matched = [
+                entry
+                for entry in self._plugins.values()
+                if entry.manifest.role == "policy"
+                and entry.manifest.policy_kind == policy_kind
+                and isinstance(entry.plugin, PolicyPlugin)
+            ]
+        if not matched:
+            return False, None, None
+        entry = matched[-1]
+        policy = cast(PolicyPlugin, entry.plugin)
+        if entry._isolation == "process" and method_name is None:
+            return (
+                False,
+                None,
+                PluginExecutionResult(
+                    plugin_id=entry.manifest.plugin_id,
+                    version=entry.manifest.version,
+                    tier=tier,
+                    ok=False,
+                    output=None,
+                    error_code="invalid_input",
+                    error_detail="method_name is required for process-isolated policy plugins",
+                    breaker_state=entry.breaker.snapshot().state,
+                ),
+            )
+        worker_msg = (
+            ("policy", method_name, args, dict(kwargs or {}))
+            if method_name is not None
+            else ("policy", policy_kind, args, dict(kwargs or {}))
+        )
+        ok, value, res = entry._run_isolated(
+            tier=tier,
+            inline_fn=lambda: call(policy),
+            worker_msg=worker_msg,
+            validator=(lambda v: v) if validator is None else validator,
+            timeout_ms_override=timeout_ms_override,
+        )
+        return ok, value, res
+
     def list_tool_specs(
         self,
         *,
         active_media_types: frozenset[str] | None = None,
         phase: ToolPhase | None = None,
+        skip_open_breakers: bool = True,
     ) -> tuple[tuple[PluginManifest, ToolSpec], ...]:
         """Return `(manifest, ToolSpec)` pairs across all registered agent-callable plugins."""
         with self._lock:
             entries = tuple(self._plugins.values())
         projected: list[tuple[PluginManifest, ToolSpec]] = []
+        now_ns = time.time_ns()
         for entry in entries:
+            if skip_open_breakers and entry.breaker.is_currently_open(now_ns):
+                continue
             manifest = entry.manifest
-            if not manifest.tool_specs:
+            if not manifest.tool_specs or not isinstance(entry.plugin, AgentToolPlugin):
                 continue
             if active_media_types and not any(
                 manifest.accepts_media_type(mt) for mt in active_media_types
@@ -1085,6 +1364,21 @@ class PluginRuntime:
                     output=None,
                     error_code="unknown_tool",
                     error_detail=f"plugin does not declare tool {clean_tool!r}",
+                    breaker_state=entry.breaker.snapshot().state,
+                ),
+            )
+        if tier not in entry.manifest.trigger_tiers:
+            return (
+                False,
+                None,
+                PluginExecutionResult(
+                    plugin_id=pid,
+                    version=entry.manifest.version,
+                    tier=tier,
+                    ok=False,
+                    output=None,
+                    error_code="unsupported_tier",
+                    error_detail=f"plugin does not declare trigger tier {tier}",
                     breaker_state=entry.breaker.snapshot().state,
                 ),
             )
@@ -1261,6 +1555,8 @@ class PluginRuntime:
         plugin_id: str,
         tier: TriggerTier,
         plugin_input: PluginInput,
+        *,
+        timeout_ms_override: float | None = None,
     ) -> PluginExecutionResult:
         """Invoke one registered stream plugin with boundary validation and circuit breaking."""
         if not isinstance(plugin_input, PluginInput):
@@ -1269,7 +1565,7 @@ class PluginRuntime:
         if error_result is not None:
             return error_result
         assert entry is not None
-        return entry.invoke(tier, plugin_input)
+        return entry.invoke(tier, plugin_input, timeout_ms_override=timeout_ms_override)
 
     def invoke_wave(
         self,
@@ -1294,6 +1590,7 @@ class PluginRuntime:
         context: ReadContext,
         *,
         tier: TriggerTier = "lazy_read_time",
+        timeout_ms_override: float | None = None,
     ) -> tuple[bool, ReadProposal | None, PluginExecutionResult]:
         """Invoke one registered ReadPolicyPlugin under timeout and breaker isolation."""
         if not isinstance(context, ReadContext):
@@ -1304,7 +1601,7 @@ class PluginRuntime:
         if error_result is not None:
             return False, None, error_result
         assert entry is not None
-        return entry.invoke_read_policy(context, tier=tier)
+        return entry.invoke_read_policy(context, tier=tier, timeout_ms_override=timeout_ms_override)
 
     def invoke_embedding(
         self,
@@ -1313,6 +1610,7 @@ class PluginRuntime:
         *,
         task: str = "document",
         tier: TriggerTier = "hot_path",
+        timeout_ms_override: float | None = None,
     ) -> tuple[bool, tuple[tuple[float, ...], ...] | None, PluginExecutionResult]:
         """Invoke one registered EmbeddingPlugin under timeout and breaker isolation."""
         if isinstance(items, str | bytes) or not isinstance(items, Sequence):
@@ -1324,7 +1622,12 @@ class PluginRuntime:
         if error_result is not None:
             return False, None, error_result
         assert entry is not None
-        return entry.invoke_embedding(tuple(items), task=normalized_task, tier=tier)
+        return entry.invoke_embedding(
+            tuple(items),
+            task=normalized_task,
+            tier=tier,
+            timeout_ms_override=timeout_ms_override,
+        )
 
     def invoke_generation(
         self,
@@ -1347,6 +1650,37 @@ class PluginRuntime:
         assert entry is not None
         return entry.invoke_generation(
             prompt, tuple(hits), answer_policy=normalized_policy, tier=tier
+        )
+
+    def check_generation_stream(self, plugin_id: str) -> tuple[bool, BreakerStatus, float]:
+        """Acquire breaker admission for a streaming generation call."""
+        with self._lock:
+            entry = self._plugins.get(plugin_id)
+        if entry is None:
+            return True, "closed", float(time.perf_counter_ns())
+        allowed, status = entry.breaker.allow(time.time_ns())
+        return allowed, status, float(time.perf_counter_ns())
+
+    def finish_generation_stream(
+        self,
+        plugin_id: str,
+        *,
+        start_ns: float,
+        ok: bool,
+        timed_out: bool,
+        aborted: bool = False,
+    ) -> None:
+        """Finalize breaker state after a streaming generation call."""
+        with self._lock:
+            entry = self._plugins.get(plugin_id)
+        if entry is None:
+            return
+        if aborted:
+            entry.breaker.reopen_probe()
+            return
+        elapsed_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
+        entry.breaker.record(
+            ok=ok, timed_out=timed_out, elapsed_ms=elapsed_ms, now_ns=time.time_ns()
         )
 
     def close(self) -> None:

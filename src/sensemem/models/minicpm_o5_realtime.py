@@ -9,14 +9,17 @@ import json
 import math
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Literal, Protocol, TypeAlias, runtime_checkable
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+
+import numpy as np
 
 from sensemem._validation import non_negative_int, nonempty_text, positive_finite, positive_int
 from sensemem.exceptions import ModelError, ValidationError
 from sensemem.plugin_abi import MicArrayGeometry, StreamFrame
 from sensemem.prompts.duplex import DEFAULT_DUPLEX_MEMORY_INSTRUCTIONS
+from sensemem.redaction import is_remote_endpoint
 from sensemem.tools import ToolDefinition
 
 MiniCPMO5Mode: TypeAlias = Literal["audio", "omni"]
@@ -24,8 +27,19 @@ MiniCPMO5RefAudioLang: TypeAlias = Literal["zh", "en"]
 _VALID_MODES: frozenset[str] = frozenset({"audio", "omni"})
 _VALID_LANGS: frozenset[str] = frozenset({"zh", "en"})
 _RETRYABLE_ERROR_CODES: frozenset[str] = frozenset({"worker_busy", "queue_full"})
+_CONNECT_MAX_RETRIES = 3
+_CONNECT_RETRY_BASE_S = 0.2
+_CONNECT_RETRY_CAP_S = 2.0
 _DEFAULT_SAMPLE_RATE = 16_000
 _DEFAULT_OUTPUT_SAMPLE_RATE = 24_000
+
+
+def _extract_channel0_pcm_f32(pcm_bytes: bytes, audio_channels: int) -> bytes:
+    """Extract channel 0 from interleaved Float32 LE multichannel PCM bytes."""
+    if audio_channels <= 1:
+        return pcm_bytes
+    samples = np.frombuffer(pcm_bytes, dtype="<f4")
+    return np.ascontiguousarray(samples[0::audio_channels], dtype="<f4").tobytes()
 
 
 def pad_or_trim_pcm_f32_unit(pcm_bytes: bytes, *, sample_rate: int = _DEFAULT_SAMPLE_RATE) -> bytes:
@@ -424,9 +438,14 @@ def _event_ref_tuple(value: object) -> tuple[str, ...]:
         if isinstance(item, str):
             refs.append(item)
         elif isinstance(item, Mapping):
-            ref = item.get("event_id") or item.get("tool_call_id") or item.get("type")
-            if isinstance(ref, str) and ref:
-                refs.append(ref)
+            ev_type = item.get("type")
+            ref_id = item.get("event_id") or item.get("tool_call_id")
+            if isinstance(ev_type, str) and ev_type and isinstance(ref_id, str) and ref_id:
+                refs.append(f"{ev_type}:{ref_id}")
+            elif isinstance(ref_id, str) and ref_id:
+                refs.append(ref_id)
+            elif isinstance(ev_type, str) and ev_type:
+                refs.append(ev_type)
     return tuple(refs)
 
 
@@ -492,29 +511,34 @@ def _classify_server_error(raw: Mapping[str, object]) -> ModelError:
             f"realtime server capacity error ({code})",
             reason="capacity_exceeded",
             stage="realtime",
+            subject=code,
         )
     if code == "rate_limited":
         return ModelError(
             "realtime server rate limited the session",
             reason="rate_limited",
             stage="realtime",
+            subject=code,
         )
     if code in {"auth_failed", "unauthorized", "forbidden"}:
         return ModelError(
             "realtime authentication failed",
             reason="auth_failed",
             stage="realtime",
+            subject=code,
         )
     if code in {"insufficient_quota", "quota_exhausted"}:
         return ModelError(
             "realtime quota exhausted",
             reason="quota_exhausted",
             stage="realtime",
+            subject=code,
         )
     return ModelError(
         f"realtime session failed ({code or 'unknown'})",
         reason="provider_unavailable" if code == "server_error" else "model_failed",
         stage="realtime",
+        subject=code or "unknown",
     )
 
 
@@ -783,9 +807,12 @@ class DuplexModelTransport(Protocol):
 class MiniCPMO5RealtimeClient:
     """Async WebSocket client speaking the official MiniCPM-o-5.5 realtime protocol."""
 
-    def __init__(self, *, api_key: str, config: MiniCPMO5SessionConfig | None = None) -> None:
-        self._api_key = nonempty_text(api_key, "api_key")
+    def __init__(self, *, api_key: str = "", config: MiniCPMO5SessionConfig | None = None) -> None:
         self._config = MiniCPMO5SessionConfig() if config is None else config
+        if is_remote_endpoint(self._config.base_url):
+            self._api_key = nonempty_text(api_key, "api_key")
+        else:
+            self._api_key = api_key.strip()
         self._ws: _WebSocketLike | None = None
         self._send_lock = asyncio.Lock()
         self._closed = False
@@ -802,6 +829,10 @@ class MiniCPMO5RealtimeClient:
     def config(self) -> MiniCPMO5SessionConfig:
         return self._config
 
+    @property
+    def is_remote(self) -> bool:
+        return is_remote_endpoint(self._config.base_url)
+
     async def __aenter__(self) -> MiniCPMO5RealtimeClient:
         await self.connect()
         return self
@@ -814,21 +845,50 @@ class MiniCPMO5RealtimeClient:
     ) -> None:
         await self.close()
 
-    async def connect(self, *, tools: Sequence[ToolDefinition] = ()) -> SessionCreatedEvent:
+    async def connect(
+        self,
+        *,
+        tools: Sequence[ToolDefinition] = (),
+        system_prompt: str | None = None,
+    ) -> SessionCreatedEvent:
         """Open the WebSocket, send `session.init` immediately, and wait for `session.created`."""
+        if self._ws is not None:
+            raise ValidationError("realtime client is already connected")
+        effective_config = (
+            replace(self._config, system_prompt=nonempty_text(system_prompt, "system_prompt"))
+            if system_prompt is not None
+            else self._config
+        )
+        for attempt in range(_CONNECT_MAX_RETRIES + 1):
+            try:
+                return await self._connect_once(effective_config, tools)
+            except ModelError as exc:
+                if exc.reason != "capacity_exceeded" or attempt >= _CONNECT_MAX_RETRIES:
+                    raise
+                delay_s = min(_CONNECT_RETRY_CAP_S, _CONNECT_RETRY_BASE_S * (2**attempt))
+                await asyncio.sleep(delay_s)
+        raise ModelError(
+            "realtime WebSocket connection exhausted retries",
+            reason="capacity_exceeded",
+            stage="realtime",
+        )
+
+    async def _connect_once(
+        self,
+        effective_config: MiniCPMO5SessionConfig,
+        tools: Sequence[ToolDefinition],
+    ) -> SessionCreatedEvent:
         import websockets.asyncio.client as ws_client
         import websockets.exceptions as ws_exc
 
-        if self._ws is not None:
-            raise ValidationError("realtime client is already connected")
         self._closed = False
         self._last_video_frame = None
-        url = build_realtime_ws_url(self._config)
-        headers = {"Authorization": f"Bearer {self._api_key}"}
+        url = build_realtime_ws_url(effective_config)
+        headers = {"Authorization": f"Bearer {self._api_key}"} if self._api_key else {}
         try:
             connection = await asyncio.wait_for(
                 ws_client.connect(url, additional_headers=headers),
-                timeout=self._config.connect_timeout_s,
+                timeout=effective_config.connect_timeout_s,
             )
         except TimeoutError:
             raise ModelError(
@@ -849,19 +909,23 @@ class MiniCPMO5RealtimeClient:
         request_id = _extract_request_id(connection)
         try:
             return await asyncio.wait_for(
-                self._handshake(tools, request_id=request_id),
-                timeout=self._config.connect_timeout_s,
+                self._handshake(effective_config, tools, request_id=request_id),
+                timeout=effective_config.connect_timeout_s,
             )
         except BaseException:
             await self.close()
             raise
 
     async def _handshake(
-        self, tools: Sequence[ToolDefinition], *, request_id: str | None
+        self,
+        config: MiniCPMO5SessionConfig,
+        tools: Sequence[ToolDefinition],
+        *,
+        request_id: str | None,
     ) -> SessionCreatedEvent:
         init_sent = False
-        if self._config.send_init_immediately:
-            await self._send_json(build_session_init_frame(self._config, tools))
+        if config.send_init_immediately:
+            await self._send_json(build_session_init_frame(config, tools))
             init_sent = True
         while True:
             event = await self._recv_event()
@@ -869,7 +933,7 @@ class MiniCPMO5RealtimeClient:
                 continue
             if isinstance(event, SessionQueueDoneEvent):
                 if not init_sent:
-                    await self._send_json(build_session_init_frame(self._config, tools))
+                    await self._send_json(build_session_init_frame(config, tools))
                     init_sent = True
                 continue
             if isinstance(event, SessionCreatedEvent):
@@ -887,21 +951,27 @@ class MiniCPMO5RealtimeClient:
                 )
 
     async def send_unit(self, unit: DuplexUnitInput) -> None:
-        """Send one 1-second input unit, reusing the last JPEG frame in omni mode if omitted."""
-        effective_unit = unit
+        """Send one 1-second input unit, normalizing audio and reusing omni JPEG if omitted."""
+        audio_pcm = unit.audio_pcm_f32
+        if audio_pcm is None and unit.multichannel_audio_pcm_f32 is not None:
+            audio_pcm = _extract_channel0_pcm_f32(
+                unit.multichannel_audio_pcm_f32, unit.audio_channels
+            )
+        if audio_pcm is not None:
+            audio_pcm = pad_or_trim_pcm_f32_unit(audio_pcm, sample_rate=self._config.sample_rate)
+
+        video_frames = unit.video_frames_jpeg
         if self._config.mode == "omni":
-            if len(unit.video_frames_jpeg) == 1:
-                self._last_video_frame = unit.video_frames_jpeg[0]
-            elif not unit.video_frames_jpeg and self._last_video_frame is not None:
-                effective_unit = DuplexUnitInput(
-                    unit_index=unit.unit_index,
-                    audio_pcm_f32=unit.audio_pcm_f32,
-                    video_frames_jpeg=(self._last_video_frame,),
-                    sensor_frames=unit.sensor_frames,
-                    input_id=unit.input_id,
-                    mono_ns=unit.mono_ns,
-                    wall_utc_ns=unit.wall_utc_ns,
-                )
+            if len(video_frames) == 1:
+                self._last_video_frame = video_frames[0]
+            elif not video_frames and self._last_video_frame is not None:
+                video_frames = (self._last_video_frame,)
+
+        effective_unit = (
+            unit
+            if (audio_pcm is unit.audio_pcm_f32 and video_frames is unit.video_frames_jpeg)
+            else replace(unit, audio_pcm_f32=audio_pcm, video_frames_jpeg=video_frames)
+        )
         frame = build_input_append_frame(
             effective_unit,
             fc_duplex=self._config.fc_duplex,

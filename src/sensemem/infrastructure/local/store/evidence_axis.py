@@ -24,7 +24,7 @@ from sensemem.infrastructure.local.store._codec import (
 )
 from sensemem.infrastructure.local.store._connections import Connections
 from sensemem.infrastructure.local.store.errors import StoredDataError
-from sensemem.plugin_abi import BreakerSnapshot, BreakerStatus, EventSpan
+from sensemem.plugin_abi import BreakerSnapshot, BreakerStatus, EventSpan, json_ready_value
 from sensemem.types import RetentionTier
 
 
@@ -94,7 +94,7 @@ class ChannelRollupRow:
             "min": list(self.minimum),
             "max": list(self.maximum),
             "p95": list(self.p95),
-            "summary": dict(self.summary),
+            "summary": json_ready_value(self.summary),
         }
 
 
@@ -113,23 +113,32 @@ class SpanBlobLink:
 
 
 def _row_to_span_blob_link(row: sqlite3.Row) -> SpanBlobLink:
-    created_ns = row_int(row, "created_at_ns")
-    span_wall_start = row_int(row, "wall_start_ns")
-    span_wall_end = row_int(row, "wall_end_ns")
-    if span_wall_start <= created_ns <= span_wall_end:
-        blob_wall = created_ns
-    elif span_wall_end >= span_wall_start:
-        blob_wall = max(span_wall_start, min(span_wall_end, created_ns))
+    cols = frozenset(row.keys())
+    sb_wall_start = row_int(row, "sb_wall_start_ns") if "sb_wall_start_ns" in cols else 0
+    sb_wall_end = row_int(row, "sb_wall_end_ns") if "sb_wall_end_ns" in cols else 0
+    if sb_wall_start > 0 or sb_wall_end > 0:
+        wall_start = sb_wall_start
+        wall_end = max(sb_wall_start, sb_wall_end)
     else:
-        blob_wall = created_ns
+        created_ns = row_int(row, "created_at_ns")
+        span_wall_start = row_int(row, "wall_start_ns")
+        span_wall_end = row_int(row, "wall_end_ns")
+        if span_wall_start <= created_ns <= span_wall_end:
+            blob_wall = created_ns
+        elif span_wall_end >= span_wall_start:
+            blob_wall = max(span_wall_start, min(span_wall_end, created_ns))
+        else:
+            blob_wall = created_ns
+        wall_start = blob_wall
+        wall_end = blob_wall
     return SpanBlobLink(
         blob_id=row_text(row, "blob_id"),
         channel_id=row_text(row, "channel_id"),
         media_type=row_text(row, "media_type"),
         mono_start_ns=row_int(row, "mono_start_ns"),
         mono_end_ns=row_int(row, "mono_end_ns"),
-        wall_start_ns=blob_wall,
-        wall_end_ns=blob_wall,
+        wall_start_ns=wall_start,
+        wall_end_ns=wall_end,
         span_id=row_text(row, "span_id"),
     )
 
@@ -276,7 +285,7 @@ class EvidenceAxisStore:
             )
 
     def _materialize_cas_file(
-        self, payload: bytes, *, fsync_dir: bool = True
+        self, payload: bytes, *, fsync_file: bool = True, fsync_dir: bool = True
     ) -> tuple[str, str, Path | None]:
         digest = hashlib.sha256(payload).hexdigest()
         relative_path = f"evidence_blobs/{digest[:2]}/{digest}"
@@ -295,7 +304,8 @@ class EvidenceAxisStore:
                 with os.fdopen(fd, "wb") as handle:
                     handle.write(payload)
                     handle.flush()
-                    os.fsync(handle.fileno())
+                    if fsync_file:
+                        os.fsync(handle.fileno())
                 if os.name != "nt":
                     os.chmod(temp_path, 0o600)
                 os.replace(temp_path, destination)
@@ -375,7 +385,9 @@ class EvidenceAxisStore:
         rows: list[tuple[str, str, int, str, str, str, None, int]] = []
         blob_ids: list[str] = []
         for payload, media_type, created_at_ns in items:
-            digest, relative_path, parent_dir = self._materialize_cas_file(payload, fsync_dir=False)
+            digest, relative_path, parent_dir = self._materialize_cas_file(
+                payload, fsync_file=True, fsync_dir=False
+            )
             if parent_dir is not None:
                 dirty_dirs.add(parent_dir)
             rows.append(
@@ -395,18 +407,23 @@ class EvidenceAxisStore:
             _fsync_directory(parent_dir)
         with self._connections.transaction() as connection:
             if channels_meta:
-                connection.executemany(
-                    """
-                    INSERT OR REPLACE INTO channels (
-                        stream_id, channel_id, media_type, sample_rate_hz,
-                        axis_count, dtype, backpressure_policy
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    [
-                        (stream_id, channel_id, *meta)
-                        for (stream_id, channel_id), meta in channels_meta.items()
-                    ],
-                )
+                for (stream_id, channel_id), (
+                    mtype,
+                    rate,
+                    axes,
+                    dtype,
+                    policy,
+                ) in channels_meta.items():
+                    self._upsert_channel(
+                        connection,
+                        channel_id=channel_id,
+                        stream_id=stream_id,
+                        media_type=mtype,
+                        sample_rate_hz=rate,
+                        axis_count=axes,
+                        dtype=dtype,
+                        backpressure_policy=policy,
+                    )
             connection.executemany(
                 """
                 INSERT OR IGNORE INTO evidence_blobs (
@@ -417,6 +434,66 @@ class EvidenceAxisStore:
                 rows,
             )
         return tuple(blob_ids)
+
+    def blob_path(self, blob_id: str) -> Path | None:
+        """Return the resolved filesystem path for an immutable evidence blob, if present."""
+        with self._connections.read_transaction() as connection:
+            row = connection.execute(
+                "SELECT relative_path FROM evidence_blobs WHERE blob_id = ?",
+                (blob_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return self._data_dir / row_text(row, "relative_path")
+
+    def record_stream_blobs(
+        self,
+        rows: Sequence[tuple[str, str, str, str, int, int, int, int]],
+    ) -> None:
+        """Persist durable unsealed stream_blobs associations across restarts and overlapping spans."""
+        if not rows:
+            return
+        with self._connections.transaction() as connection:
+            connection.executemany(
+                """
+                INSERT OR IGNORE INTO stream_blobs (
+                    stream_id, channel_id, blob_id, media_type,
+                    mono_start_ns, mono_end_ns, wall_start_ns, wall_end_ns
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+
+    def load_stream_blobs(
+        self,
+        stream_id: str,
+        mono_start_ns: int,
+        mono_end_ns: int,
+    ) -> tuple[tuple[str, str, str, int, int, int, int], ...]:
+        """Return `(blob_id, channel_id, media_type, mono_s, mono_e, wall_s, wall_e)` for a window."""
+        with self._connections.read_transaction() as connection:
+            rows = connection.execute(
+                """
+                SELECT blob_id, channel_id, media_type,
+                       mono_start_ns, mono_end_ns, wall_start_ns, wall_end_ns
+                FROM stream_blobs
+                WHERE stream_id = ? AND mono_end_ns >= ? AND mono_start_ns <= ?
+                ORDER BY mono_start_ns ASC, mono_end_ns ASC, channel_id ASC
+                """,
+                (stream_id, mono_start_ns, mono_end_ns),
+            ).fetchall()
+        return tuple(
+            (
+                row_text(row, "blob_id"),
+                row_text(row, "channel_id"),
+                row_text(row, "media_type"),
+                row_int(row, "mono_start_ns"),
+                row_int(row, "mono_end_ns"),
+                row_int(row, "wall_start_ns"),
+                row_int(row, "wall_end_ns"),
+            )
+            for row in rows
+        )
 
     def read_blob_bytes(self, blob_id: str) -> bytes:
         """Read immutable CAS bytes for one evidence blob."""
@@ -429,6 +506,44 @@ class EvidenceAxisStore:
             raise StoredDataError(f"evidence blob not found: {blob_id}")
         path = self._data_dir / row_text(row, "relative_path")
         return path.read_bytes()
+
+    def _materialize_chunk_blobs(
+        self,
+        chunks: Sequence[PendingSensorChunk],
+        channels_meta: Mapping[
+            tuple[str, str],
+            tuple[str, float | None, int | None, str | None]
+            | tuple[str, float | None, int | None, str | None, str],
+        ]
+        | None,
+    ) -> list[tuple[str, str, int, str, str, str, None, int]]:
+        dirty_dirs: set[Path] = set()
+        blob_rows: list[tuple[str, str, int, str, str, str, None, int]] = []
+        for item in chunks:
+            if not item.payload_blob:
+                continue
+            digest, relative_path, parent_dir = self._materialize_cas_file(
+                item.payload_blob, fsync_file=False, fsync_dir=False
+            )
+            if parent_dir is not None:
+                dirty_dirs.add(parent_dir)
+            meta = channels_meta.get((item.stream_id, item.channel_id)) if channels_meta else None
+            media_type = meta[0] if meta is not None else "application/octet-stream"
+            blob_rows.append(
+                (
+                    digest,
+                    media_type,
+                    len(item.payload_blob),
+                    digest,
+                    relative_path,
+                    RetentionTier.HOT.value,
+                    None,
+                    item.wall_start_ns,
+                )
+            )
+        for parent_dir in dirty_dirs:
+            _fsync_directory(parent_dir)
+        return blob_rows
 
     def append_sensor_chunks_batch(
         self,
@@ -515,6 +630,22 @@ class EvidenceAxisStore:
             ).fetchall()
         return tuple((row_int(row, "mono_ns"), row_int(row, "offset_ns")) for row in rows)
 
+    def load_all_clock_offsets(self) -> dict[str, tuple[tuple[int, int], ...]]:
+        """Return persisted `(mono_ns, offset_ns)` offset histories for all streams."""
+        with self._connections.read_transaction() as connection:
+            rows = connection.execute(
+                """
+                SELECT stream_id, mono_ns, offset_ns
+                FROM clock_offsets
+                ORDER BY stream_id ASC, mono_ns ASC
+                """
+            ).fetchall()
+        grouped: dict[str, list[tuple[int, int]]] = {}
+        for row in rows:
+            sid = row_text(row, "stream_id")
+            grouped.setdefault(sid, []).append((row_int(row, "mono_ns"), row_int(row, "offset_ns")))
+        return {sid: tuple(items) for sid, items in grouped.items()}
+
     def write_span(
         self,
         span: EventSpan,
@@ -549,15 +680,20 @@ class EvidenceAxisStore:
                     channel_id = link.channel_id
                     m_start = link.mono_start_ns
                     m_end = link.mono_end_ns
+                    w_start = link.wall_start_ns
+                    w_end = max(w_start, link.wall_end_ns)
                 else:
                     blob_id, channel_id, m_start, m_end = link
+                    w_start = span.wall_start_ns
+                    w_end = span.wall_end_ns
                 connection.execute(
                     """
                     INSERT INTO span_blobs (
-                        span_id, position, blob_id, channel_id, mono_start_ns, mono_end_ns
-                    ) VALUES (?, ?, ?, ?, ?, ?)
+                        span_id, position, blob_id, channel_id,
+                        mono_start_ns, mono_end_ns, wall_start_ns, wall_end_ns
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (span.span_id, position, blob_id, channel_id, m_start, m_end),
+                    (span.span_id, position, blob_id, channel_id, m_start, m_end, w_start, w_end),
                 )
             for rollup in rollups:
                 connection.execute(
@@ -575,7 +711,7 @@ class EvidenceAxisStore:
                         json.dumps(list(rollup.minimum), separators=(",", ":")),
                         json.dumps(list(rollup.maximum), separators=(",", ":")),
                         json.dumps(list(rollup.p95), separators=(",", ":")),
-                        json.dumps(dict(rollup.summary), separators=(",", ":")),
+                        json.dumps(json_ready_value(rollup.summary), separators=(",", ":")),
                     ),
                 )
         return span
@@ -639,9 +775,20 @@ class EvidenceAxisStore:
                 """,
                 tuple(params),
             ).fetchall()
-            blob_rows = connection.execute(
-                "SELECT span_id, blob_id FROM span_blobs ORDER BY span_id ASC, position ASC"
-            ).fetchall()
+            span_ids = [row_text(row, "span_id") for row in rows]
+            if span_ids:
+                marks = ", ".join("?" for _ in span_ids)
+                blob_rows = connection.execute(
+                    f"""
+                    SELECT span_id, blob_id
+                    FROM span_blobs
+                    WHERE span_id IN ({marks})
+                    ORDER BY span_id ASC, position ASC
+                    """,
+                    tuple(span_ids),
+                ).fetchall()
+            else:
+                blob_rows = []
         blobs_by_span: dict[str, list[str]] = {}
         for item in blob_rows:
             blobs_by_span.setdefault(row_text(item, "span_id"), []).append(
@@ -867,6 +1014,7 @@ class EvidenceAxisStore:
                 """
                 SELECT sb.blob_id, sb.channel_id, eb.media_type, sb.span_id,
                        sb.mono_start_ns, sb.mono_end_ns,
+                       sb.wall_start_ns AS sb_wall_start_ns, sb.wall_end_ns AS sb_wall_end_ns,
                        eb.created_at_ns, es.wall_start_ns, es.wall_end_ns
                 FROM span_blobs AS sb
                 JOIN event_spans AS es ON es.span_id = sb.span_id
@@ -890,14 +1038,17 @@ class EvidenceAxisStore:
                 """
                 SELECT sb.blob_id, sb.channel_id, eb.media_type, sb.span_id,
                        sb.mono_start_ns, sb.mono_end_ns,
+                       sb.wall_start_ns AS sb_wall_start_ns, sb.wall_end_ns AS sb_wall_end_ns,
                        eb.created_at_ns, es.wall_start_ns, es.wall_end_ns
                 FROM span_blobs AS sb
                 JOIN event_spans AS es ON es.span_id = sb.span_id
                 JOIN evidence_blobs AS eb ON eb.blob_id = sb.blob_id
-                WHERE es.stream_id = ? AND sb.mono_end_ns >= ? AND sb.mono_start_ns <= ?
+                WHERE es.stream_id = ?
+                  AND es.mono_end_ns >= ? AND es.mono_start_ns <= ?
+                  AND sb.mono_end_ns >= ? AND sb.mono_start_ns <= ?
                 ORDER BY sb.mono_start_ns ASC, sb.position ASC
                 """,
-                (stream_id, mono_start_ns, mono_end_ns),
+                (stream_id, mono_start_ns, mono_end_ns, mono_start_ns, mono_end_ns),
             ).fetchall()
         return tuple(_row_to_span_blob_link(row) for row in rows)
 

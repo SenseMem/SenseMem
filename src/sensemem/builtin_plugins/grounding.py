@@ -302,7 +302,7 @@ class GroundingPlugin:
             max_concurrency=max_concurrency,
             cost_units=cost_units,
             max_standby=max_standby,
-            depends_on_capabilities=frozenset({"identity.cross_modal"}),
+            depends_on_capabilities=frozenset({"identity.face", "identity.voiceprint"}),
             produces_predicates=frozenset({"Place", "Trajectory", "Activity", "CoPresence"}),
         )
         parsed_gazetteer: dict[str, tuple[float, float]] = {}

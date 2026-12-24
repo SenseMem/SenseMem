@@ -69,16 +69,19 @@ class SalienceBudgetScheduler:
         lookback_ns: int = 600_000_000_000,
         *,
         clock: Callable[[], float] | None = None,
+        max_retries: int = 0,
     ) -> None:
         self._store = store
         self._rate_ms_per_s = non_negative_finite(rate_ms_per_s, "rate_ms_per_s")
         self._capacity_ms = non_negative_finite(capacity_ms, "capacity_ms")
         self._lookback_ns = non_negative_int(lookback_ns, "lookback_ns")
         self._clock: Callable[[], float] = time.monotonic if clock is None else clock
+        self._max_retries = non_negative_int(max_retries, "max_retries")
 
         self._heap_lock = threading.Lock()
         self._heap: list[_HeapEntry] = []
         self._heap_loaded = False
+        self._retry_counts: dict[tuple[str, str, str], int] = {}
         self._active_versions: dict[_TaskKey, int] = {}
         self._span_keys: dict[str, set[_TaskKey]] = {}
         self._plugin_drop_epoch: dict[str, int] = {}
@@ -234,6 +237,20 @@ class SalienceBudgetScheduler:
             consolidated_spans=consolidated_spans,
         )
 
+    def purge_span(self, span_id: str) -> int:
+        """Remove pending backfill tasks for a deleted/retracted span."""
+        sid = nonempty_text(span_id, "span_id")
+        with self._heap_lock:
+            removed = self._store.delete_span_tasks(sid)
+            keys = list(self._span_keys.pop(sid, ()))
+            for key in keys:
+                self._remove_key_locked(key)
+                self._retry_counts.pop(key, None)
+            if self._heap:
+                self._heap = [item for item in self._heap if item[2] != sid]
+                heapq.heapify(self._heap)
+            return removed
+
     def enqueue_backfill(
         self,
         span_ids: Sequence[str],
@@ -309,6 +326,7 @@ class SalienceBudgetScheduler:
         preempted = 0
         budget_exhausted = False
 
+        deferred_retries: list[tuple[BackfillTask, int]] = []
         for _ in range(steps):
             if self.is_foreground_active:
                 if self.pending_count() > 0:
@@ -326,12 +344,17 @@ class SalienceBudgetScheduler:
                 self._requeue_in_memory(task, drop_epoch=drop_epoch)
                 preempted += 1
                 break
-            ok = self._run_one_task(task, runner, floor_cost_ms=floor_cost_ms)
+            ok, retry_task = self._run_one_task(
+                task, runner, floor_cost_ms=floor_cost_ms, drop_epoch=drop_epoch
+            )
+            if retry_task is not None:
+                deferred_retries.append((retry_task, drop_epoch))
             executed += 1
             if ok:
                 succeeded += 1
             else:
                 failed += 1
+        self._requeue_deferred_retries(deferred_retries)
 
         return BackfillReport(
             executed=executed,
@@ -342,13 +365,30 @@ class SalienceBudgetScheduler:
             budget_exhausted=budget_exhausted,
         )
 
+    def _requeue_deferred_retries(self, retries: Sequence[tuple[BackfillTask, int]]) -> None:
+        if not retries:
+            return
+        with self._heap_lock:
+            for retry_task, drop_epoch in retries:
+                if self._plugin_drop_epoch.get(retry_task.plugin_id, 0) != drop_epoch:
+                    continue
+                self._push_task_locked(
+                    retry_task.span_id,
+                    retry_task.plugin_id,
+                    retry_task.plugin_version,
+                    retry_task.priority,
+                )
+
     def _run_one_task(
         self,
         task: BackfillTask,
         runner: Callable[[str, str, str], bool],
         *,
         floor_cost_ms: float,
-    ) -> bool:
+        drop_epoch: int,
+    ) -> tuple[bool, BackfillTask | None]:
+        key = (task.span_id, task.plugin_id, task.plugin_version)
+        self._store.mark_task_status(task.span_id, task.plugin_id, task.plugin_version, "running")
         t0 = self._clock()
         try:
             ok = bool(runner(task.span_id, task.plugin_id, task.plugin_version))
@@ -357,17 +397,49 @@ class SalienceBudgetScheduler:
         t1 = self._clock()
         elapsed_ms = max(0.0, (t1 - t0) * 1_000.0)
         self._consume_budget(max(elapsed_ms, floor_cost_ms), now_s=t1)
-        status: BackfillStatus = "done" if ok else "failed"
-        self._store.mark_task_status(task.span_id, task.plugin_id, task.plugin_version, status)
-        return ok
+        retry_task: BackfillTask | None = None
+        dropped = False
+        with self._heap_lock:
+            if self._plugin_drop_epoch.get(task.plugin_id, 0) != drop_epoch:
+                dropped = True
+                self._retry_counts.pop(key, None)
+            elif ok:
+                self._retry_counts.pop(key, None)
+                status: BackfillStatus = "done"
+            else:
+                attempts = self._retry_counts.get(key, 0) + 1
+                if attempts <= self._max_retries:
+                    self._retry_counts[key] = attempts
+                    status = "pending"
+                    retry_task = task
+                else:
+                    self._retry_counts.pop(key, None)
+                    status = "failed"
+        if not dropped:
+            self._store.mark_task_status(task.span_id, task.plugin_id, task.plugin_version, status)
+        return ok, retry_task
 
     def _ensure_heap_loaded(self) -> None:
         with self._heap_lock:
             self._ensure_heap_loaded_locked()
 
+    def _reset_running_tasks(self) -> None:
+        reset_fn = getattr(self._store, "reset_running_tasks", None)
+        if callable(reset_fn):
+            reset_fn()
+            return
+        connections = getattr(self._store, "_connections", None)
+        tx_factory = getattr(connections, "transaction", None)
+        if callable(tx_factory):
+            with tx_factory() as connection:
+                connection.execute(
+                    "UPDATE backfill_queue SET status = 'pending' WHERE status = 'running'"
+                )
+
     def _ensure_heap_loaded_locked(self) -> None:
         if self._heap_loaded:
             return
+        self._reset_running_tasks()
         pending = self._store.load_pending_tasks()
         for task in pending:
             key = (task.span_id, task.plugin_id, task.plugin_version)

@@ -92,42 +92,31 @@ class LocalStore:
         self.update_metadata({EMBEDDING_SPACES_METADATA_KEY: encoded})
 
     def read_embedding_spaces(self) -> tuple[tuple[str, int], ...]:
-        """Read multi-space `(space_id, dimension)` pairs, falling back to legacy keys."""
+        """Read multi-space `(space_id, dimension)` pairs from store metadata."""
         raw = self.get_metadata(EMBEDDING_SPACES_METADATA_KEY)
-        if raw is not None:
-            try:
-                decoded: object = json.loads(raw)
-            except ValueError as error:
-                raise StoredDataError("stored embedding_spaces_json is invalid JSON") from error
-            if not isinstance(decoded, list):
-                raise StoredDataError("stored embedding_spaces_json must be a JSON array")
-            parsed: list[tuple[str, int]] = []
-            for entry in decoded:
-                if not isinstance(entry, list) or len(entry) != 2:
-                    raise StoredDataError(
-                        "stored embedding_spaces_json entries must be [space_id, dimension] pairs"
-                    )
-                space_id, dimension = entry
-                if (
-                    not isinstance(space_id, str)
-                    or not space_id
-                    or space_id != space_id.strip()
-                    or isinstance(dimension, bool)
-                    or not isinstance(dimension, int)
-                    or dimension <= 0
-                ):
-                    raise StoredDataError("stored embedding_spaces_json entry is invalid")
-                parsed.append((space_id, dimension))
-            return tuple(dict.fromkeys(parsed))
-
-        legacy_space = self.get_metadata("embedding.space_id")
-        legacy_dim = self.get_metadata("embedding.dimension")
-        if legacy_space is None or legacy_dim is None:
+        if raw is None:
             return ()
         try:
-            dimension = int(legacy_dim)
+            decoded: object = json.loads(raw)
         except ValueError as error:
-            raise StoredDataError("stored embedding.dimension is invalid") from error
-        if dimension <= 0:
-            raise StoredDataError("stored embedding.dimension must be positive")
-        return ((legacy_space, dimension),)
+            raise StoredDataError("stored embedding_spaces_json is invalid JSON") from error
+        if not isinstance(decoded, list):
+            raise StoredDataError("stored embedding_spaces_json must be a JSON array")
+        parsed: list[tuple[str, int]] = []
+        for entry in decoded:
+            if not isinstance(entry, list) or len(entry) != 2:
+                raise StoredDataError(
+                    "stored embedding_spaces_json entries must be [space_id, dimension] pairs"
+                )
+            space_id, dimension = entry
+            if (
+                not isinstance(space_id, str)
+                or not space_id
+                or space_id != space_id.strip()
+                or isinstance(dimension, bool)
+                or not isinstance(dimension, int)
+                or dimension <= 0
+            ):
+                raise StoredDataError("stored embedding_spaces_json entry is invalid")
+            parsed.append((space_id, dimension))
+        return tuple(dict.fromkeys(parsed))

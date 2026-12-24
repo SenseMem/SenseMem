@@ -484,6 +484,7 @@ async def test_kv_paging_semantic_digest_and_speaking_deferral_flush(tmp_path: P
                 await session.push_unit(
                     DuplexUnitInput(unit_index=2, audio_pcm_f32=b"\x00\x00\x00\x00" * 4)
                 )
+                await asyncio.sleep(0.1)
                 assert session.metrics().proactive_events_deferred >= 1
                 assert not got_pageout.is_set()
 

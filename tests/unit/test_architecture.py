@@ -8,7 +8,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[2] / "src" / "sensemem"
-SUBPACKAGES = frozenset({"api", "benchmarks", "infrastructure", "kernel", "models", "prompts"})
+SUBPACKAGES = frozenset(
+    {"api", "benchmarks", "builtin_plugins", "infrastructure", "kernel", "models", "prompts"}
+)
 PURE_LEAVES = frozenset(
     {
         "sensemem.events",
@@ -26,10 +28,15 @@ PURE_LEAVES = frozenset(
     }
 )
 FORBIDDEN_BY_PACKAGE: dict[str, frozenset[str]] = {
-    "prompts": frozenset({"api", "benchmarks", "infrastructure", "kernel", "models"}),
-    "infrastructure": frozenset({"api", "benchmarks", "kernel", "models", "prompts"}),
-    "models": frozenset({"api", "benchmarks", "infrastructure", "kernel"}),
-    "kernel": frozenset({"api", "benchmarks"}),
+    "prompts": frozenset(
+        {"api", "benchmarks", "builtin_plugins", "infrastructure", "kernel", "models"}
+    ),
+    "infrastructure": frozenset(
+        {"api", "benchmarks", "builtin_plugins", "kernel", "models", "prompts"}
+    ),
+    "models": frozenset({"api", "benchmarks", "builtin_plugins", "infrastructure", "kernel"}),
+    "kernel": frozenset({"api", "benchmarks", "builtin_plugins", "prompts"}),
+    "builtin_plugins": frozenset({"api", "benchmarks", "infrastructure"}),
     "api": frozenset({"benchmarks", "infrastructure", "kernel"}),
 }
 KERNEL_ALLOWED_MODELS = frozenset({"sensemem.models.base", "sensemem.models.reranking"})
@@ -270,31 +277,6 @@ def test_openai_components_do_not_import_composing_sdk_facades() -> None:
     assert _format(violations) == []
 
 
-def _top_level_imported_roots(path: Path) -> list[str]:
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    roots: list[str] = []
-    stack: list[ast.stmt] = list(tree.body)
-    while stack:
-        stmt = stack.pop()
-        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            continue
-        if isinstance(stmt, ast.If):
-            if "TYPE_CHECKING" not in ast.unparse(stmt.test):
-                stack.extend(stmt.body)
-            stack.extend(stmt.orelse)
-        elif isinstance(stmt, ast.Try):
-            stack.extend(stmt.body)
-            stack.extend(stmt.orelse)
-            stack.extend(stmt.finalbody)
-            for handler in stmt.handlers:
-                stack.extend(handler.body)
-        elif isinstance(stmt, ast.Import):
-            roots.extend(alias.name.split(".", 1)[0] for alias in stmt.names)
-        elif isinstance(stmt, ast.ImportFrom) and stmt.module:
-            roots.append(stmt.module.split(".", 1)[0])
-    return roots
-
-
 def _all_imported_targets(path: Path) -> list[str]:
     tree = ast.parse(path.read_text(encoding="utf-8"))
     targets: list[str] = []
@@ -310,10 +292,13 @@ def test_microkernel_modules_have_no_model_sdks_or_api_imports() -> None:
     forbidden_prefixes = (
         "sensemem.api",
         "sensemem.benchmarks",
+        "sensemem.builtin_plugins",
+        "sensemem.prompts",
         "sensemem.models.openai_agent",
         "sensemem.models.openai_completion",
         "sensemem.models.openai_embedding",
         "sensemem.models.openai_speech",
+        "sensemem.models.minicpm_o5_realtime",
         "sensemem.models.sentence_transformers",
         "sensemem.models.qwen3_vl_reranking",
         "sensemem.models.vllm_reranking",
@@ -329,16 +314,14 @@ def test_microkernel_modules_have_no_model_sdks_or_api_imports() -> None:
         "funasr",
         "librosa",
         "soundfile",
+        "cv2",
+        "PIL",
+        "av",
+        "wave",
+        "imageio",
     )
-    for rel in (
-        "kernel/evidence_axis.py",
-        "kernel/claim_graph.py",
-        "kernel/plugin_runtime.py",
-        "kernel/salience_scheduler.py",
-        "kernel/unified_recall.py",
-        "kernel/memory_bridge.py",
-    ):
-        targets = _all_imported_targets(SOURCE / rel)
+    for path in sorted((SOURCE / "kernel").glob("*.py")):
+        targets = _all_imported_targets(path)
         bad = [
             target
             for target in targets
@@ -346,10 +329,4 @@ def test_microkernel_modules_have_no_model_sdks_or_api_imports() -> None:
                 target == prefix or target.startswith(f"{prefix}.") for prefix in forbidden_prefixes
             )
         ]
-        assert bad == [], f"{rel} imported forbidden modules: {bad}"
-
-
-def test_media_codec_keeps_av_and_pil_lazy() -> None:
-    roots = _top_level_imported_roots(SOURCE / "infrastructure/local/media_codec.py")
-    assert "av" not in roots
-    assert "PIL" not in roots
+        assert bad == [], f"{path.name} imported forbidden modules: {bad}"

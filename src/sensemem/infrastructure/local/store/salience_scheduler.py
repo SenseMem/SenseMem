@@ -499,6 +499,16 @@ class SalienceSchedulerStore:
             cursor = connection.execute(query, (pid,))
             return cursor.rowcount
 
+    def delete_span_tasks(self, span_id: str) -> int:
+        """Delete pending backfill tasks for ``span_id``."""
+        sid = nonempty_text(span_id, "span_id")
+        with self._connections.transaction() as connection:
+            cursor = connection.execute(
+                "DELETE FROM backfill_queue WHERE span_id = ? AND status = 'pending'",
+                (sid,),
+            )
+            return cursor.rowcount
+
     def count_pending(self) -> int:
         """Count pending backfill tasks using a WAL read transaction."""
         with self._connections.read_transaction() as connection:

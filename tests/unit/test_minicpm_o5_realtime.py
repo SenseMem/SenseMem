@@ -216,7 +216,7 @@ def test_parse_o5_server_events_and_errors() -> None:
                 unit_index=5,
                 input_id="unit_000005",
                 standalone_events=("e1",),
-                tool_events=("t1",),
+                tool_events=("tool_started:t1",),
             ),
         ),
         (

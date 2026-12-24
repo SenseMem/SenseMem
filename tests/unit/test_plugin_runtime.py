@@ -781,7 +781,7 @@ class _CrashingOrSlowProcessPlugin:
             trigger_tiers=frozenset({"seal_time"}),
             isolation="process",
             timeout_ms=100,
-            max_standby=0,
+            max_standby=1,
         )
 
     def process(self, tier: TriggerTier, plugin_input: PluginInput) -> PluginOutput:
