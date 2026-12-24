@@ -10,7 +10,7 @@ from sensemem.exceptions import ValidationError
 from sensemem.infrastructure.local.zvec_index import index_recipe_for
 from sensemem.plugin_abi import DeviceProfileConfig
 from sensemem.settings import MemorySettings
-from sensemem.types import IndexQuantization, RetrievalMode
+from sensemem.types import ConsolidationMode, IndexQuantization, RetrievalMode
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +31,10 @@ class ResolvedSettings:
     enable_default_plugins: bool
     auto_span_segmentation: bool
     redact_biometrics_for_remote: bool
+    latent_cause_max_causes: int | None = None
+    latent_cause_mode: ConsolidationMode = "fan_ward"
+    latent_cause_page_budget: int | None = None
+    latent_cause_thread_chronologically: bool = False
 
 
 def resolve_settings(config: MemorySettings | None) -> ResolvedSettings:
@@ -63,4 +67,8 @@ def resolve_settings(config: MemorySettings | None) -> ResolvedSettings:
         enable_default_plugins=config.enable_default_plugins,
         auto_span_segmentation=config.auto_span_segmentation,
         redact_biometrics_for_remote=config.redact_biometrics_for_remote,
+        latent_cause_max_causes=config.latent_cause_max_causes,
+        latent_cause_mode=config.latent_cause_mode,
+        latent_cause_page_budget=config.latent_cause_page_budget,
+        latent_cause_thread_chronologically=config.latent_cause_thread_chronologically,
     )

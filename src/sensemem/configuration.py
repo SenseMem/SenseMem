@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib import import_module
 from pathlib import Path
 from typing import Annotated, Literal, Protocol, Self, TypeVar, cast, overload, runtime_checkable
@@ -513,21 +513,7 @@ def build_memory_composition(
         )
         cleanup.pop_all()
     resolved_settings = (
-        MemorySettings(
-            index_quantization=config.settings.index_quantization,
-            retrieval_mode=config.settings.retrieval_mode,
-            minimum_relevance=config.settings.minimum_relevance,
-            ambiguity_margin=config.settings.ambiguity_margin,
-            evidence_budget_chars=config.settings.evidence_budget_chars,
-            decay_half_life_days=config.settings.decay_half_life_days,
-            writeback=config.settings.writeback,
-            access_reinforcement=config.settings.access_reinforcement,
-            progressive_zoom=config.settings.progressive_zoom,
-            device_profile=config.device_profile,
-            enable_default_plugins=config.settings.enable_default_plugins,
-            auto_span_segmentation=config.settings.auto_span_segmentation,
-            redact_biometrics_for_remote=config.settings.redact_biometrics_for_remote,
-        )
+        replace(config.settings, device_profile=config.device_profile)
         if config.device_profile is not None
         else config.settings
     )

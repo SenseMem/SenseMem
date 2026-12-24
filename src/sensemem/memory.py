@@ -48,6 +48,7 @@ from sensemem.kernel.claim_graph import ClaimGraph
 from sensemem.kernel.contracts import resolve_backends
 from sensemem.kernel.evidence_axis import AdaptiveSpanCutter, EvidenceAxis
 from sensemem.kernel.execution import Execution, StreamWorkers
+from sensemem.kernel.latent_cause import LatentCauseIndex
 from sensemem.kernel.lifecycle import Lifecycle
 from sensemem.kernel.memory_bridge import MemoryBridge
 from sensemem.kernel.plugin_runtime import PluginRuntime, run_wave_tasks
@@ -306,6 +307,16 @@ class Memory:
             rate_ms_per_s=profile.backfill_rate_ms_per_s,
             capacity_ms=profile.backfill_capacity_ms,
         )
+        self._latent_cause = (
+            LatentCauseIndex(
+                max_causes=self._settings.latent_cause_max_causes,
+                dimension=self._backends.embedding_dimension,
+                mode=self._settings.latent_cause_mode,
+            )
+            if self._settings.latent_cause_max_causes is not None
+            and self._backends.embedder is not None
+            else None
+        )
         self._unified_recall = UnifiedRecall(
             evidence_axis=self._evidence_axis,
             claim_graph=self._claim_graph,
@@ -320,6 +331,9 @@ class Memory:
             ),
             space_id=self._backends.space_id if self._backends.embedder is not None else None,
             redact_biometrics_for_remote=self._settings.redact_biometrics_for_remote,
+            latent_cause=self._latent_cause,
+            latent_cause_page_budget=self._settings.latent_cause_page_budget,
+            latent_cause_thread_chronologically=self._settings.latent_cause_thread_chronologically,
         )
         self._bridge = MemoryBridge(
             tracer=tracer,
@@ -333,11 +347,14 @@ class Memory:
             salience=self._salience,
             unified_recall=self._unified_recall,
             index=self._index,
+            latent_cause=self._latent_cause,
             run_plugin_on_span=lambda pid, sid, tier: self._run_plugin_on_span_impl(
                 pid, sid, tier=tier, env_bucket="default"
             ),
             backfill_enabled=profile.backfill_rate_ms_per_s > 0.0,
         )
+        if self._latent_cause is not None:
+            self._bridge._rebuild_latent_cause(self._store.embeddings.list_documents())
 
     @classmethod
     def from_plugins(
@@ -652,6 +669,8 @@ class Memory:
         deleted_ids = self._store.embeddings.delete_for_plugin_derived_views(plugin_id)
         if deleted_ids and self._index is not None:
             self._index.delete(deleted_ids)
+        if deleted_ids and self._latent_cause is not None:
+            self._latent_cause.remove(deleted_ids)
         return report
 
     def unregister_plugin(self, plugin_id: str, *, revoke_claims: bool = False) -> bool:
@@ -963,6 +982,7 @@ class Memory:
         ]
         self._store.embeddings.upsert(docs)
         self._index.upsert(docs)
+        self._bridge._stream_docs_to_latent_cause(docs)
 
     def _record_span_surprise(self, span_id: str, raw_surprise: float | None) -> None:
         if raw_surprise is None:

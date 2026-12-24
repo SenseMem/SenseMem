@@ -84,6 +84,9 @@ class RetrievalMode(str, Enum):
     LEXICAL = "lexical"
 
 
+ConsolidationMode: TypeAlias = Literal["fan_ward", "ward", "cosine"]
+
+
 class CapabilityKind(StrEnum):
     """Normalized model and tool capability kinds for routing and procedural skills."""
 

@@ -1,32 +1,43 @@
-"""Streaming Fan-Balanced Bayesian Latent-Cause Dual-Trace kernel (`BLCI-DT`).
+"""Streaming Fan-Balanced Bayesian Latent-Cause Context Maintenance & Retrieval (`BLCI-CMR`).
 
 Implements pure cognitive-kernel primitives without external I/O or model calls:
 - Write consolidation: single-pass Anderson (1991) / Gershman-Blei-Niv (2010) latent-cause
   inference with Anderson (1974) / Cowan (2001) square-root fan-regularized spherical Ward
   marginal-likelihood consolidation (`mode="fan_ward"`), enforcing strict bounded HOT capacity.
-- Read reinstatement: Brainerd & Reyna (1990) Fuzzy-Trace dual-trace paging (HOT gist causes ->
-  COLD verbatim selection) paired with Zwaan & Radvansky (1998) Event-Indexing chronological
-  thread linearization (`linearize_by_cause_threads`).
+- Temporal context factor: Howard & Kahana (2002) / Polyn-Norman-Kahana (2009) online causal
+  drifting temporal context vectors + asymmetric forward-biased inter-cause transition binding.
+- Read reinstatement: Brainerd & Reyna (1990) Fuzzy-Trace dual-trace paging (HOT gist + context
+  activation -> bounded COLD verbatim + forward-biased contiguity jump) paired with optional
+  Zwaan & Radvansky (1998) Event-Indexing chronological thread linearization.
 """
 
 from __future__ import annotations
 
 import math
+import threading
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal
 
 import numpy as np
 from numpy.typing import NDArray
 
-from sensemem._validation import non_negative_int, nonempty_text, positive_int, strict_bool
+from sensemem._validation import (
+    non_negative_finite,
+    non_negative_int,
+    nonempty_text,
+    positive_int,
+    strict_bool,
+    unit_interval,
+)
 from sensemem.exceptions import ValidationError
+from sensemem.types import ConsolidationMode
 
-ConsolidationMode = Literal["fan_ward", "ward", "cosine"]
 _VALID_MODES: frozenset[str] = frozenset({"fan_ward", "ward", "cosine"})
 _NORM_EPS = 1e-9
 _INF_COST = np.float32(1e9)
+_SOFTMAX_TEMP = 0.05
+_TOP_SPREAD_K = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +73,12 @@ class ReinstatementResult:
     hot_capacity: int
 
 
+def _signed_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValidationError(f"{name} must be an integer")
+    return value
+
+
 def _normalize_vector(
     vector: Sequence[float] | NDArray[np.float32] | NDArray[np.float64],
     expected_dim: int,
@@ -87,6 +104,19 @@ def _pair_weight(
     if mode == "ward":
         return np.asarray((count_u * count_other) / (count_u + count_other), dtype=np.float32)
     return np.ones_like(count_other, dtype=np.float32)
+
+
+def _l2_normalize_vec(vec: NDArray[np.float32]) -> NDArray[np.float32]:
+    norm = float(np.linalg.norm(vec))
+    return vec / norm if norm > _NORM_EPS else vec
+
+
+def _contiguity_deltas(radius: int) -> tuple[int, ...]:
+    deltas: list[int] = []
+    for step in range(1, radius + 1):
+        deltas.append(step)
+        deltas.append(-step)
+    return tuple(deltas)
 
 
 def linearize_by_cause_threads(
@@ -121,7 +151,7 @@ def linearize_by_cause_threads(
 
 
 class LatentCauseIndex:
-    """Single-pass bounded-memory latent-cause store with dual-trace reinstatement."""
+    """Single-pass bounded-memory latent-cause store with factorized BLCI-CMR reinstatement."""
 
     def __init__(
         self,
@@ -129,16 +159,39 @@ class LatentCauseIndex:
         max_causes: int,
         dimension: int,
         mode: ConsolidationMode = "fan_ward",
+        context_rho: float = 0.65,
+        context_weight: float = 0.20,
+        transition_weight: float = 0.12,
+        contiguity_radius: int = 1,
+        contiguity_anchors: int = 6,
+        lag_window: int = 5,
+        lag_decay: float = 0.7,
+        backward_ratio: float = 0.6,
     ) -> None:
         self._max_causes = positive_int(max_causes, "max_causes")
         self._dimension = positive_int(dimension, "dimension")
         if mode not in _VALID_MODES:
             raise ValidationError("mode must be one of 'fan_ward', 'ward', 'cosine'")
         self._mode: ConsolidationMode = mode
+        self._context_rho = unit_interval(context_rho, "context_rho")
+        self._context_weight = unit_interval(context_weight, "context_weight")
+        self._transition_weight = non_negative_finite(transition_weight, "transition_weight")
+        self._contiguity_radius = non_negative_int(contiguity_radius, "contiguity_radius")
+        self._contiguity_anchors = positive_int(contiguity_anchors, "contiguity_anchors")
+        self._lag_window = non_negative_int(lag_window, "lag_window")
+        self._lag_decay = unit_interval(lag_decay, "lag_decay")
+        self._backward_ratio = unit_interval(backward_ratio, "backward_ratio")
 
+        self._lock = threading.RLock()
+        self._reset_state()
+
+    def _reset_state(self) -> None:
         cap = self._max_causes
-        self._cause_sum: NDArray[np.float32] = np.zeros((cap, self._dimension), dtype=np.float32)
-        self._cause_mu: NDArray[np.float32] = np.zeros((cap, self._dimension), dtype=np.float32)
+        dim = self._dimension
+        self._cause_sum: NDArray[np.float32] = np.zeros((cap, dim), dtype=np.float32)
+        self._cause_mu: NDArray[np.float32] = np.zeros((cap, dim), dtype=np.float32)
+        self._ctx_sum: NDArray[np.float32] = np.zeros((cap, dim), dtype=np.float32)
+        self._ctx_mu: NDArray[np.float32] = np.zeros((cap, dim), dtype=np.float32)
         self._cause_cnt: NDArray[np.float32] = np.zeros(cap, dtype=np.float32)
         self._cause_members: list[list[int]] = []
         self._cause_earliest_ns: list[int] = []
@@ -147,12 +200,14 @@ class LatentCauseIndex:
         self._sim_mat: NDArray[np.float32] = np.full((cap, cap), -2.0, dtype=np.float32)
         self._best_partner: NDArray[np.int32] = np.full(cap, -1, dtype=np.int32)
         self._best_cost: NDArray[np.float32] = np.full(cap, _INF_COST, dtype=np.float32)
+        self._trans_mat: NDArray[np.float32] = np.zeros((cap, cap), dtype=np.float32)
         self._m = 0
 
+        self._tcm_ctx: NDArray[np.float32] = np.zeros(dim, dtype=np.float32)
+        self._recent_items: list[int] = []
+
         init_cap = max(64, cap)
-        self._item_vecs: NDArray[np.float32] = np.zeros(
-            (init_cap, self._dimension), dtype=np.float32
-        )
+        self._item_vecs: NDArray[np.float32] = np.zeros((init_cap, dim), dtype=np.float32)
         self._item_ids: list[str] = []
         self._item_times: list[int] = []
         self._item_causes: list[int] = []
@@ -172,38 +227,92 @@ class LatentCauseIndex:
 
     @property
     def hot_cause_count(self) -> int:
-        return self._m
+        with self._lock:
+            return self._m
 
     @property
     def total_items(self) -> int:
-        return len(self._item_ids)
+        with self._lock:
+            return len(self._item_ids)
 
     @property
     def max_cause_size(self) -> int:
-        if self._m == 0:
-            return 0
-        return max(len(members) for members in self._cause_members)
+        with self._lock:
+            if self._m == 0:
+                return 0
+            return max(len(members) for members in self._cause_members)
 
     def cause_of(self, item_id: str) -> int | None:
         key = nonempty_text(item_id, "item_id")
-        idx = self._id_to_idx.get(key)
-        return None if idx is None else self._item_causes[idx]
+        with self._lock:
+            idx = self._id_to_idx.get(key)
+            return None if idx is None else self._item_causes[idx]
 
     def causes(self) -> tuple[LatentCauseSummary, ...]:
-        summaries: list[LatentCauseSummary] = []
-        for cid in range(self._m):
-            m_idxs = self._cause_members[cid]
-            summaries.append(
-                LatentCauseSummary(
-                    cause_id=cid,
-                    count=len(m_idxs),
-                    member_ids=tuple(self._item_ids[idx] for idx in m_idxs),
-                    centroid=tuple(float(x) for x in self._cause_mu[cid]),
-                    earliest_occurred_at_ns=self._cause_earliest_ns[cid],
-                    latest_occurred_at_ns=self._cause_latest_ns[cid],
+        with self._lock:
+            summaries: list[LatentCauseSummary] = []
+            for cid in range(self._m):
+                m_idxs = self._cause_members[cid]
+                summaries.append(
+                    LatentCauseSummary(
+                        cause_id=cid,
+                        count=len(m_idxs),
+                        member_ids=tuple(self._item_ids[idx] for idx in m_idxs),
+                        centroid=tuple(float(x) for x in self._cause_mu[cid]),
+                        earliest_occurred_at_ns=self._cause_earliest_ns[cid],
+                        latest_occurred_at_ns=self._cause_latest_ns[cid],
+                    )
                 )
+            return tuple(summaries)
+
+    def clear(self) -> None:
+        """Reset all HOT latent causes and cold-stream pointers."""
+        with self._lock:
+            self._reset_state()
+
+    def rebuild(
+        self,
+        items: Sequence[
+            tuple[str, Sequence[float] | NDArray[np.float32] | NDArray[np.float64], int]
+        ],
+    ) -> int:
+        """Reset and stream a batch of `(item_id, vector, occurred_at_ns)` entries."""
+        validated: list[tuple[str, NDArray[np.float32], int]] = [
+            (
+                nonempty_text(item_id, "item_id"),
+                _normalize_vector(vector, self._dimension),
+                _signed_int(occurred_at_ns, "occurred_at_ns"),
             )
-        return tuple(summaries)
+            for item_id, vector, occurred_at_ns in items
+        ]
+        with self._lock:
+            self._reset_state()
+            seen: set[str] = set()
+            for clean_id, unit_vec, ts_ns in validated:
+                if clean_id in seen:
+                    raise ValidationError(f"duplicate item_id: {clean_id}")
+                seen.add(clean_id)
+                self._ingest_normalized(clean_id, unit_vec, ts_ns)
+            return len(validated)
+
+    def remove(self, item_ids: Iterable[str]) -> int:
+        """Remove items by ID and rebuild remaining latent causes to keep statistics exact."""
+        targets = {nonempty_text(item_id, "item_id") for item_id in item_ids}
+        if not targets:
+            return 0
+        with self._lock:
+            if not any(target in self._id_to_idx for target in targets):
+                return 0
+            kept = [
+                (self._item_ids[idx], self._item_vecs[idx].copy(), self._item_times[idx])
+                for idx in range(len(self._item_ids))
+                if self._item_ids[idx] not in targets
+            ]
+            removed = len(self._item_ids) - len(kept)
+            self._reset_state()
+            for clean_id, unit_vec, ts_ns in kept:
+                self._ingest_normalized(clean_id, unit_vec, ts_ns)
+            return removed
 
     def ingest(
         self,
@@ -211,23 +320,71 @@ class LatentCauseIndex:
         vector: Sequence[float] | NDArray[np.float32] | NDArray[np.float64],
         *,
         occurred_at_ns: int,
+        upsert: bool = False,
     ) -> int:
         """Stream one normalized observation into bounded HOT causes and return its cause ID."""
         clean_id = nonempty_text(item_id, "item_id")
-        if clean_id in self._id_to_idx:
-            raise ValidationError(f"duplicate item_id: {clean_id}")
-        ts_ns = non_negative_int(occurred_at_ns, "occurred_at_ns")
+        ts_ns = _signed_int(occurred_at_ns, "occurred_at_ns")
+        allow_upsert = strict_bool(upsert, "upsert")
         unit_vec = _normalize_vector(vector, self._dimension)
+        with self._lock:
+            if clean_id in self._id_to_idx:
+                if not allow_upsert:
+                    raise ValidationError(f"duplicate item_id: {clean_id}")
+                return self._upsert_existing(clean_id, unit_vec, ts_ns)
+            return self._ingest_normalized(clean_id, unit_vec, ts_ns)
+
+    def _upsert_existing(
+        self,
+        clean_id: str,
+        unit_vec: NDArray[np.float32],
+        ts_ns: int,
+    ) -> int:
+        rebuilt_stream = [
+            (clean_id, unit_vec, ts_ns)
+            if self._item_ids[idx] == clean_id
+            else (self._item_ids[idx], self._item_vecs[idx].copy(), self._item_times[idx])
+            for idx in range(len(self._item_ids))
+        ]
+        self._reset_state()
+        for entry_id, entry_vec, entry_ts in rebuilt_stream:
+            self._ingest_normalized(entry_id, entry_vec, entry_ts)
+        return self._item_causes[self._id_to_idx[clean_id]]
+
+    def _ingest_normalized(
+        self,
+        clean_id: str,
+        unit_vec: NDArray[np.float32],
+        ts_ns: int,
+    ) -> int:
         item_idx = self._append_item(clean_id, unit_vec, ts_ns)
+        ctx_vec = self._advance_tcm_context(item_idx, unit_vec)
+        cid = self._assign_slot(item_idx, unit_vec, ctx_vec, ts_ns)
+        self._item_causes[item_idx] = cid
+        self._record_transitions(item_idx, cid)
+        return cid
 
+    def _advance_tcm_context(
+        self, item_idx: int, unit_vec: NDArray[np.float32]
+    ) -> NDArray[np.float32]:
+        if item_idx == 0:
+            self._tcm_ctx = unit_vec.copy()
+        else:
+            blended = self._context_rho * self._tcm_ctx + (1.0 - self._context_rho) * unit_vec
+            self._tcm_ctx = _l2_normalize_vec(blended)
+        return self._tcm_ctx.copy()
+
+    def _assign_slot(
+        self,
+        item_idx: int,
+        unit_vec: NDArray[np.float32],
+        ctx_vec: NDArray[np.float32],
+        ts_ns: int,
+    ) -> int:
         if self._m < self._max_causes:
-            cid = self._spawn_open_slot(item_idx, unit_vec, ts_ns)
-            self._item_causes[item_idx] = cid
-            return cid
-
+            return self._spawn_open_slot(item_idx, unit_vec, ctx_vec, ts_ns)
         if self._max_causes == 1:
-            self._absorb_into_slot(0, item_idx, unit_vec, ts_ns, update_cache=False)
-            self._item_causes[item_idx] = 0
+            self._absorb_into_slot(0, item_idx, unit_vec, ctx_vec, ts_ns, update_cache=False)
             return 0
 
         sims = self._cause_mu @ unit_vec
@@ -241,14 +398,23 @@ class LatentCauseIndex:
 
         if min_merge < min_absorb:
             target, freed = (merge_a, merge_b) if merge_a < merge_b else (merge_b, merge_a)
-            self._merge_and_replace_slot(target, freed, item_idx, unit_vec, ts_ns)
-            cid = freed
-        else:
-            self._absorb_into_slot(best_k, item_idx, unit_vec, ts_ns, update_cache=True)
-            cid = best_k
+            self._merge_and_replace_slot(target, freed, item_idx, unit_vec, ctx_vec, ts_ns)
+            return freed
+        self._absorb_into_slot(best_k, item_idx, unit_vec, ctx_vec, ts_ns, update_cache=True)
+        return best_k
 
-        self._item_causes[item_idx] = cid
-        return cid
+    def _record_transitions(self, item_idx: int, cid: int) -> None:
+        if self._lag_window > 0:
+            for dist_back, prev_idx in enumerate(reversed(self._recent_items), 1):
+                prev_cid = self._item_causes[prev_idx]
+                if prev_cid == cid:
+                    continue
+                weight = float(self._lag_decay ** (dist_back - 1))
+                self._trans_mat[prev_cid, cid] += weight
+                self._trans_mat[cid, prev_cid] += self._backward_ratio * weight
+            self._recent_items.append(item_idx)
+            if len(self._recent_items) > self._lag_window:
+                self._recent_items.pop(0)
 
     def reinstate(
         self,
@@ -264,42 +430,133 @@ class LatentCauseIndex:
         use_threads = strict_bool(thread_chronologically, "thread_chronologically")
         q_vec = _normalize_vector(query_vector, self._dimension)
 
-        if self._m == 0:
+        with self._lock:
+            if self._m == 0:
+                return ReinstatementResult(
+                    items=(),
+                    activated_cause_ids=(),
+                    paged_count=0,
+                    hot_cause_count=0,
+                    hot_capacity=self._max_causes,
+                )
+
+            c_scores = self._score_causes(q_vec)
+            paged, activated = self._page_candidates(c_scores, q_vec, p_budget)
+            v_scores = self._item_vecs[paged] @ q_vec
+            selected_ord = np.argsort(-v_scores, kind="mergesort")[: min(len(paged), k_limit)]
+
+            raw_items = [
+                ReinstatedItem(
+                    item_id=self._item_ids[paged[int(pos)]],
+                    cause_id=self._item_causes[paged[int(pos)]],
+                    score=float(v_scores[int(pos)]),
+                    occurred_at_ns=self._item_times[paged[int(pos)]],
+                )
+                for pos in selected_ord
+            ]
+            if use_threads:
+                c_map = {cid: float(c_scores[cid]) for cid in activated}
+                delivered = linearize_by_cause_threads(raw_items, cause_scores=c_map)
+            else:
+                delivered = tuple(raw_items)
+
             return ReinstatementResult(
-                items=(),
-                activated_cause_ids=(),
-                paged_count=0,
-                hot_cause_count=0,
+                items=delivered,
+                activated_cause_ids=tuple(activated),
+                paged_count=len(paged),
+                hot_cause_count=self._m,
                 hot_capacity=self._max_causes,
             )
 
-        c_scores = self._cause_mu[: self._m] @ q_vec
-        paged, activated = self._page_causes(c_scores, p_budget)
-        v_scores = self._item_vecs[paged] @ q_vec
-        selected_ord = np.argsort(-v_scores, kind="mergesort")[: min(len(paged), k_limit)]
+    def _score_causes(self, q_vec: NDArray[np.float32]) -> NDArray[np.float32]:
+        m = self._m
+        s_sem = self._cause_mu[:m] @ q_vec
+        sc = (1.0 - self._context_weight) * s_sem
+        if self._context_weight > 0.0:
+            sc = sc + self._context_weight * (self._ctx_mu[:m] @ q_vec)
+        if self._transition_weight > 0.0 and m > 1:
+            k_top = min(_TOP_SPREAD_K, m)
+            top_k = np.argpartition(-s_sem, k_top - 1)[:k_top]
+            tr_sub = self._trans_mat[top_k, :m]
+            row_sums = tr_sub.sum(axis=1, keepdims=True)
+            if bool(np.any(row_sums > 0.0)):
+                tr_norm = np.divide(
+                    tr_sub, row_sums, out=np.zeros_like(tr_sub), where=row_sums > 0.0
+                )
+                logits = np.exp((s_sem[top_k] - s_sem[top_k].max()) / _SOFTMAX_TEMP)
+                weights = logits / np.maximum(logits.sum(), np.float32(1e-9))
+                sc = sc + self._transition_weight * (weights @ tr_norm)
+        return np.asarray(sc, dtype=np.float32)
 
-        raw_items = [
-            ReinstatedItem(
-                item_id=self._item_ids[paged[int(pos)]],
-                cause_id=self._item_causes[paged[int(pos)]],
-                score=float(v_scores[int(pos)]),
-                occurred_at_ns=self._item_times[paged[int(pos)]],
-            )
-            for pos in selected_ord
-        ]
-        if use_threads:
-            c_map = {cid: float(c_scores[cid]) for cid in activated}
-            delivered = linearize_by_cause_threads(raw_items, cause_scores=c_map)
+    def _page_candidates(
+        self,
+        c_scores: NDArray[np.float32],
+        q_vec: NDArray[np.float32],
+        page_budget: int,
+    ) -> tuple[list[int], list[int]]:
+        ord_c = np.argsort(-c_scores, kind="mergesort")
+        cause_order = [int(raw_cid) for raw_cid in ord_c]
+        if self._contiguity_radius == 0:
+            base_budget = page_budget
         else:
-            delivered = tuple(raw_items)
+            reserved = min(page_budget // 4, 2 * self._contiguity_radius * self._contiguity_anchors)
+            base_budget = max(1, page_budget - reserved)
 
-        return ReinstatementResult(
-            items=delivered,
-            activated_cause_ids=tuple(activated),
-            paged_count=len(paged),
-            hot_cause_count=self._m,
-            hot_capacity=self._max_causes,
-        )
+        paged: list[int] = []
+        seen: set[int] = set()
+        self._fill_from_causes(cause_order, base_budget, paged, seen)
+
+        if self._contiguity_radius > 0 and paged and len(paged) < page_budget:
+            self._expand_temporal_contiguity(paged, seen, q_vec, page_budget)
+            self._fill_from_causes(cause_order, page_budget, paged, seen)
+
+        activated: list[int] = []
+        seen_c: set[int] = set()
+        for item_idx in paged:
+            cid = self._item_causes[item_idx]
+            if cid not in seen_c:
+                seen_c.add(cid)
+                activated.append(cid)
+        return paged, activated
+
+    def _fill_from_causes(
+        self,
+        cause_order: Sequence[int],
+        budget: int,
+        paged: list[int],
+        seen: set[int],
+    ) -> None:
+        if len(paged) >= budget:
+            return
+        for cid in cause_order:
+            for item_idx in self._cause_members[cid]:
+                if item_idx in seen:
+                    continue
+                paged.append(item_idx)
+                seen.add(item_idx)
+                if len(paged) >= budget:
+                    return
+
+    def _expand_temporal_contiguity(
+        self,
+        paged: list[int],
+        seen: set[int],
+        q_vec: NDArray[np.float32],
+        page_budget: int,
+    ) -> None:
+        v_scores = self._item_vecs[paged] @ q_vec
+        anchor_ord = np.argsort(-v_scores, kind="mergesort")[: self._contiguity_anchors]
+        anchors = [paged[int(pos)] for pos in anchor_ord]
+        deltas = _contiguity_deltas(self._contiguity_radius)
+        n_total = len(self._item_ids)
+        for anchor_idx in anchors:
+            for delta in deltas:
+                neighbor = anchor_idx + delta
+                if 0 <= neighbor < n_total and neighbor not in seen:
+                    paged.append(neighbor)
+                    seen.add(neighbor)
+                    if len(paged) >= page_budget:
+                        return
 
     def _append_item(self, item_id: str, unit_vec: NDArray[np.float32], ts_ns: int) -> int:
         idx = len(self._item_ids)
@@ -314,10 +571,18 @@ class LatentCauseIndex:
         self._id_to_idx[item_id] = idx
         return idx
 
-    def _spawn_open_slot(self, item_idx: int, unit_vec: NDArray[np.float32], ts_ns: int) -> int:
+    def _spawn_open_slot(
+        self,
+        item_idx: int,
+        unit_vec: NDArray[np.float32],
+        ctx_vec: NDArray[np.float32],
+        ts_ns: int,
+    ) -> int:
         slot = self._m
         self._cause_sum[slot] = unit_vec
         self._cause_mu[slot] = unit_vec
+        self._ctx_sum[slot] = ctx_vec
+        self._ctx_mu[slot] = ctx_vec
         self._cause_cnt[slot] = 1.0
         self._cause_members.append([item_idx])
         self._cause_earliest_ns.append(ts_ns)
@@ -347,15 +612,15 @@ class LatentCauseIndex:
         slot: int,
         item_idx: int,
         unit_vec: NDArray[np.float32],
+        ctx_vec: NDArray[np.float32],
         ts_ns: int,
         *,
         update_cache: bool,
     ) -> None:
         self._cause_sum[slot] += unit_vec
-        norm = float(np.linalg.norm(self._cause_sum[slot]))
-        self._cause_mu[slot] = (
-            self._cause_sum[slot] / norm if norm > _NORM_EPS else self._cause_sum[slot]
-        )
+        self._cause_mu[slot] = _l2_normalize_vec(self._cause_sum[slot])
+        self._ctx_sum[slot] += ctx_vec
+        self._ctx_mu[slot] = _l2_normalize_vec(self._ctx_sum[slot])
         self._cause_cnt[slot] += 1.0
         self._insert_sorted_member(slot, item_idx, ts_ns)
         if update_cache:
@@ -369,13 +634,13 @@ class LatentCauseIndex:
         freed: int,
         new_item_idx: int,
         unit_vec: NDArray[np.float32],
+        ctx_vec: NDArray[np.float32],
         ts_ns: int,
     ) -> None:
         self._cause_sum[target] += self._cause_sum[freed]
-        norm = float(np.linalg.norm(self._cause_sum[target]))
-        self._cause_mu[target] = (
-            self._cause_sum[target] / norm if norm > _NORM_EPS else self._cause_sum[target]
-        )
+        self._cause_mu[target] = _l2_normalize_vec(self._cause_sum[target])
+        self._ctx_sum[target] += self._ctx_sum[freed]
+        self._ctx_mu[target] = _l2_normalize_vec(self._ctx_sum[target])
         self._cause_cnt[target] += self._cause_cnt[freed]
         for idx in self._cause_members[freed]:
             self._item_causes[idx] = target
@@ -389,8 +654,16 @@ class LatentCauseIndex:
             self._cause_latest_ns[target], self._cause_latest_ns[freed]
         )
 
+        self._trans_mat[target, :] += self._trans_mat[freed, :]
+        self._trans_mat[:, target] += self._trans_mat[:, freed]
+        self._trans_mat[target, target] = 0.0
+        self._trans_mat[freed, :] = 0.0
+        self._trans_mat[:, freed] = 0.0
+
         self._cause_sum[freed] = unit_vec
         self._cause_mu[freed] = unit_vec
+        self._ctx_sum[freed] = ctx_vec
+        self._ctx_mu[freed] = ctx_vec
         self._cause_cnt[freed] = 1.0
         self._cause_members[freed] = [new_item_idx]
         self._cause_earliest_ns[freed] = ts_ns
@@ -447,23 +720,3 @@ class LatentCauseIndex:
             partner = int(np.argmin(costs))
             self._best_partner[row] = partner
             self._best_cost[row] = costs[partner]
-
-    def _page_causes(
-        self, c_scores: NDArray[np.float32], page_budget: int
-    ) -> tuple[list[int], list[int]]:
-        if self._m > page_budget:
-            top_part = np.argpartition(-c_scores, page_budget)[:page_budget]
-            order = top_part[np.argsort(-c_scores[top_part], kind="mergesort")]
-        else:
-            order = np.argsort(-c_scores, kind="mergesort")
-
-        paged: list[int] = []
-        activated: list[int] = []
-        for raw_cid in order:
-            cid = int(raw_cid)
-            activated.append(cid)
-            for item_idx in self._cause_members[cid]:
-                paged.append(item_idx)
-                if len(paged) >= page_budget:
-                    return paged, activated
-        return paged, activated

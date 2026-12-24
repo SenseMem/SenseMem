@@ -14,6 +14,11 @@ from sensemem.infrastructure.local.store.claim_graph import tokenize_unicode_tex
 from sensemem.infrastructure.local.zvec_index import IndexHit
 from sensemem.kernel.claim_graph import ClaimGraph
 from sensemem.kernel.evidence_axis import EvidenceAxis
+from sensemem.kernel.latent_cause import (
+    LatentCauseIndex,
+    ReinstatedItem,
+    linearize_by_cause_threads,
+)
 from sensemem.kernel.plugin_runtime import PluginRuntime
 from sensemem.kernel.runtime import Index
 from sensemem.kernel.salience_scheduler import SalienceBudgetScheduler
@@ -425,6 +430,9 @@ class UnifiedRecall:
         space_id: str | None = None,
         answer_fn: Callable[[str, tuple[RecallHit, ...]], str] | None = None,
         redact_biometrics_for_remote: bool = True,
+        latent_cause: LatentCauseIndex | None = None,
+        latent_cause_page_budget: int | None = None,
+        latent_cause_thread_chronologically: bool = False,
     ) -> None:
         self._evidence_axis = evidence_axis
         self._claim_graph = claim_graph
@@ -435,6 +443,9 @@ class UnifiedRecall:
         self._space_id = optional_text(space_id, "space_id")
         self._answer_fn = answer_fn
         self._redact_biometrics_for_remote = bool(redact_biometrics_for_remote)
+        self._latent_cause = latent_cause
+        self._latent_cause_page_budget = latent_cause_page_budget
+        self._latent_cause_thread_chronologically = bool(latent_cause_thread_chronologically)
 
     def search(
         self,
@@ -497,7 +508,7 @@ class UnifiedRecall:
                 retrieval_mode=retrieval_mode,
             )
 
-        return tuple(
+        hits = tuple(
             RecallHit(
                 span_id=cand.span_id,
                 score=cand.effective_score,
@@ -507,6 +518,9 @@ class UnifiedRecall:
             )
             for cand in ordered[: query.limit]
         )
+        if self._latent_cause is not None and self._latent_cause_thread_chronologically:
+            return self._linearize_hits(hits)
+        return hits
 
     def _collect_grounded_claims(
         self, hits: Sequence[RecallHit]
@@ -629,7 +643,11 @@ class UnifiedRecall:
             return _validate_embedding(query_embedding, "query_embedding")
         if query.embedding is not None:
             return query.embedding
-        if self._zvec_index is not None and self._embed_fn is not None and query.text.strip():
+        if (
+            (self._zvec_index is not None or self._latent_cause is not None)
+            and self._embed_fn is not None
+            and query.text.strip()
+        ):
             raw = self._embed_fn(query.text)
             if raw:
                 return _validate_embedding(raw, "embed_fn output")
@@ -682,7 +700,7 @@ class UnifiedRecall:
 
         dense_active = (
             retrieval_mode is not RetrievalMode.LEXICAL
-            and self._zvec_index is not None
+            and (self._zvec_index is not None or self._latent_cause is not None)
             and effective_embedding is not None
         )
         if dense_active and effective_embedding is not None:
@@ -739,12 +757,53 @@ class UnifiedRecall:
             >= minimum_relevance
         }
 
+    def _linearize_hits(self, hits: tuple[RecallHit, ...]) -> tuple[RecallHit, ...]:
+        assert self._latent_cause is not None
+        if len(hits) <= 1:
+            return hits
+        hit_by_span = {hit.span_id: hit for hit in hits}
+        reinstated: list[ReinstatedItem] = []
+        for hit in hits:
+            cause_id = self._latent_cause.cause_of(f"{hit.span_id}:0")
+            span = self._evidence_axis.get_span(hit.span_id)
+            occurred_at_ns = span.wall_start_ns if span is not None else 0
+            reinstated.append(
+                ReinstatedItem(
+                    item_id=hit.span_id,
+                    cause_id=-1 if cause_id is None else cause_id,
+                    score=hit.score,
+                    occurred_at_ns=occurred_at_ns,
+                )
+            )
+        ordered = linearize_by_cause_threads(reinstated)
+        return tuple(hit_by_span[item.item_id] for item in ordered)
+
     def _search_dense(
         self,
         embedding: Sequence[float],
         *,
         limit: int,
     ) -> tuple[IndexHit, ...]:
+        if self._latent_cause is not None:
+            page_budget = (
+                self._latent_cause_page_budget
+                if self._latent_cause_page_budget is not None
+                else max(limit * 2, 64)
+            )
+            reinstatement = self._latent_cause.reinstate(
+                embedding,
+                page_budget=page_budget,
+                limit=limit,
+                thread_chronologically=False,
+            )
+            return tuple(
+                IndexHit(
+                    id=item.item_id,
+                    relevance=max(0.0, min(1.0, item.score)),
+                    confidence=max(0.0, min(1.0, 0.5 * (1.0 + item.score))),
+                )
+                for item in reinstatement.items
+            )
         assert self._zvec_index is not None
         try:
             return self._zvec_index.search(

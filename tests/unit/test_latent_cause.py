@@ -3,11 +3,23 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
 
 import numpy as np
 import pytest
 
-from sensemem.exceptions import ValidationError
+from sensemem import (
+    EmbedTask,
+    Memory,
+    MemorySettings,
+    Modality,
+    ModelInput,
+    RetrievalMode,
+)
+from sensemem.exceptions import StorageError, ValidationError
 from sensemem.kernel.latent_cause import (
     LatentCauseIndex,
     ReinstatedItem,
@@ -152,3 +164,156 @@ def test_linearize_by_cause_threads_ranks_threads_by_peak_and_sorts_within() -> 
     ]
     out = linearize_by_cause_threads(items, cause_scores={1: 0.90, 2: 0.70})
     assert [it.item_id for it in out] == ["t2_old", "t2_new", "t1_only"]
+
+
+def test_cmr_temporal_context_and_contiguity_rescue_orthogonal_neighbor() -> None:
+    dim = 16
+    base_idx = LatentCauseIndex(
+        max_causes=7,
+        dimension=dim,
+        mode="fan_ward",
+        context_weight=0.0,
+        transition_weight=0.0,
+        contiguity_radius=0,
+    )
+    cmr_idx = LatentCauseIndex(
+        max_causes=7,
+        dimension=dim,
+        mode="fan_ward",
+        context_rho=0.65,
+        context_weight=0.20,
+        transition_weight=0.12,
+        contiguity_radius=1,
+        contiguity_anchors=4,
+    )
+
+    stream: list[tuple[str, list[float], int]] = [
+        ("anchor_event", _basis(dim, 0), 100),
+        ("adjacent_cross_modal", _basis(dim, 15), 200),
+    ]
+    # Add 5 large distractor clusters (8 items each) on orthogonal dims 1..5 so capacity 7 is tight.
+    for i in range(40):
+        d = 1 + (i % 5)
+        vec = _basis(dim, d)
+        vec[6] = 0.05 * ((i % 3) + 1)
+        stream.append((f"dist_{i}", vec, 300 + i * 100))
+
+    for item_id, vec, ts in stream:
+        base_idx.ingest(item_id, vec, occurred_at_ns=ts)
+        cmr_idx.ingest(item_id, vec, occurred_at_ns=ts)
+
+    query = _basis(dim, 0)
+    query[1] = 0.35
+    base_res = base_idx.reinstate(query, page_budget=8, limit=8, thread_chronologically=False)
+    cmr_res = cmr_idx.reinstate(query, page_budget=8, limit=8, thread_chronologically=False)
+
+    assert "anchor_event" in {it.item_id for it in cmr_res.items}
+    assert "adjacent_cross_modal" in {it.item_id for it in cmr_res.items}
+    assert "adjacent_cross_modal" not in {it.item_id for it in base_res.items}
+
+
+def test_upsert_remove_rebuild_signed_timestamps_and_concurrency() -> None:
+    index = LatentCauseIndex(max_causes=4, dimension=4, mode="fan_ward")
+    index.ingest("old_hist", _basis(4, 0), occurred_at_ns=-86_400_000_000_000)
+    index.ingest("mid", _basis(4, 1), occurred_at_ns=10)
+    index.ingest("mid", _basis(4, 2), occurred_at_ns=20, upsert=True)
+    assert index.total_items == 2
+    assert index.remove(["old_hist", "nonexistent"]) == 1
+    assert index.total_items == 1
+    assert index.cause_of("old_hist") is None
+
+    rebuilt = index.rebuild(
+        [
+            ("k0", _basis(4, 0), 100),
+            ("k1", _basis(4, 1), 200),
+            ("k2", _basis(4, 2), 300),
+        ]
+    )
+    assert rebuilt == 3
+
+    def _worker(tid: int) -> list[str]:
+        for step in range(10):
+            vec = _basis(4, (tid + step) % 4)
+            index.ingest(f"w_{tid}_{step}", vec, occurred_at_ns=1_000 + tid * 50 + step)
+        res = index.reinstate(_basis(4, tid % 4), page_budget=8, limit=4)
+        return [item.item_id for item in res.items]
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        outputs = list(pool.map(_worker, range(4)))
+    assert all(out for out in outputs)
+    assert index.total_items == 43
+    index.clear()
+    assert index.total_items == 0
+    assert index.hot_cause_count == 0
+
+
+class _TopicEmbedder:
+    embedding_model = "latent-cause-test-v1"
+    embedding_space = "latent-cause-test-v1:8"
+    embedding_dimension = 8
+    embedding_capabilities = frozenset({Modality.TEXT})
+
+    def embed(
+        self,
+        inputs: Sequence[ModelInput],
+        task: EmbedTask = EmbedTask.DOCUMENT,
+    ) -> tuple[tuple[float, ...], ...]:
+        del task
+        vectors: list[tuple[float, ...]] = []
+        for item in inputs:
+            text = (item.text or "").lower()
+            vec = [0.0] * 8
+            if "atlas" in text:
+                vec[0] = 1.0
+                if "old" in text:
+                    vec[1] = 0.35
+            elif "cooking" in text:
+                vec[2] = 1.0
+            else:
+                vec[3] = 1.0
+            vectors.append(tuple(vec))
+        return tuple(vectors)
+
+    def close(self) -> None:
+        pass
+
+
+def test_memory_runtime_wiring_add_search_delete_reopen_and_threading(tmp_path: Path) -> None:
+    store_dir = tmp_path / "lci_store"
+    settings = MemorySettings(
+        retrieval_mode=RetrievalMode.DENSE,
+        minimum_relevance=0.0,
+        enable_default_plugins=False,
+        latent_cause_max_causes=2,
+        latent_cause_page_budget=8,
+        latent_cause_thread_chronologically=True,
+    )
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    t1 = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    t2 = datetime(2026, 1, 3, tzinfo=timezone.utc)
+
+    with Memory(data_dir=store_dir, embedder=_TopicEmbedder(), settings=settings) as mem:
+        rec_old = mem.add("Atlas launch old draft", occurred_at=t0)
+        rec_cook = mem.add("Cooking recipe distractor", occurred_at=t1)
+        rec_new = mem.add("Atlas launch new plan", occurred_at=t2)
+
+        with pytest.raises(StorageError):
+            Memory(data_dir=store_dir, embedder=_TopicEmbedder(), settings=settings)
+
+        page = mem.search("Atlas", limit=3)
+        hit_ids = [hit.id for hit in page.hits]
+        assert rec_old.id in hit_ids
+        assert rec_new.id in hit_ids
+        # Thread A chronological linearization places old state before new state.
+        assert hit_ids.index(rec_old.id) < hit_ids.index(rec_new.id)
+
+        assert mem.delete(rec_cook.id) is True
+
+    # Reopen on same directory must hydrate LatentCauseIndex cleanly from SQLite embeddings.
+    with Memory(data_dir=store_dir, embedder=_TopicEmbedder(), settings=settings) as reopened:
+        page_reopened = reopened.search("Atlas", limit=3)
+        reopened_ids = [hit.id for hit in page_reopened.hits]
+        assert rec_cook.id not in reopened_ids
+        assert [rec_old.id, rec_new.id] == [
+            mid for mid in reopened_ids if mid in {rec_old.id, rec_new.id}
+        ]

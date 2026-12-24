@@ -16,7 +16,7 @@ from sensemem._validation import (
 )
 from sensemem.exceptions import ValidationError
 from sensemem.plugin_abi import DEFAULT_DEVICE_PROFILE, DeviceProfile, DeviceProfileConfig
-from sensemem.types import IndexQuantization, RetrievalMode
+from sensemem.types import ConsolidationMode, IndexQuantization, RetrievalMode
 
 ProgressiveZoomMode: TypeAlias = Literal["reactive", "plan"]
 _StrictBool = Annotated[bool, Field(strict=True)]
@@ -24,6 +24,16 @@ _UnitInterval = Annotated[float, Field(strict=True, ge=0, le=1)]
 _PositiveFloat = Annotated[float, Field(strict=True, gt=0)]
 _PositiveInt = Annotated[int, Field(strict=True, gt=0)]
 _DEVICE_PROFILES = frozenset({"glasses", "mobile", "edge_host"})
+_CONSOLIDATION_MODES = frozenset({"fan_ward", "ward", "cosine"})
+
+
+def _validate_decay_half_life(days: float) -> float:
+    amount = positive_finite(days, "decay_half_life_days")
+    try:
+        timedelta(days=amount)
+    except OverflowError:
+        raise ValidationError("decay_half_life_days is too large") from None
+    return amount
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -43,35 +53,47 @@ class MemorySettings:
     enable_default_plugins: _StrictBool = True
     auto_span_segmentation: _StrictBool = True
     redact_biometrics_for_remote: _StrictBool = True
+    latent_cause_max_causes: _PositiveInt | None = None
+    latent_cause_mode: ConsolidationMode = "fan_ward"
+    latent_cause_page_budget: _PositiveInt | None = None
+    latent_cause_thread_chronologically: _StrictBool = False
 
     def __post_init__(self) -> None:
-        if not isinstance(self.index_quantization, IndexQuantization):
-            raise ValidationError("index_quantization must be an IndexQuantization")
-        if not isinstance(self.retrieval_mode, RetrievalMode):
-            raise ValidationError("retrieval_mode must be a RetrievalMode")
-        if self.progressive_zoom not in {"reactive", "plan"}:
-            raise ValidationError("progressive_zoom must be 'reactive' or 'plan'")
-        if (
-            not isinstance(self.device_profile, DeviceProfileConfig)
-            and self.device_profile not in _DEVICE_PROFILES
-        ):
-            raise ValidationError("device_profile must be glasses, mobile, or edge_host")
+        self._validate_modes()
         for name in (
             "writeback",
             "access_reinforcement",
             "enable_default_plugins",
             "auto_span_segmentation",
             "redact_biometrics_for_remote",
+            "latent_cause_thread_chronologically",
         ):
             strict_bool(getattr(self, name), name)
         for name in ("minimum_relevance", "ambiguity_margin"):
             object.__setattr__(self, name, unit_interval(getattr(self, name), name))
-        if self.evidence_budget_chars is not None:
-            positive_int(self.evidence_budget_chars, "evidence_budget_chars")
+        for name in (
+            "evidence_budget_chars",
+            "latent_cause_max_causes",
+            "latent_cause_page_budget",
+        ):
+            if (value := getattr(self, name)) is not None:
+                positive_int(value, name)
         if self.decay_half_life_days is not None:
-            amount = positive_finite(self.decay_half_life_days, "decay_half_life_days")
-            try:
-                timedelta(days=amount)
-            except OverflowError:
-                raise ValidationError("decay_half_life_days is too large") from None
-            object.__setattr__(self, "decay_half_life_days", amount)
+            object.__setattr__(
+                self, "decay_half_life_days", _validate_decay_half_life(self.decay_half_life_days)
+            )
+
+    def _validate_modes(self) -> None:
+        if not isinstance(self.index_quantization, IndexQuantization):
+            raise ValidationError("index_quantization must be an IndexQuantization")
+        if not isinstance(self.retrieval_mode, RetrievalMode):
+            raise ValidationError("retrieval_mode must be a RetrievalMode")
+        if self.progressive_zoom not in {"reactive", "plan"}:
+            raise ValidationError("progressive_zoom must be 'reactive' or 'plan'")
+        if self.latent_cause_mode not in _CONSOLIDATION_MODES:
+            raise ValidationError("latent_cause_mode must be 'fan_ward', 'ward', or 'cosine'")
+        if (
+            not isinstance(self.device_profile, DeviceProfileConfig)
+            and self.device_profile not in _DEVICE_PROFILES
+        ):
+            raise ValidationError("device_profile must be glasses, mobile, or edge_host")

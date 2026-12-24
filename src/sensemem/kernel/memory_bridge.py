@@ -51,6 +51,7 @@ from sensemem.kernel.content import (
 )
 from sensemem.kernel.contracts import Backends
 from sensemem.kernel.evidence_axis import EvidenceAxis
+from sensemem.kernel.latent_cause import LatentCauseIndex
 from sensemem.kernel.lifecycle import Lifecycle, OperationLease
 from sensemem.kernel.plugin_runtime import PluginRuntime, run_wave_tasks
 from sensemem.kernel.runtime import Index, Storage, translate_index_errors, translate_storage_errors
@@ -242,6 +243,7 @@ class MemoryBridge(Traced):
         salience: SalienceBudgetScheduler,
         unified_recall: UnifiedRecall,
         index: Index | None,
+        latent_cause: LatentCauseIndex | None = None,
         run_plugin_on_span: Callable[[str, str, TriggerTier], PluginExecutionResult] | None = None,
         backfill_enabled: bool = True,
     ) -> None:
@@ -257,6 +259,7 @@ class MemoryBridge(Traced):
         self._salience = salience
         self._unified_recall = unified_recall
         self._index = index
+        self._latent_cause = latent_cause
         self._run_plugin_on_span = run_plugin_on_span
         self._backfill_enabled = bool(backfill_enabled)
         self._mono_lock = threading.Lock()
@@ -542,6 +545,44 @@ class MemoryBridge(Traced):
         if self._index is not None:
             with translate_index_errors("index memory embeddings"):
                 self._index.upsert(docs)
+        self._stream_docs_to_latent_cause(docs)
+
+    def _stream_docs_to_latent_cause(self, docs: Sequence[IndexDocument]) -> None:
+        if self._latent_cause is None:
+            return
+        dim = self._latent_cause.dimension
+        space_id = self._backends.space_id
+        for doc in docs:
+            emb = doc.embedding
+            if emb.space_id != space_id or len(emb.values) != dim:
+                continue
+            if sum(v * v for v in emb.values) <= 1e-18:
+                continue
+            ts_ns = _datetime_to_ns(doc.occurred_at or emb.created_at)
+            self._latent_cause.ingest(
+                emb.embedding_id,
+                emb.values,
+                occurred_at_ns=ts_ns,
+                upsert=True,
+            )
+
+    def _rebuild_latent_cause(self, docs: Sequence[IndexDocument]) -> None:
+        if self._latent_cause is None:
+            return
+        dim = self._latent_cause.dimension
+        space_id = self._backends.space_id
+        items = [
+            (
+                doc.embedding.embedding_id,
+                doc.embedding.values,
+                _datetime_to_ns(doc.occurred_at or doc.embedding.created_at),
+            )
+            for doc in docs
+            if doc.embedding.space_id == space_id
+            and len(doc.embedding.values) == dim
+            and sum(v * v for v in doc.embedding.values) > 1e-18
+        ]
+        self._latent_cause.rebuild(items)
 
     def _raise_plugin_model_error(
         self,
@@ -969,6 +1010,8 @@ class MemoryBridge(Traced):
                 zvec_ids = tuple(dict.fromkeys([normalized_id, *deleted_emb_ids]))
                 with translate_index_errors("delete memory embeddings"):
                     self._index.delete(zvec_ids)
+            if self._latent_cause is not None and deleted_emb_ids:
+                self._latent_cause.remove(deleted_emb_ids)
             with (
                 translate_storage_errors("delete memory"),
                 self._store._connections.transaction() as conn,
@@ -1839,7 +1882,9 @@ class MemoryBridge(Traced):
             with translate_storage_errors("read stored embeddings"):
                 docs = self._store.embeddings.list_documents()
             with translate_index_errors("rebuild search index"):
-                return self._index.rebuild(docs)
+                count = self._index.rebuild(docs)
+            self._rebuild_latent_cause(docs)
+            return count
 
     def optimize(self) -> None:
         with self._trace("sensemem.optimize", kind="operation"), self._lifecycle.operation():
