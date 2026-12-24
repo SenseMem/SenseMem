@@ -175,9 +175,7 @@ def test_default_builtin_plugins_manifests_protocol_and_pickling() -> None:
     assert face_m.version == "1.0.0"
     assert face_m.capabilities == frozenset({"identity.face"})
     assert face_m.accepted_media_types == frozenset({"image/*", "video/*"})
-    assert face_m.trigger_tiers == frozenset(
-        {"hot_path", "seal_time", "idle_backfill", "lazy_read_time"}
-    )
+    assert face_m.trigger_tiers == frozenset({"seal_time", "idle_backfill", "lazy_read_time"})
     assert face_m.isolation == "thread"
     assert face_m.timeout_ms == 500
     assert face_m.embedding_space_id == "builtin-face-v1"
@@ -187,9 +185,7 @@ def test_default_builtin_plugins_manifests_protocol_and_pickling() -> None:
     voice_m = by_id["sensemem.builtin.voiceprint"].manifest
     assert voice_m.capabilities == frozenset({"identity.voiceprint"})
     assert voice_m.accepted_media_types == frozenset({"audio/*", "video/*"})
-    assert voice_m.trigger_tiers == frozenset(
-        {"hot_path", "seal_time", "idle_backfill", "lazy_read_time"}
-    )
+    assert voice_m.trigger_tiers == frozenset({"seal_time", "idle_backfill", "lazy_read_time"})
     assert voice_m.isolation == "thread"
     assert voice_m.timeout_ms == 500
     assert voice_m.embedding_space_id == "builtin-voiceprint-v1"
@@ -767,7 +763,9 @@ def test_builtin_plugins_zero_kernel_or_store_imports_ast() -> None:
         "sensemem.plugin_abi",
         "sensemem.exceptions",
         "sensemem.builtin_plugins",
+        "sensemem.builtin_plugins.agentic_identity",
         "sensemem.builtin_plugins.asr",
+        "sensemem.builtin_plugins.doa",
         "sensemem.builtin_plugins.face",
         "sensemem.builtin_plugins.grounding",
         "sensemem.builtin_plugins.identity_linker",
@@ -777,7 +775,7 @@ def test_builtin_plugins_zero_kernel_or_store_imports_ast() -> None:
         "sensemem.builtin_plugins.voiceprint",
     }
     py_files = sorted(_BUILTIN_DIR.glob("*.py"))
-    assert len(py_files) == 9
+    assert len(py_files) == 11
     for path in py_files:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):

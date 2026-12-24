@@ -103,6 +103,27 @@ SCENARIOS: dict[str, ScenarioSpec] = {
             kv_system_prompt_tokens=40,
         ),
     ),
+    "robot_who_is_who_doa": ScenarioSpec(
+        id="robot_who_is_who_doa",
+        title="Who-is-Who DoA lab",
+        description=(
+            "Desktop 4-mic circular array localizes Alice (-35 deg, in-FoV), Bob (+35 deg, "
+            "in-FoV), and Charlie (+130 deg, off-screen behind robot) with zero pre-enrollment "
+            "via async identity_probe, identity_bind, and identity_correct."
+        ),
+        unit_count=6,
+        duplex_config=DuplexSessionConfig(
+            stream_id="studio-robot-doa",
+            span_window_units=2,
+            run_seal_plugins=False,
+            enable_idle_backfill=True,
+            kv_context_max_tokens=900,
+            kv_context_low_tokens=500,
+            kv_audio_tokens_per_unit=45,
+            kv_tokens_per_video_unit=45,
+            kv_system_prompt_tokens=40,
+        ),
+    ),
 }
 
 
@@ -208,6 +229,24 @@ def scene_caption(scenario_id: str, unit_index: int) -> tuple[str, str]:
             ("Desk camera, unit 3", "Camera observes badge moved to drawer B mid-speech"),
             ("Desk camera, unit 4", "Speech ends (turn_eos); deferred contradiction flushes"),
             ("Desk camera, unit 5", "sensemem_correct_claim retracts drawer A claim"),
+        )
+    elif scenario_id == "robot_who_is_who_doa":
+        frames = (
+            ("Robot 4-mic + cam, unit 0", "Alice (-35 deg, in-FoV): 'Hi, I am Alice.'"),
+            ("Robot 4-mic + cam, unit 1", "Bob (+35 deg, in-FoV) stays silent while Alice speaks"),
+            (
+                "Robot 4-mic + cam, unit 2",
+                "Charlie (+130 deg, off-screen behind robot) asks a question",
+            ),
+            (
+                "Robot 4-mic + cam, unit 3",
+                "identity_probe isolates Charlie off-screen via DoA + voice",
+            ),
+            (
+                "Robot 4-mic + cam, unit 4",
+                "User corrects speaker label; identity_correct rolls back",
+            ),
+            ("Robot 4-mic + cam, unit 5", "Active Entity Roster confirms Alice, Bob, and Charlie"),
         )
     else:
         frames = (
@@ -317,15 +356,35 @@ def make_simulator_handler(
                     }
                 )
             )
-            if scenario_id == "kv_eviction_workshop":
-                await _handle_workshop_unit(conn, u, find_first_span_id)
-            elif scenario_id == "belief_revision_lab":
-                await _handle_revision_unit(conn, u, find_target_claim_id, on_trigger_contradiction)
-            else:
-                await _handle_concurrent_unit(conn, u)
+            await _dispatch_scenario_unit(
+                conn,
+                scenario_id,
+                u,
+                find_first_span_id,
+                find_target_claim_id,
+                on_trigger_contradiction,
+            )
             await conn.send(json.dumps({"type": "response.unit.committed", "unit_index": u}))
 
     return handler
+
+
+async def _dispatch_scenario_unit(
+    conn: ws_server.ServerConnection,
+    scenario_id: str,
+    u: int,
+    find_first_span_id: Callable[[], str | None],
+    find_target_claim_id: Callable[[str], str | None],
+    on_trigger_contradiction: Callable[[str], Awaitable[None]],
+) -> None:
+    if scenario_id == "kv_eviction_workshop":
+        await _handle_workshop_unit(conn, u, find_first_span_id)
+    elif scenario_id == "belief_revision_lab":
+        await _handle_revision_unit(conn, u, find_target_claim_id, on_trigger_contradiction)
+    elif scenario_id == "robot_who_is_who_doa":
+        await _handle_robot_doa_unit(conn, u)
+    else:
+        await _handle_concurrent_unit(conn, u)
 
 
 async def _handle_workshop_unit(
@@ -584,5 +643,61 @@ async def _handle_concurrent_unit(conn: ws_server.ServerConnection, u: int) -> N
                 *_think_turn(u, "Inspecting entity clusters on listening window."),
                 _tool_event(u, "tc_ent_graph", "sensemem_entity_graph", {"limit": 10}),
                 *_spoken_turn(u, "All background records are synced."),
+            ],
+        )
+
+
+async def _handle_robot_doa_unit(conn: ws_server.ServerConnection, u: int) -> None:
+    if u == 0:
+        await _send_batch(
+            conn,
+            [
+                *_think_turn(u, "Voice at -35 deg aligns with left face; binding Alice."),
+                _tool_event(
+                    u,
+                    "tc_id_bind_alice",
+                    "identity_bind",
+                    {
+                        "target_id": "face_cluster_0",
+                        "voice_cluster_id": "voice_cluster_0",
+                        "display_name": "Alice",
+                        "confidence": 0.94,
+                    },
+                ),
+                *_spoken_turn(u, "Nice to meet you, Alice."),
+            ],
+        )
+    elif u == 2:
+        await _send_batch(
+            conn,
+            [
+                *_think_turn(u, "DoA detected speech at +130 deg behind the robot (off-screen)."),
+                _tool_event(u, "tc_id_probe", "identity_probe", {"cues": ["face", "voice", "doa"]}),
+                *_spoken_turn(u, "I heard someone behind me; let me check who is speaking."),
+            ],
+        )
+    elif u == 3:
+        await _send_batch(
+            conn,
+            [
+                _tool_event(
+                    u,
+                    "tc_id_bind_charlie",
+                    "identity_bind",
+                    {
+                        "target_id": "voice_cluster_2",
+                        "display_name": "Charlie",
+                        "confidence": 0.91,
+                    },
+                ),
+                *_spoken_turn(u, "Got it, Charlie is behind me to the left-rear."),
+            ],
+        )
+    elif u == 5:
+        await _send_batch(
+            conn,
+            [
+                _tool_event(u, "tc_id_roster", "sensemem_entity_graph", {"limit": 10}),
+                *_spoken_turn(u, "Roster synced for Alice, Bob, and off-screen Charlie."),
             ],
         )

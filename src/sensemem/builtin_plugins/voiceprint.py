@@ -243,12 +243,56 @@ def _extract_sample_rate(sl: ChannelSlice, default_sr: float) -> float:
     return default_sr
 
 
+def compute_voice_signature(
+    samples: NDArray[np.float32] | NDArray[np.float64],
+    sample_rate_hz: float = 16_000.0,
+    *,
+    num_bands: int = 16,
+) -> NDArray[np.float64] | None:
+    """Compute a pure-NumPy L2-normalized log-band spectral-energy voiceprint signature."""
+    mono = np.asarray(samples, dtype=np.float64).reshape(-1)
+    if mono.size < 128:
+        return None
+    rms = float(np.sqrt(np.mean(mono * mono)))
+    if rms < 1e-4:
+        return None
+    eff_frame = min(512, mono.size)
+    hop = max(1, eff_frame // 2)
+    window = np.hanning(eff_frame).astype(np.float64)
+    n_fft = 1 << math.ceil(math.log2(max(eff_frame, 128)))
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / sample_rate_hz)
+    low_hz, high_hz = 80.0, min(4_000.0, sample_rate_hz * 0.48)
+    edges = np.geomspace(low_hz, max(low_hz + 10.0, high_hz), num_bands + 1)
+
+    accum = np.zeros(num_bands, dtype=np.float64)
+    count = 0
+    for start in range(0, mono.size - eff_frame + 1, hop):
+        frame = mono[start : start + eff_frame]
+        if float(np.sqrt(np.mean(frame * frame))) < 0.005:
+            continue
+        mag = np.abs(np.fft.rfft(frame * window, n=n_fft)) ** 2
+        for b_idx in range(num_bands):
+            mask = (freqs >= edges[b_idx]) & (freqs < edges[b_idx + 1])
+            if np.any(mask):
+                accum[b_idx] += float(np.mean(mag[mask]))
+        count += 1
+    if count == 0:
+        return None
+    log_bands = np.log1p(accum / float(count))
+    centered = log_bands - float(np.mean(log_bands))
+    norm = float(np.linalg.norm(centered))
+    if norm <= 1e-9:
+        return None
+    return centered / norm
+
+
 def _to_pcm_frames(arr: NDArray[np.float32], frame_size: int) -> NDArray[np.float64] | None:
     if arr.shape[0] == 0 or arr.shape[1] == 0:
         return None
     if arr.shape[1] >= 128:
         return arr.astype(np.float64, copy=False)
-    mono = arr[:, 0] if arr.shape[1] == 1 else np.mean(arr, axis=1)
+    # Preserve spatial phase by reading channel 0 rather than downmixing multichannel arrays.
+    mono = arr[:, 0]
     n_samples = int(mono.shape[0])
     if n_samples < 64:
         return None
@@ -386,6 +430,7 @@ class VoiceprintPlugin:
         frame_size: int = 800,
         f0_tolerance_ratio: float = 0.12,
         similarity_threshold: float = 0.6,
+        open_set_clustering: bool = False,
         min_voiced_frames: int = 3,
         min_rms: float = 0.01,
         min_autocorr: float = 0.45,
@@ -415,6 +460,9 @@ class VoiceprintPlugin:
         resolved_detector, resolved_backend = _resolve_voice_detector_and_backend(detector, backend)
         resolved_space = _resolve_voice_space(embedding_space_id, resolved_backend)
         self._similarity_threshold = float(similarity_threshold)
+        self._open_set_clustering = bool(open_set_clustering)
+        self._open_set_centroids: list[NDArray[np.float64]] = []
+        self._open_set_counts: list[int] = []
         self._min_voiced_frames = int(min_voiced_frames)
         self._min_rms = _positive_float(min_rms, "min_rms")
         self._min_autocorr = _unit_float(min_autocorr, 0.45)
@@ -458,6 +506,58 @@ class VoiceprintPlugin:
         else:
             self._extract_from_slices(plugin_input, allowed, matches)
         return self._build_output(plugin_input, matches)
+
+    @staticmethod
+    def _best_embedding_match(
+        unit_vec: NDArray[np.float64],
+        candidates: Sequence[tuple[str, NDArray[np.float64]]],
+    ) -> tuple[str | None, float]:
+        best_id: str | None = None
+        best_sim = -1.0
+        for eid, ref in candidates:
+            if ref.shape != unit_vec.shape:
+                continue
+            sim = float(np.dot(unit_vec, ref))
+            if sim > best_sim:
+                best_sim = sim
+                best_id = eid
+        return best_id, best_sim
+
+    def match_or_cluster_embedding(
+        self, embedding: Sequence[float] | NDArray[np.float64]
+    ) -> tuple[str, float]:
+        """Match against voice embedding gallery or online open-set speaker clusters."""
+        unit_vec = _normalize_vector(
+            embedding.tolist() if isinstance(embedding, np.ndarray) else embedding,
+            label="voice embedding",
+        )
+        gallery_pairs = [
+            (eid, np.asarray(ref_tuple, dtype=np.float64))
+            for eid, ref_tuple in self._embedding_gallery.items()
+        ]
+        best_id, best_sim = self._best_embedding_match(unit_vec, gallery_pairs)
+        if best_id is not None and best_sim >= self._similarity_threshold:
+            return best_id, best_sim
+        if not self._open_set_clustering:
+            return "unknown_voice", 0.0
+        cluster_pairs = [
+            (f"voice_cluster_{idx}", centroid)
+            for idx, centroid in enumerate(self._open_set_centroids)
+        ]
+        c_label, c_sim = self._best_embedding_match(unit_vec, cluster_pairs)
+        if c_label is not None and c_sim >= self._similarity_threshold:
+            c_idx = int(c_label.rsplit("_", 1)[1])
+            n = self._open_set_counts[c_idx]
+            updated = self._open_set_centroids[c_idx] * n + unit_vec
+            norm = float(np.linalg.norm(updated))
+            if norm > 0.0:
+                self._open_set_centroids[c_idx] = updated / norm
+            self._open_set_counts[c_idx] = n + 1
+            return c_label, c_sim
+        new_idx = len(self._open_set_centroids)
+        self._open_set_centroids.append(unit_vec.copy())
+        self._open_set_counts.append(1)
+        return f"voice_cluster_{new_idx}", 1.0
 
     def close(self) -> None:
         if self._owns_backend and self._backend is not None:

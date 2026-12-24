@@ -5,6 +5,10 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import cast
 
+from sensemem.builtin_plugins.agentic_identity import (
+    AGENTIC_IDENTITY_PLUGIN_ID,
+    AgenticIdentityPlugin,
+)
 from sensemem.builtin_plugins.asr import (
     ASRPlugin,
     Transcriber,
@@ -13,6 +17,7 @@ from sensemem.builtin_plugins.asr import (
 from sensemem.builtin_plugins.asr import (
     _SpeechAnalyzeCallable as _ASRSpeechAnalyzeCallable,
 )
+from sensemem.builtin_plugins.doa import DOA_PLUGIN_ID, DoAPlugin
 from sensemem.builtin_plugins.face import FaceDetector, FacePlugin, _FaceAnalyzeCallable
 from sensemem.builtin_plugins.grounding import GroundingPlugin
 from sensemem.builtin_plugins.identity_linker import CrossModalIdentityPlugin
@@ -86,8 +91,12 @@ def default_builtin_plugins(
 
 
 __all__ = [
+    "AGENTIC_IDENTITY_PLUGIN_ID",
+    "DOA_PLUGIN_ID",
     "ASRPlugin",
+    "AgenticIdentityPlugin",
     "CrossModalIdentityPlugin",
+    "DoAPlugin",
     "FacePlugin",
     "GroundingPlugin",
     "MCPCapabilityDiscovery",

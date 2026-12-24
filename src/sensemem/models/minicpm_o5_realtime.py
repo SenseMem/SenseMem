@@ -6,6 +6,7 @@ import asyncio
 import base64
 import binascii
 import json
+import math
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -14,7 +15,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 from sensemem._validation import non_negative_int, nonempty_text, positive_finite, positive_int
 from sensemem.exceptions import ModelError, ValidationError
-from sensemem.plugin_abi import StreamFrame
+from sensemem.plugin_abi import MicArrayGeometry, StreamFrame
 from sensemem.prompts.duplex import DEFAULT_DUPLEX_MEMORY_INSTRUCTIONS
 from sensemem.tools import ToolDefinition
 
@@ -88,15 +89,34 @@ class DuplexUnitInput:
     input_id: str | None = None
     mono_ns: int | None = None
     wall_utc_ns: int | None = None
+    multichannel_audio_pcm_f32: bytes | None = None
+    audio_channels: int = 1
+    mic_geometry: MicArrayGeometry | None = None
+    head_yaw_deg: float = 0.0
 
     def __post_init__(self) -> None:
         non_negative_int(self.unit_index, "unit_index")
-        if self.audio_pcm_f32 is None and not self.video_frames_jpeg and not self.sensor_frames:
+        if (
+            self.audio_pcm_f32 is None
+            and self.multichannel_audio_pcm_f32 is None
+            and not self.video_frames_jpeg
+            and not self.sensor_frames
+        ):
             raise ValidationError(
-                "unit input requires audio_pcm_f32, video_frames_jpeg, or sensor_frames"
+                "unit input requires audio_pcm_f32, multichannel_audio_pcm_f32, "
+                "video_frames_jpeg, or sensor_frames"
             )
         if self.audio_pcm_f32 is not None and len(self.audio_pcm_f32) % 4 != 0:
             raise ValidationError("audio_pcm_f32 length must be a multiple of 4 bytes")
+        positive_int(self.audio_channels, "audio_channels")
+        if self.multichannel_audio_pcm_f32 is not None:
+            stride = 4 * self.audio_channels
+            if len(self.multichannel_audio_pcm_f32) % stride != 0:
+                raise ValidationError(
+                    "multichannel_audio_pcm_f32 length must be a multiple of 4 * audio_channels"
+                )
+        if not math.isfinite(self.head_yaw_deg):
+            raise ValidationError("head_yaw_deg must be finite")
         frames = tuple(self.video_frames_jpeg)
         if any(not frame for frame in frames):
             raise ValidationError("video_frames_jpeg entries must be non-empty bytes")

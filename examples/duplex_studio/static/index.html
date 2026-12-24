@@ -108,6 +108,7 @@
         <button type="button" class="tab-btn" data-tab="spans" role="tab" aria-selected="false">Spans and zoom</button>
         <button type="button" class="tab-btn" data-tab="claims" role="tab" aria-selected="false">Claims</button>
         <button type="button" class="tab-btn" data-tab="gate" role="tab" aria-selected="false">Proactive gate</button>
+        <button type="button" class="tab-btn" data-tab="doa" role="tab" aria-selected="false">DoA radar</button>
       </div>
 
       <div id="tab-kv" class="tab-panel active" role="tabpanel">
@@ -184,6 +185,16 @@
           </div>
           <div id="gateList" class="gate-list">
             <p class="empty-note">Gate evaluations appear when alerts or KV page-outs arrive.</p>
+          </div>
+        </div>
+      </div>
+
+      <div id="tab-doa" class="tab-panel" role="tabpanel">
+        <div class="section-block">
+          <h2>360° DoA radar &amp; entity roster</h2>
+          <canvas id="doaCanvas" width="260" height="260" aria-label="360 degree DoA azimuth radar"></canvas>
+          <div id="rosterList" class="digest-list">
+            <p class="empty-note">Run the Who-is-Who DoA lab to inspect live azimuth bindings.</p>
           </div>
         </div>
       </div>

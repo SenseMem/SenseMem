@@ -37,6 +37,8 @@
     gateFlushed: $('gateFlushed'),
     gateSuppressed: $('gateSuppressed'),
     gateList: $('gateList'),
+    doaCanvas: $('doaCanvas'),
+    rosterList: $('rosterList'),
   };
 
   const state = {
@@ -164,6 +166,65 @@
     els.nonSpokenStream.scrollTop = els.nonSpokenStream.scrollHeight;
   }
 
+  function renderDoaRadar(roster) {
+    const canvas = els.doaCanvas;
+    if (canvas) {
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        const w = canvas.width;
+        const h = canvas.height;
+        const cx = w / 2;
+        const cy = h / 2;
+        const r = Math.min(cx, cy) - 18;
+        ctx.clearRect(0, 0, w, h);
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(0, 0, w, h);
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        ctx.stroke();
+        // 90 deg forward camera FoV wedge
+        ctx.fillStyle = 'rgba(56, 189, 248, 0.14)';
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.arc(cx, cy, r, -Math.PI * 0.75, -Math.PI * 0.25);
+        ctx.closePath();
+        ctx.fill();
+        roster.forEach((item) => {
+          if (typeof item.azimuth_deg !== 'number') return;
+          const rad = (-90 - item.azimuth_deg) * (Math.PI / 180);
+          const px = cx + Math.cos(rad) * (r * 0.72);
+          const py = cy + Math.sin(rad) * (r * 0.72);
+          ctx.fillStyle = item.in_fov ? '#22c55e' : '#f59e0b';
+          ctx.beginPath();
+          ctx.arc(px, py, 6, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#f8fafc';
+          ctx.font = '11px sans-serif';
+          ctx.fillText(item.display_name || item.entity_id, px + 8, py + 4);
+        });
+      }
+    }
+    const list = els.rosterList;
+    if (!list) return;
+    clearChildren(list);
+    if (!roster.length) {
+      const p = document.createElement('p');
+      p.className = 'empty-note';
+      p.textContent = 'Run the Who-is-Who DoA lab to inspect live azimuth bindings.';
+      list.appendChild(p);
+      return;
+    }
+    roster.forEach((item) => {
+      const row = document.createElement('div');
+      row.className = 'digest-card';
+      const label = item.display_name || item.entity_id;
+      const az = typeof item.azimuth_deg === 'number' ? `${item.azimuth_deg} deg` : 'n/a';
+      row.textContent = `${label} | ${az} | ${item.in_fov ? 'in-FoV' : 'off-screen'} | p=${item.posterior}`;
+      list.appendChild(row);
+    });
+  }
+
   function renderSnapshot(snapshot) {
     if (!snapshot) return;
     const metrics = snapshot.metrics;
@@ -190,6 +251,7 @@
     }
 
     renderPageouts(snapshot.pageout_log || []);
+    renderDoaRadar(snapshot.roster || []);
     renderSpans(snapshot.spans || []);
     renderClaims(snapshot.claims || []);
     renderGateLog(snapshot.gate_log || []);

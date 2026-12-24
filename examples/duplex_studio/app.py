@@ -28,6 +28,8 @@ from examples.duplex_studio.scenarios import (
     scene_caption,
 )
 from sensemem import Memory
+from sensemem.builtin_plugins.agentic_identity import AgenticIdentityPlugin
+from sensemem.builtin_plugins.doa import DoAPlugin
 from sensemem.duplex import DuplexMemorySession, DuplexSessionConfig, ProactiveEventDecision
 from sensemem.exceptions import SenseMemError
 from sensemem.models.minicpm_o5_realtime import (
@@ -69,6 +71,8 @@ class _StudioState:
     def __init__(self) -> None:
         self.temp_dir: Path | None = None
         self.memory: Memory | None = None
+        self.doa_plugin: DoAPlugin | None = None
+        self.identity_plugin: AgenticIdentityPlugin | None = None
         self.session: DuplexMemorySession | None = None
         self.gate_log: list[dict[str, object]] = []
         self.tool_log: list[dict[str, object]] = []
@@ -91,6 +95,12 @@ class _StudioState:
             self.temp_dir = Path(tempfile.mkdtemp(prefix="sensemem_studio_"))
             memory = Memory(self.temp_dir, embedder=StudioEmbedder())
             memory.register_plugin(StudioLazyOCRPlugin())
+            doa_plugin = DoAPlugin()
+            identity_plugin = AgenticIdentityPlugin()
+            memory.register_plugin(doa_plugin, replace=True)
+            memory.register_plugin(identity_plugin, replace=True)
+            self.doa_plugin = doa_plugin
+            self.identity_plugin = identity_plugin
             self.memory = memory
         return self.memory
 
@@ -132,6 +142,11 @@ class _StudioState:
                     )
             with suppress(SenseMemError):
                 clusters = [dict(item) for item in self.memory.entity_clusters()[:20]]
+        roster = (
+            [item.to_dict() for item in self.identity_plugin.last_roster]
+            if self.identity_plugin is not None
+            else []
+        )
         return {
             "mode": self.mode,
             "scenario_id": self.scenario_id,
@@ -139,6 +154,7 @@ class _StudioState:
             "spans": spans,
             "claims": claims,
             "clusters": clusters,
+            "roster": roster,
             "gate_log": self.gate_log[-40:],
             "tool_log": self.tool_log[-40:],
             "pageout_log": self.pageout_log[-20:],

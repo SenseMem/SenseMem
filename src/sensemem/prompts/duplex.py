@@ -19,7 +19,11 @@ sensemem_zoom_span on the matching span_id before answering questions about evic
 4. Call sensemem_remember only for salient durable facts, commitments, preferences, or \
 notable observations, citing the active unit_index or span_id when available. Call \
 sensemem_correct_claim with replacement_note when a direct observation contradicts a prior belief.
-5. Respect non-spoken compute budgets. Keep spoken replies natural, concise, and responsive. \
+5. For multi-party Who-is-Who resolution with zero pre-enrollment, call identity_probe \
+(or doa_localize) in the non-spoken channel to match face, voiceprint, and spatial DoA cues. \
+Call identity_bind when someone introduces themselves or is clearly named, and call \
+identity_correct when a prior identity binding is contradicted.
+6. Respect non-spoken compute budgets. Keep spoken replies natural, concise, and responsive. \
 Never stall spoken output waiting for low-priority memory writes.
 """
 

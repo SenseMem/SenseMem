@@ -21,6 +21,7 @@ def test_studio_index_scenarios_and_reset() -> None:
         "kv_eviction_workshop",
         "belief_revision_lab",
         "concurrent_duplex_multitask",
+        "robot_who_is_who_doa",
     }
 
     assert client.post("/api/session/reset").status_code == 200
@@ -92,3 +93,27 @@ def test_studio_ws_belief_revision_defers_and_retracts() -> None:
     statuses = {c["status"] for c in state["claims"]}
     assert "retracted" in statuses
     assert "active" in statuses
+
+
+def test_studio_ws_robot_who_is_who_doa() -> None:
+    client = TestClient(app)
+    messages: list[dict[str, object]] = []
+    with client.websocket_connect("/ws/studio") as ws:
+        ws.send_json(
+            {
+                "mode": "simulator",
+                "scenario_id": "robot_who_is_who_doa",
+                "pace_s": 0.1,
+            }
+        )
+        while True:
+            msg = ws.receive_json()
+            messages.append(msg)
+            if msg.get("kind") in {"scenario_complete", "error"}:
+                break
+
+    assert not any(m.get("kind") == "error" for m in messages)
+    state = client.get("/api/session/state").json()
+    label_values = [str(c["object_value"]) for c in state["claims"] if c["kind"] == "entity_label"]
+    assert any("Alice" in val for val in label_values)
+    assert any("Charlie" in val for val in label_values)

@@ -1,0 +1,364 @@
+"""Desktop-robot Direction-of-Arrival (DoA) plugin using pure-NumPy GCC-PHAT / SRP-PHAT.
+
+Runs lazily by default (`trigger_tiers={"lazy_read_time"}`) so quiet streams incur zero
+write-path compute. Exposes `doa_localize` as an async agent-callable tool.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+import numpy as np
+from numpy.typing import NDArray
+
+from sensemem.exceptions import ValidationError
+from sensemem.plugin_abi import (
+    AgentToolContext,
+    ChannelSlice,
+    ClaimDraft,
+    MicArrayGeometry,
+    PluginInput,
+    PluginManifest,
+    PluginOutput,
+    ToolSpec,
+    TriggerTier,
+)
+
+DOA_PLUGIN_ID = "sensemem.builtin.doa"
+_EPS = 1e-10
+
+
+@dataclass(frozen=True, slots=True)
+class DoASourceEstimate:
+    """One localized acoustic source in world coordinates."""
+
+    azimuth_deg: float
+    confidence: float
+    in_fov: bool
+    power_ratio: float
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "azimuth_deg": round(self.azimuth_deg, 2),
+            "confidence": round(self.confidence, 3),
+            "in_fov": self.in_fov,
+            "power_ratio": round(self.power_ratio, 3),
+        }
+
+
+def synthesize_multichannel_tdoa(
+    mono_signal: NDArray[np.float32] | NDArray[np.float64],
+    geometry: MicArrayGeometry,
+    azimuth_deg: float,
+    *,
+    head_yaw_deg: float = 0.0,
+    noise_std: float = 0.0,
+    seed: int = 0,
+) -> NDArray[np.float32]:
+    """Synthesize physically accurate fractional-delay multichannel PCM for one far-field source."""
+    sig = np.asarray(mono_signal, dtype=np.float64)
+    n_samples = int(sig.shape[0])
+    n_mics = len(geometry.mic_positions_m)
+    rel_rad = math.radians(azimuth_deg - head_yaw_deg)
+    # Unit vector pointing FROM origin TOWARD the source (x=forward, y=left).
+    u = np.array([math.cos(rel_rad), math.sin(rel_rad), 0.0], dtype=np.float64)
+    positions = np.asarray(geometry.mic_positions_m, dtype=np.float64)
+    # Sound arriving from direction u reaches mic m earlier by (pos_m . u) / c.
+    delays_s = -(positions @ u) / geometry.speed_of_sound_mps
+    freqs = np.fft.rfftfreq(n_samples, d=1.0 / geometry.sample_rate_hz)
+    spectrum = np.fft.rfft(sig)
+    out = np.zeros((n_samples, n_mics), dtype=np.float64)
+    for mic_idx in range(n_mics):
+        phase = np.exp(-2j * np.pi * freqs * delays_s[mic_idx])
+        out[:, mic_idx] = np.fft.irfft(spectrum * phase, n=n_samples)
+    if noise_std > 0.0:
+        rng = np.random.default_rng(seed)
+        out += rng.normal(0.0, noise_std, size=out.shape)
+    return out.astype(np.float32)
+
+
+def _azimuth_grid(layout: str) -> NDArray[np.float64]:
+    if layout == "linear":
+        return np.arange(-90.0, 91.0, 1.0, dtype=np.float64)
+    return np.arange(-180.0, 180.0, 1.0, dtype=np.float64)
+
+
+def _srp_phat_spectrum(
+    samples: NDArray[np.float64],
+    geometry: MicArrayGeometry,
+    *,
+    azimuths_deg: NDArray[np.float64],
+    frame_size: int = 512,
+    hop_size: int = 256,
+    min_rms: float = 0.005,
+) -> tuple[NDArray[np.float64], bool]:
+    n_samples, n_mics = samples.shape
+    if n_mics < 2 or n_samples < 64:
+        return np.zeros_like(azimuths_deg), False
+    eff_frame = min(frame_size, n_samples)
+    eff_hop = min(hop_size, max(1, eff_frame // 2))
+    window = np.hanning(eff_frame).astype(np.float64)
+    n_fft = 1 << math.ceil(math.log2(max(eff_frame * 2, 128)))
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / geometry.sample_rate_hz)
+    # Limit to speech-informative band (120 Hz .. 4000 Hz) for crisp TDOA peaks.
+    band_mask = (freqs >= 120.0) & (freqs <= min(4_000.0, geometry.sample_rate_hz * 0.48))
+    band_freqs = freqs[band_mask]
+    if band_freqs.size == 0:
+        return np.zeros_like(azimuths_deg), False
+
+    positions = np.asarray(geometry.mic_positions_m, dtype=np.float64)
+    rads = np.radians(azimuths_deg)
+    directions = np.stack([np.cos(rads), np.sin(rads), np.zeros_like(rads)], axis=1)  # (A, 3)
+
+    srp = np.zeros(azimuths_deg.shape[0], dtype=np.float64)
+    voiced_frames = 0
+    accum_pairs: list[tuple[int, int, NDArray[np.complex128]]] = []
+    pair_indices = [(i, j) for i in range(n_mics) for j in range(i + 1, n_mics)]
+    cross_accum = [np.zeros(band_freqs.size, dtype=np.complex128) for _ in pair_indices]
+
+    for start in range(0, n_samples - eff_frame + 1, eff_hop):
+        frame = samples[start : start + eff_frame, :]
+        if float(np.sqrt(np.mean(frame * frame))) < min_rms:
+            continue
+        voiced_frames += 1
+        spectra = np.fft.rfft(frame * window[:, None], n=n_fft, axis=0)[band_mask, :]
+        for p_idx, (i, j) in enumerate(pair_indices):
+            cross = spectra[:, i] * np.conj(spectra[:, j])
+            mag = np.abs(cross)
+            cross_accum[p_idx] += cross / np.maximum(mag, _EPS)
+
+    if voiced_frames == 0:
+        return srp, False
+
+    for p_idx, (i, j) in enumerate(pair_indices):
+        accum_pairs.append((i, j, cross_accum[p_idx] / float(voiced_frames)))
+
+    omega = (2.0 * math.pi) * band_freqs  # (F,)
+    for i, j, g_ij in accum_pairs:
+        delta_pos = positions[i] - positions[j]  # (3,)
+        # tau_ij(theta) = t_i - t_j = -((pos_i - pos_j) . u) / c
+        tau = -(directions @ delta_pos) / geometry.speed_of_sound_mps  # (A,)
+        steering = np.exp(1j * np.outer(tau, omega))  # (A, F)
+        srp += np.real(steering @ g_ij)
+
+    srp /= float(len(accum_pairs))
+    return srp, True
+
+
+def estimate_doa(
+    samples: NDArray[np.float32] | NDArray[np.float64],
+    geometry: MicArrayGeometry,
+    *,
+    head_yaw_deg: float = 0.0,
+    max_sources: int = 2,
+    min_peak_separation_deg: float = 20.0,
+    min_rms: float = 0.005,
+) -> tuple[DoASourceEstimate, ...]:
+    """Estimate top acoustic source azimuths in world degrees using SRP-PHAT."""
+    arr = np.asarray(samples, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[1] != len(geometry.mic_positions_m):
+        raise ValidationError(
+            f"samples shape must be (N, {len(geometry.mic_positions_m)}), got {arr.shape}"
+        )
+    azimuths = _azimuth_grid(geometry.layout)
+    srp, has_signal = _srp_phat_spectrum(arr, geometry, azimuths_deg=azimuths, min_rms=min_rms)
+    if not has_signal or srp.size == 0:
+        return ()
+
+    median_val = float(np.median(srp))
+    spread = float(np.std(srp)) + _EPS
+    remaining = srp.copy()
+    estimates: list[DoASourceEstimate] = []
+    for _ in range(max(1, max_sources)):
+        peak_idx = int(np.argmax(remaining))
+        peak_val = float(remaining[peak_idx])
+        if peak_val <= median_val + 0.5 * spread and estimates:
+            break
+        rel_az = float(azimuths[peak_idx])
+        world_az = ((rel_az + head_yaw_deg + 180.0) % 360.0) - 180.0
+        power_ratio = max(0.0, (peak_val - median_val) / spread)
+        confidence = max(0.0, min(1.0, 1.0 - math.exp(-0.35 * power_ratio)))
+        estimates.append(
+            DoASourceEstimate(
+                azimuth_deg=world_az,
+                confidence=confidence,
+                in_fov=geometry.is_in_fov(world_az, head_yaw_deg=head_yaw_deg),
+                power_ratio=power_ratio,
+            )
+        )
+        # Suppress neighborhood around this peak before searching for secondary sources.
+        diffs = np.abs(((azimuths - rel_az + 180.0) % 360.0) - 180.0)
+        remaining[diffs < min_peak_separation_deg] = -np.inf
+    return tuple(estimates)
+
+
+def _extract_array_slice(
+    slices: Mapping[str, ChannelSlice],
+) -> tuple[NDArray[np.float32], MicArrayGeometry | None, float] | None:
+    for sl in slices.values():
+        if not sl.media_type.startswith("audio/") or sl.axis_count < 2 or not sl.samples_bytes:
+            continue
+        raw = np.frombuffer(sl.samples_bytes, dtype="<f4")
+        usable = (raw.size // sl.axis_count) * sl.axis_count
+        if usable <= 0:
+            continue
+        arr = raw[:usable].reshape(-1, sl.axis_count)
+        meta = sl.rollup if isinstance(sl.rollup, Mapping) else {}
+        summary = meta.get("summary") if isinstance(meta.get("summary"), Mapping) else {}
+        geom_raw = meta.get("mic_geometry") or (
+            summary.get("mic_geometry") if isinstance(summary, Mapping) else None
+        )
+        geometry = (
+            MicArrayGeometry.from_metadata(geom_raw) if isinstance(geom_raw, Mapping) else None
+        )
+        yaw_raw = meta.get("head_yaw_deg", 0.0)
+        if not isinstance(yaw_raw, int | float) or isinstance(yaw_raw, bool):
+            yaw_raw = summary.get("head_yaw_deg", 0.0) if isinstance(summary, Mapping) else 0.0
+        yaw = (
+            float(yaw_raw)
+            if isinstance(yaw_raw, int | float) and not isinstance(yaw_raw, bool)
+            else 0.0
+        )
+        return arr, geometry, yaw
+    return None
+
+
+class DoAPlugin:
+    """Lazy-by-default desktop-robot DoA localization plugin (`OmniPlugin` + `AgentToolPlugin`)."""
+
+    def __init__(
+        self,
+        *,
+        geometry: MicArrayGeometry | None = None,
+        trigger_tiers: frozenset[TriggerTier] = frozenset({"lazy_read_time"}),
+        max_sources: int = 2,
+        min_rms: float = 0.005,
+    ) -> None:
+        self._geometry = MicArrayGeometry.desktop_circular_4mic() if geometry is None else geometry
+        self._max_sources = max(1, max_sources)
+        self._min_rms = min_rms
+        self._manifest = PluginManifest(
+            plugin_id=DOA_PLUGIN_ID,
+            version="1.0.0",
+            capabilities=frozenset({"spatial.doa"}),
+            accepted_media_types=frozenset({"audio/*"}),
+            trigger_tiers=trigger_tiers,
+            isolation="inline",
+            timeout_ms=500,
+            max_concurrency=4,
+            cost_units=0.5,
+            role="stream",
+            produces_predicates=frozenset({"doa_observed"}),
+            tool_specs=(
+                ToolSpec(
+                    name="doa_localize",
+                    description=(
+                        "Estimate active speaker direction-of-arrival (azimuth degrees) and "
+                        "in_fov vs off_screen status from the multichannel microphone array."
+                    ),
+                    input_schema={
+                        "type": "object",
+                        "properties": {
+                            "unit_start": {"type": "integer", "minimum": 0},
+                            "unit_end": {"type": "integer", "minimum": 0},
+                            "max_sources": {"type": "integer", "minimum": 1, "maximum": 4},
+                        },
+                    },
+                    latency_sla_ms=150,
+                    cost_units=0.5,
+                ),
+            ),
+        )
+
+    @property
+    def manifest(self) -> PluginManifest:
+        return self._manifest
+
+    @property
+    def geometry(self) -> MicArrayGeometry:
+        return self._geometry
+
+    def estimate_from_slices(
+        self, slices: Mapping[str, ChannelSlice]
+    ) -> tuple[DoASourceEstimate, ...]:
+        extracted = _extract_array_slice(slices)
+        if extracted is None:
+            return ()
+        samples, meta_geom, head_yaw_deg = extracted
+        geometry = meta_geom if meta_geom is not None else self._geometry
+        if samples.shape[1] != len(geometry.mic_positions_m):
+            return ()
+        return estimate_doa(
+            samples,
+            geometry,
+            head_yaw_deg=head_yaw_deg,
+            max_sources=self._max_sources,
+            min_rms=self._min_rms,
+        )
+
+    def process(self, tier: TriggerTier, plugin_input: PluginInput) -> PluginOutput:
+        del tier
+        estimates = self.estimate_from_slices(plugin_input.channel_slices)
+        if not estimates:
+            return PluginOutput()
+        mono_start, mono_end = plugin_input.mono_window_ns
+        claims = tuple(
+            ClaimDraft(
+                kind="observation",
+                subject_id=plugin_input.span_id,
+                predicate="doa_observed",
+                object_value=est.to_dict(),
+                confidence=est.confidence,
+                evidence_refs=(plugin_input.span_id,),
+                valid_from_ns=mono_start,
+                valid_until_ns=mono_end,
+            )
+            for est in estimates
+        )
+        return PluginOutput(claims=claims)
+
+    def invoke_tool(
+        self,
+        tool_name: str,
+        arguments: Mapping[str, object],
+        context: AgentToolContext,
+    ) -> Mapping[str, object]:
+        del tool_name
+        raw_max = arguments.get("max_sources", self._max_sources)
+        max_src = (
+            int(raw_max)
+            if isinstance(raw_max, int) and not isinstance(raw_max, bool)
+            else self._max_sources
+        )
+        window_fn = context.metadata.get("load_slices")
+        if callable(window_fn):
+            slices = window_fn(arguments.get("unit_start"), arguments.get("unit_end"))
+            if isinstance(slices, Mapping):
+                extracted = _extract_array_slice(slices)
+                if extracted is not None:
+                    samples, meta_geom, head_yaw_deg = extracted
+                    geom = meta_geom if meta_geom is not None else self._geometry
+                    if samples.shape[1] == len(geom.mic_positions_m):
+                        ests = estimate_doa(
+                            samples,
+                            geom,
+                            head_yaw_deg=head_yaw_deg,
+                            max_sources=max_src,
+                            min_rms=self._min_rms,
+                        )
+                        return {"sources": [e.to_dict() for e in ests], "count": len(ests)}
+        return {"sources": [], "count": 0}
+
+    def close(self) -> None:
+        pass
+
+
+__all__ = [
+    "DOA_PLUGIN_ID",
+    "DoAPlugin",
+    "DoASourceEstimate",
+    "estimate_doa",
+    "synthesize_multichannel_tdoa",
+]

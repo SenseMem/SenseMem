@@ -321,8 +321,10 @@ class FacePlugin:
         asset_resolver: AssetResolver | None = None,
         owns_backend: bool = False,
         similarity_threshold: float = 0.6,
+        open_set_clustering: bool = False,
         embedding_space_id: str | None = None,
         version: str = "1.0.0",
+        trigger_tiers: frozenset[TriggerTier] = _DEFAULT_TIERS,
         isolation: IsolationMode = "thread",
         timeout_ms: int = 500,
         max_concurrency: int = 2,
@@ -344,7 +346,7 @@ class FacePlugin:
             version=version,
             capabilities=frozenset({"identity.face"}),
             accepted_media_types=frozenset({"image/*", "video/*"}),
-            trigger_tiers=_DEFAULT_TIERS,
+            trigger_tiers=trigger_tiers,
             isolation=isolation,
             timeout_ms=timeout_ms,
             max_concurrency=max_concurrency,
@@ -359,6 +361,9 @@ class FacePlugin:
         self._asset_resolver = asset_resolver
         self._owns_backend = bool(owns_backend)
         self._similarity_threshold = float(similarity_threshold)
+        self._open_set_clustering = bool(open_set_clustering)
+        self._open_set_centroids: list[NDArray[np.float64]] = []
+        self._open_set_counts: list[int] = []
 
     @property
     def manifest(self) -> PluginManifest:
@@ -392,6 +397,38 @@ class FacePlugin:
             if _is_face_slice(channel_id, sl):
                 refs.extend(_slice_refs(plugin_input.span_id, channel_id, sl))
         return tuple(dict.fromkeys(refs)) if refs else (plugin_input.span_id,)
+
+    def match_or_cluster(
+        self, embedding: Sequence[float], *, quality: float = 1.0
+    ) -> tuple[str, float]:
+        """Match against static gallery or online open-set face clusters (zero enrollment)."""
+        unit_vec = _normalize_vector(embedding, label="face embedding")
+        matched = self._match_gallery(unit_vec)
+        if matched is not None:
+            return matched
+        if not self._open_set_clustering:
+            return ("unknown_face", 0.0)
+        best_idx = -1
+        best_sim = -1.0
+        for idx, centroid in enumerate(self._open_set_centroids):
+            if centroid.shape == unit_vec.shape:
+                sim = float(np.dot(unit_vec, centroid))
+                if sim > best_sim:
+                    best_sim = sim
+                    best_idx = idx
+        if best_idx >= 0 and best_sim >= self._similarity_threshold:
+            weight = max(0.1, float(quality))
+            prev_n = self._open_set_counts[best_idx]
+            updated = self._open_set_centroids[best_idx] * prev_n + unit_vec * weight
+            norm = float(np.linalg.norm(updated))
+            if norm > 0.0:
+                self._open_set_centroids[best_idx] = updated / norm
+            self._open_set_counts[best_idx] = prev_n + 1
+            return (f"face_cluster_{best_idx}", best_sim)
+        new_idx = len(self._open_set_centroids)
+        self._open_set_centroids.append(unit_vec.copy())
+        self._open_set_counts.append(1)
+        return (f"face_cluster_{new_idx}", 1.0)
 
     def _match_gallery(self, unit_vec: NDArray[np.float64]) -> tuple[str, float] | None:
         if not self._gallery:

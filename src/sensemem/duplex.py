@@ -67,6 +67,7 @@ from sensemem.types import CapabilityKind, MemoryCategory, Modality
 
 DuplexPhase: TypeAlias = Literal["idle", "connecting", "listening", "speaking", "closing", "closed"]
 _AUDIO_CHANNEL_ID = "mic_pcm16k_f32"
+_MIC_ARRAY_CHANNEL_ID = "mic_array_pcm16k_f32"
 _VIDEO_CHANNEL_ID = "cam_jpeg"
 _ASSISTANT_SPOKEN_CHANNEL_ID = "assistant_spoken"
 _ASSISTANT_THINK_CHANNEL_ID = "assistant_think"
@@ -1482,6 +1483,31 @@ class DuplexMemorySession:
                     axis_count=1,
                     sample_rate_hz=float(self._config.sample_rate),
                     metadata=meta,
+                )
+            )
+        if unit.multichannel_audio_pcm_f32 is not None and unit.audio_channels >= 2:
+            arr_meta: dict[str, object] = {
+                "encoding": "f32le",
+                "unit_index": unit.unit_index,
+                "audio_channels": unit.audio_channels,
+                "head_yaw_deg": float(unit.head_yaw_deg),
+            }
+            if unit.mic_geometry is not None:
+                arr_meta["mic_geometry"] = unit.mic_geometry.to_metadata()
+            n_frames = len(unit.multichannel_audio_pcm_f32) // (4 * unit.audio_channels)
+            self._memory.ingest_frame(
+                StreamFrame(
+                    stream_id=self._config.stream_id,
+                    channel_id=_MIC_ARRAY_CHANNEL_ID,
+                    mono_ns=mono_ns,
+                    mono_end_ns=mono_ns + duration_ns,
+                    wall_utc_ns=wall_ns,
+                    media_type="audio/pcm",
+                    payload=unit.multichannel_audio_pcm_f32,
+                    sample_count=n_frames,
+                    axis_count=unit.audio_channels,
+                    sample_rate_hz=float(self._config.sample_rate),
+                    metadata=arr_meta,
                 )
             )
         frame_count = len(unit.video_frames_jpeg)
