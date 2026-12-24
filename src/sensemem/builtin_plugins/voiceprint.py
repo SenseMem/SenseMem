@@ -66,9 +66,7 @@ class _SliceAsset:
         return self.path is not None
 
 
-_DEFAULT_TIERS: frozenset[TriggerTier] = frozenset(
-    {"hot_path", "seal_time", "idle_backfill", "lazy_read_time"}
-)
+_DEFAULT_TIERS: frozenset[TriggerTier] = frozenset({"seal_time", "idle_backfill", "lazy_read_time"})
 
 
 def _positive_float(value: float, label: str) -> float:

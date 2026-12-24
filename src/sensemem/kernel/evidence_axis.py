@@ -419,6 +419,17 @@ class EvidenceAxis:
             return configured
         return _default_backpressure_policy(media_type, channel_id)
 
+    @staticmethod
+    def _collect_run(
+        batch: Sequence[_WalDataItem | _WalClockOffsetItem], start: int, item_type: type[object]
+    ) -> tuple[list[object], int]:
+        run: list[object] = []
+        idx = start
+        while idx < len(batch) and isinstance(batch[idx], item_type):
+            run.append(batch[idx])
+            idx += 1
+        return run, idx
+
     def _commit_wal_batch(
         self,
         batch: Sequence[_WalDataItem | _WalClockOffsetItem],
@@ -435,22 +446,25 @@ class EvidenceAxis:
                     idx += 1
                     continue
                 if isinstance(item, _WalBlobItem):
-                    blob_ref = self._write_blob_item(item)
-                    outcomes.append((blob_ref, item.stream_id, item.mono_end_ns, True, False))
-                    idx += 1
+                    raw_blobs, idx = self._collect_run(batch, idx, _WalBlobItem)
+                    blob_run = [b for b in raw_blobs if isinstance(b, _WalBlobItem)]
+                    if len(blob_run) == 1 or "store_blob" in self._store.__dict__:
+                        for b in blob_run:
+                            blob_ref = self._write_blob_item(b)
+                            outcomes.append((blob_ref, b.stream_id, b.mono_end_ns, True, False))
+                    else:
+                        blob_refs = self._write_blob_batch(blob_run)
+                        outcomes.extend(
+                            (ref, b.stream_id, b.mono_end_ns, True, False)
+                            for b, ref in zip(blob_run, blob_refs, strict=True)
+                        )
                     continue
-                chunk_run: list[_WalChunkItem] = []
-                while idx < count:
-                    candidate = batch[idx]
-                    if not isinstance(candidate, _WalChunkItem):
-                        break
-                    chunk_run.append(candidate)
-                    idx += 1
+                raw_chunks, idx = self._collect_run(batch, idx, _WalChunkItem)
+                chunk_run = [c for c in raw_chunks if isinstance(c, _WalChunkItem)]
                 self._write_chunk_batch(chunk_run)
-                for chunk_item in chunk_run:
-                    outcomes.append(
-                        (None, chunk_item.stream_id, chunk_item.chunk.mono_end_ns, False, True)
-                    )
+                outcomes.extend(
+                    (None, c.stream_id, c.chunk.mono_end_ns, False, True) for c in chunk_run
+                )
         except Exception as exc:
             return outcomes, exc
         return outcomes, None
@@ -507,6 +521,39 @@ class EvidenceAxis:
                 self._in_flight_writes -= data_count
                 self._in_flight_control -= control_count
                 self._wal_cond.notify_all()
+
+    def _write_blob_batch(self, items: Sequence[_WalBlobItem]) -> tuple[_PendingBlobRef, ...]:
+        to_ensure: dict[tuple[str, str], tuple[str, BackpressurePolicy]] = {}
+        with self._wal_cond:
+            for item in items:
+                key = (item.stream_id, item.channel_id)
+                policy = self._configured_policies_wal.get(key, item.backpressure_policy)
+                if self._ensured_channels.get(key) != policy:
+                    to_ensure[key] = (item.media_type, policy)
+        for (stream_id, channel_id), (media_type, policy) in to_ensure.items():
+            self._store.ensure_channel(
+                channel_id=channel_id,
+                stream_id=stream_id,
+                media_type=media_type,
+                backpressure_policy=policy,
+            )
+            with self._wal_cond:
+                self._ensured_channels[(stream_id, channel_id)] = policy
+        blob_ids = self._store.store_blob_batch(
+            [(item.payload, item.media_type, item.wall_corrected) for item in items],
+        )
+        return tuple(
+            _PendingBlobRef(
+                blob_id=blob_id,
+                channel_id=item.channel_id,
+                media_type=item.media_type,
+                mono_start_ns=item.mono_start_ns,
+                mono_end_ns=item.mono_end_ns,
+                wall_start_ns=item.wall_corrected,
+                wall_end_ns=item.wall_corrected,
+            )
+            for item, blob_id in zip(items, blob_ids, strict=True)
+        )
 
     def _write_blob_item(self, item: _WalBlobItem) -> _PendingBlobRef:
         key = (item.stream_id, item.channel_id)
@@ -1045,59 +1092,61 @@ class EvidenceAxis:
             self._flush_locked(sid, before_mono_ns=mono_end_ns)
             with self._wal_cond:
                 pending = list(self._pending_blobs.get(sid, ()))
-            kept: list[_PendingBlobRef] = []
-            matched: list[_PendingBlobRef] = []
-            for ref in pending:
-                if ref.mono_end_ns >= mono_start_ns and ref.mono_start_ns <= mono_end_ns:
-                    matched.append(ref)
-                else:
-                    kept.append(ref)
-            matched.sort(key=lambda item: (item.mono_start_ns, item.mono_end_ns, item.channel_id))
+            matched = [
+                ref
+                for ref in pending
+                if ref.mono_end_ns >= mono_start_ns and ref.mono_start_ns <= mono_end_ns
+            ]
 
-            window = self.load_window(sid, mono_start_ns, mono_end_ns)
-            wall_starts = [item.wall_start_ns for item in matched] + [
-                sl.wall_start_ns for sl in window.values() if sl.wall_start_ns > 0
-            ]
-            wall_ends = [item.wall_end_ns for item in matched] + [
-                sl.wall_end_ns for sl in window.values() if sl.wall_end_ns > 0
-            ]
-            wall_start = min(wall_starts) if wall_starts else mono_start_ns
-            wall_end = max(wall_ends) if wall_ends else mono_end_ns
-            rollups = tuple(
-                rollup
-                for cid, sl in window.items()
-                if (rollup := _compute_rollup(resolved_id, cid, sl)) is not None
-            )
-            blob_links = tuple(
-                SpanBlobLink(
-                    blob_id=item.blob_id,
-                    channel_id=item.channel_id,
-                    media_type=item.media_type,
-                    mono_start_ns=item.mono_start_ns,
-                    mono_end_ns=item.mono_end_ns,
-                    wall_start_ns=item.wall_start_ns,
-                    wall_end_ns=item.wall_end_ns,
-                    span_id=resolved_id,
-                )
-                for item in matched
-            )
-            span = EventSpan(
+        matched.sort(key=lambda item: (item.mono_start_ns, item.mono_end_ns, item.channel_id))
+        window = self.load_window(sid, mono_start_ns, mono_end_ns)
+        wall_starts = [item.wall_start_ns for item in matched] + [
+            sl.wall_start_ns for sl in window.values() if sl.wall_start_ns > 0
+        ]
+        wall_ends = [item.wall_end_ns for item in matched] + [
+            sl.wall_end_ns for sl in window.values() if sl.wall_end_ns > 0
+        ]
+        wall_start = min(wall_starts) if wall_starts else mono_start_ns
+        wall_end = max(wall_ends) if wall_ends else mono_end_ns
+        rollups = tuple(
+            rollup
+            for cid, sl in window.items()
+            if (rollup := _compute_rollup(resolved_id, cid, sl)) is not None
+        )
+        blob_links = tuple(
+            SpanBlobLink(
+                blob_id=item.blob_id,
+                channel_id=item.channel_id,
+                media_type=item.media_type,
+                mono_start_ns=item.mono_start_ns,
+                mono_end_ns=item.mono_end_ns,
+                wall_start_ns=item.wall_start_ns,
+                wall_end_ns=item.wall_end_ns,
                 span_id=resolved_id,
-                stream_id=sid,
-                mono_start_ns=mono_start_ns,
-                mono_end_ns=mono_end_ns,
-                wall_start_ns=wall_start,
-                wall_end_ns=wall_end,
-                retention_tier=RetentionTier.HOT,
-                consolidated=False,
-                created_at_ns=wall_end,
-                blob_ids=tuple(item.blob_id for item in matched),
             )
-            written = self._store.write_span(span, blob_links=blob_links, rollups=rollups)
+            for item in matched
+        )
+        span = EventSpan(
+            span_id=resolved_id,
+            stream_id=sid,
+            mono_start_ns=mono_start_ns,
+            mono_end_ns=mono_end_ns,
+            wall_start_ns=wall_start,
+            wall_end_ns=wall_end,
+            retention_tier=RetentionTier.HOT,
+            consolidated=False,
+            created_at_ns=wall_end,
+            blob_ids=tuple(item.blob_id for item in matched),
+        )
+        written = self._store.write_span(span, blob_links=blob_links, rollups=rollups)
+        if matched:
+            matched_ids = {id(r) for r in matched}
             with self._wal_cond:
                 if sid in self._pending_blobs:
-                    self._pending_blobs[sid] = kept
-            return written
+                    self._pending_blobs[sid] = [
+                        r for r in self._pending_blobs[sid] if id(r) not in matched_ids
+                    ]
+        return written
 
     def load_window(
         self,

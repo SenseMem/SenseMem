@@ -1005,6 +1005,8 @@ class ClaimGraph:
         subject_id: str | None = None,
         plugin_id: str | None = None,
         status: ClaimStatus | None = None,
+        span_id: str | None = None,
+        since_epoch: int | None = None,
     ) -> tuple[ClaimView, ...]:
         """Query claims with optional exact filters."""
         return self._store.query_claims(
@@ -1012,6 +1014,8 @@ class ClaimGraph:
             subject_id=optional_text(subject_id, "subject_id"),
             plugin_id=optional_text(plugin_id, "plugin_id"),
             status=status,
+            span_id=optional_text(span_id, "span_id"),
+            since_epoch=since_epoch,
         )
 
     def recall(

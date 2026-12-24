@@ -106,6 +106,30 @@ def _derive_claim_span_id(item: PendingClaim) -> str:
     return item.subject_id
 
 
+def _extract_claim_span_refs(item: PendingClaim) -> tuple[str, ...]:
+    refs: set[str] = set()
+    derived = _derive_claim_span_id(item)
+    if derived:
+        refs.add(derived)
+    if item.span_id:
+        refs.add(item.span_id)
+    if item.subject_id:
+        refs.add(item.subject_id)
+    for raw_ref in item.evidence_refs:
+        if not raw_ref:
+            continue
+        refs.add(raw_ref)
+        if raw_ref.startswith("span:"):
+            stripped = raw_ref[5:]
+            if stripped:
+                refs.add(stripped)
+        elif ":" in raw_ref:
+            prefix = raw_ref.split(":", 1)[0]
+            if prefix:
+                refs.add(prefix)
+    return tuple(sorted(refs))
+
+
 def _fts_row_for_claim(item: PendingClaim) -> tuple[str, str, str, str, str]:
     subject_tokens = " ".join(tokenize_unicode_text(item.subject_id))
     predicate_tokens = " ".join(tokenize_unicode_text(item.predicate))
@@ -280,21 +304,27 @@ def _claim_filter_clause(
     subject_id: str | None = None,
     plugin_id: str | None = None,
     status: ClaimStatus | None = None,
+    since_epoch: int | None = None,
+    alias: str = "",
 ) -> tuple[str, list[object]]:
+    prefix = f"{alias}." if alias else ""
     clauses: list[str] = []
     params: list[object] = []
     if kind is not None:
-        clauses.append("kind = ?")
+        clauses.append(f"{prefix}kind = ?")
         params.append(kind)
     if subject_id is not None:
-        clauses.append("subject_id = ?")
+        clauses.append(f"{prefix}subject_id = ?")
         params.append(subject_id)
     if plugin_id is not None:
-        clauses.append("plugin_id = ?")
+        clauses.append(f"{prefix}plugin_id = ?")
         params.append(plugin_id)
     if status is not None:
-        clauses.append("status = ?")
+        clauses.append(f"{prefix}status = ?")
         params.append(status)
+    if since_epoch is not None:
+        clauses.append(f"{prefix}epoch > ?")
+        params.append(since_epoch)
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     return where_sql, params
 
@@ -414,6 +444,19 @@ class ClaimGraphStore:
                 f"INSERT INTO claims ({_CLAIM_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 claim_rows,
             )
+            span_ref_rows = [
+                (span_ref, item.claim_id)
+                for item in claims
+                for span_ref in _extract_claim_span_refs(item)
+            ]
+            if span_ref_rows:
+                connection.executemany(
+                    """
+                    INSERT OR IGNORE INTO claim_span_refs (span_id, claim_id)
+                    VALUES (?, ?)
+                    """,
+                    span_ref_rows,
+                )
             connection.executemany(
                 """
                 INSERT INTO claim_status_log (claim_id, status, epoch, reason)
@@ -1106,16 +1149,30 @@ class ClaimGraphStore:
         subject_id: str | None = None,
         plugin_id: str | None = None,
         status: ClaimStatus | None = None,
+        span_id: str | None = None,
+        since_epoch: int | None = None,
         connection: sqlite3.Connection | None = None,
     ) -> tuple[ClaimView, ...]:
         """Query claims using exact optional filters in deterministic `claim_id` order."""
         if connection is not None:
             return self._query_claims_conn(
-                connection, kind=kind, subject_id=subject_id, plugin_id=plugin_id, status=status
+                connection,
+                kind=kind,
+                subject_id=subject_id,
+                plugin_id=plugin_id,
+                status=status,
+                span_id=span_id,
+                since_epoch=since_epoch,
             )
         with self._connections.read_transaction() as conn:
             return self._query_claims_conn(
-                conn, kind=kind, subject_id=subject_id, plugin_id=plugin_id, status=status
+                conn,
+                kind=kind,
+                subject_id=subject_id,
+                plugin_id=plugin_id,
+                status=status,
+                span_id=span_id,
+                since_epoch=since_epoch,
             )
 
     @staticmethod
@@ -1126,9 +1183,37 @@ class ClaimGraphStore:
         subject_id: str | None,
         plugin_id: str | None,
         status: ClaimStatus | None,
+        span_id: str | None = None,
+        since_epoch: int | None = None,
     ) -> tuple[ClaimView, ...]:
+        if span_id is not None:
+            where_sql, params = _claim_filter_clause(
+                kind=kind,
+                subject_id=subject_id,
+                plugin_id=plugin_id,
+                status=status,
+                since_epoch=since_epoch,
+                alias="c",
+            )
+            prefixed_cols = ", ".join(f"c.{col.strip()}" for col in _CLAIM_COLUMNS.split(","))
+            extra = "AND" if where_sql else "WHERE"
+            rows = connection.execute(
+                f"""
+                SELECT {prefixed_cols}
+                FROM claim_span_refs AS csr
+                JOIN claims AS c ON c.claim_id = csr.claim_id
+                {where_sql} {extra} csr.span_id = ?
+                ORDER BY c.claim_id
+                """,
+                (*params, span_id),
+            ).fetchall()
+            return tuple(_claim_from_row(row) for row in rows)
         where_sql, params = _claim_filter_clause(
-            kind=kind, subject_id=subject_id, plugin_id=plugin_id, status=status
+            kind=kind,
+            subject_id=subject_id,
+            plugin_id=plugin_id,
+            status=status,
+            since_epoch=since_epoch,
         )
         rows = connection.execute(
             f"SELECT {_CLAIM_COLUMNS} FROM claims {where_sql} ORDER BY claim_id",

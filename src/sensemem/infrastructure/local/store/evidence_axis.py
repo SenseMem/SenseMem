@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import os
 import sqlite3
 import tempfile
 import threading
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -273,16 +275,18 @@ class EvidenceAxisStore:
                 (policy, stream_id, channel_id),
             )
 
-    def _materialize_cas_file(self, payload: bytes) -> tuple[str, str]:
+    def _materialize_cas_file(
+        self, payload: bytes, *, fsync_dir: bool = True
+    ) -> tuple[str, str, Path | None]:
         digest = hashlib.sha256(payload).hexdigest()
         relative_path = f"evidence_blobs/{digest[:2]}/{digest}"
         destination = self._data_dir / relative_path
         if destination.exists():
-            return digest, relative_path
+            return digest, relative_path, None
         destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with self._blob_lock:
             if destination.exists():
-                return digest, relative_path
+                return digest, relative_path, None
             fd, temp_name = tempfile.mkstemp(
                 prefix="evblob-", suffix=".part", dir=self._staging_dir
             )
@@ -295,11 +299,12 @@ class EvidenceAxisStore:
                 if os.name != "nt":
                     os.chmod(temp_path, 0o600)
                 os.replace(temp_path, destination)
-                _fsync_directory(destination.parent)
+                if fsync_dir:
+                    _fsync_directory(destination.parent)
             finally:
                 with suppress(FileNotFoundError):
                     temp_path.unlink()
-        return digest, relative_path
+        return digest, relative_path, None if fsync_dir else destination.parent
 
     def store_blob(
         self,
@@ -311,7 +316,7 @@ class EvidenceAxisStore:
         parent_blob_id: str | None = None,
     ) -> StoredEvidenceBlob:
         """Persist raw bytes in CAS and index in evidence_blobs."""
-        digest, relative_path = self._materialize_cas_file(payload)
+        digest, relative_path, _ = self._materialize_cas_file(payload, fsync_dir=True)
         size_bytes = len(payload)
         with self._connections.transaction() as connection:
             connection.execute(
@@ -352,6 +357,66 @@ class EvidenceAxisStore:
             parent_blob_id=optional_row_text(row, "parent_blob_id"),
             created_at_ns=row_int(row, "created_at_ns"),
         )
+
+    def store_blob_batch(
+        self,
+        items: Sequence[tuple[bytes, str, int]],
+        *,
+        channels_meta: Mapping[
+            tuple[str, str], tuple[str, float | None, int | None, str | None, str]
+        ]
+        | None = None,
+        retention_tier: RetentionTier = RetentionTier.HOT,
+    ) -> tuple[str, ...]:
+        """Persist a batch of `(payload, media_type, created_at_ns)` blobs in one transaction."""
+        if not items:
+            return ()
+        dirty_dirs: set[Path] = set()
+        rows: list[tuple[str, str, int, str, str, str, None, int]] = []
+        blob_ids: list[str] = []
+        for payload, media_type, created_at_ns in items:
+            digest, relative_path, parent_dir = self._materialize_cas_file(payload, fsync_dir=False)
+            if parent_dir is not None:
+                dirty_dirs.add(parent_dir)
+            rows.append(
+                (
+                    digest,
+                    media_type,
+                    len(payload),
+                    digest,
+                    relative_path,
+                    retention_tier.value,
+                    None,
+                    created_at_ns,
+                )
+            )
+            blob_ids.append(digest)
+        for parent_dir in dirty_dirs:
+            _fsync_directory(parent_dir)
+        with self._connections.transaction() as connection:
+            if channels_meta:
+                connection.executemany(
+                    """
+                    INSERT OR REPLACE INTO channels (
+                        stream_id, channel_id, media_type, sample_rate_hz,
+                        axis_count, dtype, backpressure_policy
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (stream_id, channel_id, *meta)
+                        for (stream_id, channel_id), meta in channels_meta.items()
+                    ],
+                )
+            connection.executemany(
+                """
+                INSERT OR IGNORE INTO evidence_blobs (
+                    blob_id, media_type, size_bytes, sha256, relative_path,
+                    retention_tier, parent_blob_id, created_at_ns
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+        return tuple(blob_ids)
 
     def read_blob_bytes(self, blob_id: str) -> bytes:
         """Read immutable CAS bytes for one evidence blob."""
@@ -618,11 +683,46 @@ class EvidenceAxisStore:
             )
         return cursor.rowcount
 
+    @staticmethod
+    def _sweep_stream_span_bytes(
+        s_list: Sequence[tuple[int, int, str]],
+        c_list: Sequence[tuple[int, int, int]],
+        totals: dict[str, int],
+    ) -> None:
+        c_idx = 0
+        c_len = len(c_list)
+        active_chunks: list[tuple[int, int, int]] = []
+        active_chunk_bytes = 0
+        prev_s_end = -1
+        for s_start, s_end, sid in s_list:
+            while active_chunks and active_chunks[0][0] < s_start:
+                _c_end, _c_start, c_bytes = heapq.heappop(active_chunks)
+                active_chunk_bytes -= c_bytes
+            while c_idx < c_len and c_list[c_idx][0] <= s_end:
+                c_start, c_end, c_bytes = c_list[c_idx]
+                c_idx += 1
+                if c_end < s_start:
+                    continue
+                heapq.heappush(active_chunks, (c_end, c_start, c_bytes))
+                active_chunk_bytes += c_bytes
+            if s_start <= prev_s_end:
+                totals[sid] += sum(
+                    c_bytes for _c_end, c_start, c_bytes in active_chunks if c_start <= s_end
+                )
+            else:
+                totals[sid] += active_chunk_bytes
+            if s_end > prev_s_end:
+                prev_s_end = s_end
+
     def estimate_span_bytes(self) -> dict[str, int]:
-        """Estimate total stored bytes per sealed EventSpan for retention budgeting."""
+        """Estimate total stored bytes per sealed EventSpan using O((S+C) log(S+C)) interval sweep."""
         with self._connections.read_transaction() as connection:
             span_rows = connection.execute(
-                "SELECT span_id, stream_id, mono_start_ns, mono_end_ns FROM event_spans"
+                """
+                SELECT span_id, stream_id, mono_start_ns, mono_end_ns
+                FROM event_spans
+                ORDER BY stream_id ASC, mono_start_ns ASC, mono_end_ns ASC
+                """
             ).fetchall()
             blob_rows = connection.execute(
                 """
@@ -637,24 +737,37 @@ class EvidenceAxisStore:
                 SELECT stream_id, mono_start_ns, mono_end_ns,
                        length(payload_blob) + length(wall_blob) AS total_bytes
                 FROM sensor_chunks
+                ORDER BY stream_id ASC, mono_start_ns ASC, mono_end_ns ASC
                 """
             ).fetchall()
         totals: dict[str, int] = {row_text(row, "span_id"): 256 for row in span_rows}
         for row in blob_rows:
             sid = row_text(row, "span_id")
             totals[sid] = totals.get(sid, 0) + row_int(row, "total_bytes")
+
+        spans_by_stream: dict[str, list[tuple[int, int, str]]] = defaultdict(list)
         for s_row in span_rows:
-            sid = row_text(s_row, "span_id")
-            s_stream = row_text(s_row, "stream_id")
-            s_start = row_int(s_row, "mono_start_ns")
-            s_end = row_int(s_row, "mono_end_ns")
-            for c_row in chunk_rows:
-                if (
-                    row_text(c_row, "stream_id") == s_stream
-                    and row_int(c_row, "mono_end_ns") >= s_start
-                    and row_int(c_row, "mono_start_ns") <= s_end
-                ):
-                    totals[sid] += row_int(c_row, "total_bytes")
+            spans_by_stream[row_text(s_row, "stream_id")].append(
+                (
+                    row_int(s_row, "mono_start_ns"),
+                    row_int(s_row, "mono_end_ns"),
+                    row_text(s_row, "span_id"),
+                )
+            )
+        chunks_by_stream: dict[str, list[tuple[int, int, int]]] = defaultdict(list)
+        for c_row in chunk_rows:
+            chunks_by_stream[row_text(c_row, "stream_id")].append(
+                (
+                    row_int(c_row, "mono_start_ns"),
+                    row_int(c_row, "mono_end_ns"),
+                    row_int(c_row, "total_bytes"),
+                )
+            )
+
+        for stream_id, s_list in spans_by_stream.items():
+            c_list = chunks_by_stream.get(stream_id)
+            if c_list:
+                self._sweep_stream_span_bytes(s_list, c_list, totals)
         return totals
 
     def load_sensor_chunks(

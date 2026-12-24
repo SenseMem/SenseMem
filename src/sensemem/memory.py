@@ -1043,6 +1043,27 @@ class Memory:
             )
         return normal_drafts, contradiction_drafts, supersede_targets
 
+    def _resolve_existing_claims_for_plugin(
+        self,
+        span: EventSpan,
+        slices: Mapping[str, ChannelSlice],
+        plugin_id: str,
+        preloaded_base_claims: Mapping[str, ClaimView] | None,
+    ) -> tuple[ClaimView, ...]:
+        if preloaded_base_claims is None:
+            return self._scoped_existing_claims_for_span(span, slices, plugin_id=plugin_id)
+        merged_claims = dict(preloaded_base_claims)
+        for claim in self._claim_graph.query_claims(
+            kind="skill_plan", subject_id=plugin_id, plugin_id=plugin_id, status="active"
+        ):
+            merged_claims[claim.claim_id] = claim
+        return tuple(
+            sorted(
+                merged_claims.values(),
+                key=lambda c: (c.valid_from_ns, c.known_at_ns, c.claim_id),
+            )
+        )
+
     def _run_plugin_on_span_impl(
         self,
         plugin_id: str,
@@ -1050,14 +1071,25 @@ class Memory:
         *,
         tier: TriggerTier,
         env_bucket: str,
+        preloaded_slices: Mapping[str, ChannelSlice] | None = None,
+        preloaded_span: EventSpan | None = None,
+        preloaded_base_claims: Mapping[str, ClaimView] | None = None,
     ) -> PluginExecutionResult:
-        span = self._evidence_axis.get_span(span_id)
+        span = (
+            preloaded_span if preloaded_span is not None else self._evidence_axis.get_span(span_id)
+        )
         if span is None:
             raise ValidationError(f"unknown event span: {span_id}")
-        slices = self._evidence_axis.load_window(
-            span.stream_id, span.mono_start_ns, span.mono_end_ns
+        slices = (
+            dict(preloaded_slices)
+            if preloaded_slices is not None
+            else self._evidence_axis.load_window(
+                span.stream_id, span.mono_start_ns, span.mono_end_ns
+            )
         )
-        existing = self._scoped_existing_claims_for_span(span, slices, plugin_id=plugin_id)
+        existing = self._resolve_existing_claims_for_plugin(
+            span, slices, plugin_id, preloaded_base_claims
+        )
         plugin_input = PluginInput(
             span_id=span.span_id,
             mono_window_ns=(span.mono_start_ns, span.mono_end_ns),
@@ -1215,11 +1247,18 @@ class Memory:
         subject_id: str | None = None,
         plugin_id: str | None = None,
         status: ClaimStatus | None = None,
+        span_id: str | None = None,
+        since_epoch: int | None = None,
     ) -> tuple[ClaimView, ...]:
         """Query provenanced claims in ClaimGraph."""
         with self._lifecycle.operation():
             return self._claim_graph.query_claims(
-                kind=kind, subject_id=subject_id, plugin_id=plugin_id, status=status
+                kind=kind,
+                subject_id=subject_id,
+                plugin_id=plugin_id,
+                status=status,
+                span_id=span_id,
+                since_epoch=since_epoch,
             )
 
     def claim_view(self, subject_id: str, predicate: str) -> object | None:
@@ -1354,6 +1393,49 @@ class Memory:
         with self._lifecycle.operation():
             return self._evidence_axis.flush(stream_id, before_mono_ns=before_mono_ns)
 
+    def _run_seal_waves(
+        self,
+        span: EventSpan,
+        slices: Mapping[str, ChannelSlice],
+        media_types: frozenset[str],
+    ) -> set[str]:
+        waves = self._plugin_runtime.execution_waves("seal_time", media_types, role="stream")
+        executed_seal_ids: set[str] = set()
+        if not waves:
+            return executed_seal_ids
+        base_claims = {
+            c.claim_id: c
+            for c in self._scoped_existing_claims_for_span(span, slices, plugin_id=None)
+        }
+        for wave in waves:
+            snapshot = base_claims
+
+            def _run_manifest(
+                manifest: PluginManifest,
+                claims_snap: Mapping[str, ClaimView] = snapshot,
+            ) -> PluginExecutionResult:
+                return self._run_plugin_on_span_impl(
+                    manifest.plugin_id,
+                    span.span_id,
+                    tier="seal_time",
+                    env_bucket="default",
+                    preloaded_slices=slices,
+                    preloaded_span=span,
+                    preloaded_base_claims=claims_snap,
+                )
+
+            if len(wave) >= 2:
+                wave_res = run_wave_tasks(wave, _run_manifest)
+            else:
+                wave_res = tuple(_run_manifest(manifest) for manifest in wave)
+            executed_seal_ids.update(m.plugin_id for m in wave)
+            if any(r.ok and r.output and r.output.claims for r in wave_res):
+                base_claims = {
+                    c.claim_id: c
+                    for c in self._scoped_existing_claims_for_span(span, slices, plugin_id=None)
+                }
+        return executed_seal_ids
+
     def seal_evidence_span(
         self,
         stream_id: str,
@@ -1376,32 +1458,13 @@ class Memory:
                 )
                 media_types = frozenset(sl.media_type for sl in slices.values())
                 self._maybe_discover_mcp_for_media(tuple(media_types))
-                waves = self._plugin_runtime.execution_waves(
-                    "seal_time", media_types, role="stream"
-                )
-                for wave in waves:
-                    if len(wave) >= 2:
-                        run_wave_tasks(
-                            wave,
-                            lambda manifest: self._run_plugin_on_span_impl(
-                                manifest.plugin_id,
-                                span.span_id,
-                                tier="seal_time",
-                                env_bucket="default",
-                            ),
-                        )
-                    else:
-                        for manifest in wave:
-                            self._run_plugin_on_span_impl(
-                                manifest.plugin_id,
-                                span.span_id,
-                                tier="seal_time",
-                                env_bucket="default",
-                            )
+                executed_seal_ids = self._run_seal_waves(span, slices, media_types)
                 if self._device_profile.backfill_rate_ms_per_s > 0.0:
                     for manifest in self._plugin_runtime.plugins_for(
                         "idle_backfill", media_types, role="stream"
                     ):
+                        if manifest.plugin_id in executed_seal_ids:
+                            continue
                         self._salience.enqueue_backfill(
                             (span.span_id,), manifest.plugin_id, manifest.version
                         )

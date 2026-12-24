@@ -7,7 +7,7 @@ import sqlite3
 from sensemem.infrastructure.local.store._codec import row_text
 from sensemem.infrastructure.local.store.errors import UnsupportedSchemaError
 
-SCHEMA_VERSION = 31
+SCHEMA_VERSION = 32
 
 
 REQUIRED_TABLES = frozenset(
@@ -22,6 +22,7 @@ REQUIRED_TABLES = frozenset(
         "clock_offsets",
         "plugin_breakers",
         "claims",
+        "claim_span_refs",
         "claim_edges",
         "claim_status_log",
         "claim_views",
@@ -158,6 +159,14 @@ CREATE INDEX claims_kind_valid_idx ON claims (kind, status, valid_from_ns, valid
 CREATE INDEX claims_status_valid_idx ON claims (status, valid_from_ns, valid_until_ns);
 CREATE INDEX claims_predicate_status_valid_idx ON claims (predicate, status, valid_from_ns, valid_until_ns);
 CREATE INDEX claims_epoch_idx ON claims (epoch);
+
+CREATE TABLE claim_span_refs (
+    span_id TEXT NOT NULL CHECK (length(trim(span_id)) > 0),
+    claim_id TEXT NOT NULL REFERENCES claims (claim_id) ON DELETE CASCADE,
+    PRIMARY KEY (span_id, claim_id)
+);
+
+CREATE INDEX claim_span_refs_claim_idx ON claim_span_refs (claim_id);
 
 CREATE TABLE claim_edges (
     parent_claim_id TEXT NOT NULL REFERENCES claims (claim_id),

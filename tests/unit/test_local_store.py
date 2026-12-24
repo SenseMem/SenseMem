@@ -135,13 +135,13 @@ def test_store_secures_existing_directory_and_created_files(tmp_path: Path) -> N
 
 
 def test_schema_v31_has_required_17_tables_and_enforces_foreign_keys(tmp_path: Path) -> None:
-    assert SCHEMA_VERSION == 31
-    assert len(REQUIRED_TABLES) == 17
+    assert SCHEMA_VERSION == 32
+    assert len(REQUIRED_TABLES) == 18
 
     with LocalStore(tmp_path) as store:
         with closing(sqlite3.connect(store.database_path)) as connection:
             connection.row_factory = sqlite3.Row
-            assert user_version(connection) == 31
+            assert user_version(connection) == SCHEMA_VERSION
             assert table_names(connection) >= REQUIRED_TABLES
             schema = "\n".join(
                 str(row[0])

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import bisect
 import json
 import math
 import threading
@@ -259,8 +260,7 @@ class UnitSpanLedger:
     def record_unit(self, record: UnitRecord) -> None:
         with self._lock:
             if record.unit_index not in self._records:
-                self._order.append(record.unit_index)
-                self._order.sort()
+                bisect.insort(self._order, record.unit_index)
             self._records[record.unit_index] = record
             self._prune_units_locked()
 
@@ -400,8 +400,12 @@ class UnitSpanLedger:
             return meta.summary if meta is not None else ""
 
     def _prune_units_locked(self) -> None:
-        while len(self._order) > self._max_units:
-            oldest = self._order.pop(0)
+        excess = len(self._order) - self._max_units
+        if excess <= 0:
+            return
+        dropped = self._order[:excess]
+        del self._order[:excess]
+        for oldest in dropped:
             self._records.pop(oldest, None)
             self._unit_notes.pop(oldest, None)
             self._spoken_notes.pop(oldest, None)
@@ -422,7 +426,7 @@ class KVWindowTracker:
             raise ValidationError("low_tokens must satisfy 0 < low_tokens < max_tokens")
         self._low_tokens = low_tokens
         self._lock = threading.Lock()
-        self._active_units: list[tuple[int, int]] = []
+        self._active_units: deque[tuple[int, int]] = deque()
         self._system_tokens = non_negative_int(system_prompt_tokens, "system_prompt_tokens")
         self._total_tokens = self._system_tokens
 
@@ -460,7 +464,7 @@ class KVWindowTracker:
         before = self._total_tokens
         evicted: list[int] = []
         while self._active_units and self._total_tokens > self._low_tokens:
-            unit_idx, unit_tok = self._active_units.pop(0)
+            unit_idx, unit_tok = self._active_units.popleft()
             self._total_tokens = max(self._system_tokens, self._total_tokens - unit_tok)
             evicted.append(unit_idx)
         if not evicted:
@@ -690,19 +694,6 @@ def _build_recall_tool(memory: Memory) -> RegisteredTool:
                     matched_axes=list(hit.matched_axes),
                 )
             )
-        for mem_hit in memory.search(payload.query, limit=payload.limit).hits:
-            if mem_hit.id in seen:
-                continue
-            seen.add(mem_hit.id)
-            items.append(
-                _RecallItem(
-                    id=mem_hit.id,
-                    source="memory",
-                    score=round(mem_hit.score, 4),
-                    summary=_truncate(mem_hit.content),
-                    matched_axes=["semantic"],
-                )
-            )
         items.sort(key=lambda item: item.score, reverse=True)
         return _RecallOutput(items=items[: payload.limit])
 
@@ -792,8 +783,7 @@ def _collect_span_claims(memory: Memory, span_id: str) -> list[_ClaimSummary]:
             confidence=round(claim.confidence, 3),
             status=claim.status,
         )
-        for claim in memory.query_claims()
-        if _claim_matches_span(claim, span_id)
+        for claim in memory.query_claims(span_id=span_id)
     ]
 
 
@@ -1075,6 +1065,8 @@ class DuplexMemorySession:
         self._deferred_events: list[_PendingProactiveEvent] = []
         self._tool_latencies_ms: deque[float] = deque(maxlen=_MAX_LATENCY_SAMPLES)
         self._seen_contested_claims: set[str] = set()
+        self._contested_epoch_watermark: int = 0
+        self._seal_bg_scheduled: bool = False
 
         self._units_sent = 0
         self._units_ingested = 0
@@ -1169,8 +1161,18 @@ class DuplexMemorySession:
         eviction = self._kv_tracker.add_unit(unit.unit_index, approx_tokens)
         if eviction is not None:
             await self._handle_kv_eviction(eviction)
-        elif len(self._ledger.unsealed_units()) >= self._config.span_window_units:
+        elif (
+            len(self._ledger.unsealed_units()) >= self._config.span_window_units
+            and not self._seal_bg_scheduled
+        ):
+            self._seal_bg_scheduled = True
+            self._spawn_bg(self._run_bg_seal())
+
+    async def _run_bg_seal(self) -> None:
+        try:
             await self.seal_pending_span()
+        finally:
+            self._seal_bg_scheduled = False
 
     async def notify_event(
         self,
@@ -1390,13 +1392,12 @@ class DuplexMemorySession:
         unit_notes = self._ledger.notes_for_units(unit_indices)
         parts.extend(unit_notes[:2])
         with suppress(SenseMemError):
-            for claim in self._memory.query_claims():
-                if _claim_matches_span(claim, span_id) and claim.status == "active":
-                    snippet = f"{claim.predicate}={claim.object_value}"
-                    if snippet not in parts:
-                        parts.append(snippet)
-                    if len(parts) >= 3:
-                        break
+            for claim in self._memory.query_claims(span_id=span_id, status="active"):
+                snippet = f"{claim.predicate}={claim.object_value}"
+                if snippet not in parts:
+                    parts.append(snippet)
+                if len(parts) >= 3:
+                    break
         if parts:
             return _truncate("; ".join(parts))
         if unit_indices:
@@ -1439,11 +1440,17 @@ class DuplexMemorySession:
 
     def _new_contested_claims(self) -> tuple[ClaimView, ...]:
         fresh: list[ClaimView] = []
+        max_epoch = self._contested_epoch_watermark
         with suppress(SenseMemError):
-            for claim in self._memory.query_claims(status="contested"):
+            for claim in self._memory.query_claims(
+                status="contested", since_epoch=self._contested_epoch_watermark
+            ):
+                if claim.epoch > max_epoch:
+                    max_epoch = claim.epoch
                 if claim.claim_id not in self._seen_contested_claims:
                     self._seen_contested_claims.add(claim.claim_id)
                     fresh.append(claim)
+        self._contested_epoch_watermark = max_epoch
         return tuple(fresh)
 
     async def _deliver_or_defer_alert(

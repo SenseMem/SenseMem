@@ -210,6 +210,7 @@ class _CircuitBreaker:
     ) -> BreakerSnapshot:
         with self._lock:
             self._probe_in_flight = False
+            prev_status = self._state.state
             calls = self._state.total_calls + 1
             timeouts = self._state.total_timeouts + (1 if timed_out else 0)
             prev_ewma = self._state.latency_ewma_ms
@@ -239,8 +240,17 @@ class _CircuitBreaker:
                     latency_ewma_ms=ewma,
                 )
             self._state = next_state
-            self._store.save_breaker(next_state)
+            state_changed = next_state.state != prev_status
+            if state_changed:
+                self._store.save_breaker(next_state)
             return next_state
+
+    def flush(self) -> None:
+        """Persist latest breaker telemetry counters to SQLite on shutdown."""
+        with self._lock:
+            snap = self._state
+        with suppress(Exception):
+            self._store.save_breaker(snap)
 
     def snapshot(self) -> BreakerSnapshot:
         with self._lock:
@@ -293,22 +303,30 @@ class _WorkerHandle:
 
 
 class _ProcessExecutor:
-    def __init__(self, plugin: RuntimePlugin, *, max_standby: int) -> None:
+    def __init__(
+        self,
+        plugin: RuntimePlugin,
+        *,
+        max_standby: int,
+        max_concurrency: int = 1,
+    ) -> None:
         self._plugin = plugin
         self._max_standby = max_standby
+        self._max_workers = max(1, max_concurrency)
         self._lock = threading.Lock()
         self._closed = False
         self._replenish_scheduled = False
-        self._primary: _WorkerHandle | None = None
+        self._slots = threading.BoundedSemaphore(self._max_workers)
+        self._idle: deque[_WorkerHandle] = deque()
+        self._active: set[_WorkerHandle] = set()
         self._standby: deque[_WorkerHandle] = deque()
         try:
-            self._primary = _WorkerHandle(plugin)
+            self._idle.append(_WorkerHandle(plugin))
             for _ in range(max_standby):
                 self._standby.append(_WorkerHandle(plugin))
         except Exception:
-            if self._primary is not None:
-                self._primary.close()
-                self._primary = None
+            while self._idle:
+                self._idle.popleft().close()
             while self._standby:
                 self._standby.popleft().close()
             raise
@@ -322,8 +340,8 @@ class _ProcessExecutor:
         if self._closed or self._max_standby <= 0:
             self._replenish_scheduled = False
             return None
-        if self._primary is None:
-            return "primary"
+        if not self._idle and not self._active:
+            return "idle"
         if len(self._standby) < self._max_standby:
             return "standby"
         self._replenish_scheduled = False
@@ -333,8 +351,8 @@ class _ProcessExecutor:
         if self._closed:
             self._replenish_scheduled = False
             return handle
-        if target == "primary" and self._primary is None:
-            self._primary = handle
+        if target == "idle" and not self._idle and not self._active:
+            self._idle.append(handle)
             return None
         if len(self._standby) < self._max_standby:
             self._standby.append(handle)
@@ -371,65 +389,77 @@ class _ProcessExecutor:
             or self._max_standby <= 0
             or self._replenish_pool is None
             or self._replenish_scheduled
-            or (self._primary is not None and len(self._standby) >= self._max_standby)
+            or ((self._idle or self._active) and len(self._standby) >= self._max_standby)
         ):
             return None
         self._replenish_scheduled = True
         return self._replenish_pool
 
-    def _promote_standby_locked(self) -> None:
-        self._primary = self._standby.popleft() if self._standby else None
+    def _acquire_handle_locked(self) -> _WorkerHandle:
+        if self._idle:
+            handle = self._idle.popleft()
+        elif self._standby:
+            handle = self._standby.popleft()
+        else:
+            handle = _WorkerHandle(self._plugin)
+        self._active.add(handle)
+        return handle
 
-    def _ensure_primary_locked(self) -> _WorkerHandle:
-        if self._primary is None:
-            if self._standby:
-                self._promote_standby_locked()
-            else:
-                self._primary = _WorkerHandle(self._plugin)
-        assert self._primary is not None
-        return self._primary
-
-    def call(self, message: object, timeout_s: float) -> tuple[str, object, bool]:
+    def _release_handle(self, handle: _WorkerHandle, *, healthy: bool) -> None:
+        close_after = False
         pool_to_submit: ThreadPoolExecutor | None = None
         with self._lock:
-            if self._closed:
-                return "unregistered", "plugin was unregistered", False
-            handle = self._ensure_primary_locked()
-            try:
-                kind, payload, killed = handle.call(message, timeout_s)
-            except (EOFError, BrokenPipeError, OSError, ValueError) as error:
-                handle.kill()
-                self._promote_standby_locked()
-                if self._closed:
-                    return "unregistered", "plugin was unregistered", False
-                pool_to_submit = self._claim_replenish_pool_locked()
-                result: tuple[str, object, bool] = ("error", str(error), False)
-            else:
-                if killed:
-                    self._promote_standby_locked()
-                pool_to_submit = self._claim_replenish_pool_locked()
-                result = (kind, payload, killed)
+            self._active.discard(handle)
+            if healthy and not self._closed:
+                self._idle.append(handle)
+            elif healthy:
+                close_after = True
+            pool_to_submit = self._claim_replenish_pool_locked()
+        if close_after:
+            handle.close()
+        self._slots.release()
         if pool_to_submit is not None:
             try:
                 pool_to_submit.submit(self._replenish)
             except RuntimeError:
                 with self._lock:
                     self._replenish_scheduled = False
-        return result
+
+    def call(self, message: object, timeout_s: float) -> tuple[str, object, bool]:
+        if not self._slots.acquire(timeout=timeout_s):
+            return "timeout", "plugin process pool saturated", False
+        handle: _WorkerHandle | None = None
+        healthy = False
+        try:
+            with self._lock:
+                if self._closed:
+                    self._slots.release()
+                    return "unregistered", "plugin was unregistered", False
+                handle = self._acquire_handle_locked()
+            try:
+                kind, payload, killed = handle.call(message, timeout_s)
+            except (EOFError, BrokenPipeError, OSError, ValueError) as error:
+                handle.kill()
+                if self._closed:
+                    return "unregistered", "plugin was unregistered", False
+                return "error", str(error), False
+            healthy = not killed
+            return kind, payload, killed
+        finally:
+            if handle is not None:
+                self._release_handle(handle, healthy=healthy)
 
     def close(self) -> None:
         with self._lock:
             self._closed = True
             pool = self._replenish_pool
             self._replenish_pool = None
-            primary = self._primary
-            standbys = tuple(self._standby)
-            self._primary = None
+            handles = (*self._idle, *self._active, *self._standby)
+            self._idle.clear()
+            self._active.clear()
             self._standby.clear()
-        if primary is not None:
-            primary.close()
-        for standby in standbys:
-            standby.close()
+        for handle in handles:
+            handle.close()
         if pool is not None:
             pool.shutdown(wait=True)
 
@@ -544,7 +574,11 @@ class _RegisteredPlugin:
             else None
         )
         self._proc_exec: _ProcessExecutor | None = (
-            _ProcessExecutor(plugin, max_standby=max_standby)
+            _ProcessExecutor(
+                plugin,
+                max_standby=max_standby,
+                max_concurrency=self.manifest.max_concurrency,
+            )
             if self._isolation == "process"
             else None
         )
@@ -779,6 +813,7 @@ class _RegisteredPlugin:
             self._closed = True
             pool = self._pool
             proc_exec = self._proc_exec
+        self.breaker.flush()
         if pool is not None:
             pool.shutdown(wait=False, cancel_futures=True)
         if proc_exec is not None:

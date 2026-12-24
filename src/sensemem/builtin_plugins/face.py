@@ -79,9 +79,7 @@ class _FaceMatchBucket:
     track_id: str | None = None
 
 
-_DEFAULT_TIERS: frozenset[TriggerTier] = frozenset(
-    {"hot_path", "seal_time", "idle_backfill", "lazy_read_time"}
-)
+_DEFAULT_TIERS: frozenset[TriggerTier] = frozenset({"seal_time", "idle_backfill", "lazy_read_time"})
 
 
 def _normalize_vector(values: Sequence[object], *, label: str) -> NDArray[np.float64]:
