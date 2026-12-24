@@ -249,6 +249,7 @@ class MemoryBridge(Traced):
         latent_cause: ConsolidationIndex | None = None,
         run_plugin_on_span: Callable[[str, str, TriggerTier], PluginExecutionResult] | None = None,
         backfill_enabled: bool = True,
+        unknown_answer: str = "I don't know based on the available memories.",
     ) -> None:
         super().__init__(tracer)
         self._store = storage.store
@@ -265,6 +266,7 @@ class MemoryBridge(Traced):
         self._latent_cause = latent_cause
         self._run_plugin_on_span = run_plugin_on_span
         self._backfill_enabled = bool(backfill_enabled)
+        self._unknown_answer = unknown_answer
         self._mono_lock = threading.Lock()
         self._next_mono_ns: int | None = None
 
@@ -808,7 +810,18 @@ class MemoryBridge(Traced):
             drafts,
             known_at_ns=now_ns,
         )
-        self._salience.record_span_salience(memory_id, 0.0)
+        # Discrete model-free richness buckets preserve deterministic equal-score tiebreaking
+        # for text records while prioritizing media-bearing spans under tight retention budgets.
+        initial_surprise = 0.25
+        if media_items:
+            initial_surprise = 0.50 if len(media_items) == 1 else 0.70
+        self._salience.record_span_salience(memory_id, initial_surprise)
+        if prepared.content.text.strip():
+            self._unified_recall.record_l0_entry(
+                memory_id,
+                prepared.content.text,
+                score_hint=max(0.5, min(0.95, 0.5 + initial_surprise * 0.5)),
+            )
         return (
             self._record_from_claim(committed[0], span=span),
             tuple(asset_refs),
@@ -1705,14 +1718,15 @@ class MemoryBridge(Traced):
                 timed_out=timed_out,
             )
 
-    @staticmethod
-    def _coerce_plugin_answer_result(out: object, hits: tuple[SearchHit, ...]) -> AnswerResult:
+    def _coerce_plugin_answer_result(
+        self, out: object, hits: tuple[SearchHit, ...]
+    ) -> AnswerResult:
         if isinstance(out, AnswerResult):
             return out
         if isinstance(out, str):
             ans = out.strip()
             return AnswerResult(
-                answer=ans or _INSUFFICIENT_EVIDENCE_ANSWER,
+                answer=ans or self._unknown_answer,
                 hits=hits if ans else (),
                 abstained=not bool(ans),
                 abstention_reason=None if ans else AbstentionReason.INSUFFICIENT_EVIDENCE,
@@ -1721,7 +1735,7 @@ class MemoryBridge(Traced):
         ans = raw_ans.strip() if isinstance(raw_ans, str) else str(raw_ans).strip()
         abstained = bool(getattr(out, "abstained", not bool(ans)))
         return AnswerResult(
-            answer=ans or _INSUFFICIENT_EVIDENCE_ANSWER,
+            answer=ans or self._unknown_answer,
             hits=hits if not abstained else (),
             abstained=abstained,
             abstention_reason=AbstentionReason.INSUFFICIENT_EVIDENCE if abstained else None,
@@ -2021,12 +2035,12 @@ class MemoryBridge(Traced):
             )
             if not hits and answer_policy == "strict":
                 result = AnswerResult(
-                    answer=_INSUFFICIENT_EVIDENCE_ANSWER,
+                    answer=self._unknown_answer,
                     hits=(),
                     abstained=True,
                     abstention_reason=AbstentionReason.INSUFFICIENT_EVIDENCE,
                 )
-                yield AnswerChunk(text=_INSUFFICIENT_EVIDENCE_ANSWER)
+                yield AnswerChunk(text=self._unknown_answer)
             else:
                 gen_is_remote = self._settings.redact_biometrics_for_remote and is_remote_plugin(
                     self._backends.answerer

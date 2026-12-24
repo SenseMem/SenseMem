@@ -1177,8 +1177,8 @@ def test_classify_conflict_policy_tiers() -> None:
     assert classify_conflict_policy("observation", "observed_as") == "conservative_identity"
 
     assert classify_conflict_policy("fact", "favorite_color") == "evolvable_single"
-    assert classify_conflict_policy("state", "mood") == "multi_valued"
-    assert classify_conflict_policy("feeling", "mood") == "multi_valued"
+    assert classify_conflict_policy("state", "mood") == "bounded_episode"
+    assert classify_conflict_policy("feeling", "mood") == "bounded_episode"
     assert classify_conflict_policy("skill_plan", "step_1") == "evolvable_single"
     assert classify_conflict_policy("preference", "drink") == "multi_valued"
     assert classify_conflict_policy("observation", "lives_in") == "evolvable_single"

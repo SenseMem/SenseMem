@@ -123,11 +123,33 @@ def is_remote_plugin(obj: object) -> bool:
     return False
 
 
-def redact_biometric_text(text: str, aliases: Iterable[str] = ()) -> str:
-    """Replace biometric IDs and known person aliases in ``text`` with ``[person_redacted]``."""
+def redact_biometric_text(
+    text: str,
+    aliases: Iterable[str] = (),
+    *,
+    pseudonym_map: dict[str, str] | None = None,
+) -> str:
+    """Replace biometric IDs and known person aliases in ``text``.
+
+    When ``pseudonym_map`` is ``None`` (default), all matches collapse to ``[person_redacted]``.
+    When a dict is provided, BioVeil assigns stable typed pseudonyms (``[PERSON_1]``, ...)
+    preserving multi-party coreference without leaking raw identities.
+    """
     if not text:
         return text
-    cleaned = _BIOMETRIC_ID_PATTERN.sub(REDACTED_PERSON, text)
+
+    def _token(raw: str) -> str:
+        if pseudonym_map is None:
+            return REDACTED_PERSON
+        key = raw.strip().casefold()
+        existing = pseudonym_map.get(key)
+        if existing is not None:
+            return existing
+        assigned = f"[PERSON_{len(pseudonym_map) + 1}]"
+        pseudonym_map[key] = assigned
+        return assigned
+
+    cleaned = _BIOMETRIC_ID_PATTERN.sub(lambda m: _token(m.group(0)), text)
     alias_list = sorted(
         {a.strip() for a in aliases if isinstance(a, str) and len(a.strip()) >= 2},
         key=len,
@@ -139,7 +161,11 @@ def redact_biometric_text(text: str, aliases: Iterable[str] = ()) -> str:
             if alias.isascii()
             else re.compile(re.escape(alias), re.IGNORECASE)
         )
-        cleaned = pattern.sub(REDACTED_PERSON, cleaned)
+
+        def _replace_alias(_match: re.Match[str], *, _alias: str = alias) -> str:
+            return _token(_alias)
+
+        cleaned = pattern.sub(_replace_alias, cleaned)
     return cleaned
 
 

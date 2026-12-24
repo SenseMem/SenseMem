@@ -56,6 +56,14 @@ ConflictPolicyTier: TypeAlias = Literal[
     "evolvable_single",
     "multi_valued",
     "conservative_identity",
+    "bounded_episode",
+]
+TemporalQueryMode: TypeAlias = Literal[
+    "current",
+    "as_of_valid",
+    "as_of_known",
+    "trajectory",
+    "contested",
 ]
 BreakerStatus: TypeAlias = Literal["closed", "open", "half_open"]
 ClaimStatus: TypeAlias = Literal[
@@ -1227,6 +1235,10 @@ class ConsolidationIndex(Protocol):
 
     def cause_of(self, item_id: str) -> int | None: ...
 
+    def span_cause_of(self, span_id: str) -> int | None: ...
+
+    def transition_affinity(self, from_cause: int, to_cause: int) -> float: ...
+
     def ingest(
         self,
         item_id: str,
@@ -1427,7 +1439,10 @@ class AssociativeQuery:
     deadline_ms: float | None = None
     max_tier: RecallTier = "L2"
     include_history: bool = False
+    temporal_mode: TemporalQueryMode = "current"
     valid_at_ns: int | None = None
+    known_at_ns: int | None = None
+    voi_zoom_threshold: float = 0.35
 
     def _validate_temporal_and_budget(self) -> None:
         positive_int(self.limit, "query limit")
@@ -1442,8 +1457,25 @@ class AssociativeQuery:
         object.__setattr__(
             self, "include_history", strict_bool(self.include_history, "include_history")
         )
+        if self.temporal_mode not in {
+            "current",
+            "as_of_valid",
+            "as_of_known",
+            "trajectory",
+            "contested",
+        }:
+            raise ValidationError(
+                "temporal_mode must be 'current', 'as_of_valid', 'as_of_known', 'trajectory', or 'contested'"
+            )
         if self.valid_at_ns is not None:
             non_negative_int(self.valid_at_ns, "valid_at_ns")
+        if self.known_at_ns is not None:
+            non_negative_int(self.known_at_ns, "known_at_ns")
+        object.__setattr__(
+            self,
+            "voi_zoom_threshold",
+            unit_interval(self.voi_zoom_threshold, "voi_zoom_threshold"),
+        )
         if self.mono_from_ns is not None:
             non_negative_int(self.mono_from_ns, "mono_from_ns")
         if self.mono_until_ns is not None:
@@ -1492,6 +1524,9 @@ class AssociativeQuery:
             or self.embedding is not None
             or self.mono_from_ns is not None
             or self.mono_until_ns is not None
+            or self.valid_at_ns is not None
+            or self.known_at_ns is not None
+            or self.temporal_mode != "current"
             or self.place is not None
             or self.trajectory is not None
             or self.activity is not None

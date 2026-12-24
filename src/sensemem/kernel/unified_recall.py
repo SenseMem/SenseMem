@@ -28,6 +28,7 @@ from sensemem.plugin_abi import (
     ClaimView,
     ConsolidationIndex,
     ConsolidationResult,
+    EventSpan,
     PluginExecutionResult,
     PluginManifest,
     ReadCandidate,
@@ -97,8 +98,13 @@ def _extract_alias_from_claim(claim: ClaimView) -> str | None:
     return None
 
 
-def _redact_biometric_text(text: str, aliases: Sequence[str]) -> str:
-    cleaned = redact_biometric_text(text, aliases)
+def _redact_biometric_text(
+    text: str,
+    aliases: Sequence[str],
+    *,
+    pseudonym_map: dict[str, str] | None = None,
+) -> str:
+    cleaned = redact_biometric_text(text, aliases, pseudonym_map=pseudonym_map)
     cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
     return cleaned or REDACTED_PERSON
 
@@ -308,16 +314,25 @@ def _merge_axes(existing: tuple[str, ...], extra: str) -> tuple[str, ...]:
     return tuple(axis for axis in _AXIS_ORDER if axis in axes)
 
 
+def _first_nonempty_str(mapping: Mapping[object, object], keys: tuple[str, ...]) -> str | None:
+    for key in keys:
+        item = mapping.get(key)
+        if isinstance(item, str) and item.strip():
+            return item.strip()
+    return None
+
+
 def _claim_summary_text(claim: ClaimView) -> str | None:
     val = claim.object_value
-    if claim.kind == "derived_view" and isinstance(val, Mapping):
-        text = val.get("text")
-        return text.strip() if isinstance(text, str) and text.strip() else None
-    if isinstance(val, str) and val.strip():
-        return val.strip()
+    if isinstance(val, str):
+        return val.strip() or None
     if not isinstance(val, Mapping):
         return None
-    for key in ("text", "place", "activity", "entity_id", "label", "name"):
+    if claim.kind == "memory_record":
+        return _first_nonempty_str(val, ("content", "text", "summary"))
+    if claim.kind == "derived_view":
+        return _first_nonempty_str(val, ("text",))
+    for key in ("content", "text", "place", "activity", "entity_id", "label", "name"):
         item = val.get(key)
         if isinstance(item, str) and item.strip():
             return f"{key}={item.strip()}" if key in {"place", "activity"} else item.strip()
@@ -408,16 +423,20 @@ class _L0Entry:
 
 @dataclass(frozen=True, slots=True)
 class RecallTelemetry:
-    """Timing and anytime tier-stop telemetry captured for the most recent UnifiedRecall.search."""
+    """Timing, anytime tier-stop, and epistemic calibration telemetry for UnifiedRecall.search."""
 
     stopped_at_tier: Literal["L0", "L1", "L2", "L3"]
     l0_hits: int
     total_ms: float
     stage_timings_ms: dict[str, float]
+    epistemic_decision: Literal["answer", "disambiguate", "abstain"] = "answer"
+    epistemic_margin: float = 0.0
+    voi_score: float = 0.0
+    l3_zoomed_spans: tuple[str, ...] = ()
 
 
 class UnifiedRecall:
-    """Unified anytime L0-L3 recall plane (L0 working memory, L1 BLCI/FTS/Zvec, L2 ReadPolicy)."""
+    """Unified anytime L0-L3 recall plane (L0 working memory, L1 BLCI/FTS/Zvec, L2 ReadPolicy, L3 VoI zoom)."""
 
     def __init__(
         self,
@@ -430,12 +449,12 @@ class UnifiedRecall:
         *,
         space_id: str | None = None,
         answer_fn: Callable[[str, tuple[RecallHit, ...]], str] | None = None,
+        zoom_fn: Callable[[str], Sequence[PluginExecutionResult]] | None = None,
         redact_biometrics_for_remote: bool = True,
         latent_cause: ConsolidationIndex | None = None,
         latent_cause_page_budget: int | None = None,
         latent_cause_thread_chronologically: bool = False,
         l0_capacity: int = 256,
-        zoom_fn: Callable[[str], Sequence[PluginExecutionResult]] | None = None,
     ) -> None:
         self._evidence_axis = evidence_axis
         self._claim_graph = claim_graph
@@ -445,6 +464,7 @@ class UnifiedRecall:
         self._embed_fn = embed_fn
         self._space_id = optional_text(space_id, "space_id")
         self._answer_fn = answer_fn
+        self._zoom_fn = zoom_fn
         self._redact_biometrics_for_remote = bool(redact_biometrics_for_remote)
         self._latent_cause = latent_cause
         self._latent_cause_page_budget = latent_cause_page_budget
@@ -675,6 +695,7 @@ class UnifiedRecall:
             recall_limit=recall_limit,
             retrieval_mode=retrieval_mode,
         )
+        self._fuse_l0_into_candidates(query, l0_hits, candidates)
         candidates = self._prepare_candidates(
             query,
             candidates,
@@ -731,6 +752,18 @@ class UnifiedRecall:
             timings["L2"] = round((time.perf_counter() - t_l2) * 1000.0, 3)
             stopped_tier = "L2"
 
+        stopped_tier, epistemic_decision, epistemic_margin, voi_score, l3_zoomed = (
+            self._finalize_l3_and_epistemic(
+                query=query,
+                candidates=candidates,
+                ordered=ordered,
+                stopped_tier=stopped_tier,
+                timings=timings,
+                minimum_relevance=minimum_relevance,
+                t0=t0,
+            )
+        )
+
         merged_hits: list[RecallHit] = [
             RecallHit(
                 span_id=cand.span_id,
@@ -743,23 +776,16 @@ class UnifiedRecall:
         ]
         merged_hits.sort(key=lambda h: (-h.score, h.span_id))
 
-        if (
-            query.max_tier == "L3"
-            and self._zoom_fn is not None
-            and (deadline_ns is None or time.perf_counter_ns() < deadline_ns)
-            and merged_hits
-        ):
-            t_l3 = time.perf_counter()
-            merged_hits = self._run_l3_zoom(merged_hits[: query.limit], query, deadline_ns)
-            timings["L3"] = round((time.perf_counter() - t_l3) * 1000.0, 3)
-            stopped_tier = "L3"
-
         hits = tuple(merged_hits[: query.limit])
         self.last_search_telemetry = RecallTelemetry(
             stopped_at_tier=stopped_tier,
             l0_hits=len(l0_hits),
             total_ms=round((time.perf_counter() - t0) * 1000.0, 3),
             stage_timings_ms=timings,
+            epistemic_decision=epistemic_decision,
+            epistemic_margin=round(epistemic_margin, 4),
+            voi_score=round(voi_score, 4),
+            l3_zoomed_spans=l3_zoomed,
         )
         if self._latent_cause is not None and self._latent_cause_thread_chronologically:
             return self._linearize_hits(hits)
@@ -805,6 +831,194 @@ class UnifiedRecall:
                 zoomed_hits.append(hit)
         return zoomed_hits
 
+    def _finalize_l3_and_epistemic(
+        self,
+        *,
+        query: AssociativeQuery,
+        candidates: Mapping[str, _MergedCandidate],
+        ordered: list[_MergedCandidate],
+        stopped_tier: Literal["L0", "L1", "L2", "L3"],
+        timings: dict[str, float],
+        minimum_relevance: float,
+        t0: float,
+    ) -> tuple[
+        Literal["L0", "L1", "L2", "L3"],
+        Literal["answer", "disambiguate", "abstain"],
+        float,
+        float,
+        tuple[str, ...],
+    ]:
+        epistemic_margin, voi_score, has_contested, l3_zoomed, reordered, l3_ms = (
+            self._apply_l3_voi_zoom(query=query, candidates=candidates, ordered=ordered, t0=t0)
+        )
+        if l3_zoomed:
+            stopped_tier = "L3"
+            timings["L3"] = l3_ms
+        ordered[:] = reordered
+        if not ordered or (
+            minimum_relevance > 0.0 and ordered[0].effective_score < minimum_relevance
+        ):
+            decision: Literal["answer", "disambiguate", "abstain"] = "abstain"
+        elif has_contested:
+            decision = "disambiguate"
+        else:
+            decision = "answer"
+        return stopped_tier, decision, epistemic_margin, voi_score, l3_zoomed
+
+    def _fuse_l0_into_candidates(
+        self,
+        query: AssociativeQuery,
+        l0_hits: Sequence[RecallHit],
+        candidates: dict[str, _MergedCandidate],
+    ) -> None:
+        if query.temporal_mode != "current":
+            return
+        for l0_hit in l0_hits:
+            existing = candidates.get(l0_hit.span_id)
+            if existing is not None:
+                if existing.dense_score == 0.0:
+                    existing.graph_score = max(existing.graph_score, l0_hit.score * 0.9)
+                    existing.matched_axes = _merge_axes(existing.matched_axes, "semantic")
+            elif self._evidence_axis.get_span(l0_hit.span_id) is not None:
+                all_span_claims = self._claim_graph.query_claims(subject_id=l0_hit.span_id)
+                if all_span_claims and not any(c.status == "active" for c in all_span_claims):
+                    continue
+                candidates[l0_hit.span_id] = _MergedCandidate(
+                    span_id=l0_hit.span_id,
+                    graph_score=l0_hit.score * 0.85,
+                    matched_axes=("semantic",),
+                    evidence_refs=l0_hit.evidence_refs,
+                    summary=l0_hit.summary,
+                )
+
+    def _apply_l3_voi_zoom(
+        self,
+        *,
+        query: AssociativeQuery,
+        candidates: Mapping[str, _MergedCandidate],
+        ordered: list[_MergedCandidate],
+        t0: float,
+    ) -> tuple[float, float, bool, tuple[str, ...], list[_MergedCandidate], float]:
+        epistemic_margin, voi_score, has_contested = self._compute_epistemic_voi(ordered)
+        elapsed_l2 = (time.perf_counter() - t0) * 1000.0
+        if (
+            query.max_tier != "L3"
+            or self._zoom_fn is None
+            or voi_score < query.voi_zoom_threshold
+            or (query.deadline_ms is not None and elapsed_l2 >= query.deadline_ms)
+            or not ordered
+        ):
+            return epistemic_margin, voi_score, has_contested, (), ordered, 0.0
+        t_l3 = time.perf_counter()
+        q_toks = frozenset(tokenize_unicode_text(query.text))
+        l3_zoomed: list[str] = []
+        for target_sid in self._select_l3_zoom_targets(ordered, max_spans=2):
+            if (
+                query.deadline_ms is not None
+                and (time.perf_counter() - t0) * 1000.0 >= query.deadline_ms
+            ):
+                break
+            results = self._zoom_fn(target_sid)
+            l3_zoomed.append(target_sid)
+            derived_texts = [
+                txt
+                for res in results
+                if getattr(res, "ok", False) and (out := getattr(res, "output", None)) is not None
+                for dv in getattr(out, "derived_views", ())
+                if (txt := getattr(dv, "text", "").strip())
+            ]
+            if derived_texts and target_sid in candidates:
+                cand = candidates[target_sid]
+                merged_summary = "; ".join(
+                    dict.fromkeys(
+                        part for part in (cand.summary, *derived_texts) if part and part.strip()
+                    )
+                )
+                cand.summary = merged_summary
+                if q_toks:
+                    hit_toks = len(q_toks & frozenset(tokenize_unicode_text(merged_summary)))
+                    if hit_toks > 0:
+                        cand.graph_score = max(cand.graph_score, hit_toks / len(q_toks))
+        if not l3_zoomed:
+            return epistemic_margin, voi_score, has_contested, (), ordered, 0.0
+        reordered = self._sort_candidates(candidates.values())
+        epistemic_margin, voi_score, has_contested = self._compute_epistemic_voi(reordered)
+        l3_ms = round((time.perf_counter() - t_l3) * 1000.0, 3)
+        return epistemic_margin, voi_score, has_contested, tuple(l3_zoomed), reordered, l3_ms
+
+    def _span_has_non_text_media(self, span: EventSpan) -> bool:
+        if not span.blob_ids:
+            return False
+        span_blobs = set(span.blob_ids)
+        slices = self._evidence_axis.load_window(
+            span.stream_id, span.mono_start_ns, span.mono_end_ns
+        )
+        return any(
+            not sl.media_type.lower().startswith("text/") and bool(span_blobs & set(sl.blob_ids))
+            for sl in slices.values()
+        )
+
+    def _compute_epistemic_voi(
+        self, ordered: Sequence[_MergedCandidate]
+    ) -> tuple[float, float, bool]:
+        if not ordered:
+            return 0.0, 0.0, False
+        top1 = ordered[0]
+        margin = (
+            max(0.0, min(1.0, top1.effective_score - ordered[1].effective_score))
+            if len(ordered) >= 2
+            else max(0.0, min(1.0, top1.effective_score))
+        )
+        top_ids = [cand.span_id for cand in ordered[:3]]
+        has_contested = any(
+            bool(self._claim_graph.query_claims(subject_id=sid, status="contested"))
+            for sid in top_ids
+        )
+        missing_media_detail = False
+        top1_score = top1.effective_score
+        for rank, cand in enumerate(ordered[:3]):
+            if rank > 0 and (top1_score - cand.effective_score) > 0.12:
+                continue
+            span = self._evidence_axis.get_span(cand.span_id)
+            if span is not None and self._span_has_non_text_media(span):
+                active_claims = self._claim_graph.query_claims(
+                    subject_id=cand.span_id, status="active"
+                )
+                if not any(c.kind == "derived_view" for c in active_claims):
+                    missing_media_detail = True
+                    break
+        voi = max(
+            0.0,
+            min(
+                1.0,
+                0.45 * (1.0 - margin)
+                + (0.35 if missing_media_detail else 0.0)
+                + (0.35 if has_contested else 0.0),
+            ),
+        )
+        return margin, voi, has_contested
+
+    def _select_l3_zoom_targets(
+        self, ordered: Sequence[_MergedCandidate], *, max_spans: int = 2
+    ) -> tuple[str, ...]:
+        targets: list[str] = []
+        top1_score = ordered[0].effective_score if ordered else 0.0
+        for rank, cand in enumerate(ordered):
+            if rank > 0 and (top1_score - cand.effective_score) > 0.12:
+                continue
+            span = self._evidence_axis.get_span(cand.span_id)
+            if span is None:
+                continue
+            active_claims = self._claim_graph.query_claims(subject_id=cand.span_id, status="active")
+            needs_media_zoom = self._span_has_non_text_media(span) and not any(
+                c.kind == "derived_view" for c in active_claims
+            )
+            if needs_media_zoom or not cand.summary.strip():
+                targets.append(cand.span_id)
+            if len(targets) >= max_spans:
+                break
+        return tuple(targets)
+
     def _collect_grounded_claims(
         self, hits: Sequence[RecallHit]
     ) -> tuple[list[RecallHit], dict[str, tuple[ClaimView, ...]]]:
@@ -834,6 +1048,7 @@ class UnifiedRecall:
         hits: tuple[RecallHit, ...],
         claims_by_span: Mapping[str, tuple[ClaimView, ...]],
         identity_cache: _IdentityLookupCache | None = None,
+        preserve_coreference: bool = True,
     ) -> tuple[str, tuple[RecallHit, ...]]:
         cache = (
             identity_cache
@@ -841,6 +1056,7 @@ class UnifiedRecall:
             else _build_identity_cache(self._claim_graph)
         )
         all_aliases: list[str] = []
+        pseudonym_map: dict[str, str] | None = {} if preserve_coreference else None
         redacted: list[RecallHit] = []
         for hit in hits:
             span_claims = claims_by_span.get(hit.span_id, ())
@@ -853,7 +1069,9 @@ class UnifiedRecall:
             all_aliases.extend(aliases)
             non_bio_claims = tuple(c for c in span_claims if not _is_biometric_claim(c))
             base_summary = _summarize_claims(non_bio_claims) or hit.summary
-            clean_summary = _redact_biometric_text(base_summary, aliases)
+            clean_summary = _redact_biometric_text(
+                base_summary, aliases, pseudonym_map=pseudonym_map
+            )
             redacted.append(replace(hit, summary=clean_summary))
         unique_aliases = tuple(dict.fromkeys(all_aliases))
         clean_question = _redact_biometric_text(question, unique_aliases)
@@ -919,20 +1137,61 @@ class UnifiedRecall:
             query_embedding=query_embedding,
             read_policy_id=read_policy_id,
         )
+        telemetry = self.last_search_telemetry
+        epistemic_decision: Literal["answer", "disambiguate", "abstain"] = (
+            "abstain" if telemetry is None else telemetry.epistemic_decision
+        )
         if not hits:
-            return {"abstained": True, "answer": "", "hits": ()}
+            return {
+                "abstained": True,
+                "answer": "",
+                "hits": (),
+                "epistemic_decision": "abstain",
+                "contested_claims": (),
+            }
         grounded_hits, claims_by_span = self._collect_grounded_claims(hits)
+        contested_claims = tuple(
+            claim
+            for hit in grounded_hits
+            for claim in self._claim_graph.query_claims(subject_id=hit.span_id, status="contested")
+        )
         if not grounded_hits:
-            return {"abstained": True, "answer": "", "hits": ()}
+            return {
+                "abstained": True,
+                "answer": "",
+                "hits": (),
+                "epistemic_decision": "abstain",
+                "contested_claims": contested_claims,
+            }
         final_hits = tuple(grounded_hits)
+        if contested_claims:
+            epistemic_decision = "disambiguate"
         answer_text, model_abstained = self._generate_answer(
             clean_question, final_hits, claims_by_span, answer_fn
         )
         if model_abstained:
-            return {"abstained": True, "answer": answer_text, "hits": final_hits}
+            return {
+                "abstained": True,
+                "answer": answer_text,
+                "hits": final_hits,
+                "epistemic_decision": "abstain",
+                "contested_claims": contested_claims,
+            }
         if not answer_text:
-            return {"abstained": True, "answer": "", "hits": ()}
-        return {"abstained": False, "answer": answer_text, "hits": final_hits}
+            return {
+                "abstained": True,
+                "answer": "",
+                "hits": (),
+                "epistemic_decision": "abstain",
+                "contested_claims": contested_claims,
+            }
+        return {
+            "abstained": False,
+            "answer": answer_text,
+            "hits": final_hits,
+            "epistemic_decision": epistemic_decision,
+            "contested_claims": contested_claims,
+        }
 
     def _resolve_query_embedding(
         self,
@@ -1082,19 +1341,31 @@ class UnifiedRecall:
             return hits
         hit_by_span = {hit.span_id: hit for hit in hits}
         reinstated: list[ReinstatedItem] = []
+        cause_scores: dict[int, float] = {}
         for hit in hits:
-            cause_id = self._latent_cause.cause_of(hit.span_id)
+            cause_id = self._latent_cause.span_cause_of(hit.span_id)
+            resolved_cid = -1 if cause_id is None else cause_id
             span = self._evidence_axis.get_span(hit.span_id)
             occurred_at_ns = span.wall_start_ns if span is not None else 0
             reinstated.append(
                 ReinstatedItem(
                     item_id=hit.span_id,
-                    cause_id=-1 if cause_id is None else cause_id,
+                    cause_id=resolved_cid,
                     score=hit.score,
                     occurred_at_ns=occurred_at_ns,
                 )
             )
-        ordered = linearize_by_cause_threads(reinstated)
+            cause_scores[resolved_cid] = max(cause_scores.get(resolved_cid, 0.0), hit.score)
+        # Boost cause affinity along forward BLCI-CMR transitions from the peak cause.
+        if cause_scores:
+            anchor_cid = max(cause_scores, key=lambda cid: cause_scores[cid])
+            if anchor_cid >= 0:
+                for cid in list(cause_scores):
+                    if cid >= 0 and cid != anchor_cid:
+                        aff = self._latent_cause.transition_affinity(anchor_cid, cid)
+                        if aff > 0.0:
+                            cause_scores[cid] += 0.12 * aff
+        ordered = linearize_by_cause_threads(reinstated, cause_scores=cause_scores)
         return tuple(hit_by_span[item.item_id] for item in ordered)
 
     def _search_dense(

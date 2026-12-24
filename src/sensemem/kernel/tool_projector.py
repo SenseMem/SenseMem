@@ -188,21 +188,29 @@ class PluginToolProjector:
         *,
         active_media_types: frozenset[str] | None = None,
         phase: ToolPhase | None = None,
+        freeze_prefix: bool = True,
     ) -> tuple[dict[str, object], ...]:
-        """Return OpenAI-schema tool definitions, switching to progressive disclosure above threshold."""
-        bindings = self._collect_bindings(active_media_types=active_media_types, phase=phase)
-        if len(bindings) > self._threshold:
+        """Return canonically sorted OpenAI-schema tool definitions preserving KV prefix stability."""
+        bindings = self._collect_bindings(
+            active_media_types=None if freeze_prefix else active_media_types,
+            phase=None if freeze_prefix else phase,
+        )
+        ordered = sorted(
+            bindings,
+            key=lambda b: (0 if b.spec.name.startswith(self._prefixes) else 1, b.spec.name),
+        )
+        if len(ordered) > self._threshold:
             self._progressive_disclosure_active = True
         if not self._progressive_disclosure_active and not self._always_expose_discovery:
-            return tuple(b.to_definition() for b in bindings)
+            return tuple(b.to_definition() for b in ordered)
         if not self._progressive_disclosure_active:
-            defs = [b.to_definition() for b in bindings]
+            defs = [b.to_definition() for b in ordered]
             defs.append(_meta_discover_definition())
             defs.append(_meta_invoke_definition())
             return tuple(defs)
         core = [
             b
-            for b in bindings
+            for b in ordered
             if b.spec.always_visible or (self._prefixes and b.spec.name.startswith(self._prefixes))
         ]
         # Keep the exposed tool list bounded and stable for KV prefix cache reuse.
@@ -333,14 +341,18 @@ class PluginToolProjector:
             return False, {
                 "status": "error",
                 "code": "unknown_tool",
-                "message": f"unknown plugin tool: {target_name}",
+                "message": f"unknown tool: {target_name}",
             }
+        # Runtime phase guard applies uniformly to direct calls AND meta-invoked plugin tools.
         if context.phase not in binding.spec.allowed_phases or (
             context.phase == "speaking" and binding.spec.mutates_state
         ):
             return False, {
                 "status": "deferred",
                 "code": "phase_deferred",
+                "reason": "phase_restricted",
+                "tool_name": target_name,
+                "phase": context.phase,
                 "message": f"tool {target_name!r} is deferred during {context.phase!r} phase",
             }
         schema_error = _validate_tool_arguments(target_args, binding.spec.input_schema)

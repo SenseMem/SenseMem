@@ -378,7 +378,7 @@ async def test_duplex_projects_plugins_mcp_progressive_disclosure_and_phase_defe
             )
             await asyncio.sleep(0.05)
             assert listen_only.calls == []
-            # No premature fake result while deferred; exactly one real result after listening.
+            # Single-response tool_call_id atomicity: no premature duplicate result while speaking.
             assert [res for cid, res in transport.tool_results if cid == "tc_defer"] == []
             transport.push(
                 SpokenEndEvent(unit_index=0, full_text="Speaking now.", reason="turn_eos")

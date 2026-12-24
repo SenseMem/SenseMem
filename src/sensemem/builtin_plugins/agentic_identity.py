@@ -238,6 +238,78 @@ def _voice_only_hypothesis(
     )
 
 
+def _assign_doa_to_faces(
+    doa_voice_pairs: Sequence[tuple[DoASourceEstimate, VoiceObservationCue | None]],
+    faces: Sequence[FaceObservationCue],
+    doa_kappa: float,
+) -> dict[int, tuple[FaceObservationCue, float]]:
+    candidate_edges: list[tuple[float, int, FaceObservationCue]] = []
+    for d_idx, (src, assigned_voice) in enumerate(doa_voice_pairs):
+        if not src.in_fov or not faces:
+            continue
+        for face in faces:
+            _, score = _best_face_for_doa(src, (face,), assigned_voice, doa_kappa)
+            if score >= 0.0:
+                candidate_edges.append((score, d_idx, face))
+    candidate_edges.sort(key=lambda item: (-item[0], item[1], item[2].cluster_id))
+    assigned: dict[int, tuple[FaceObservationCue, float]] = {}
+    used_faces: set[str] = set()
+    for score, d_idx, face in candidate_edges:
+        if d_idx in assigned or face.cluster_id in used_faces:
+            continue
+        assigned[d_idx] = (face, score)
+        used_faces.add(face.cluster_id)
+    return assigned
+
+
+def _build_doa_hypothesis(
+    src: DoASourceEstimate,
+    assigned_voice: VoiceObservationCue | None,
+    face_hit: tuple[FaceObservationCue, float] | None,
+    labels: Mapping[str, str],
+    off_screen_penalty: float,
+) -> FusedIdentityHypothesis:
+    if face_hit is not None:
+        best_face, best_log_odds = face_hit
+        eid = best_face.cluster_id
+        name = labels.get(eid) or (
+            labels.get(assigned_voice.cluster_id) if assigned_voice is not None else None
+        )
+        post = _sigmoid(best_log_odds)
+        return FusedIdentityHypothesis(
+            entity_id=eid,
+            face_cluster_id=best_face.cluster_id,
+            voice_cluster_id=assigned_voice.cluster_id if assigned_voice is not None else None,
+            azimuth_deg=src.azimuth_deg,
+            in_fov=True,
+            display_name=name,
+            log_odds=best_log_odds,
+            posterior=post,
+            status="confirmed" if post >= 0.72 else "candidate",
+        )
+    voice_id = (
+        assigned_voice.cluster_id if assigned_voice is not None else f"doa_{round(src.azimuth_deg)}"
+    )
+    l_off = (
+        (1.5 * assigned_voice.similarity * assigned_voice.snr_weight)
+        + (1.2 * src.confidence)
+        - (off_screen_penalty * 0.25)
+        if assigned_voice is not None
+        else src.confidence - 0.2
+    )
+    return FusedIdentityHypothesis(
+        entity_id=voice_id,
+        face_cluster_id=None,
+        voice_cluster_id=assigned_voice.cluster_id if assigned_voice is not None else None,
+        azimuth_deg=src.azimuth_deg,
+        in_fov=src.in_fov,
+        display_name=labels.get(voice_id),
+        log_odds=l_off,
+        posterior=_sigmoid(l_off),
+        status="off_screen_voice" if not src.in_fov else "unknown",
+    )
+
+
 def fuse_identity_factors(
     *,
     faces: Sequence[FaceObservationCue],
@@ -247,25 +319,30 @@ def fuse_identity_factors(
     doa_kappa: float = 2.6,
     off_screen_penalty: float = 3.0,
 ) -> tuple[FusedIdentityHypothesis, ...]:
-    """Fuse face, voice, and DoA cues using log-odds scoring while isolating off-screen speakers."""
+    """Fuse multi-speaker face, voice, and DoA cues via 1-to-1 bipartite log-odds matching."""
     labels = {} if names_by_entity is None else names_by_entity
     hypotheses: list[FusedIdentityHypothesis] = []
     matched_faces: set[str] = set()
-    primary_voice = voices[0] if len(voices) == 1 else None
+    matched_voices: set[str] = set()
     if doa_sources:
-        available_faces = list(faces)
         paired_voices, unmatched_voices = _pair_doa_and_voices(doa_sources, voices)
-        for src, voice in zip(doa_sources, paired_voices, strict=True):
-            hyp, matched_id = _match_doa_source(
-                src, available_faces, voice, labels, doa_kappa, off_screen_penalty
+        doa_voice_pairs = list(zip(doa_sources, paired_voices, strict=True))
+        for _src, chosen_v in doa_voice_pairs:
+            if chosen_v is not None:
+                matched_voices.add(chosen_v.cluster_id)
+        assigned_faces = _assign_doa_to_faces(doa_voice_pairs, faces, doa_kappa)
+        matched_faces.update(face.cluster_id for face, _ in assigned_faces.values())
+        for d_idx, (src, assigned_voice) in enumerate(doa_voice_pairs):
+            hypotheses.append(
+                _build_doa_hypothesis(
+                    src, assigned_voice, assigned_faces.get(d_idx), labels, off_screen_penalty
+                )
             )
-            hypotheses.append(hyp)
-            if matched_id is not None:
-                matched_faces.add(matched_id)
-                available_faces = [f for f in available_faces if f.cluster_id != matched_id]
         for voice in unmatched_voices:
             hypotheses.append(_voice_only_hypothesis(voice, labels))
-    elif primary_voice is not None and len(faces) == 1 and (faces[0].mouth_activity or 0.0) >= 0.7:
+    elif voices and len(faces) == 1 and (faces[0].mouth_activity or 0.0) >= 0.7:
+        primary_voice = voices[0]
+        matched_voices.add(primary_voice.cluster_id)
         face = faces[0]
         matched_faces.add(face.cluster_id)
         total_l = 1.6 * face.similarity + 1.4 * primary_voice.similarity - 0.8

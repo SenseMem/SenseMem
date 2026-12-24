@@ -575,8 +575,6 @@ class UnitSpanLedger:
             evicted_set = set(unit_indices)
             if not evicted_set:
                 return ()
-            ev_min = min(evicted_set)
-            ev_max = max(evicted_set)
             span_ids: list[str] = []
             seen: set[str] = set()
             for idx in unit_indices:
@@ -590,17 +588,22 @@ class UnitSpanLedger:
             for sid, meta in list(self._spans.items()):
                 if meta.evicted and sid not in seen:
                     continue
-                members = self._span_units.get(sid)
-                overlaps = (
-                    sid in seen
-                    or (members is not None and bool(members & evicted_set))
-                    or (members is None and meta.unit_start <= ev_max and meta.unit_end >= ev_min)
-                )
-                if overlaps:
+                if sid in seen:
                     self._spans[sid] = replace(meta, evicted=True)
-                    if sid not in seen:
-                        seen.add(sid)
-                        span_ids.append(sid)
+                    continue
+                members = self._span_units.get(sid)
+                if members is not None:
+                    fully_evicted = bool(members & evicted_set) and all(
+                        uid in evicted_set or (uid in self._records and self._records[uid].evicted)
+                        for uid in members
+                    )
+                else:
+                    span_range = set(range(meta.unit_start, meta.unit_end + 1))
+                    fully_evicted = bool(span_range) and span_range <= evicted_set
+                if fully_evicted:
+                    self._spans[sid] = replace(meta, evicted=True)
+                    seen.add(sid)
+                    span_ids.append(sid)
             return tuple(span_ids)
 
     def summarize_span(self, span_id: str) -> str:
@@ -618,7 +621,7 @@ class UnitSpanLedger:
 
 
 class KVWindowTracker:
-    """Tracks estimated active KV token residency and computes `kv_surgery` page-outs."""
+    """Tracks estimated active KV token residency with real causal salience & drift sync."""
 
     def __init__(
         self,
@@ -649,6 +652,12 @@ class KVWindowTracker:
     def estimated_tokens(self) -> int:
         with self._lock:
             return self._total_tokens
+
+    def update_unit_salience(self, unit_index: int, salience: float) -> None:
+        """Record or raise the causal salience pin for an active unit."""
+        clean = max(0.0, min(1.0, float(salience)))
+        with self._lock:
+            self._unit_salience[unit_index] = max(self._unit_salience.get(unit_index, 0.0), clean)
 
     def sync_server_tokens(
         self, server_kv_length: int, *, unit_index: int | None = None
@@ -785,6 +794,159 @@ class KVWindowTracker:
             tokens_before=before,
             tokens_after=self._total_tokens,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class SpeculativeProbeResult:
+    """Outcome of one off-KV mid-utterance speculative L0/L1 prefix probe."""
+
+    status: Literal["staging", "ready_to_inject", "pivoted_cancelled", "empty"]
+    speech_epoch: int
+    stability: float
+    staged_span_ids: tuple[str, ...]
+    summaries: tuple[tuple[str, str], ...] = ()
+    supersedes_injected: bool = False
+
+
+class SpeculativePrefixStager:
+    """Off-KV mid-utterance recall stager with prefix-stability gating & pivot rollback.
+
+    Runs fast L0/L1 Anytime recall strictly outside the model KV window while the user is
+    still speaking. Promotes candidates only after consecutive stable agreement, and discards
+    staged hits (or emits a supersession notice if already injected) on sharp topic pivots.
+    """
+
+    def __init__(
+        self,
+        memory: Memory,
+        *,
+        stability_threshold: float = 0.5,
+        pivot_threshold: float = 0.25,
+        min_score: float = 0.25,
+        probe_deadline_ms: float = 15.0,
+        limit: int = 4,
+    ) -> None:
+        self._memory = memory
+        self._stability_threshold = unit_interval(stability_threshold, "stability_threshold")
+        self._pivot_threshold = unit_interval(pivot_threshold, "pivot_threshold")
+        self._min_score = unit_interval(min_score, "min_score")
+        self._probe_deadline_ms = positive_finite(probe_deadline_ms, "probe_deadline_ms")
+        self._limit = positive_int(limit, "limit")
+        self._lock = threading.Lock()
+        self._last_epoch: int = -1
+        self._last_span_ids: frozenset[str] = frozenset()
+        self._last_ranked_ids: tuple[str, ...] = ()
+        self._stable_streak: int = 0
+        self._injected_in_epoch: bool = False
+
+    def observe_prefix(
+        self,
+        partial_text: str,
+        *,
+        speech_epoch: int,
+    ) -> SpeculativeProbeResult:
+        """Probe L0/L1 off-KV for `partial_text` and determine staging/inject/cancel state."""
+        clean = partial_text.strip()
+        if not clean:
+            return SpeculativeProbeResult("empty", speech_epoch, 0.0, ())
+        hits = self._memory.search_context(
+            AssociativeQuery(
+                text=clean,
+                max_tier="L1",
+                deadline_ms=self._probe_deadline_ms,
+                limit=self._limit,
+            )
+        )
+        qualified = [h for h in hits if h.score >= self._min_score]
+        cur_ranked = tuple(h.span_id for h in qualified)
+        cur_ids = frozenset(cur_ranked)
+        summaries = tuple((h.span_id, _truncate(h.summary, 120)) for h in qualified)
+
+        with self._lock:
+            if speech_epoch != self._last_epoch:
+                self._last_epoch = speech_epoch
+                self._last_span_ids = frozenset()
+                self._last_ranked_ids = ()
+                self._stable_streak = 0
+                self._injected_in_epoch = False
+
+            prev_ids = self._last_span_ids
+            prev_ranked = self._last_ranked_ids
+            if not cur_ids:
+                had_injected = self._injected_in_epoch
+                had_prev = bool(prev_ids)
+                self._last_span_ids = frozenset()
+                self._last_ranked_ids = ()
+                self._stable_streak = 0
+                self._injected_in_epoch = False
+                if had_prev or had_injected:
+                    return SpeculativeProbeResult(
+                        "pivoted_cancelled",
+                        speech_epoch,
+                        0.0,
+                        (),
+                        supersedes_injected=had_injected,
+                    )
+                return SpeculativeProbeResult("empty", speech_epoch, 0.0, ())
+
+            if not prev_ids:
+                self._last_span_ids = cur_ids
+                self._last_ranked_ids = cur_ranked
+                self._stable_streak = 1
+                return SpeculativeProbeResult(
+                    "staging", speech_epoch, 0.0, tuple(sorted(cur_ids)), summaries
+                )
+
+            prev_w = {sid: 1.0 / (rank + 1) for rank, sid in enumerate(prev_ranked)}
+            cur_w = {sid: 1.0 / (rank + 1) for rank, sid in enumerate(cur_ranked)}
+            all_keys = prev_ids | cur_ids
+            common_w = sum(min(prev_w.get(k, 0.0), cur_w.get(k, 0.0)) for k in all_keys)
+            union_w = sum(max(prev_w.get(k, 0.0), cur_w.get(k, 0.0)) for k in all_keys)
+            overlap = (common_w / union_w) if union_w > 0.0 else 0.0
+            prev_top1 = prev_ranked[0]
+            cur_top1 = cur_ranked[0]
+            top1_displaced = prev_top1 != cur_top1 and (
+                prev_top1 not in cur_ranked[:2] or cur_top1 not in prev_ranked[:2]
+            )
+            if overlap < self._pivot_threshold or top1_displaced:
+                had_injected = self._injected_in_epoch
+                self._last_span_ids = cur_ids
+                self._last_ranked_ids = cur_ranked
+                self._stable_streak = 1
+                self._injected_in_epoch = False
+                return SpeculativeProbeResult(
+                    "pivoted_cancelled",
+                    speech_epoch,
+                    round(overlap, 3),
+                    tuple(sorted(cur_ids)),
+                    summaries,
+                    supersedes_injected=had_injected,
+                )
+
+            self._last_span_ids = cur_ids
+            self._last_ranked_ids = cur_ranked
+            self._stable_streak = (
+                self._stable_streak + 1 if overlap >= self._stability_threshold else 1
+            )
+            if self._stable_streak >= 2 and not self._injected_in_epoch:
+                self._injected_in_epoch = True
+                return SpeculativeProbeResult(
+                    "ready_to_inject",
+                    speech_epoch,
+                    round(overlap, 3),
+                    tuple(sorted(cur_ids)),
+                    summaries,
+                )
+            return SpeculativeProbeResult(
+                "staging", speech_epoch, round(overlap, 3), tuple(sorted(cur_ids)), summaries
+            )
+
+    def reset_epoch(self) -> None:
+        with self._lock:
+            self._last_span_ids = frozenset()
+            self._last_ranked_ids = ()
+            self._stable_streak = 0
+            self._injected_in_epoch = False
 
 
 class ProactiveEventGate:
@@ -1633,6 +1795,9 @@ class DuplexMemorySession:
         self._seen_contested_claims: set[str] = set()
         self._contested_epoch_watermark: int = 0
         self._seal_bg_scheduled: bool = False
+        self._speech_epoch: int = 0
+        self._prefix_stager = SpeculativePrefixStager(memory)
+        self._page_table_entries: OrderedDict[str, str] = OrderedDict()
 
         self._units_sent = 0
         self._units_ingested = 0
@@ -1935,6 +2100,32 @@ class DuplexMemorySession:
         )
         if eviction is not None:
             self._spawn_bg(self._handle_kv_eviction(eviction))
+
+    async def observe_user_prefix(self, partial_text: str) -> SpeculativeProbeResult:
+        """Run off-KV mid-utterance speculative L0/L1 recall before the user finishes speaking."""
+        result = await asyncio.to_thread(
+            self._prefix_stager.observe_prefix,
+            partial_text,
+            speech_epoch=self._speech_epoch,
+        )
+        if result.status == "ready_to_inject" and result.summaries:
+            joined = "; ".join(f"{sid}: {txt}" for sid, txt in result.summaries[:3])
+            await self.notify_event(
+                f"spec_prefetch_{result.speech_epoch}_{len(result.staged_span_ids)}",
+                "speculative_recall",
+                f"Pre-fetched context: {joined}",
+                salience=0.65,
+                dedup_key=f"spec:{result.speech_epoch}:{','.join(result.staged_span_ids)}",
+            )
+        elif result.status == "pivoted_cancelled" and result.supersedes_injected:
+            await self.notify_event(
+                f"spec_pivot_{result.speech_epoch}",
+                "speculative_supersede",
+                "User changed topic mid-utterance; disregard earlier pre-fetched context.",
+                salience=0.82,
+                bypass_cooldown=True,
+            )
+        return result
 
     async def _run_bg_seal(self, *, up_to_unit: int | None = None) -> None:
         try:
@@ -2467,6 +2658,16 @@ class DuplexMemorySession:
     def _known_person_aliases(self) -> tuple[str, ...]:
         return self._cached_person_aliases
 
+    def _update_page_table(self, span_ids: Sequence[str]) -> None:
+        for sid in span_ids:
+            brief = self._ledger.summarize_span(sid)
+            self._page_table_entries[sid] = brief
+            self._page_table_entries.move_to_end(sid)
+            if brief.strip():
+                self._memory._unified_recall.record_l0_entry(sid, brief, score_hint=0.9)
+        while len(self._page_table_entries) > 8:
+            self._page_table_entries.popitem(last=False)
+
     async def _handle_kv_eviction(self, eviction: KVEvictionEvent) -> None:
         self._kv_evictions_triggered += 1
         await self.seal_pending_span(unit_indices=eviction.evicted_units)
@@ -2474,11 +2675,11 @@ class DuplexMemorySession:
         self._evicted_spans_paged += len(span_ids)
         if not self._config.enable_kv_paging_digest:
             return
-        summaries = tuple((sid, self._ledger.summarize_span(sid)) for sid in span_ids)
+        self._update_page_table(span_ids)
         digest = format_kv_eviction_digest(
             eviction.evicted_unit_start,
             eviction.evicted_unit_end,
-            summaries,
+            tuple(self._page_table_entries.items()),
         )
         if self._should_redact_remote():
             if self._aliases_dirty:
@@ -2620,6 +2821,8 @@ class DuplexMemorySession:
             self._phase = "speaking"
             return
         self._spoken_turns += 1
+        self._speech_epoch += 1
+        self._prefix_stager.reset_epoch()
         text = event.full_text or "".join(self._spoken_buffer)
         self._spoken_buffer.clear()
         if self._phase == "speaking":

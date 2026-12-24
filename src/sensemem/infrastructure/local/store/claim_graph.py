@@ -625,29 +625,204 @@ class ClaimGraphStore:
 
     def close_valid_until(
         self,
-        claim_ids_and_until: Mapping[str, int],
+        updates: Mapping[str, int],
         *,
         connection: sqlite3.Connection | None = None,
-    ) -> None:
-        """Close `valid_until_ns` on superseded claims without shrinking past `valid_from_ns`."""
-        if not claim_ids_and_until:
-            return
-        rows = [
-            (int(until_ns), int(until_ns), cid) for cid, until_ns in claim_ids_and_until.items()
-        ]
-        sql = """
-            UPDATE claims
-            SET valid_until_ns = CASE
-                WHEN ? < valid_from_ns THEN valid_from_ns
-                ELSE ?
-            END
-            WHERE claim_id = ? AND (valid_until_ns IS NULL OR valid_until_ns > valid_from_ns)
-        """
+    ) -> int:
+        """Close open or later `valid_until_ns` bounds without mutating claim status or content."""
+        if not updates:
+            return 0
         if connection is not None:
-            connection.executemany(sql, rows)
-            return
+            return self._close_valid_until_conn(connection, updates)
         with self._connections.transaction() as conn:
-            conn.executemany(sql, rows)
+            return self._close_valid_until_conn(conn, updates)
+
+    @staticmethod
+    def _close_valid_until_conn(
+        connection: sqlite3.Connection,
+        updates: Mapping[str, int],
+    ) -> int:
+        changed = 0
+        for claim_id in sorted(updates):
+            new_until = updates[claim_id]
+            cursor = connection.execute(
+                """
+                UPDATE claims
+                SET valid_until_ns = ?
+                WHERE claim_id = ?
+                  AND valid_from_ns <= ?
+                  AND (valid_until_ns IS NULL OR valid_until_ns > ?)
+                """,
+                (new_until, claim_id, new_until, new_until),
+            )
+            changed += max(cursor.rowcount, 0)
+        return changed
+
+    def reopen_valid_until(
+        self,
+        claim_ids: Sequence[str],
+        *,
+        connection: sqlite3.Connection | None = None,
+    ) -> int:
+        """Reopen `valid_until_ns = NULL` when a superseding claim is revoked or retracted."""
+        unique_ids = sorted(set(claim_ids))
+        if not unique_ids:
+            return 0
+        if connection is not None:
+            return self._reopen_valid_until_conn(connection, unique_ids)
+        with self._connections.transaction() as conn:
+            return self._reopen_valid_until_conn(conn, unique_ids)
+
+    @staticmethod
+    def _reopen_valid_until_conn(
+        connection: sqlite3.Connection,
+        claim_ids: Sequence[str],
+    ) -> int:
+        changed = 0
+        for batch, marks in batched_ids(claim_ids):
+            cursor = connection.execute(
+                f"UPDATE claims SET valid_until_ns = NULL WHERE claim_id IN ({marks})",
+                tuple(batch),
+            )
+            changed += max(cursor.rowcount, 0)
+        return changed
+
+    def latest_status_reasons(
+        self,
+        claim_ids: Sequence[str],
+        *,
+        connection: sqlite3.Connection | None = None,
+    ) -> dict[str, str]:
+        """Return the latest `claim_status_log.reason` for each requested `claim_id`."""
+        unique_ids = sorted(set(claim_ids))
+        if not unique_ids:
+            return {}
+        if connection is not None:
+            return self._latest_status_reasons_conn(connection, unique_ids)
+        with self._connections.read_transaction() as conn:
+            return self._latest_status_reasons_conn(conn, unique_ids)
+
+    @staticmethod
+    def _latest_status_reasons_conn(
+        connection: sqlite3.Connection,
+        claim_ids: Sequence[str],
+    ) -> dict[str, str]:
+        reasons: dict[str, str] = {}
+        for batch, marks in batched_ids(claim_ids):
+            rows = connection.execute(
+                f"""
+                SELECT l.claim_id, l.reason
+                FROM claim_status_log AS l
+                JOIN (
+                    SELECT claim_id, MAX(log_id) AS max_id
+                    FROM claim_status_log
+                    WHERE claim_id IN ({marks})
+                    GROUP BY claim_id
+                ) AS latest ON latest.max_id = l.log_id
+                """,
+                tuple(batch),
+            ).fetchall()
+            for row in rows:
+                reasons[row_text(row, "claim_id")] = row_text(row, "reason")
+        return reasons
+
+    def restore_claims(
+        self,
+        claim_ids: Sequence[str],
+        *,
+        reason: str,
+        epoch: int | None = None,
+        allowed_prior_reasons: frozenset[str] = frozenset(
+            {"temporal_supersede", "temporal_superseded_on_arrival", "dependent:temporal_supersede"}
+        ),
+        connection: sqlite3.Connection | None = None,
+    ) -> tuple[str, ...]:
+        """Restore temporal-superseded claims back to `active` and re-index in `claims_fts`."""
+        unique_ids = sorted(set(claim_ids))
+        if not unique_ids:
+            return ()
+        if connection is not None:
+            return self._restore_claims_conn(
+                connection,
+                unique_ids,
+                reason=reason,
+                epoch=epoch,
+                allowed_prior_reasons=allowed_prior_reasons,
+            )
+        with self._connections.transaction() as conn:
+            return self._restore_claims_conn(
+                conn,
+                unique_ids,
+                reason=reason,
+                epoch=epoch,
+                allowed_prior_reasons=allowed_prior_reasons,
+            )
+
+    def _restore_claims_conn(
+        self,
+        connection: sqlite3.Connection,
+        claim_ids: Sequence[str],
+        *,
+        reason: str,
+        epoch: int | None,
+        allowed_prior_reasons: frozenset[str],
+    ) -> tuple[str, ...]:
+        prior_reasons = self._latest_status_reasons_conn(connection, claim_ids)
+        eligible = [cid for cid in claim_ids if prior_reasons.get(cid) in allowed_prior_reasons]
+        if not eligible:
+            return ()
+        write_epoch = self.next_epoch(connection) if epoch is None else epoch
+        claims = self._fetch_claims_conn(connection, eligible)
+        restored: list[str] = []
+        fts_rows: list[tuple[str, str, str, str, str]] = []
+        for claim in claims:
+            if claim.status != "retracted":
+                continue
+            cursor = connection.execute(
+                """
+                UPDATE claims
+                SET status = 'active', epoch = ?
+                WHERE claim_id = ? AND status = 'retracted'
+                """,
+                (write_epoch, claim.claim_id),
+            )
+            if cursor.rowcount > 0:
+                connection.execute(
+                    """
+                    INSERT INTO claim_status_log (claim_id, status, epoch, reason)
+                    VALUES (?, 'active', ?, ?)
+                    """,
+                    (claim.claim_id, write_epoch, reason),
+                )
+                restored.append(claim.claim_id)
+                fts_rows.append(
+                    _fts_row_for_claim(
+                        PendingClaim(
+                            claim_id=claim.claim_id,
+                            kind=claim.kind,
+                            subject_id=claim.subject_id,
+                            predicate=claim.predicate,
+                            object_value=claim.object_value,
+                            plugin_id=claim.plugin_id,
+                            plugin_version=claim.plugin_version,
+                            confidence=claim.confidence,
+                            evidence_refs=claim.evidence_refs,
+                            valid_from_ns=claim.valid_from_ns,
+                            valid_until_ns=claim.valid_until_ns,
+                            known_at_ns=claim.known_at_ns,
+                            status="active",
+                        )
+                    )
+                )
+        if fts_rows:
+            connection.executemany(
+                """
+                INSERT INTO claims_fts (claim_id, span_id, subject_id, predicate, text)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                fts_rows,
+            )
+        return tuple(restored)
 
     def fetch_claims(
         self,
