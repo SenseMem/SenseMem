@@ -1564,7 +1564,7 @@ def test_delete_retires_claims_and_removes_embeddings_while_keeping_immutable_ev
             path.name for path in (tmp_path / "evidence_blobs").rglob("*") if path.is_file()
         } == blobs
         remaining = _table_counts(tmp_path)
-        assert remaining["event_spans"] == 0
+        assert remaining["event_spans"] == populated["event_spans"]
         assert remaining["embeddings"] == 0
         assert memory.list().items == ()
 

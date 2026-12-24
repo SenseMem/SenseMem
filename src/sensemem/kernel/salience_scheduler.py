@@ -179,6 +179,53 @@ class SalienceBudgetScheduler:
                 return snap
         raise AssertionError(f"missing boosted snapshot for {sid}")
 
+    def propagate_synaptic_capture(
+        self,
+        anchor_span_id: str,
+        delta: float,
+        *,
+        candidate_spans: Sequence[tuple[str, int]],
+        anchor_time_ns: int,
+        half_life_ns: int | None = None,
+        max_neighbors: int = 8,
+        now_ns: int | None = None,
+    ) -> tuple[SalienceSnapshot, ...]:
+        """Synaptic Tagging & Capture (STC): time-decayed retroactive boost within `lookback_ns`."""
+        sid = nonempty_text(anchor_span_id, "anchor_span_id")
+        boost_delta = _finite_float(delta, "delta")
+        t_anchor = non_negative_int(anchor_time_ns, "anchor_time_ns")
+        hl = (
+            max(1, self._lookback_ns // 3)
+            if half_life_ns is None
+            else positive_int(half_life_ns, "half_life_ns")
+        )
+        cap = positive_int(max_neighbors, "max_neighbors")
+        ts = time.time_ns() if now_ns is None else non_negative_int(now_ns, "now_ns")
+
+        in_window: list[tuple[int, str]] = []
+        seen: set[str] = {sid}
+        for raw_rel, span_time_ns in candidate_spans:
+            rel_id = nonempty_text(raw_rel, "candidate_span_id")
+            if rel_id in seen:
+                continue
+            dt = abs(t_anchor - non_negative_int(span_time_ns, "span_time_ns"))
+            if dt <= self._lookback_ns:
+                seen.add(rel_id)
+                in_window.append((dt, rel_id))
+        in_window.sort(key=lambda pair: (pair[0], pair[1]))
+
+        updates: dict[str, float] = {sid: boost_delta}
+        for dt, rel_id in in_window[:cap]:
+            factor = 0.5 ** (float(dt) / float(hl))
+            decayed = boost_delta * factor
+            if abs(decayed) >= 1e-4:
+                updates[rel_id] = decayed
+
+        with self._heap_lock:
+            updated = self._store.boost_scores(updates, ts)
+            self._update_heap_priorities_locked(updated)
+        return tuple(updated)
+
     def record_access(
         self,
         span_id: str,
@@ -240,11 +287,16 @@ class SalienceBudgetScheduler:
         plugin_id: str,
         plugin_version: str,
         *,
+        cost_units: float = 1.0,
+        ewma_ms: float = 10.0,
         now_ns: int | None = None,
     ) -> int:
-        """Persist new backfill tasks prioritized by span salience and push to the in-memory heap."""
+        """Persist cost-normalized backfill tasks prioritized by salience / cost and push to heap."""
         pid = nonempty_text(plugin_id, "plugin_id")
         pver = nonempty_text(plugin_version, "plugin_version")
+        cost = max(0.25, non_negative_finite(cost_units, "cost_units"))
+        latency = max(0.0, non_negative_finite(ewma_ms, "ewma_ms"))
+        norm_denom = max(1.0, math.log1p(latency) * cost)
         ts = time.time_ns() if now_ns is None else non_negative_int(now_ns, "now_ns")
         unique_ids = tuple(dict.fromkeys(nonempty_text(sid, "span_id") for sid in span_ids))
         if not unique_ids:
@@ -260,7 +312,10 @@ class SalienceBudgetScheduler:
             )
             for task in inserted:
                 self._push_task_locked(
-                    task.span_id, task.plugin_id, task.plugin_version, task.priority
+                    task.span_id,
+                    task.plugin_id,
+                    task.plugin_version,
+                    task.priority / norm_denom,
                 )
             return len(inserted)
 

@@ -11,6 +11,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from itertools import pairwise
 
 from sensemem._validation import non_negative_int, nonempty_text, optional_text
 from sensemem.exceptions import ValidationError
@@ -32,6 +33,7 @@ from sensemem.plugin_abi import (
     RecallHit,
     ReduceStats,
     RevocationReport,
+    TemporalQueryMode,
     json_ready_value,
 )
 
@@ -194,6 +196,10 @@ _CONSERVATIVE_IDENTITY_KINDS = frozenset({"entity_label", "identity_binding"})
 _CONSERVATIVE_IDENTITY_PREDICATES = frozenset(
     {"label", "name", "same_as", "observed_as", "identity_binding"}
 )
+_BOUNDED_EPISODE_KINDS = frozenset({"feeling", "affect", "emotion", "episode_state"})
+_BOUNDED_EPISODE_PREDICATES = frozenset(
+    {"feeling", "mood", "emotion", "affect", "experienced", "emotional_state"}
+)
 _EVOLVABLE_SINGLE_KINDS = frozenset({"fact", "state", "skill_plan", "preference"})
 _EVOLVABLE_SINGLE_PREDICATES = frozenset(
     {
@@ -206,13 +212,19 @@ _EVOLVABLE_SINGLE_PREDICATES = frozenset(
         "preference",
     }
 )
+_TEMPORAL_SUPERSEDE_REASONS = frozenset(
+    {"temporal_supersede", "temporal_superseded_on_arrival", "dependent:temporal_supersede"}
+)
+_TEMPORAL_DECAY_HALF_LIFE_NS = 86_400_000_000_000.0  # 1 day smooth proximity half-life
 
 
 def classify_conflict_policy(kind: str, predicate: str) -> ConflictPolicyTier:
-    """Classify a claim `(kind, predicate)` into its Option C conflict convergence tier."""
+    """Classify a claim `(kind, predicate)` into its bitemporal conflict convergence tier."""
     norm_pred = predicate.strip().casefold()
     if kind in _CONSERVATIVE_IDENTITY_KINDS or norm_pred in _CONSERVATIVE_IDENTITY_PREDICATES:
         return "conservative_identity"
+    if kind in _BOUNDED_EPISODE_KINDS or norm_pred in _BOUNDED_EPISODE_PREDICATES:
+        return "bounded_episode"
     if (
         kind in _EVOLVABLE_SINGLE_KINDS
         or norm_pred in _EVOLVABLE_SINGLE_PREDICATES
@@ -527,6 +539,17 @@ def _accumulate_entity_fields(profile: _SpanProfile, claim: ClaimView) -> None:
 def _accumulate_claim_into_profile(profile: _SpanProfile, claim: ClaimView) -> None:
     profile.intervals.append((claim.valid_from_ns, claim.valid_until_ns))
     profile.evidence_refs.update(claim.evidence_refs)
+    if claim.kind == "memory_record" and isinstance(claim.object_value, Mapping):
+        for key in ("content", "text", "summary"):
+            raw = claim.object_value.get(key)
+            if isinstance(raw, str) and raw.strip():
+                clean = raw.strip()
+                profile.tokens.update(_tokenize(clean))
+                profile.summary_parts.append(clean)
+                break
+        _accumulate_context_fields(profile, claim)
+        _accumulate_entity_fields(profile, claim)
+        return
     if claim.kind != "context_primitive":
         profile.tokens.update(_tokenize(claim.subject_id))
     profile.tokens.update(_tokenize(claim.predicate))
@@ -590,13 +613,35 @@ def _interval_overlaps(
     return after_start and before_end
 
 
+def _interval_gap_ns(
+    c_start: int, c_end: int | None, q_start: int | None, q_end: int | None
+) -> float:
+    if q_start is not None and c_end is not None and c_end < q_start:
+        return float(q_start - c_end)
+    if q_end is not None and c_start > q_end:
+        return float(c_start - q_end)
+    return float("inf")
+
+
 def _score_temporal(query: AssociativeQuery, profile: _SpanProfile) -> float | None:
-    if query.mono_from_ns is None and query.mono_until_ns is None:
+    is_as_of = query.temporal_mode == "as_of_valid" and query.valid_at_ns is not None
+    q_start = query.valid_at_ns if is_as_of else query.mono_from_ns
+    q_end = query.valid_at_ns if is_as_of else query.mono_until_ns
+    if q_start is None and q_end is None:
         return None
-    for c_start, c_end in profile.intervals:
-        if _interval_overlaps(c_start, c_end, query.mono_from_ns, query.mono_until_ns):
-            return 1.0
-    return 0.0
+    if any(_interval_overlaps(cs, ce, q_start, q_end) for cs, ce in profile.intervals):
+        return 1.0
+    if query.temporal_mode == "current":
+        return 0.0
+    best = max(
+        (
+            0.5 ** (gap / _TEMPORAL_DECAY_HALF_LIFE_NS)
+            for cs, ce in profile.intervals
+            if math.isfinite(gap := _interval_gap_ns(cs, ce, q_start, q_end))
+        ),
+        default=0.0,
+    )
+    return best if best >= 0.05 else 0.0
 
 
 def _score_spatiotemporal(query: AssociativeQuery, profile: _SpanProfile) -> float | None:
@@ -1024,6 +1069,149 @@ class ClaimGraph:
             since_epoch=since_epoch,
         )
 
+    def _query_as_of_known(
+        self,
+        all_rows: Sequence[ClaimView],
+        known_at_ns: int | None,
+    ) -> tuple[ClaimView, ...]:
+        if known_at_ns is None:
+            raise ValidationError("known_at_ns is required for temporal_mode='as_of_known'")
+        t_k = non_negative_int(known_at_ns, "known_at_ns")
+        eligible = [c for c in all_rows if c.known_at_ns <= t_k]
+        if not eligible:
+            return ()
+        logs_by_id = {
+            claim.claim_id: self._store.list_status_log(claim_id=claim.claim_id)
+            for claim in eligible
+        }
+        max_known_epoch = max(
+            entries[0].epoch if (entries := logs_by_id[claim.claim_id]) else claim.epoch
+            for claim in eligible
+        )
+        out_known: list[ClaimView] = []
+        for claim in eligible:
+            st_at_k: ClaimStatus = "active"
+            for entry in logs_by_id[claim.claim_id]:
+                if entry.epoch <= max_known_epoch:
+                    st_at_k = entry.status
+            if st_at_k == "active":
+                out_known.append(replace(claim, status="active"))
+        out_known.sort(key=lambda c: (c.valid_from_ns, c.known_at_ns, c.claim_id))
+        return tuple(out_known)
+
+    def _query_valid_or_trajectory(
+        self,
+        all_rows: Sequence[ClaimView],
+        *,
+        mode: TemporalQueryMode,
+        valid_at_ns: int | None,
+    ) -> tuple[ClaimView, ...]:
+        t_v: int | None = None
+        if mode == "as_of_valid":
+            if valid_at_ns is None:
+                raise ValidationError("valid_at_ns is required for temporal_mode='as_of_valid'")
+            t_v = non_negative_int(valid_at_ns, "valid_at_ns")
+        reasons = self._store.latest_status_reasons([c.claim_id for c in all_rows])
+        kept: list[ClaimView] = []
+        for claim in all_rows:
+            if claim.status in {"plugin_revoked", "contested"}:
+                continue
+            if (
+                claim.status == "retracted"
+                and reasons.get(claim.claim_id) not in _TEMPORAL_SUPERSEDE_REASONS
+            ):
+                continue
+            if t_v is not None and (
+                claim.valid_from_ns > t_v
+                or (claim.valid_until_ns is not None and t_v >= claim.valid_until_ns)
+            ):
+                continue
+            kept.append(claim)
+        kept.sort(key=lambda c: (c.valid_from_ns, c.known_at_ns, c.claim_id))
+        return tuple(kept)
+
+    def query_bitemporal(
+        self,
+        *,
+        mode: TemporalQueryMode = "current",
+        subject_id: str | None = None,
+        predicate: str | None = None,
+        kind: str | None = None,
+        valid_at_ns: int | None = None,
+        known_at_ns: int | None = None,
+        span_id: str | None = None,
+    ) -> tuple[ClaimView, ...]:
+        """Execute one of the 5 PC-DBTM bitemporal query operators over immutable history."""
+        clean_predicate = optional_text(predicate, "predicate")
+        status_filter: ClaimStatus | None = (
+            "active" if mode == "current" else "contested" if mode == "contested" else None
+        )
+        rows = self._store.query_claims(
+            kind=optional_text(kind, "kind"),
+            subject_id=optional_text(subject_id, "subject_id"),
+            status=status_filter,
+            span_id=optional_text(span_id, "span_id"),
+        )
+        if clean_predicate is not None:
+            rows = tuple(c for c in rows if c.predicate == clean_predicate)
+        if not rows:
+            return ()
+        if mode in {"current", "contested"}:
+            return tuple(sorted(rows, key=lambda c: (c.valid_from_ns, c.known_at_ns, c.claim_id)))
+        if mode == "as_of_known":
+            return self._query_as_of_known(rows, known_at_ns)
+        return self._query_valid_or_trajectory(rows, mode=mode, valid_at_ns=valid_at_ns)
+
+    def _recall_bitemporal(
+        self,
+        query: AssociativeQuery,
+        *,
+        embeddings: Mapping[str, tuple[float, ...]],
+        texts: Mapping[str, str],
+    ) -> tuple[RecallHit, ...]:
+        bitemporal_claims = self.query_bitemporal(
+            mode=query.temporal_mode,
+            valid_at_ns=query.valid_at_ns,
+            known_at_ns=query.known_at_ns,
+        )
+        expanded_entities = self._expand_query_entities(query)
+        known_spans = set(embeddings) | set(texts)
+        profiles: dict[str, _SpanProfile] = {
+            span_id: _SpanProfile(span_id=span_id) for span_id in known_spans
+        }
+        for claim in bitemporal_claims:
+            for span_id in _claim_span_ids(claim, known_spans):
+                profile = profiles.setdefault(span_id, _SpanProfile(span_id=span_id))
+                _accumulate_claim_into_profile(profile, claim)
+        query_tokens = _tokenize(query.text)
+        no_extra_cues = not query_tokens and not _has_non_text_cues(query)
+        bt_hits: list[RecallHit] = []
+        for span_id, profile in profiles.items():
+            if no_extra_cues:
+                refs = tuple(sorted(profile.evidence_refs)) if profile.evidence_refs else (span_id,)
+                bt_hits.append(
+                    RecallHit(
+                        span_id=span_id,
+                        score=1.0,
+                        matched_axes=("temporal",),
+                        evidence_refs=refs,
+                        summary="; ".join(dict.fromkeys(profile.summary_parts)),
+                    )
+                )
+                continue
+            hit = _score_span_profile(
+                query,
+                query_tokens,
+                profile,
+                span_embedding=embeddings.get(span_id),
+                span_text=texts.get(span_id),
+                expanded_entities=expanded_entities,
+            )
+            if hit is not None:
+                bt_hits.append(hit)
+        bt_hits.sort(key=lambda item: (-item.score, -len(item.matched_axes), item.span_id))
+        return tuple(bt_hits[: query.limit])
+
     def recall(
         self,
         query: AssociativeQuery,
@@ -1031,9 +1219,12 @@ class ClaimGraph:
         span_embeddings: Mapping[str, tuple[float, ...]] | None = None,
         span_texts: Mapping[str, str] | None = None,
     ) -> tuple[RecallHit, ...]:
-        """Run M4_no_spread four-axis associative recall over active claims without spreading."""
+        """Run four-axis associative recall supporting all 5 PC-DBTM bitemporal modes."""
         embeddings = {} if span_embeddings is None else span_embeddings
         texts = {} if span_texts is None else span_texts
+        if query.temporal_mode != "current":
+            return self._recall_bitemporal(query, embeddings=embeddings, texts=texts)
+
         use_fts_only = (
             bool(query.text.strip())
             and not _has_non_text_cues(query)
@@ -1306,6 +1497,11 @@ class ClaimGraph:
             arrival_retracted_ids=arrival_retracted_ids,
             epoch=epoch,
         )
+        self._close_bounded_episodes_conn(
+            conn,
+            inserted=inserted,
+            existing_active_by_key=existing_active_by_key,
+        )
         final_inserted = self._register_inserted_claims(
             inserted=inserted,
             superseded_pending_ids=superseded_pending_ids,
@@ -1394,6 +1590,41 @@ class ClaimGraph:
                 external_deps.add(dep)
         return pending, pending_obj_keys, edges, batch_ids, external_deps
 
+    def _close_bounded_episodes_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        inserted: Sequence[ClaimView],
+        existing_active_by_key: Mapping[tuple[str, str], Sequence[ClaimView]],
+    ) -> None:
+        """Close open `valid_until_ns` bounds on prior `bounded_episode` claims without retracting."""
+        updates: dict[str, int] = {}
+        grouped_new: dict[tuple[str, str], list[ClaimView]] = {}
+        for claim in inserted:
+            if (
+                claim.status == "active"
+                and self._classify(claim.kind, claim.predicate) == "bounded_episode"
+            ):
+                grouped_new.setdefault((claim.subject_id, claim.predicate), []).append(claim)
+        for key, new_claims in grouped_new.items():
+            ordered_new = sorted(new_claims, key=lambda c: (c.valid_from_ns, c.known_at_ns))
+            earliest_new_ns = ordered_new[0].valid_from_ns
+            for existing in existing_active_by_key.get(key, ()):
+                if (
+                    existing.status == "active"
+                    and existing.valid_until_ns is None
+                    and existing.valid_from_ns < earliest_new_ns
+                ):
+                    updates[existing.claim_id] = earliest_new_ns
+            for prev_claim, next_claim in pairwise(ordered_new):
+                if (
+                    prev_claim.valid_until_ns is None
+                    and prev_claim.valid_from_ns < next_claim.valid_from_ns
+                ):
+                    updates[prev_claim.claim_id] = next_claim.valid_from_ns
+        if updates:
+            self._store.close_valid_until(updates, connection=conn)
+
     def _apply_temporal_supersede_conn(
         self,
         conn: sqlite3.Connection,
@@ -1407,6 +1638,27 @@ class ClaimGraph:
         all_superseded_ids = set(superseded_existing) | superseded_pending_ids
         retracted_root_ids: list[str] = []
         if all_superseded_ids:
+            # Close world-time validity bounds for bitemporal `as_of_valid` replay.
+            close_updates: dict[str, int] = {}
+            by_key_new: dict[tuple[str, str], list[ClaimView]] = {}
+            for claim in inserted:
+                if claim.claim_id not in superseded_pending_ids and claim.status == "active":
+                    by_key_new.setdefault((claim.subject_id, claim.predicate), []).append(claim)
+            for cid in all_superseded_ids:
+                old_claim = superseded_existing.get(cid)
+                if old_claim is None:
+                    old_claim = next((c for c in inserted if c.claim_id == cid), None)
+                if old_claim is None:
+                    continue
+                later = [
+                    nc.valid_from_ns
+                    for nc in by_key_new.get((old_claim.subject_id, old_claim.predicate), ())
+                    if nc.valid_from_ns > old_claim.valid_from_ns
+                ]
+                if later:
+                    close_updates[cid] = min(later)
+            if close_updates:
+                self._store.close_valid_until(close_updates, connection=conn)
             changed_superseded = self._store.update_statuses(
                 dict.fromkeys(all_superseded_ids, "retracted"),
                 reason="temporal_supersede",
@@ -1576,6 +1828,90 @@ class ClaimGraph:
                 handles.add(claim.subject_id)
         return keys, handles
 
+    def _restore_dependent_children_conn(
+        self,
+        conn: sqlite3.Connection,
+        restored: Sequence[str],
+        *,
+        epoch: int,
+        reason: str,
+    ) -> set[tuple[str, str]]:
+        touched_keys: set[tuple[str, str]] = set()
+        frontier = list(restored)
+        while frontier:
+            children_map = self._store.fetch_children_edges(frontier, connection=conn)
+            candidates_child = sorted({cid for kids in children_map.values() for cid in kids})
+            if not candidates_child:
+                break
+            parent_statuses = self._store.fetch_parent_statuses(candidates_child, connection=conn)
+            ready = [
+                cid
+                for cid in candidates_child
+                if parent_statuses.get(cid)
+                and all(st == "active" for st in parent_statuses[cid].values())
+            ]
+            if not ready:
+                break
+            newly_restored = self._store.restore_claims(
+                ready,
+                reason=f"dependent:{reason}",
+                epoch=epoch,
+                allowed_prior_reasons=frozenset({"dependent:temporal_supersede"}),
+                connection=conn,
+            )
+            if not newly_restored:
+                break
+            for claim in self._store.fetch_claims(newly_restored, connection=conn):
+                touched_keys.add((claim.subject_id, claim.predicate))
+            frontier = list(newly_restored)
+        return touched_keys
+
+    def _restore_superseded_evolvable_conn(
+        self,
+        conn: sqlite3.Connection,
+        keys: set[tuple[str, str]],
+        *,
+        epoch: int,
+        reason: str = "restored_after_revocation",
+    ) -> set[tuple[str, str]]:
+        """Non-monotonic restorative rollback: restore prior temporal-superseded claims if needed."""
+        by_key: dict[tuple[str, str], list[ClaimView]] = {}
+        for claim in self._store.fetch_claims_for_keys(sorted(keys), connection=conn):
+            by_key.setdefault((claim.subject_id, claim.predicate), []).append(claim)
+        to_restore: list[str] = []
+        touched_keys: set[tuple[str, str]] = set()
+        for key, claims in by_key.items():
+            if any(c.status == "active" for c in claims):
+                continue
+            reasons = self._store.latest_status_reasons(
+                [c.claim_id for c in claims], connection=conn
+            )
+            candidates = [
+                c
+                for c in claims
+                if c.status == "retracted"
+                and reasons.get(c.claim_id)
+                in {"temporal_supersede", "temporal_superseded_on_arrival"}
+                and self._classify(c.kind, key[1]) == "evolvable_single"
+            ]
+            if not candidates:
+                continue
+            candidates.sort(
+                key=lambda c: (-c.valid_from_ns, -c.known_at_ns, -c.confidence, c.claim_id)
+            )
+            to_restore.append(candidates[0].claim_id)
+            touched_keys.add(key)
+        if not to_restore:
+            return set()
+        self._store.reopen_valid_until(to_restore, connection=conn)
+        restored = self._store.restore_claims(
+            to_restore, reason=reason, epoch=epoch, connection=conn
+        )
+        touched_keys.update(
+            self._restore_dependent_children_conn(conn, restored, epoch=epoch, reason=reason)
+        )
+        return touched_keys
+
     def _re_reduce_after_invalidation_conn(
         self,
         conn: sqlite3.Connection,
@@ -1584,6 +1920,8 @@ class ClaimGraph:
         epoch: int,
     ) -> ReduceStats:
         keys, handles = self._drop_invalidated_identity_edges(affected_claims)
+        restored_keys = self._restore_superseded_evolvable_conn(conn, keys, epoch=epoch)
+        keys.update(restored_keys)
         return self._reduce_local_conn(conn, keys, handles, epoch=epoch)
 
     def _reduce_local_conn(
@@ -1625,6 +1963,8 @@ class ClaimGraph:
         tiers = {classifier(claim.kind, key[1]) for claim in claims_for_key}
         if "conservative_identity" in tiers:
             tier: ConflictPolicyTier = "conservative_identity"
+        elif "bounded_episode" in tiers:
+            tier = "bounded_episode"
         elif "evolvable_single" in tiers:
             tier = "evolvable_single"
         else:
@@ -1632,7 +1972,7 @@ class ClaimGraph:
         ordered = sorted(
             claims_for_key,
             key=_evolvable_reduction_sort_key
-            if tier == "evolvable_single"
+            if tier in {"evolvable_single", "bounded_episode"}
             else _reduction_sort_key,
         )
         winner = ordered[0]

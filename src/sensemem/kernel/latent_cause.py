@@ -208,9 +208,12 @@ class LatentCauseIndex:
 
         init_cap = max(64, cap)
         self._item_vecs: NDArray[np.float16] = np.zeros((init_cap, dim), dtype=np.float16)
+        self._item_ctx: NDArray[np.float16] = np.zeros((init_cap, dim), dtype=np.float16)
         self._item_ids: list[str] = []
         self._item_times: list[int] = []
         self._item_causes: list[int] = []
+        self._item_trans_edges: list[list[tuple[int, float]]] = []
+        self._item_trans_in: list[list[tuple[int, float]]] = []
         self._id_to_idx: dict[str, int] = {}
 
     @property
@@ -246,7 +249,34 @@ class LatentCauseIndex:
         key = nonempty_text(item_id, "item_id")
         with self._lock:
             idx = self._id_to_idx.get(key)
-            return None if idx is None else self._item_causes[idx]
+            if idx is None:
+                return None
+            cid = self._item_causes[idx]
+            return None if cid < 0 else cid
+
+    def span_cause_of(self, span_id: str) -> int | None:
+        """Resolve the latent cause ID for `span_id`, `span_id:0`, or any `span_id:*` item."""
+        key = nonempty_text(span_id, "span_id")
+        prefix = f"{key}:"
+        with self._lock:
+            for probe in (key, f"{key}:0"):
+                idx = self._id_to_idx.get(probe)
+                if idx is not None and self._item_causes[idx] >= 0:
+                    return self._item_causes[idx]
+            for item_id, idx in self._id_to_idx.items():
+                if item_id.startswith(prefix) and self._item_causes[idx] >= 0:
+                    return self._item_causes[idx]
+            return None
+
+    def transition_affinity(self, from_cause: int, to_cause: int) -> float:
+        """Return row-normalized causal transition probability from `from_cause` to `to_cause`."""
+        with self._lock:
+            if not (0 <= from_cause < self._m and 0 <= to_cause < self._m):
+                return 0.0
+            row_sum = float(self._trans_mat[from_cause, : self._m].sum())
+            if row_sum <= 0.0:
+                return 0.0
+            return float(self._trans_mat[from_cause, to_cause]) / row_sum
 
     def causes(self) -> tuple[LatentCauseSummary, ...]:
         with self._lock:
@@ -295,8 +325,100 @@ class LatentCauseIndex:
                 self._ingest_normalized(clean_id, unit_vec, ts_ns)
             return len(validated)
 
+    def _downdate_item_transitions(self, idx: int, cid: int) -> None:
+        for prev_idx, weight in self._item_trans_edges[idx]:
+            prev_cid = self._item_causes[prev_idx]
+            if prev_cid < 0 or prev_cid == cid:
+                continue
+            self._trans_mat[prev_cid, cid] = max(
+                0.0, float(self._trans_mat[prev_cid, cid] - weight)
+            )
+            self._trans_mat[cid, prev_cid] = max(
+                0.0, float(self._trans_mat[cid, prev_cid] - self._backward_ratio * weight)
+            )
+        for next_idx, weight in self._item_trans_in[idx]:
+            next_cid = self._item_causes[next_idx]
+            if next_cid < 0 or next_cid == cid:
+                continue
+            self._trans_mat[cid, next_cid] = max(
+                0.0, float(self._trans_mat[cid, next_cid] - weight)
+            )
+            self._trans_mat[next_cid, cid] = max(
+                0.0, float(self._trans_mat[next_cid, cid] - self._backward_ratio * weight)
+            )
+        self._item_trans_edges[idx].clear()
+        self._item_trans_in[idx].clear()
+
+    def _swap_retire_slot(self, slot: int) -> None:
+        """Retire an empty cause slot in O(K) by swapping with slot `m - 1`."""
+        last = self._m - 1
+        if slot != last:
+            self._cause_sum[slot] = self._cause_sum[last]
+            self._cause_mu[slot] = self._cause_mu[last]
+            self._ctx_sum[slot] = self._ctx_sum[last]
+            self._ctx_mu[slot] = self._ctx_mu[last]
+            self._cause_cnt[slot] = self._cause_cnt[last]
+            self._cause_members[slot] = self._cause_members[last]
+            self._cause_earliest_ns[slot] = self._cause_earliest_ns[last]
+            self._cause_latest_ns[slot] = self._cause_latest_ns[last]
+            for m_idx in self._cause_members[slot]:
+                self._item_causes[m_idx] = slot
+            self._sim_mat[slot, : self._m] = self._sim_mat[last, : self._m]
+            self._sim_mat[: self._m, slot] = self._sim_mat[: self._m, last]
+            self._sim_mat[slot, slot] = -2.0
+            self._trans_mat[slot, : self._m] = self._trans_mat[last, : self._m]
+            self._trans_mat[: self._m, slot] = self._trans_mat[: self._m, last]
+            self._trans_mat[slot, slot] = 0.0
+            moved = np.where(self._best_partner[: self._m] == last)[0]
+            for raw_row in moved:
+                self._best_partner[int(raw_row)] = slot
+            self._best_partner[slot] = self._best_partner[last]
+            self._best_cost[slot] = self._best_cost[last]
+            if self._best_partner[slot] == slot:
+                self._best_partner[slot] = -1
+                self._best_cost[slot] = _INF_COST
+        self._cause_sum[last] = 0.0
+        self._cause_mu[last] = 0.0
+        self._ctx_sum[last] = 0.0
+        self._ctx_mu[last] = 0.0
+        self._cause_cnt[last] = 0.0
+        self._cause_members.pop()
+        self._cause_earliest_ns.pop()
+        self._cause_latest_ns.pop()
+        self._sim_mat[last, : self._m] = -2.0
+        self._sim_mat[: self._m, last] = -2.0
+        self._trans_mat[last, : self._m] = 0.0
+        self._trans_mat[: self._m, last] = 0.0
+        self._best_partner[last] = -1
+        self._best_cost[last] = _INF_COST
+        self._m -= 1
+
+    def _refresh_after_remove(
+        self, non_empty_causes: Sequence[int], empty_causes: Sequence[int]
+    ) -> None:
+        for slot in sorted(empty_causes, reverse=True):
+            self._swap_retire_slot(slot)
+        if self._m <= 1:
+            self._best_partner[: self._m] = -1
+            self._best_cost[: self._m] = _INF_COST
+            return
+        live_affected = [cid for cid in non_empty_causes if cid < self._m]
+        for cid in live_affected:
+            self._refresh_similarity_row(cid)
+        for cid in sorted(set(live_affected) | {min(s, self._m - 1) for s in empty_causes}):
+            if cid < self._m:
+                self._refresh_stale_partners(cid)
+                self._update_row_costs(cid)
+        if empty_causes:
+            for row in range(self._m):
+                if self._best_partner[row] < 0 or self._best_partner[row] >= self._m:
+                    costs = self._row_costs(row)
+                    partner = int(np.argmin(costs))
+                    self._best_partner[row] = partner
+                    self._best_cost[row] = costs[partner]
+
     def remove(self, item_ids: Iterable[str]) -> int:
-        """Remove items incrementally in O(K) when causes stay non-empty; compact only on empty slot."""
+        """Remove items incrementally in O(K) with exact TCM/transition downdate & swap-retirement."""
         targets = {nonempty_text(item_id, "item_id") for item_id in item_ids}
         if not targets:
             return 0
@@ -305,46 +427,37 @@ class LatentCauseIndex:
             if not hit_indices:
                 return 0
             hit_set = set(hit_indices)
-            affected_causes = {self._item_causes[idx] for idx in hit_indices}
-            # Fall back to full compact rebuild only if any cause would become empty.
-            if any(
-                all(m_idx in hit_set for m_idx in self._cause_members[cid])
-                for cid in affected_causes
-            ):
-                kept = [
-                    (
-                        self._item_ids[idx],
-                        self._item_vecs[idx].astype(np.float32),
-                        self._item_times[idx],
-                    )
-                    for idx in range(len(self._item_ids))
-                    if idx not in hit_set
-                ]
-                removed = len(hit_indices)
-                self._reset_state()
-                for clean_id, unit_vec, ts_ns in kept:
-                    self._ingest_normalized(clean_id, unit_vec, ts_ns)
-                return removed
-
+            affected_causes = {
+                self._item_causes[idx] for idx in hit_indices if self._item_causes[idx] >= 0
+            }
             for idx in hit_indices:
                 cid = self._item_causes[idx]
-                old_vec = self._item_vecs[idx].astype(np.float32)
-                self._cause_sum[cid] -= old_vec
-                self._cause_cnt[cid] -= 1.0
+                if cid >= 0:
+                    self._downdate_item_transitions(idx, cid)
+                    self._cause_sum[cid] -= self._item_vecs[idx].astype(np.float32)
+                    self._ctx_sum[cid] -= self._item_ctx[idx].astype(np.float32)
+                    self._cause_cnt[cid] = max(0.0, float(self._cause_cnt[cid] - 1.0))
                 self._id_to_idx.pop(self._item_ids[idx], None)
                 self._item_causes[idx] = -1
+            if self._recent_items:
+                self._recent_items = [r for r in self._recent_items if r not in hit_set]
+
+            empty_causes: list[int] = []
+            non_empty_causes: list[int] = []
             for cid in affected_causes:
-                self._cause_members[cid] = [
-                    m_idx for m_idx in self._cause_members[cid] if m_idx not in hit_set
-                ]
+                remaining = [m_idx for m_idx in self._cause_members[cid] if m_idx not in hit_set]
+                self._cause_members[cid] = remaining
+                if not remaining:
+                    empty_causes.append(cid)
+                    continue
+                non_empty_causes.append(cid)
                 self._cause_mu[cid] = _l2_normalize_vec(self._cause_sum[cid])
-                times = [self._item_times[m_idx] for m_idx in self._cause_members[cid]]
+                self._ctx_mu[cid] = _l2_normalize_vec(self._ctx_sum[cid])
+                times = [self._item_times[m_idx] for m_idx in remaining]
                 self._cause_earliest_ns[cid] = min(times)
                 self._cause_latest_ns[cid] = max(times)
-                self._refresh_similarity_row(cid)
-            for cid in affected_causes:
-                self._refresh_stale_partners(cid)
-                self._update_row_costs(cid)
+
+            self._refresh_after_remove(non_empty_causes, empty_causes)
             return len(hit_indices)
 
     def ingest(
@@ -412,6 +525,7 @@ class LatentCauseIndex:
     ) -> int:
         item_idx = self._append_item(clean_id, unit_vec, ts_ns)
         ctx_vec = self._advance_tcm_context(item_idx, unit_vec)
+        self._item_ctx[item_idx] = ctx_vec.astype(np.float16)
         cid = self._assign_slot(item_idx, unit_vec, ctx_vec, ts_ns)
         self._item_causes[item_idx] = cid
         self._record_transitions(item_idx, cid)
@@ -460,11 +574,13 @@ class LatentCauseIndex:
         if self._lag_window > 0:
             for dist_back, prev_idx in enumerate(reversed(self._recent_items), 1):
                 prev_cid = self._item_causes[prev_idx]
-                if prev_cid == cid:
+                if prev_cid < 0 or prev_cid == cid:
                     continue
                 weight = float(self._lag_decay ** (dist_back - 1))
                 self._trans_mat[prev_cid, cid] += weight
                 self._trans_mat[cid, prev_cid] += self._backward_ratio * weight
+                self._item_trans_edges[item_idx].append((prev_idx, weight))
+                self._item_trans_in[prev_idx].append((item_idx, weight))
             self._recent_items.append(item_idx)
             if len(self._recent_items) > self._lag_window:
                 self._recent_items.pop(0)
@@ -618,13 +734,19 @@ class LatentCauseIndex:
     def _append_item(self, item_id: str, unit_vec: NDArray[np.float32], ts_ns: int) -> int:
         idx = len(self._item_ids)
         if idx >= self._item_vecs.shape[0]:
-            grown = np.zeros((self._item_vecs.shape[0] * 2, self._dimension), dtype=np.float16)
+            new_cap = self._item_vecs.shape[0] * 2
+            grown = np.zeros((new_cap, self._dimension), dtype=np.float16)
             grown[:idx] = self._item_vecs[:idx]
             self._item_vecs = grown
+            grown_ctx = np.zeros((new_cap, self._dimension), dtype=np.float16)
+            grown_ctx[:idx] = self._item_ctx[:idx]
+            self._item_ctx = grown_ctx
         self._item_vecs[idx] = unit_vec.astype(np.float16)
         self._item_ids.append(item_id)
         self._item_times.append(ts_ns)
         self._item_causes.append(-1)
+        self._item_trans_edges.append([])
+        self._item_trans_in.append([])
         self._id_to_idx[item_id] = idx
         return idx
 

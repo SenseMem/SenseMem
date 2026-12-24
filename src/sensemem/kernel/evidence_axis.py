@@ -1449,6 +1449,7 @@ class _AdaptiveCutState:
     audio_was_active: bool = False
     audio_silence_start_ns: int | None = None
     pending_audio_silence_cut: bool = False
+    last_surprise: float = 0.0
 
 
 class AdaptiveSpanCutter:
@@ -1480,6 +1481,13 @@ class AdaptiveSpanCutter:
             state = self._streams.get(sid)
             return state is not None and state.latest_gyro_norm >= _GYRO_GATE_RAD_S
 
+    def last_surprise(self, stream_id: str) -> float:
+        """Return the latest model-free normalized physical surprise in `[0.0, 1.0]`."""
+        sid = nonempty_text(stream_id, "stream_id")
+        with self._lock:
+            state = self._streams.get(sid)
+            return 0.0 if state is None else state.last_surprise
+
     def _detect_hard_spike(
         self,
         state: _AdaptiveCutState,
@@ -1499,16 +1507,33 @@ class AdaptiveSpanCutter:
             state.prev_visual_hists[frame.channel_id] = hist
 
         if state.latest_gyro_norm >= _GYRO_GATE_RAD_S:
+            state.last_surprise = 0.0
             return False
         if surprise_signal is not None and surprise_signal > _HARD_SURPRISE_THRESHOLD:
+            state.last_surprise = min(
+                1.0, max(0.0, surprise_signal / (2.0 * _HARD_SURPRISE_THRESHOLD))
+            )
             return True
         if patch is not None:
             if prev_patch is not None and prev_patch.shape == patch.shape:
-                return _compute_visual_z_score(prev_patch, patch) > self._visual_z_threshold
+                z = _compute_visual_z_score(prev_patch, patch)
+                state.last_surprise = max(
+                    state.last_surprise * 0.7, min(1.0, z / self._visual_z_threshold)
+                )
+                return z > self._visual_z_threshold
             return False
         if hist is not None and prev_hist is not None:
             l1_diff = float(np.sum(np.abs(hist - prev_hist)))
-            return (l1_diff * 16.0) > self._visual_z_threshold
+            score = l1_diff * 16.0
+            state.last_surprise = max(
+                state.last_surprise * 0.7, min(1.0, score / self._visual_z_threshold)
+            )
+            return score > self._visual_z_threshold
+        if surprise_signal is not None:
+            state.last_surprise = max(
+                state.last_surprise * 0.7,
+                min(1.0, max(0.0, surprise_signal / _HARD_SURPRISE_THRESHOLD)),
+            )
         return False
 
     def _update_imu_mode(self, state: _AdaptiveCutState, frame: StreamFrame) -> None:

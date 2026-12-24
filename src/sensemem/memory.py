@@ -103,6 +103,7 @@ from sensemem.plugin_abi import (
     SalienceSnapshot,
     SpanCutterPolicy,
     StreamFrame,
+    TemporalQueryMode,
     TriggerTier,
     json_ready_value,
 )
@@ -111,6 +112,7 @@ from sensemem.plugins import (
     MemoryPlugins,
     validate_runtime_plugins,
 )
+from sensemem.prompts.generation import UNKNOWN_ANSWER
 from sensemem.records import (
     AnswerChunk,
     AnswerResult,
@@ -353,6 +355,7 @@ class Memory:
                 else None
             ),
             space_id=self._backends.space_id if self._backends.embedder is not None else None,
+            zoom_fn=lambda sid: self.zoom_evidence_span(sid),
             redact_biometrics_for_remote=self._settings.redact_biometrics_for_remote,
             latent_cause=self._latent_cause,
             latent_cause_page_budget=self._settings.latent_cause_page_budget,
@@ -375,6 +378,7 @@ class Memory:
                 pid, sid, tier=tier, env_bucket="default"
             ),
             backfill_enabled=profile.backfill_rate_ms_per_s > 0.0,
+            unknown_answer=UNKNOWN_ANSWER,
         )
         if self._latent_cause is not None:
             self._bridge._rebuild_latent_cause(self._store.embeddings.list_documents())
@@ -697,6 +701,38 @@ class Memory:
         self._lifecycle.require_open()
         return self._plugin_runtime.register_plugin(plugin, replace=replace)
 
+    @staticmethod
+    def _candidate_spans_from_claims(claims: Sequence[ClaimView]) -> list[str]:
+        candidate_spans: set[str] = set()
+        for claim in claims:
+            if claim.subject_id:
+                candidate_spans.add(claim.subject_id)
+            for ref in claim.evidence_refs:
+                if ref.startswith("span:"):
+                    candidate_spans.add(ref[5:])
+                elif ":" in ref:
+                    candidate_spans.add(ref.split(":", 1)[0])
+                else:
+                    candidate_spans.add(ref)
+        return sorted(candidate_spans)
+
+    def _sync_revoked_spans_to_indexes(self, report: RevocationReport) -> None:
+        affected_ids = set(report.revoked_claim_ids) | set(report.retracted_claim_ids)
+        if not affected_ids or (self._latent_cause is None and self._index is None):
+            return
+        claims = self._store.claim_graph.fetch_claims(sorted(affected_ids))
+        for sid in self._candidate_spans_from_claims(claims):
+            span_claims = self._claim_graph.query_claims(subject_id=sid)
+            if span_claims and any(c.status == "active" for c in span_claims):
+                continue
+            emb_ids = self._store.embeddings.list_embedding_ids(sid)
+            if not emb_ids:
+                continue
+            if self._latent_cause is not None:
+                self._latent_cause.remove(emb_ids)
+            if self._index is not None:
+                self._index.delete(tuple(dict.fromkeys([sid, *emb_ids])))
+
     def _revoke_plugin_claims_and_views(
         self,
         plugin_id: str,
@@ -715,6 +751,7 @@ class Memory:
             self._index.delete(deleted_ids)
         if deleted_ids and self._latent_cause is not None:
             self._latent_cause.remove(deleted_ids)
+        self._sync_revoked_spans_to_indexes(report)
         return report
 
     def unregister_plugin(self, plugin_id: str, *, revoke_claims: bool = False) -> bool:
@@ -1246,11 +1283,32 @@ class Memory:
         related_span_ids: Sequence[str] = (),
         decay: float = 0.5,
     ) -> SalienceSnapshot:
-        """Retroactively boost salience on an EventSpan and linked spans."""
+        """Retroactively boost salience on an EventSpan using linked spans or STC lookback."""
         with self._lifecycle.operation():
-            return self._salience.boost_salience(
-                span_id, delta, related_span_ids=related_span_ids, decay=decay
+            if related_span_ids:
+                return self._salience.boost_salience(
+                    span_id, delta, related_span_ids=related_span_ids, decay=decay
+                )
+            anchor = self._evidence_axis.get_span(span_id)
+            if anchor is None:
+                return self._salience.boost_salience(span_id, delta, decay=decay)
+            neighbors = [
+                (s.span_id, s.wall_start_ns)
+                for s in self._evidence_axis.list_spans(limit=256)
+                if s.span_id != span_id
+            ]
+            if not neighbors:
+                return self._salience.boost_salience(span_id, delta, decay=decay)
+            updated = self._salience.propagate_synaptic_capture(
+                span_id,
+                delta,
+                candidate_spans=neighbors,
+                anchor_time_ns=anchor.wall_start_ns,
             )
+            for snap in updated:
+                if snap.span_id == span_id:
+                    return snap
+            return self._salience.boost_salience(span_id, delta, decay=decay)
 
     def apply_evidence_retention(
         self,
@@ -1283,6 +1341,20 @@ class Memory:
                 plugin_id, plugin_version=plugin_version, reason=reason
             )
 
+    def append_claims(
+        self,
+        plugin_id: str,
+        plugin_version: str,
+        drafts: Sequence[ClaimDraft],
+        *,
+        known_at_ns: int | None = None,
+    ) -> tuple[ClaimView, ...]:
+        """Append validated claims directly through ClaimGraph (public SDK boundary)."""
+        with self._lifecycle.operation():
+            return self._claim_graph.append_claims(
+                plugin_id, plugin_version, drafts, known_at_ns=known_at_ns
+            )
+
     def inject_counter_evidence(
         self,
         source_id: str,
@@ -1293,8 +1365,33 @@ class Memory:
     ) -> RevocationReport:
         """Contest target claims, propagate dependency closure, and optionally replace them."""
         with self._lifecycle.operation():
-            return self._claim_graph.inject_counter_evidence(
+            report = self._claim_graph.inject_counter_evidence(
                 source_id, target_claim_ids, replacement_drafts, reason=reason
+            )
+            self._sync_revoked_spans_to_indexes(report)
+            return report
+
+    def query_bitemporal(
+        self,
+        *,
+        mode: TemporalQueryMode = "current",
+        subject_id: str | None = None,
+        predicate: str | None = None,
+        kind: str | None = None,
+        valid_at_ns: int | None = None,
+        known_at_ns: int | None = None,
+        span_id: str | None = None,
+    ) -> tuple[ClaimView, ...]:
+        """Query claims using one of the 5 PC-DBTM bitemporal operators."""
+        with self._lifecycle.operation():
+            return self._claim_graph.query_bitemporal(
+                mode=mode,
+                subject_id=subject_id,
+                predicate=predicate,
+                kind=kind,
+                valid_at_ns=valid_at_ns,
+                known_at_ns=known_at_ns,
+                span_id=span_id,
             )
 
     def query_claims(
@@ -1502,7 +1599,7 @@ class Memory:
         mono_end_ns: int,
         *,
         span_id: str | None = None,
-        initial_surprise: float = 0.0,
+        initial_surprise: float | None = None,
         run_plugins: bool = False,
     ) -> EventSpan:
         """Seal an immutable EventSpan, record salience, and optionally run seal_time DAG waves."""
@@ -1510,11 +1607,16 @@ class Memory:
             span = self._evidence_axis.seal_span(
                 stream_id, mono_start_ns, mono_end_ns, span_id=span_id
             )
-            self._salience.record_span_salience(span.span_id, initial_surprise)
+            effective_surprise = (
+                self._span_cutter.last_surprise(stream_id)
+                if initial_surprise is None
+                else float(initial_surprise)
+            )
+            self._salience.record_span_salience(span.span_id, effective_surprise)
             self._unified_recall.record_l0_entry(
                 span.span_id,
                 f"stream {span.stream_id} span {span.span_id}",
-                score_hint=min(1.0, max(0.2, initial_surprise)),
+                score_hint=min(1.0, max(0.2, effective_surprise)),
             )
             if run_plugins:
                 slices = self._evidence_axis.load_window(
@@ -1529,8 +1631,14 @@ class Memory:
                     ):
                         if manifest.plugin_id in executed_seal_ids:
                             continue
+                        breaker = self._plugin_runtime.breaker_snapshot(manifest.plugin_id)
+                        ewma_ms = 10.0 if breaker is None else max(0.0, breaker.latency_ewma_ms)
                         self._salience.enqueue_backfill(
-                            (span.span_id,), manifest.plugin_id, manifest.version
+                            (span.span_id,),
+                            manifest.plugin_id,
+                            manifest.version,
+                            cost_units=manifest.cost_units,
+                            ewma_ms=ewma_ms,
                         )
                 updated = self._evidence_axis.get_span(span.span_id)
                 if updated is not None:

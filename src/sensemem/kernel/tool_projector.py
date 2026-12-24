@@ -111,13 +111,21 @@ class PluginToolProjector:
         *,
         active_media_types: frozenset[str] | None = None,
         phase: ToolPhase | None = None,
+        freeze_prefix: bool = True,
     ) -> tuple[dict[str, object], ...]:
-        """Return OpenAI-schema tool definitions, switching to progressive disclosure above threshold."""
-        bindings = self._collect_bindings(active_media_types=active_media_types, phase=phase)
-        if len(bindings) <= self._threshold:
-            return tuple(b.to_definition() for b in bindings)
-        core = [b for b in bindings if b.spec.name.startswith(self._prefixes)]
-        # Keep the exposed tool list bounded and stable for KV prefix cache reuse.
+        """Return canonically sorted OpenAI-schema tool definitions preserving KV prefix stability."""
+        bindings = self._collect_bindings(
+            active_media_types=None if freeze_prefix else active_media_types,
+            phase=None if freeze_prefix else phase,
+        )
+        # Canonical deterministic order guarantees byte-identical Token-0 KV prefix across turns.
+        ordered = sorted(
+            bindings,
+            key=lambda b: (0 if b.spec.name.startswith(self._prefixes) else 1, b.spec.name),
+        )
+        if len(ordered) <= self._threshold:
+            return tuple(b.to_definition() for b in ordered)
+        core = [b for b in ordered if b.spec.name.startswith(self._prefixes)]
         visible = core[: self._threshold]
         defs = [b.to_definition() for b in visible]
         defs.append(_meta_discover_definition())
@@ -200,7 +208,15 @@ class PluginToolProjector:
             return False, {
                 "status": "error",
                 "code": "unknown_tool",
-                "message": f"unknown plugin tool: {target_name}",
+                "message": f"unknown tool: {target_name}",
+            }
+        # Runtime phase guard applies uniformly to direct calls AND meta-invoked plugin tools.
+        if context.phase not in binding.spec.allowed_phases:
+            return False, {
+                "status": "deferred",
+                "reason": "phase_restricted",
+                "tool_name": target_name,
+                "phase": context.phase,
             }
 
         ok, output, exec_res = self._runtime.invoke_tool(

@@ -398,15 +398,23 @@ class UnitSpanLedger:
                     seen.add(rec.span_id)
                     span_ids.append(rec.span_id)
             for sid, meta in list(self._spans.items()):
-                if sid in seen or (
-                    evicted_set
-                    and meta.unit_start <= max(evicted_set)
-                    and meta.unit_end >= min(evicted_set)
-                ):
+                if sid in seen:
                     self._spans[sid] = replace(meta, evicted=True)
-                    if sid not in seen:
+                    continue
+                # Only evict a span when its recorded member units are actually evicted
+                # (avoids corrupting spans under non-contiguous salience-aware eviction).
+                member_recs = [
+                    self._records[idx] for idx in self._order if self._records[idx].span_id == sid
+                ]
+                if member_recs:
+                    if all(rec.evicted or rec.unit_index in evicted_set for rec in member_recs):
+                        self._spans[sid] = replace(meta, evicted=True)
                         seen.add(sid)
                         span_ids.append(sid)
+                elif evicted_set and set(range(meta.unit_start, meta.unit_end + 1)) <= evicted_set:
+                    self._spans[sid] = replace(meta, evicted=True)
+                    seen.add(sid)
+                    span_ids.append(sid)
             return tuple(span_ids)
 
     def summarize_span(self, span_id: str) -> str:
@@ -427,7 +435,7 @@ class UnitSpanLedger:
 
 
 class KVWindowTracker:
-    """Tracks estimated active KV token residency and computes `kv_surgery` page-outs."""
+    """Tracks estimated active KV token residency with real causal salience & drift sync."""
 
     def __init__(
         self,
@@ -444,6 +452,7 @@ class KVWindowTracker:
         self._paging_policy = paging_policy
         self._lock = threading.Lock()
         self._active_units: deque[tuple[int, int]] = deque()
+        self._unit_salience: dict[int, float] = {}
         self._system_tokens = non_negative_int(system_prompt_tokens, "system_prompt_tokens")
         self._total_tokens = self._system_tokens
 
@@ -452,15 +461,28 @@ class KVWindowTracker:
         with self._lock:
             return self._total_tokens
 
-    def sync_server_tokens(self, server_kv_length: int) -> None:
-        """Align the estimated KV counter with authoritative server `kv_cache_length`."""
+    def update_unit_salience(self, unit_index: int, salience: float) -> None:
+        """Record or raise the causal salience pin for an active unit."""
+        clean = max(0.0, min(1.0, float(salience)))
         with self._lock:
-            self._total_tokens = non_negative_int(server_kv_length, "server_kv_length")
+            self._unit_salience[unit_index] = max(self._unit_salience.get(unit_index, 0.0), clean)
 
-    def add_unit(self, unit_index: int, approx_tokens: int) -> KVEvictionEvent | None:
+    def sync_server_tokens(self, server_kv_length: int) -> KVEvictionEvent | None:
+        """Align the estimated KV counter with authoritative server `kv_cache_length`."""
+        target = non_negative_int(server_kv_length, "server_kv_length")
+        with self._lock:
+            self._total_tokens = target
+            if target <= self._max_tokens or not self._active_units:
+                return None
+            return self._evict_if_needed_locked()
+
+    def add_unit(
+        self, unit_index: int, approx_tokens: int, *, salience: float = 0.0
+    ) -> KVEvictionEvent | None:
         tokens = non_negative_int(approx_tokens, "approx_tokens")
         with self._lock:
             self._active_units.append((unit_index, tokens))
+            self._unit_salience[unit_index] = max(0.0, min(1.0, float(salience)))
             self._total_tokens += tokens
             return self._evict_if_needed_locked()
 
@@ -481,7 +503,9 @@ class KVWindowTracker:
         before = self._total_tokens
         evicted: list[int] = []
         if self._paging_policy is not None:
-            scored = [(uid, tok, 0.0) for uid, tok in self._active_units]
+            scored = [
+                (uid, tok, self._unit_salience.get(uid, 0.0)) for uid, tok in self._active_units
+            ]
             chosen = set(
                 self._paging_policy.select_evictions(
                     scored, total_tokens=self._total_tokens, low_tokens=self._low_tokens
@@ -491,6 +515,7 @@ class KVWindowTracker:
             for unit_idx, unit_tok in self._active_units:
                 if unit_idx in chosen:
                     evicted.append(unit_idx)
+                    self._unit_salience.pop(unit_idx, None)
                     self._total_tokens = max(self._system_tokens, self._total_tokens - unit_tok)
                 else:
                     kept.append((unit_idx, unit_tok))
@@ -498,6 +523,7 @@ class KVWindowTracker:
         else:
             while self._active_units and self._total_tokens > self._low_tokens:
                 unit_idx, unit_tok = self._active_units.popleft()
+                self._unit_salience.pop(unit_idx, None)
                 self._total_tokens = max(self._system_tokens, self._total_tokens - unit_tok)
                 evicted.append(unit_idx)
         if not evicted:
@@ -509,6 +535,159 @@ class KVWindowTracker:
             tokens_before=before,
             tokens_after=self._total_tokens,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class SpeculativeProbeResult:
+    """Outcome of one off-KV mid-utterance speculative L0/L1 prefix probe."""
+
+    status: Literal["staging", "ready_to_inject", "pivoted_cancelled", "empty"]
+    speech_epoch: int
+    stability: float
+    staged_span_ids: tuple[str, ...]
+    summaries: tuple[tuple[str, str], ...] = ()
+    supersedes_injected: bool = False
+
+
+class SpeculativePrefixStager:
+    """Off-KV mid-utterance recall stager with prefix-stability gating & pivot rollback.
+
+    Runs fast L0/L1 Anytime recall strictly outside the model KV window while the user is
+    still speaking. Promotes candidates only after consecutive stable agreement, and discards
+    staged hits (or emits a supersession notice if already injected) on sharp topic pivots.
+    """
+
+    def __init__(
+        self,
+        memory: Memory,
+        *,
+        stability_threshold: float = 0.5,
+        pivot_threshold: float = 0.25,
+        min_score: float = 0.25,
+        probe_deadline_ms: float = 15.0,
+        limit: int = 4,
+    ) -> None:
+        self._memory = memory
+        self._stability_threshold = unit_interval(stability_threshold, "stability_threshold")
+        self._pivot_threshold = unit_interval(pivot_threshold, "pivot_threshold")
+        self._min_score = unit_interval(min_score, "min_score")
+        self._probe_deadline_ms = positive_finite(probe_deadline_ms, "probe_deadline_ms")
+        self._limit = positive_int(limit, "limit")
+        self._lock = threading.Lock()
+        self._last_epoch: int = -1
+        self._last_span_ids: frozenset[str] = frozenset()
+        self._last_ranked_ids: tuple[str, ...] = ()
+        self._stable_streak: int = 0
+        self._injected_in_epoch: bool = False
+
+    def observe_prefix(
+        self,
+        partial_text: str,
+        *,
+        speech_epoch: int,
+    ) -> SpeculativeProbeResult:
+        """Probe L0/L1 off-KV for `partial_text` and determine staging/inject/cancel state."""
+        clean = partial_text.strip()
+        if not clean:
+            return SpeculativeProbeResult("empty", speech_epoch, 0.0, ())
+        hits = self._memory.search_context(
+            AssociativeQuery(
+                text=clean,
+                max_tier="L1",
+                deadline_ms=self._probe_deadline_ms,
+                limit=self._limit,
+            )
+        )
+        qualified = [h for h in hits if h.score >= self._min_score]
+        cur_ranked = tuple(h.span_id for h in qualified)
+        cur_ids = frozenset(cur_ranked)
+        summaries = tuple((h.span_id, _truncate(h.summary, 120)) for h in qualified)
+
+        with self._lock:
+            if speech_epoch != self._last_epoch:
+                self._last_epoch = speech_epoch
+                self._last_span_ids = frozenset()
+                self._last_ranked_ids = ()
+                self._stable_streak = 0
+                self._injected_in_epoch = False
+
+            prev_ids = self._last_span_ids
+            prev_ranked = self._last_ranked_ids
+            if not cur_ids:
+                had_injected = self._injected_in_epoch
+                had_prev = bool(prev_ids)
+                self._last_span_ids = frozenset()
+                self._last_ranked_ids = ()
+                self._stable_streak = 0
+                self._injected_in_epoch = False
+                if had_prev or had_injected:
+                    return SpeculativeProbeResult(
+                        "pivoted_cancelled",
+                        speech_epoch,
+                        0.0,
+                        (),
+                        supersedes_injected=had_injected,
+                    )
+                return SpeculativeProbeResult("empty", speech_epoch, 0.0, ())
+
+            if not prev_ids:
+                self._last_span_ids = cur_ids
+                self._last_ranked_ids = cur_ranked
+                self._stable_streak = 1
+                return SpeculativeProbeResult(
+                    "staging", speech_epoch, 0.0, tuple(sorted(cur_ids)), summaries
+                )
+
+            prev_w = {sid: 1.0 / (rank + 1) for rank, sid in enumerate(prev_ranked)}
+            cur_w = {sid: 1.0 / (rank + 1) for rank, sid in enumerate(cur_ranked)}
+            all_keys = prev_ids | cur_ids
+            common_w = sum(min(prev_w.get(k, 0.0), cur_w.get(k, 0.0)) for k in all_keys)
+            union_w = sum(max(prev_w.get(k, 0.0), cur_w.get(k, 0.0)) for k in all_keys)
+            overlap = (common_w / union_w) if union_w > 0.0 else 0.0
+            prev_top1 = prev_ranked[0]
+            cur_top1 = cur_ranked[0]
+            top1_displaced = prev_top1 != cur_top1 and (
+                prev_top1 not in cur_ranked[:2] or cur_top1 not in prev_ranked[:2]
+            )
+            if overlap < self._pivot_threshold or top1_displaced:
+                had_injected = self._injected_in_epoch
+                self._last_span_ids = cur_ids
+                self._last_ranked_ids = cur_ranked
+                self._stable_streak = 1
+                self._injected_in_epoch = False
+                return SpeculativeProbeResult(
+                    "pivoted_cancelled",
+                    speech_epoch,
+                    round(overlap, 3),
+                    tuple(sorted(cur_ids)),
+                    summaries,
+                    supersedes_injected=had_injected,
+                )
+
+            self._last_span_ids = cur_ids
+            self._last_ranked_ids = cur_ranked
+            self._stable_streak = (
+                self._stable_streak + 1 if overlap >= self._stability_threshold else 1
+            )
+            if self._stable_streak >= 2 and not self._injected_in_epoch:
+                self._injected_in_epoch = True
+                return SpeculativeProbeResult(
+                    "ready_to_inject",
+                    speech_epoch,
+                    round(overlap, 3),
+                    tuple(sorted(cur_ids)),
+                    summaries,
+                )
+            return SpeculativeProbeResult(
+                "staging", speech_epoch, round(overlap, 3), tuple(sorted(cur_ids)), summaries
+            )
+
+    def reset_epoch(self) -> None:
+        with self._lock:
+            self._last_span_ids = frozenset()
+            self._last_ranked_ids = ()
+            self._stable_streak = 0
+            self._injected_in_epoch = False
 
 
 class ProactiveEventGate:
@@ -725,6 +904,8 @@ def _build_recall_tool(memory: Memory) -> RegisteredTool:
             mono_from_ns=payload.mono_from_ns,
             mono_until_ns=payload.mono_until_ns,
             limit=payload.limit,
+            deadline_ms=150.0,
+            max_tier="L2",
         )
         for hit in memory.search_context(query, read_policy_id=payload.read_policy_id):
             seen.add(hit.span_id)
@@ -1183,6 +1364,9 @@ class DuplexMemorySession:
         self._seen_contested_claims: set[str] = set()
         self._contested_epoch_watermark: int = 0
         self._seal_bg_scheduled: bool = False
+        self._speech_epoch: int = 0
+        self._prefix_stager = SpeculativePrefixStager(memory)
+        self._page_table_entries: OrderedDict[str, str] = OrderedDict()
 
         self._units_sent = 0
         self._units_ingested = 0
@@ -1288,7 +1472,16 @@ class DuplexMemorySession:
         self._units_ingested += 1
         self._units_sent += 1
 
-        eviction = self._kv_tracker.add_unit(unit.unit_index, approx_tokens)
+        unit_salience = 0.0
+        if unit.audio_pcm_f32 is not None:
+            rms = _compute_audio_rms(unit.audio_pcm_f32)
+            if rms is not None:
+                unit_salience = max(unit_salience, min(0.8, rms * 4.0))
+        if unit.video_frames_jpeg:
+            unit_salience = max(unit_salience, 0.25)
+        if unit.sensor_frames:
+            unit_salience = max(unit_salience, 0.35)
+        eviction = self._kv_tracker.add_unit(unit.unit_index, approx_tokens, salience=unit_salience)
         if eviction is not None:
             await self._handle_kv_eviction(eviction)
         elif (
@@ -1297,6 +1490,32 @@ class DuplexMemorySession:
         ):
             self._seal_bg_scheduled = True
             self._spawn_bg(self._run_bg_seal())
+
+    async def observe_user_prefix(self, partial_text: str) -> SpeculativeProbeResult:
+        """Run off-KV mid-utterance speculative L0/L1 recall before the user finishes speaking."""
+        result = await asyncio.to_thread(
+            self._prefix_stager.observe_prefix,
+            partial_text,
+            speech_epoch=self._speech_epoch,
+        )
+        if result.status == "ready_to_inject" and result.summaries:
+            joined = "; ".join(f"{sid}: {txt}" for sid, txt in result.summaries[:3])
+            await self.notify_event(
+                f"spec_prefetch_{result.speech_epoch}_{len(result.staged_span_ids)}",
+                "speculative_recall",
+                f"Pre-fetched context: {joined}",
+                salience=0.65,
+                dedup_key=f"spec:{result.speech_epoch}:{','.join(result.staged_span_ids)}",
+            )
+        elif result.status == "pivoted_cancelled" and result.supersedes_injected:
+            await self.notify_event(
+                f"spec_pivot_{result.speech_epoch}",
+                "speculative_supersede",
+                "User changed topic mid-utterance; disregard earlier pre-fetched context.",
+                salience=0.82,
+                bypass_cooldown=True,
+            )
+        return result
 
     async def _run_bg_seal(self) -> None:
         try:
@@ -1681,10 +1900,17 @@ class DuplexMemorySession:
         if not self._config.enable_kv_paging_digest:
             return
         summaries = tuple((sid, self._ledger.summarize_span(sid)) for sid in span_ids)
+        for sid, brief in summaries:
+            self._page_table_entries[sid] = brief
+            self._page_table_entries.move_to_end(sid)
+            if brief.strip():
+                self._memory._unified_recall.record_l0_entry(sid, brief, score_hint=0.9)
+        while len(self._page_table_entries) > 8:
+            self._page_table_entries.popitem(last=False)
         digest = format_kv_eviction_digest(
             eviction.evicted_unit_start,
             eviction.evicted_unit_end,
-            summaries,
+            tuple(self._page_table_entries.items()),
         )
         self._eviction_seq += 1
         event_id = f"kv_pageout_{self._eviction_seq}"
@@ -1748,7 +1974,9 @@ class DuplexMemorySession:
             return
         if isinstance(event, UnitMetricsEvent):
             if event.kv_cache_length is not None and event.kv_cache_length >= 0:
-                self._kv_tracker.sync_server_tokens(event.kv_cache_length)
+                eviction = self._kv_tracker.sync_server_tokens(event.kv_cache_length)
+                if eviction is not None:
+                    self._spawn_bg(self._handle_kv_eviction(eviction))
             return
         if isinstance(event, NonSpokenEndEvent):
             if event.reason == "budget_reached":
@@ -1773,6 +2001,8 @@ class DuplexMemorySession:
                     self._spawn_bg(self._handle_kv_eviction(eviction))
             return
         self._spoken_turns += 1
+        self._speech_epoch += 1
+        self._prefix_stager.reset_epoch()
         text = event.full_text or "".join(self._spoken_buffer)
         self._spoken_buffer.clear()
         if self._phase == "speaking":
@@ -1783,8 +2013,8 @@ class DuplexMemorySession:
             self._spawn_bg(
                 asyncio.to_thread(self._record_assistant_text, _ASSISTANT_SPOKEN_CHANNEL_ID, text)
             )
-        await self._flush_deferred_events()
-        await self._flush_deferred_tools()
+        self._spawn_bg(self._flush_deferred_events())
+        self._spawn_bg(self._flush_deferred_tools())
         self._spawn_bg(self._run_idle_backfill())
 
     def _handle_think_event(self, event: ThinkBeginEvent | ThinkDeltaEvent | ThinkEndEvent) -> None:
@@ -1814,10 +2044,16 @@ class DuplexMemorySession:
         for event in queued:
             await self._execute_tool_async(event, bypass_phase_gate=True)
 
-    def _should_defer_tool(self, tool_name: str) -> bool:
+    def _should_defer_tool(self, tool_name: str, arguments_raw: str = "") -> bool:
         if self._phase != "speaking":
             return False
-        binding = self._projector.resolve_binding(tool_name)
+        target_name = tool_name
+        if tool_name == "sensemem_invoke_plugin" and arguments_raw:
+            with suppress(json.JSONDecodeError, AttributeError):
+                parsed = json.loads(arguments_raw)
+                if isinstance(parsed, Mapping) and isinstance(parsed.get("tool_name"), str):
+                    target_name = str(parsed["tool_name"]).strip()
+        binding = self._projector.resolve_binding(target_name)
         if binding is None:
             return False
         if "speaking" not in binding.spec.allowed_phases:
@@ -1836,18 +2072,10 @@ class DuplexMemorySession:
                 event.error_message or "tool call parse failed",
             )
             return
-        if not bypass_phase_gate and self._should_defer_tool(event.name):
+        if not bypass_phase_gate and self._should_defer_tool(event.name, event.arguments_raw):
+            # Queue silently until listening phase so each tool_call_id receives exactly one
+            # authoritative tool_result (no duplicate/conflicting responses).
             self._deferred_tool_calls.append(event)
-            ack = json.dumps(
-                {
-                    "status": "deferred",
-                    "reason": "queued_for_listening",
-                    "tool": event.name,
-                },
-                ensure_ascii=False,
-            )
-            with suppress(SenseMemError):
-                await self._transport.send_tool_result(event.tool_call_id, ack)
             return
         async with self._tool_semaphore:
             self._kv_tracker.add_text_tokens(event.arguments_raw)

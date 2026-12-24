@@ -14,6 +14,7 @@ from sensemem.capabilities import MemoryCapabilities
 from sensemem.configuration import MemorySpec, PluginFactory
 from sensemem.content import Blob, ContentInput
 from sensemem.exceptions import ValidationError
+from sensemem.kernel.tool_projector import PluginToolProjector
 from sensemem.memory import Memory
 from sensemem.plugin_abi import (
     AssociativeQuery,
@@ -31,6 +32,8 @@ from sensemem.plugin_abi import (
     PluginExecutionResult,
     PluginInput,
     PluginManifest,
+    PolicyKind,
+    PolicyPlugin,
     ReadPolicyPlugin,
     RecallHit,
     RetentionOutcome,
@@ -38,6 +41,7 @@ from sensemem.plugin_abi import (
     RuntimePlugin,
     SalienceSnapshot,
     StreamFrame,
+    TemporalQueryMode,
     TriggerTier,
 )
 from sensemem.plugins import MemoryPlugins
@@ -284,6 +288,55 @@ class AsyncMemory:
     async def list_plugins(self) -> tuple[PluginManifest, ...]:
         return await self._memory._execution.run_in_worker(self._memory.list_plugins)
 
+    async def active_policy(self, policy_kind: PolicyKind) -> PolicyPlugin | None:
+        return await self._memory._execution.run_in_worker(self._memory.active_policy, policy_kind)
+
+    async def tool_projector(
+        self, *, progressive_disclosure_threshold: int = 12
+    ) -> PluginToolProjector:
+        return await self._memory._execution.run_in_worker(
+            self._memory.tool_projector,
+            progressive_disclosure_threshold=progressive_disclosure_threshold,
+        )
+
+    async def append_claims(
+        self,
+        plugin_id: str,
+        plugin_version: str,
+        drafts: Sequence[ClaimDraft],
+        *,
+        known_at_ns: int | None = None,
+    ) -> tuple[ClaimView, ...]:
+        return await self._memory._execution.run_in_worker(
+            self._memory.append_claims,
+            plugin_id,
+            plugin_version,
+            drafts,
+            known_at_ns=known_at_ns,
+        )
+
+    async def query_bitemporal(
+        self,
+        *,
+        mode: TemporalQueryMode = "current",
+        subject_id: str | None = None,
+        predicate: str | None = None,
+        kind: str | None = None,
+        valid_at_ns: int | None = None,
+        known_at_ns: int | None = None,
+        span_id: str | None = None,
+    ) -> tuple[ClaimView, ...]:
+        return await self._memory._execution.run_in_worker(
+            self._memory.query_bitemporal,
+            mode=mode,
+            subject_id=subject_id,
+            predicate=predicate,
+            kind=kind,
+            valid_at_ns=valid_at_ns,
+            known_at_ns=known_at_ns,
+            span_id=span_id,
+        )
+
     async def plugin_breaker(self, plugin_id: str) -> BreakerSnapshot | None:
         return await self._memory._execution.run_in_worker(self._memory.plugin_breaker, plugin_id)
 
@@ -393,6 +446,8 @@ class AsyncMemory:
         subject_id: str | None = None,
         plugin_id: str | None = None,
         status: ClaimStatus | None = None,
+        span_id: str | None = None,
+        since_epoch: int | None = None,
     ) -> tuple[ClaimView, ...]:
         return await self._memory._execution.run_in_worker(
             self._memory.query_claims,
@@ -400,6 +455,8 @@ class AsyncMemory:
             subject_id=subject_id,
             plugin_id=plugin_id,
             status=status,
+            span_id=span_id,
+            since_epoch=since_epoch,
         )
 
     async def claim_view(self, subject_id: str, predicate: str) -> object | None:
@@ -474,7 +531,7 @@ class AsyncMemory:
         mono_end_ns: int,
         *,
         span_id: str | None = None,
-        initial_surprise: float = 0.0,
+        initial_surprise: float | None = None,
         run_plugins: bool = False,
     ) -> EventSpan:
         return await self._memory._execution.run_in_worker(

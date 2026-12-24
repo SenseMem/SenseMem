@@ -375,17 +375,15 @@ async def test_duplex_projects_plugins_mcp_progressive_disclosure_and_phase_defe
             )
             await asyncio.sleep(0.05)
             assert listen_only.calls == []
-            assert any(
-                "queued_for_listening" in res
-                for cid, res in transport.tool_results
-                if cid == "tc_defer"
-            )
+            # Single-response tool_call_id atomicity: no premature duplicate result while speaking.
+            assert not any(cid == "tc_defer" for cid, _res in transport.tool_results)
             transport.push(
                 SpokenEndEvent(unit_index=0, full_text="Speaking now.", reason="turn_eos")
             )
             await asyncio.sleep(0.1)
             assert len(listen_only.calls) == 1
             assert listen_only.calls[0]["args"] == {"value": "later"}
+            assert sum(1 for cid, _res in transport.tool_results if cid == "tc_defer") == 1
 
         # Progressive disclosure when > threshold tools exist
         for idx in range(15):
