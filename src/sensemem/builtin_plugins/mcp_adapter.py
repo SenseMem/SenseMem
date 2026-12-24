@@ -15,6 +15,7 @@ from dataclasses import dataclass
 
 from sensemem.exceptions import ValidationError
 from sensemem.plugin_abi import (
+    AgentToolContext,
     ClaimDraft,
     ClaimView,
     IsolationMode,
@@ -23,6 +24,7 @@ from sensemem.plugin_abi import (
     PluginInput,
     PluginManifest,
     PluginOutput,
+    ToolSpec,
     TriggerTier,
     json_ready_value,
 )
@@ -592,6 +594,24 @@ class MCPPluginAdapter:
         elif input_schema is not None:
             resolved_hash = compute_schema_hash(input_schema)
 
+        if not manifest.tool_specs:
+            safe_name = re.sub(r"[^a-zA-Z0-9_]+", "_", manifest.plugin_id).strip("_") or "mcp_tool"
+            default_schema: Mapping[str, object] = (
+                dict(input_schema)
+                if input_schema is not None
+                else {"type": "object", "properties": {}, "additionalProperties": True}
+            )
+            manifest = manifest.with_tool_specs(
+                (
+                    ToolSpec(
+                        name=f"mcp_{safe_name}",
+                        description=f"Invoke external MCP plugin tool {manifest.plugin_id}.",
+                        input_schema=default_schema,
+                        latency_sla_ms=manifest.timeout_ms,
+                        cost_units=manifest.cost_units,
+                    ),
+                )
+            )
         self._manifest = manifest
         self._call_fn = call_fn
         self._arg_mapping = _normalize_arg_mapping(arg_mapping)
@@ -790,6 +810,16 @@ class MCPPluginAdapter:
             if self._repair_fn is None or self._max_repair_attempts == 0:
                 raise
             return self._run_repair_loop(canonical, plugin_input, initial_error)
+
+    def invoke_tool(
+        self,
+        tool_name: str,
+        arguments: Mapping[str, object],
+        context: AgentToolContext,
+    ) -> Mapping[str, object]:
+        """Expose this external MCP tool directly as an async AgentToolPlugin call."""
+        del tool_name, context
+        return self._invoke_tool(arguments)
 
     def close(self) -> None:
         """Close the wrapped MCP callable if a close hook was supplied."""

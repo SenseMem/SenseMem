@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from typing import Generic, Literal, Protocol, TypeAlias, TypeVar, runtime_checkable
 
 import numpy as np
@@ -31,7 +31,22 @@ TriggerTier: TypeAlias = Literal[
     "lazy_read_time",
 ]
 IsolationMode: TypeAlias = Literal["inline", "thread", "process"]
-PluginRole: TypeAlias = Literal["stream", "read_policy", "embedding", "generation"]
+PluginRole: TypeAlias = Literal[
+    "stream",
+    "agent_tool",
+    "policy",
+    "read_policy",
+    "embedding",
+    "generation",
+]
+PolicyKind: TypeAlias = Literal[
+    "span_cutter",
+    "consolidation",
+    "conflict_resolution",
+    "proactive_gate",
+    "kv_paging",
+]
+ToolPhase: TypeAlias = Literal["listening", "speaking"]
 DeviceProfile: TypeAlias = Literal["glasses", "mobile", "edge_host"]
 BackpressurePolicy: TypeAlias = Literal["drop_oldest", "drop_non_keyframe", "spill_wal", "reject"]
 ConflictPolicyTier: TypeAlias = Literal[
@@ -47,7 +62,13 @@ DEFAULT_DEVICE_PROFILE: DeviceProfile = "edge_host"
 _TRIGGER_TIERS = frozenset({"hot_path", "seal_time", "idle_backfill", "lazy_read_time"})
 _SUPERSEDABLE_SHARED_KINDS = frozenset({"identity_binding", "candidate_link", "entity_label"})
 _ISOLATION_MODES = frozenset({"inline", "thread", "process"})
-_PLUGIN_ROLES = frozenset({"stream", "read_policy", "embedding", "generation"})
+_PLUGIN_ROLES = frozenset(
+    {"stream", "agent_tool", "policy", "read_policy", "embedding", "generation"}
+)
+_POLICY_KINDS = frozenset(
+    {"span_cutter", "consolidation", "conflict_resolution", "proactive_gate", "kv_paging"}
+)
+_TOOL_PHASES = frozenset({"listening", "speaking"})
 _DEVICE_PROFILES = frozenset({"glasses", "mobile", "edge_host"})
 _BACKPRESSURE_POLICIES = frozenset({"drop_oldest", "drop_non_keyframe", "spill_wal", "reject"})
 _MIME_PATTERN_RE = re.compile(r"(?:\*/\*|[!#$&^_.+0-9A-Za-z-]+/(?:\*|[!#$&^_.+0-9A-Za-z-]+))\Z")
@@ -196,6 +217,58 @@ class DeviceProfileConfig:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class ToolSpec:
+    """Declarative contract for an async agent-callable tool exposed by any plugin."""
+
+    name: str
+    description: str
+    input_schema: Mapping[str, object]
+    latency_sla_ms: int = 500
+    allowed_phases: frozenset[ToolPhase] = frozenset({"listening", "speaking"})
+    mutates_state: bool = False
+    cost_units: float = 1.0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "name", nonempty_text(self.name, "tool name"))
+        object.__setattr__(self, "description", nonempty_text(self.description, "tool description"))
+        if not isinstance(self.input_schema, Mapping):
+            raise ValidationError("ToolSpec.input_schema must be a mapping")
+        object.__setattr__(
+            self,
+            "input_schema",
+            _freeze_json_mapping(self.input_schema, label="ToolSpec.input_schema"),
+        )
+        positive_int(self.latency_sla_ms, "latency_sla_ms")
+        phases = frozenset(self.allowed_phases)
+        if not phases or any(phase not in _TOOL_PHASES for phase in phases):
+            raise ValidationError(
+                "ToolSpec.allowed_phases must be non-empty valid ToolPhase values"
+            )
+        object.__setattr__(self, "allowed_phases", phases)
+        strict_bool(self.mutates_state, "mutates_state")
+        object.__setattr__(self, "cost_units", positive_finite(self.cost_units, "tool cost_units"))
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AgentToolContext:
+    """Runtime context handed to AgentToolPlugin.invoke_tool() calls."""
+
+    memory: object
+    stream_id: str
+    active_unit_index: int | None = None
+    span_lookup: Callable[[str], object] | None = None
+    phase: ToolPhase = "listening"
+    metadata: Mapping[str, object] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "stream_id", nonempty_text(self.stream_id, "stream_id"))
+        if self.active_unit_index is not None:
+            non_negative_int(self.active_unit_index, "active_unit_index")
+        if self.phase not in _TOOL_PHASES:
+            raise ValidationError("phase must be 'listening' or 'speaking'")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class PluginManifest:
     """Declarative capability, trigger, media, and fault-isolation contract for one plugin."""
 
@@ -213,6 +286,8 @@ class PluginManifest:
     role: PluginRole = "stream"
     depends_on_capabilities: frozenset[str] = frozenset()
     produces_predicates: frozenset[str] = frozenset()
+    tool_specs: tuple[ToolSpec, ...] = ()
+    policy_kind: PolicyKind | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "plugin_id", nonempty_text(self.plugin_id, "plugin_id"))
@@ -244,8 +319,17 @@ class PluginManifest:
         non_negative_int(self.max_standby, "plugin max_standby")
         if self.role not in _PLUGIN_ROLES:
             raise ValidationError(
-                "plugin role must be stream, read_policy, embedding, or generation"
+                "plugin role must be stream, agent_tool, policy, read_policy, embedding, or generation"
             )
+        if self.policy_kind is not None and self.policy_kind not in _POLICY_KINDS:
+            raise ValidationError(f"invalid policy_kind: {self.policy_kind!r}")
+        if self.role == "policy" and self.policy_kind is None:
+            raise ValidationError("policy plugins must declare policy_kind")
+        specs = tuple(self.tool_specs)
+        for spec in specs:
+            if not isinstance(spec, ToolSpec):
+                raise ValidationError("tool_specs entries must be ToolSpec instances")
+        object.__setattr__(self, "tool_specs", specs)
         dep_caps = frozenset(
             nonempty_text(cap, "depends_on_capability") for cap in self.depends_on_capabilities
         )
@@ -254,6 +338,10 @@ class PluginManifest:
             nonempty_text(pred, "produces_predicate") for pred in self.produces_predicates
         )
         object.__setattr__(self, "produces_predicates", preds)
+
+    def with_tool_specs(self, tool_specs: Sequence[ToolSpec]) -> PluginManifest:
+        """Return a copy of this manifest declaring additional or replacement ToolSpecs."""
+        return replace(self, tool_specs=tuple(tool_specs))
 
     def accepts_media_type(self, media_type: str) -> bool:
         """Whether this plugin accepts the normalized concrete MIME type."""
@@ -723,7 +811,98 @@ class GenerationPlugin(Protocol):
     def close(self) -> None: ...
 
 
-RuntimePlugin: TypeAlias = OmniPlugin | ReadPolicyPlugin | EmbeddingPlugin | GenerationPlugin
+@runtime_checkable
+class AgentToolPlugin(Protocol):
+    """Unified agent-callable tool plugin invoked asynchronously by duplex/agentic models."""
+
+    @property
+    def manifest(self) -> PluginManifest: ...
+
+    def invoke_tool(
+        self,
+        tool_name: str,
+        arguments: Mapping[str, object],
+        context: AgentToolContext,
+    ) -> Mapping[str, object]: ...
+
+    def close(self) -> None: ...
+
+
+@runtime_checkable
+class PolicyPlugin(Protocol):
+    """Base protocol for pluggable kernel and duplex control policies."""
+
+    @property
+    def manifest(self) -> PluginManifest: ...
+
+    @property
+    def policy_kind(self) -> PolicyKind: ...
+
+    def close(self) -> None: ...
+
+
+@runtime_checkable
+class SpanCutterPolicy(PolicyPlugin, Protocol):
+    """Pluggable streaming span segmentation policy."""
+
+    def observe(
+        self, frame: StreamFrame, *, surprise_signal: float | None = None
+    ) -> tuple[int, int] | None: ...
+
+    def is_gyro_shaking(self, stream_id: str) -> bool: ...
+
+
+@runtime_checkable
+class ConsolidationPolicy(PolicyPlugin, Protocol):
+    """Pluggable bounded-memory consolidation and reinstatement policy."""
+
+    def create_index(self, *, dimension: int) -> object: ...
+
+
+@runtime_checkable
+class ConflictPolicy(PolicyPlugin, Protocol):
+    """Pluggable ClaimGraph conflict resolution tier classifier."""
+
+    def classify(self, kind: str, predicate: str) -> ConflictPolicyTier: ...
+
+
+@runtime_checkable
+class ProactiveGatePolicy(PolicyPlugin, Protocol):
+    """Pluggable phase-aware Value-of-Information notification gate."""
+
+    def evaluate(
+        self,
+        *,
+        phase: str,
+        salience: float,
+        unit_index: int | None,
+        dedup_key: str | None = None,
+        bypass_cooldown: bool = False,
+        defer_when_speaking: bool = True,
+    ) -> tuple[bool, str, bool]: ...
+
+
+@runtime_checkable
+class KVPagingPolicy(PolicyPlugin, Protocol):
+    """Pluggable active KV residency eviction ordering policy."""
+
+    def select_evictions(
+        self,
+        active_units: Sequence[tuple[int, int, float]],
+        *,
+        total_tokens: int,
+        low_tokens: int,
+    ) -> tuple[int, ...]: ...
+
+
+RuntimePlugin: TypeAlias = (
+    OmniPlugin
+    | AgentToolPlugin
+    | PolicyPlugin
+    | ReadPolicyPlugin
+    | EmbeddingPlugin
+    | GenerationPlugin
+)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

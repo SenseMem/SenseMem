@@ -9,7 +9,7 @@ import signal
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import suppress
 from contextvars import copy_context
@@ -22,6 +22,8 @@ from sensemem.exceptions import ValidationError
 from sensemem.infrastructure.local.store.evidence_axis import EvidenceAxisStore
 from sensemem.plugin_abi import (
     DEFAULT_DEVICE_PROFILE,
+    AgentToolContext,
+    AgentToolPlugin,
     BreakerSnapshot,
     BreakerStatus,
     DeviceProfileConfig,
@@ -34,16 +36,22 @@ from sensemem.plugin_abi import (
     PluginManifest,
     PluginOutput,
     PluginRole,
+    PolicyKind,
+    PolicyPlugin,
     ReadContext,
     ReadPolicyPlugin,
     ReadProposal,
     RuntimePlugin,
+    ToolPhase,
+    ToolSpec,
     TriggerTier,
     validate_plugin_output,
 )
 
 _MP_CTX = multiprocessing.get_context("spawn")
-_PLUGIN_ROLES = frozenset({"stream", "read_policy", "embedding", "generation"})
+_PLUGIN_ROLES = frozenset(
+    {"stream", "agent_tool", "policy", "read_policy", "embedding", "generation"}
+)
 _ItemT = TypeVar("_ItemT")
 _T = TypeVar("_T")
 
@@ -464,6 +472,12 @@ class _ProcessExecutor:
             pool.shutdown(wait=True)
 
 
+def _validate_tool_output(payload: object) -> Mapping[str, object]:
+    if not isinstance(payload, Mapping):
+        raise ValidationError("agent tool plugin must return a mapping")
+    return dict(payload)
+
+
 def _validate_read_proposal(payload: object, context: ReadContext) -> ReadProposal:
     if not isinstance(payload, ReadProposal):
         raise ValidationError("read policy plugin must return a ReadProposal instance")
@@ -600,6 +614,22 @@ class _RegisteredPlugin:
             ),
         )
         return result
+
+    def invoke_agent_tool(
+        self,
+        tool_name: str,
+        arguments: Mapping[str, object],
+        context: AgentToolContext,
+        *,
+        tier: TriggerTier = "lazy_read_time",
+    ) -> tuple[bool, Mapping[str, object] | None, PluginExecutionResult]:
+        tool_plugin = cast(AgentToolPlugin, self.plugin)
+        return self._run_isolated(
+            tier=tier,
+            inline_fn=lambda: tool_plugin.invoke_tool(tool_name, arguments, context),
+            worker_msg=("agent_tool", tool_name, dict(arguments)),
+            validator=_validate_tool_output,
+        )
 
     def invoke_read_policy(
         self, context: ReadContext, *, tier: TriggerTier = "lazy_read_time"
@@ -852,17 +882,26 @@ class PluginRuntime:
         """Validate and register a RuntimePlugin matching manifest.role."""
         if not isinstance(
             plugin,
-            OmniPlugin | ReadPolicyPlugin | EmbeddingPlugin | GenerationPlugin,
+            OmniPlugin
+            | AgentToolPlugin
+            | PolicyPlugin
+            | ReadPolicyPlugin
+            | EmbeddingPlugin
+            | GenerationPlugin,
         ):
             raise ValidationError(
-                "plugin must implement OmniPlugin, ReadPolicyPlugin, "
-                "EmbeddingPlugin, or GenerationPlugin"
+                "plugin must implement OmniPlugin, AgentToolPlugin, PolicyPlugin, "
+                "ReadPolicyPlugin, EmbeddingPlugin, or GenerationPlugin"
             )
         manifest = plugin.manifest
         if not isinstance(manifest, PluginManifest):
             raise ValidationError("plugin.manifest must be a PluginManifest")
         if manifest.role == "stream" and not isinstance(plugin, OmniPlugin):
             raise ValidationError("stream plugin must implement OmniPlugin")
+        if manifest.role == "agent_tool" and not isinstance(plugin, AgentToolPlugin):
+            raise ValidationError("agent_tool plugin must implement AgentToolPlugin")
+        if manifest.role == "policy" and not isinstance(plugin, PolicyPlugin):
+            raise ValidationError("policy plugin must implement PolicyPlugin")
         if manifest.role == "read_policy" and not isinstance(plugin, ReadPolicyPlugin):
             raise ValidationError("read_policy plugin must implement ReadPolicyPlugin")
         if manifest.role == "embedding" and not isinstance(plugin, EmbeddingPlugin):
@@ -951,12 +990,105 @@ class PluginRuntime:
         """Return manifests for all currently registered plugins with the given role."""
         if role not in _PLUGIN_ROLES:
             raise ValidationError(
-                "plugin role must be stream, read_policy, embedding, or generation"
+                "plugin role must be stream, agent_tool, policy, read_policy, embedding, or generation"
             )
         with self._lock:
             return tuple(
                 entry.manifest for entry in self._plugins.values() if entry.manifest.role == role
             )
+
+    def plugins_by_policy_kind(self, policy_kind: PolicyKind) -> tuple[PluginManifest, ...]:
+        """Return manifests for registered policy plugins matching policy_kind."""
+        with self._lock:
+            return tuple(
+                entry.manifest
+                for entry in self._plugins.values()
+                if entry.manifest.role == "policy" and entry.manifest.policy_kind == policy_kind
+            )
+
+    def active_policy(self, policy_kind: PolicyKind) -> PolicyPlugin | None:
+        """Return the most recently registered PolicyPlugin matching policy_kind."""
+        with self._lock:
+            matched = [
+                entry.plugin
+                for entry in self._plugins.values()
+                if entry.manifest.role == "policy"
+                and entry.manifest.policy_kind == policy_kind
+                and isinstance(entry.plugin, PolicyPlugin)
+            ]
+        return matched[-1] if matched else None
+
+    def list_tool_specs(
+        self,
+        *,
+        active_media_types: frozenset[str] | None = None,
+        phase: ToolPhase | None = None,
+    ) -> tuple[tuple[PluginManifest, ToolSpec], ...]:
+        """Return `(manifest, ToolSpec)` pairs across all registered agent-callable plugins."""
+        with self._lock:
+            entries = tuple(self._plugins.values())
+        projected: list[tuple[PluginManifest, ToolSpec]] = []
+        for entry in entries:
+            manifest = entry.manifest
+            if not manifest.tool_specs:
+                continue
+            if active_media_types and not any(
+                manifest.accepts_media_type(mt) for mt in active_media_types
+            ):
+                continue
+            for spec in manifest.tool_specs:
+                if phase is not None and phase not in spec.allowed_phases:
+                    continue
+                projected.append((manifest, spec))
+        return tuple(projected)
+
+    def invoke_tool(
+        self,
+        plugin_id: str,
+        tool_name: str,
+        arguments: Mapping[str, object],
+        context: AgentToolContext,
+        *,
+        tier: TriggerTier = "lazy_read_time",
+    ) -> tuple[bool, Mapping[str, object] | None, PluginExecutionResult]:
+        """Invoke a declared ToolSpec on any registered AgentToolPlugin under fault isolation."""
+        pid = nonempty_text(plugin_id, "plugin_id")
+        clean_tool = nonempty_text(tool_name, "tool_name")
+        with self._lock:
+            entry = self._plugins.get(pid)
+        if entry is None:
+            raise ValidationError(f"unknown plugin: {pid}")
+        if not isinstance(entry.plugin, AgentToolPlugin):
+            return (
+                False,
+                None,
+                PluginExecutionResult(
+                    plugin_id=pid,
+                    version=entry.manifest.version,
+                    tier=tier,
+                    ok=False,
+                    output=None,
+                    error_code="role_mismatch",
+                    error_detail="plugin does not implement AgentToolPlugin",
+                    breaker_state=entry.breaker.snapshot().state,
+                ),
+            )
+        if not any(spec.name == clean_tool for spec in entry.manifest.tool_specs):
+            return (
+                False,
+                None,
+                PluginExecutionResult(
+                    plugin_id=pid,
+                    version=entry.manifest.version,
+                    tier=tier,
+                    ok=False,
+                    output=None,
+                    error_code="unknown_tool",
+                    error_detail=f"plugin does not declare tool {clean_tool!r}",
+                    breaker_state=entry.breaker.snapshot().state,
+                ),
+            )
+        return entry.invoke_agent_tool(clean_tool, arguments, context, tier=tier)
 
     def get_plugin(self, plugin_id: str) -> RuntimePlugin | None:
         """Return the registered plugin instance for plugin_id, or None if absent."""

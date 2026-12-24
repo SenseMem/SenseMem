@@ -52,9 +52,15 @@ from sensemem.kernel.latent_cause import LatentCauseIndex
 from sensemem.kernel.lifecycle import Lifecycle
 from sensemem.kernel.memory_bridge import MemoryBridge
 from sensemem.kernel.plugin_runtime import PluginRuntime, run_wave_tasks
+from sensemem.kernel.policies import (
+    AdaptiveSpanCutterPolicyPlugin,
+    BLCICMRConsolidationPlugin,
+    PredicateTieredConflictPolicyPlugin,
+)
 from sensemem.kernel.runtime import Index, Storage, open_store
 from sensemem.kernel.salience_scheduler import SalienceBudgetScheduler
 from sensemem.kernel.settings import resolve_settings
+from sensemem.kernel.tool_projector import PluginToolProjector
 from sensemem.kernel.unified_recall import UnifiedRecall
 from sensemem.models.base import (
     EmbeddingBackend,
@@ -77,6 +83,8 @@ from sensemem.plugin_abi import (
     ClaimStatus,
     ClaimView,
     ClockReport,
+    ConflictPolicy,
+    ConsolidationPolicy,
     DeviceProfileConfig,
     EventSpan,
     EvidenceFlushReport,
@@ -85,12 +93,15 @@ from sensemem.plugin_abi import (
     PluginExecutionResult,
     PluginInput,
     PluginManifest,
+    PolicyKind,
+    PolicyPlugin,
     ReadPolicyPlugin,
     RecallHit,
     RetentionOutcome,
     RevocationReport,
     RuntimePlugin,
     SalienceSnapshot,
+    SpanCutterPolicy,
     StreamFrame,
     TriggerTier,
     json_ready_value,
@@ -297,26 +308,38 @@ class Memory:
             batch_window_ns=profile.batch_window_ns,
         )
         self._span_cutter = AdaptiveSpanCutter()
+        self._span_cutter_policy: SpanCutterPolicy = AdaptiveSpanCutterPolicyPlugin(
+            self._span_cutter
+        )
         self._plugin_runtime = PluginRuntime(
             store=self._store.evidence_axis,
             profile=profile,
         )
-        self._claim_graph = ClaimGraph(store=self._store.claim_graph)
+        self._conflict_policy_plugin = PredicateTieredConflictPolicyPlugin()
+        self._plugin_runtime.register_plugin(self._span_cutter_policy, replace=True)
+        self._plugin_runtime.register_plugin(self._conflict_policy_plugin, replace=True)
+        self._claim_graph = ClaimGraph(
+            store=self._store.claim_graph,
+            conflict_policy=self._conflict_policy_plugin,
+        )
         self._salience = SalienceBudgetScheduler(
             store=self._store.salience,
             rate_ms_per_s=profile.backfill_rate_ms_per_s,
             capacity_ms=profile.backfill_capacity_ms,
         )
-        self._latent_cause = (
-            LatentCauseIndex(
+        self._latent_cause: LatentCauseIndex | None = None
+        if (
+            self._settings.latent_cause_max_causes is not None
+            and self._backends.embedder is not None
+        ):
+            consolidation_plugin = BLCICMRConsolidationPlugin(
                 max_causes=self._settings.latent_cause_max_causes,
-                dimension=self._backends.embedding_dimension,
                 mode=self._settings.latent_cause_mode,
             )
-            if self._settings.latent_cause_max_causes is not None
-            and self._backends.embedder is not None
-            else None
-        )
+            self._plugin_runtime.register_plugin(consolidation_plugin, replace=True)
+            self._latent_cause = consolidation_plugin.create_index(
+                dimension=self._backends.embedding_dimension
+            )
         self._unified_recall = UnifiedRecall(
             evidence_axis=self._evidence_axis,
             claim_graph=self._claim_graph,
@@ -594,6 +617,24 @@ class Memory:
             self._salience.drop_plugin(pid)
             self._default_plugin_ids.discard(pid)
         manifest = self._plugin_runtime.register_plugin(plugin, replace=effective_replace)
+        if manifest.role == "policy":
+            if manifest.policy_kind == "span_cutter" and isinstance(plugin, SpanCutterPolicy):
+                self._span_cutter_policy = plugin
+            elif manifest.policy_kind == "conflict_resolution" and isinstance(
+                plugin, ConflictPolicy
+            ):
+                self._claim_graph.set_conflict_policy(plugin)
+            elif (
+                manifest.policy_kind == "consolidation"
+                and isinstance(plugin, ConsolidationPolicy)
+                and self._backends.embedder is not None
+            ):
+                new_index = plugin.create_index(dimension=self._backends.embedding_dimension)
+                if isinstance(new_index, LatentCauseIndex):
+                    self._latent_cause = new_index
+                    self._unified_recall._latent_cause = new_index
+                    self._bridge._latent_cause = new_index
+                    self._bridge._rebuild_latent_cause(self._store.embeddings.list_documents())
         if (
             enqueue_backfill
             and self._device_profile.backfill_rate_ms_per_s > 0.0
@@ -699,6 +740,19 @@ class Memory:
         """List manifests of all plugins currently registered on this instance."""
         self._lifecycle.require_open()
         return self._plugin_runtime.list_plugins()
+
+    def active_policy(self, policy_kind: PolicyKind) -> PolicyPlugin | None:
+        """Return the active PolicyPlugin for policy_kind, if registered."""
+        self._lifecycle.require_open()
+        return self._plugin_runtime.active_policy(policy_kind)
+
+    def tool_projector(self, *, progressive_disclosure_threshold: int = 12) -> PluginToolProjector:
+        """Return a PluginToolProjector over this instance's PluginRuntime."""
+        self._lifecycle.require_open()
+        return PluginToolProjector(
+            self._plugin_runtime,
+            progressive_disclosure_threshold=progressive_disclosure_threshold,
+        )
 
     def plugin_breaker(self, plugin_id: str) -> BreakerSnapshot | None:
         """Return persisted CircuitBreaker telemetry for one plugin."""
@@ -1370,10 +1424,12 @@ class Memory:
                         ):
                             sig = max(0.0, float(res.output.surprise_signal))
                             max_surprise = sig if max_surprise is None else max(max_surprise, sig)
-            if max_surprise is not None and self._span_cutter.is_gyro_shaking(frame.stream_id):
+            if max_surprise is not None and self._span_cutter_policy.is_gyro_shaking(
+                frame.stream_id
+            ):
                 max_surprise = None
             if self._settings.auto_span_segmentation:
-                cut = self._span_cutter.observe(frame, surprise_signal=max_surprise)
+                cut = self._span_cutter_policy.observe(frame, surprise_signal=max_surprise)
         if cut is not None:
             self.seal_evidence_span(
                 frame.stream_id,

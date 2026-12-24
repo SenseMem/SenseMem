@@ -43,14 +43,26 @@ from sensemem.models.minicpm_o5_realtime import (
     ToolCallDoneEvent,
     UnitMetricsEvent,
 )
-from sensemem.plugin_abi import AssociativeQuery, ClaimDraft, ClaimView, EventSpan, StreamFrame
+from sensemem.plugin_abi import (
+    AgentToolContext,
+    AssociativeQuery,
+    ClaimDraft,
+    ClaimView,
+    EventSpan,
+    KVPagingPolicy,
+    PluginManifest,
+    ProactiveGatePolicy,
+    StreamFrame,
+    ToolPhase,
+    ToolSpec,
+)
 from sensemem.prompts.duplex import (
     DEFAULT_DUPLEX_MEMORY_INSTRUCTIONS,
     format_contradiction_event,
     format_kv_eviction_digest,
     format_proactive_memory_event,
 )
-from sensemem.tools import RegisteredTool, Tool, ToolCall, ToolRegistry, ToolResult
+from sensemem.tools import RegisteredTool, Tool, ToolCall, ToolDefinition, ToolRegistry, ToolResult
 from sensemem.types import CapabilityKind, MemoryCategory, Modality
 
 DuplexPhase: TypeAlias = Literal["idle", "connecting", "listening", "speaking", "closing", "closed"]
@@ -191,6 +203,8 @@ class DuplexSessionConfig:
     ledger_max_units: int = 4_096
     retention_budget_bytes: int | None = None
     record_assistant_channels: bool = True
+    progressive_disclosure_threshold: int = 12
+    defer_mutating_while_speaking: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "stream_id", nonempty_text(self.stream_id, "stream_id"))
@@ -420,11 +434,13 @@ class KVWindowTracker:
         max_tokens: int,
         low_tokens: int,
         system_prompt_tokens: int = 0,
+        paging_policy: KVPagingPolicy | None = None,
     ) -> None:
         self._max_tokens = positive_int(max_tokens, "max_tokens")
         if not 0 < low_tokens < max_tokens:
             raise ValidationError("low_tokens must satisfy 0 < low_tokens < max_tokens")
         self._low_tokens = low_tokens
+        self._paging_policy = paging_policy
         self._lock = threading.Lock()
         self._active_units: deque[tuple[int, int]] = deque()
         self._system_tokens = non_negative_int(system_prompt_tokens, "system_prompt_tokens")
@@ -463,15 +479,31 @@ class KVWindowTracker:
             return None
         before = self._total_tokens
         evicted: list[int] = []
-        while self._active_units and self._total_tokens > self._low_tokens:
-            unit_idx, unit_tok = self._active_units.popleft()
-            self._total_tokens = max(self._system_tokens, self._total_tokens - unit_tok)
-            evicted.append(unit_idx)
+        if self._paging_policy is not None:
+            scored = [(uid, tok, 0.0) for uid, tok in self._active_units]
+            chosen = set(
+                self._paging_policy.select_evictions(
+                    scored, total_tokens=self._total_tokens, low_tokens=self._low_tokens
+                )
+            )
+            kept: deque[tuple[int, int]] = deque()
+            for unit_idx, unit_tok in self._active_units:
+                if unit_idx in chosen:
+                    evicted.append(unit_idx)
+                    self._total_tokens = max(self._system_tokens, self._total_tokens - unit_tok)
+                else:
+                    kept.append((unit_idx, unit_tok))
+            self._active_units = kept
+        else:
+            while self._active_units and self._total_tokens > self._low_tokens:
+                unit_idx, unit_tok = self._active_units.popleft()
+                self._total_tokens = max(self._system_tokens, self._total_tokens - unit_tok)
+                evicted.append(unit_idx)
         if not evicted:
             return None
         return KVEvictionEvent(
-            evicted_unit_start=evicted[0],
-            evicted_unit_end=evicted[-1],
+            evicted_unit_start=min(evicted),
+            evicted_unit_end=max(evicted),
             evicted_units=tuple(evicted),
             tokens_before=before,
             tokens_after=self._total_tokens,
@@ -488,11 +520,13 @@ class ProactiveEventGate:
         speaking_threshold: float = 0.80,
         cooldown_units: int = 2,
         max_seen_keys: int = _MAX_SEEN_KEYS,
+        gate_policy: ProactiveGatePolicy | None = None,
     ) -> None:
         self._listening_threshold = unit_interval(listening_threshold, "listening_threshold")
         self._speaking_threshold = unit_interval(speaking_threshold, "speaking_threshold")
         self._cooldown_units = non_negative_int(cooldown_units, "cooldown_units")
         self._max_seen_keys = positive_int(max_seen_keys, "max_seen_keys")
+        self._gate_policy = gate_policy
         self._seen_keys: OrderedDict[str, None] = OrderedDict()
         self._last_sent_unit: int | None = None
 
@@ -506,6 +540,16 @@ class ProactiveEventGate:
         bypass_cooldown: bool = False,
         defer_when_speaking: bool = True,
     ) -> ProactiveEventDecision:
+        if self._gate_policy is not None:
+            allowed, reason, deferred = self._gate_policy.evaluate(
+                phase=phase,
+                salience=salience,
+                unit_index=unit_index,
+                dedup_key=dedup_key,
+                bypass_cooldown=bypass_cooldown,
+                defer_when_speaking=defer_when_speaking,
+            )
+            return ProactiveEventDecision(allowed, reason, deferred=deferred)
         score = non_negative_finite(salience, "salience")
         if phase in {"idle", "connecting", "closing", "closed"}:
             return ProactiveEventDecision(False, "session_not_active")
@@ -1011,6 +1055,65 @@ def _format_tool_result(result: ToolResult) -> str:
     )
 
 
+class CoreMemoryToolPlugin:
+    """Wraps the core duplex ToolRegistry as a unified AgentToolPlugin."""
+
+    PLUGIN_ID = "sensemem.core.duplex_memory"
+
+    def __init__(self, registry: ToolRegistry) -> None:
+        self._registry = registry
+        specs: list[ToolSpec] = []
+        mutating_names = frozenset({"sensemem_remember", "sensemem_correct_claim"})
+        for definition in registry.definitions:
+            specs.append(
+                ToolSpec(
+                    name=definition.name,
+                    description=definition.description,
+                    input_schema=definition.input_schema,
+                    mutates_state=definition.name in mutating_names,
+                    cost_units=1.0,
+                )
+            )
+        self._manifest = PluginManifest(
+            plugin_id=self.PLUGIN_ID,
+            version="1.0.0",
+            capabilities=frozenset({"memory.core_tools"}),
+            accepted_media_types=frozenset({"*/*"}),
+            trigger_tiers=frozenset({"lazy_read_time"}),
+            isolation="inline",
+            timeout_ms=30_000,
+            max_concurrency=8,
+            role="agent_tool",
+            tool_specs=tuple(specs),
+        )
+
+    @property
+    def manifest(self) -> PluginManifest:
+        return self._manifest
+
+    def invoke_tool(
+        self,
+        tool_name: str,
+        arguments: Mapping[str, object],
+        context: AgentToolContext,
+    ) -> Mapping[str, object]:
+        del context
+        result = self._registry.execute(
+            ToolCall(
+                id=f"core_{time.monotonic_ns()}",
+                name=tool_name,
+                arguments=dict(arguments),
+            )
+        )
+        if result.error is not None:
+            raise ValidationError(f"{result.error.code}: {result.error.message}")
+        raw_out = result.document()["output"]
+        return dict(raw_out) if isinstance(raw_out, Mapping) else {}
+
+    def close(self) -> None:
+        pass
+
+
 class DuplexMemorySession:
     """Coordinates live AV streaming, SenseMem persistence, and async non-spoken tool calls."""
 
@@ -1032,6 +1135,15 @@ class DuplexMemorySession:
             self._config.stream_id, max_units=self._config.ledger_max_units
         )
         self._tools = build_duplex_memory_tools(memory, self._ledger, extra_tools=extra_tools)
+        self._core_tool_plugin = CoreMemoryToolPlugin(self._tools)
+        memory.register_plugin(self._core_tool_plugin, replace=True)
+        self._projector = memory.tool_projector(
+            progressive_disclosure_threshold=self._config.progressive_disclosure_threshold
+        )
+        kv_policy_raw = memory.active_policy("kv_paging")
+        kv_policy = kv_policy_raw if isinstance(kv_policy_raw, KVPagingPolicy) else None
+        gate_policy_raw = memory.active_policy("proactive_gate")
+        gate_policy = gate_policy_raw if isinstance(gate_policy_raw, ProactiveGatePolicy) else None
         system_tokens = (
             self._config.kv_system_prompt_tokens
             if self._config.kv_system_prompt_tokens > 0
@@ -1041,12 +1153,14 @@ class DuplexMemorySession:
             max_tokens=self._config.kv_context_max_tokens,
             low_tokens=self._config.kv_context_low_tokens,
             system_prompt_tokens=system_tokens,
+            paging_policy=kv_policy,
         )
         self._event_gate = ProactiveEventGate(
             listening_threshold=self._config.proactive_listening_threshold,
             speaking_threshold=self._config.proactive_speaking_threshold,
             cooldown_units=self._config.proactive_cooldown_units,
             max_seen_keys=self._config.proactive_max_seen_keys,
+            gate_policy=gate_policy,
         )
         self._on_event = on_event
         self._on_error = on_error
@@ -1063,6 +1177,7 @@ class DuplexMemorySession:
         self._spoken_buffer: list[str] = []
         self._think_buffer: list[str] = []
         self._deferred_events: list[_PendingProactiveEvent] = []
+        self._deferred_tool_calls: list[ToolCallDoneEvent] = []
         self._tool_latencies_ms: deque[float] = deque(maxlen=_MAX_LATENCY_SAMPLES)
         self._seen_contested_claims: set[str] = set()
         self._contested_epoch_watermark: int = 0
@@ -1119,7 +1234,21 @@ class DuplexMemorySession:
             raise ValidationError(f"cannot start session in phase {self._phase!r}")
         self._phase = "connecting"
         try:
-            created = await self._transport.connect(tools=self._tools.definitions)
+            projected_defs = tuple(
+                ToolDefinition(
+                    name=str(item["name"]),
+                    description=str(item.get("description") or item["name"]),
+                    input_schema=(
+                        {str(k): v for k, v in raw_params.items()}
+                        if isinstance((raw_params := item.get("parameters")), Mapping)
+                        else {"type": "object"}
+                    ),
+                    output_schema={"type": "object"},
+                    capability_kind=CapabilityKind.CUSTOM,
+                )
+                for item in self._projector.project_definitions()
+            )
+            created = await self._transport.connect(tools=projected_defs)
         except BaseException:
             self._phase = "closed"
             raise
@@ -1629,6 +1758,7 @@ class DuplexMemorySession:
                 asyncio.to_thread(self._record_assistant_text, _ASSISTANT_SPOKEN_CHANNEL_ID, text)
             )
         await self._flush_deferred_events()
+        await self._flush_deferred_tools()
         self._spawn_bg(self._run_idle_backfill())
 
     def _handle_think_event(self, event: ThinkBeginEvent | ThinkDeltaEvent | ThinkEndEvent) -> None:
@@ -1650,7 +1780,27 @@ class DuplexMemorySession:
                 asyncio.to_thread(self._record_assistant_text, _ASSISTANT_THINK_CHANNEL_ID, text)
             )
 
-    async def _execute_tool_async(self, event: ToolCallDoneEvent) -> None:
+    async def _flush_deferred_tools(self) -> None:
+        if self._phase != "listening" or not self._deferred_tool_calls:
+            return
+        queued = list(self._deferred_tool_calls)
+        self._deferred_tool_calls.clear()
+        for event in queued:
+            await self._execute_tool_async(event, bypass_phase_gate=True)
+
+    def _should_defer_tool(self, tool_name: str) -> bool:
+        if self._phase != "speaking":
+            return False
+        binding = self._projector.resolve_binding(tool_name)
+        if binding is None:
+            return False
+        if "speaking" not in binding.spec.allowed_phases:
+            return True
+        return self._config.defer_mutating_while_speaking and binding.spec.mutates_state
+
+    async def _execute_tool_async(
+        self, event: ToolCallDoneEvent, *, bypass_phase_gate: bool = False
+    ) -> None:
         t0 = time.monotonic()
         if event.error_code is not None or event.error_message is not None:
             self._tool_calls_failed += 1
@@ -1659,6 +1809,19 @@ class DuplexMemorySession:
                 event.error_code or "parse_error",
                 event.error_message or "tool call parse failed",
             )
+            return
+        if not bypass_phase_gate and self._should_defer_tool(event.name):
+            self._deferred_tool_calls.append(event)
+            ack = json.dumps(
+                {
+                    "status": "deferred",
+                    "reason": "queued_for_listening",
+                    "tool": event.name,
+                },
+                ensure_ascii=False,
+            )
+            with suppress(SenseMemError):
+                await self._transport.send_tool_result(event.tool_call_id, ack)
             return
         async with self._tool_semaphore:
             self._kv_tracker.add_text_tokens(event.arguments_raw)
@@ -1674,14 +1837,18 @@ class DuplexMemorySession:
                     event.tool_call_id, "invalid_arguments", "tool arguments must be an object"
                 )
                 return
-            call = ToolCall(
-                id=event.tool_call_id,
-                name=event.name,
-                arguments={str(key): value for key, value in parsed.items()},
+            args = {str(key): value for key, value in parsed.items()}
+            tool_phase: ToolPhase = "speaking" if self._phase == "speaking" else "listening"
+            context = AgentToolContext(
+                memory=self._memory,
+                stream_id=self._config.stream_id,
+                active_unit_index=self._last_unit_index,
+                span_lookup=self._ledger.get_span_meta,
+                phase=tool_phase,
             )
             try:
-                result = await asyncio.wait_for(
-                    asyncio.to_thread(self._tools.execute, call),
+                ok, payload = await asyncio.wait_for(
+                    asyncio.to_thread(self._projector.execute_tool, event.name, args, context),
                     timeout=self._config.tool_timeout_s,
                 )
             except TimeoutError:
@@ -1695,11 +1862,11 @@ class DuplexMemorySession:
                 await self._send_tool_error(event.tool_call_id, "execution_failed", str(exc))
                 return
             self._tool_latencies_ms.append((time.monotonic() - t0) * 1000.0)
-            if result.error is not None:
-                self._tool_calls_failed += 1
-            else:
+            if ok:
                 self._tool_calls_completed += 1
-            content = _format_tool_result(result)
+            else:
+                self._tool_calls_failed += 1
+            content = json.dumps(payload, ensure_ascii=False, allow_nan=False)
             eviction = self._kv_tracker.add_text_tokens(content)
             if eviction is not None:
                 self._spawn_bg(self._handle_kv_eviction(eviction))

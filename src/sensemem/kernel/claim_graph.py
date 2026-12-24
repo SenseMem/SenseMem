@@ -9,7 +9,7 @@ import sqlite3
 import threading
 import time
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
 from sensemem._validation import non_negative_int, nonempty_text, optional_text
@@ -27,6 +27,7 @@ from sensemem.plugin_abi import (
     ClaimDraft,
     ClaimStatus,
     ClaimView,
+    ConflictPolicy,
     ConflictPolicyTier,
     RecallHit,
     ReduceStats,
@@ -283,11 +284,12 @@ def _mark_arrival_superseded_evolvable(
     pending: Sequence[PendingClaim],
     pending_obj_keys: Mapping[str, str],
     existing_active_by_key: Mapping[tuple[str, str], Sequence[ClaimView]],
+    classifier: Callable[[str, str], ConflictPolicyTier] = classify_conflict_policy,
 ) -> tuple[list[PendingClaim], list[str]]:
     updated: list[PendingClaim] = []
     arrival_retracted_ids: list[str] = []
     for item in pending:
-        if classify_conflict_policy(item.kind, item.predicate) == "evolvable_single":
+        if classifier(item.kind, item.predicate) == "evolvable_single":
             existing_active = existing_active_by_key.get((item.subject_id, item.predicate), ())
             if _is_superseded_by_existing(
                 item=item,
@@ -312,13 +314,11 @@ def _find_superseded_evolvable_claims(
     pending: Sequence[PendingClaim],
     pending_obj_keys: Mapping[str, str],
     existing_active_by_key: Mapping[tuple[str, str], Sequence[ClaimView]],
+    classifier: Callable[[str, str], ConflictPolicyTier] = classify_conflict_policy,
 ) -> tuple[dict[str, ClaimView], set[str]]:
     by_key: dict[tuple[str, str], list[PendingClaim]] = {}
     for item in pending:
-        if (
-            item.status == "active"
-            and classify_conflict_policy(item.kind, item.predicate) == "evolvable_single"
-        ):
+        if item.status == "active" and classifier(item.kind, item.predicate) == "evolvable_single":
             by_key.setdefault((item.subject_id, item.predicate), []).append(item)
 
     superseded_existing: dict[str, ClaimView] = {}
@@ -703,8 +703,14 @@ def _score_span_profile(
 class ClaimGraph:
     """Append-only bitemporal claim graph with deterministic local reduction and 4-axis recall."""
 
-    def __init__(self, store: ClaimGraphStore) -> None:
+    def __init__(
+        self,
+        store: ClaimGraphStore,
+        *,
+        conflict_policy: ConflictPolicy | None = None,
+    ) -> None:
         self._store = store
+        self._conflict_policy: ConflictPolicy | None = conflict_policy
         self._lock = threading.RLock()
         self._identity_epoch: int = -1
         self._identity_edges: dict[str, tuple[str, str]] = {}
@@ -1281,11 +1287,13 @@ class ClaimGraph:
             pending=pending,
             pending_obj_keys=pending_obj_keys,
             existing_active_by_key=existing_active_by_key,
+            classifier=self._classify,
         )
         superseded_existing, superseded_pending_ids = _find_superseded_evolvable_claims(
             pending=pending,
             pending_obj_keys=pending_obj_keys,
             existing_active_by_key=existing_active_by_key,
+            classifier=self._classify,
         )
         inserted = self._store.insert_claims(
             pending, edges=edges, reason=reason, epoch=epoch, connection=conn
@@ -1595,14 +1603,26 @@ class ClaimGraph:
             epoch=epoch,
         )
 
+    def set_conflict_policy(self, policy: ConflictPolicy | None) -> None:
+        """Install or clear a pluggable ConflictPolicy classifier."""
+        with self._lock:
+            self._conflict_policy = policy
+
+    def _classify(self, kind: str, predicate: str) -> ConflictPolicyTier:
+        policy = self._conflict_policy
+        if policy is not None:
+            return policy.classify(kind, predicate)
+        return classify_conflict_policy(kind, predicate)
+
     @staticmethod
     def _reduce_single_key(
         key: tuple[str, str],
         claims_for_key: Sequence[ClaimView],
         *,
         epoch: int,
+        classifier: Callable[[str, str], ConflictPolicyTier] = classify_conflict_policy,
     ) -> StoredClaimView:
-        tiers = {classify_conflict_policy(claim.kind, key[1]) for claim in claims_for_key}
+        tiers = {classifier(claim.kind, key[1]) for claim in claims_for_key}
         if "conservative_identity" in tiers:
             tier: ConflictPolicyTier = "conservative_identity"
         elif "evolvable_single" in tiers:
@@ -1653,7 +1673,10 @@ class ClaimGraph:
         grouped: dict[tuple[str, str], list[ClaimView]] = {}
         for claim in fetched:
             grouped.setdefault((claim.subject_id, claim.predicate), []).append(claim)
-        views = [self._reduce_single_key(key, grouped[key], epoch=epoch) for key in sorted(grouped)]
+        views = [
+            self._reduce_single_key(key, grouped[key], epoch=epoch, classifier=self._classify)
+            for key in sorted(grouped)
+        ]
         self._store.upsert_claim_views(views, connection=conn)
         return len(views), len(fetched)
 
