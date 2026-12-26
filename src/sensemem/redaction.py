@@ -9,38 +9,50 @@ from urllib.parse import urlparse
 
 REDACTED_PERSON = "[person_redacted]"
 
-BIOMETRIC_FIELD_KEYS: frozenset[str] = frozenset(
+BIOMETRIC_VECTOR_KEYS: frozenset[str] = frozenset(
+    {
+        "descriptor",
+        "embedding",
+        "face_embedding",
+        "face_vector",
+        "speaker_embedding",
+        "voice_embedding",
+        "voice_vector",
+    }
+)
+
+# Spatial/DoA geometry and acoustic prosody are preserved even under opt-in redaction.
+SPATIAL_PROSODIC_FIELD_KEYS: frozenset[str] = frozenset(
     {
         "azimuth_deg",
         "bbox",
         "bounding_box",
-        "descriptor",
-        "display_name",
-        "embedding",
-        "entity_id",
         "f0_hz",
-        "face_cluster_id",
-        "face_embedding",
-        "face_id",
-        "face_vector",
-        "identity_id",
-        "label",
         "landmarks",
         "mouth_activity",
+        "pitch",
+        "pitch_hz",
+        "visual_azimuth_deg",
+    }
+)
+
+BIOMETRIC_FIELD_KEYS: frozenset[str] = frozenset(
+    {
+        *BIOMETRIC_VECTOR_KEYS,
+        "display_name",
+        "entity_id",
+        "face_cluster_id",
+        "face_id",
+        "identity_id",
+        "label",
         "name",
         "person_id",
         "person_name",
-        "pitch",
-        "pitch_hz",
-        "speaker_embedding",
         "speaker_id",
         "speaker_name",
         "track_id",
-        "visual_azimuth_deg",
         "voice_cluster_id",
-        "voice_embedding",
         "voice_id",
-        "voice_vector",
     }
 )
 

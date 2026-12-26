@@ -7,9 +7,11 @@ from sensemem.builtin_plugins import (
     AGENTIC_IDENTITY_PLUGIN_ID,
     DOA_PLUGIN_ID,
     AdaptiveSpanCutterPolicyPlugin,
+    AffectiveProsodyPlugin,
     AgenticIdentityPlugin,
     ASRPlugin,
     BLCICMRConsolidationPlugin,
+    ContactSheetPlugin,
     DoAPlugin,
     FacePlugin,
     GroundingPlugin,
@@ -46,9 +48,21 @@ from sensemem.exceptions import (
     StorageError,
     ValidationError,
 )
+from sensemem.gwcc import GWCCConfig, GWCCResult, gwcc_ask
 from sensemem.infrastructure.local.gazetteer import OfflineGazetteer
 from sensemem.infrastructure.local.source_metadata import GazetteerEnricher
 from sensemem.kernel.answer_evidence import EvidenceGeneration
+from sensemem.kernel.context_compiler import CompilerCandidate, OmniContextCompiler
+from sensemem.kernel.context_ir import (
+    AffectiveArcAtom,
+    ClaimAtom,
+    CompiledContext,
+    ConsumerCapabilities,
+    ContextFrame,
+    IdentityAtom,
+    MediaAtom,
+    SpatialDoAAtom,
+)
 from sensemem.kernel.tool_projector import PluginToolProjector
 from sensemem.kernel.unified_recall import RecallTelemetry
 from sensemem.memory import Memory
@@ -197,8 +211,23 @@ from sensemem.records import (
     VisualRetrievalMatch,
     ZoomResult,
 )
+from sensemem.serving import (
+    RealtimeProtocol,
+    WireDialect,
+    compile_to_cascade_prompt,
+    compile_to_mcp_result,
+    compile_to_openai_messages,
+    compile_to_realtime_payload,
+    extract_multimodal_uuids,
+)
 from sensemem.settings import MemorySettings
-from sensemem.spatial import ObservationContext, RetrievalScope, SpatialContext
+from sensemem.spatial import (
+    ObservationContext,
+    RetrievalScope,
+    SpatialContext,
+    allocentric_to_egocentric,
+    egocentric_to_allocentric,
+)
 from sensemem.tools import (
     RegisteredTool,
     Tool,
@@ -232,6 +261,8 @@ __all__ = [
     "ASRPlugin",
     "AbstentionReason",
     "AdaptiveSpanCutterPolicyPlugin",
+    "AffectiveArcAtom",
+    "AffectiveProsodyPlugin",
     "AgentBackend",
     "AgentResult",
     "AgentRunner",
@@ -257,20 +288,26 @@ __all__ = [
     "CapabilityKind",
     "ChannelSlice",
     "Claim",
+    "ClaimAtom",
     "ClaimDraft",
     "ClaimStatus",
     "ClaimView",
     "ClockReport",
     "CompactionReport",
+    "CompiledContext",
+    "CompilerCandidate",
     "ConflictPolicy",
     "ConflictPolicyTier",
     "ConsolidationHit",
     "ConsolidationIndex",
     "ConsolidationPolicy",
     "ConsolidationResult",
+    "ConsumerCapabilities",
+    "ContactSheetPlugin",
     "ContentAtom",
     "ContentInput",
     "ContentPart",
+    "ContextFrame",
     "DerivedView",
     "DeviceProfile",
     "DeviceProfileConfig",
@@ -307,6 +344,8 @@ __all__ = [
     "FacePlugin",
     "FunASRRecipe",
     "FunASRTranscriber",
+    "GWCCConfig",
+    "GWCCResult",
     "GazetteerEnricher",
     "GenerationBackend",
     "GenerationBackendPlugin",
@@ -315,6 +354,7 @@ __all__ = [
     "GenerationRouter",
     "GenerationRoutingBackend",
     "GroundingPlugin",
+    "IdentityAtom",
     "IdentityMatch",
     "IndexQuantization",
     "IndexUnavailableError",
@@ -324,6 +364,7 @@ __all__ = [
     "MCPCapabilityDiscovery",
     "MCPPluginAdapter",
     "MCPToolDescriptor",
+    "MediaAtom",
     "MediaSelectionBackend",
     "Memory",
     "MemoryCapabilities",
@@ -344,6 +385,7 @@ __all__ = [
     "OCRPlugin",
     "ObservationContext",
     "OfflineGazetteer",
+    "OmniContextCompiler",
     "OmniPlugin",
     "OpenAIAgent",
     "OpenAICompletion",
@@ -372,6 +414,7 @@ __all__ = [
     "ReadContext",
     "ReadPolicyPlugin",
     "ReadProposal",
+    "RealtimeProtocol",
     "RecallHit",
     "RecallPlanningBackend",
     "RecallTelemetry",
@@ -402,6 +445,7 @@ __all__ = [
     "SpanCutterPolicy",
     "SpatialAnchor",
     "SpatialContext",
+    "SpatialDoAAtom",
     "SpeakerEmbedding",
     "SpeakerName",
     "SpeculativeRecallSnapshot",
@@ -432,10 +476,19 @@ __all__ = [
     "VisualRetrievalMatch",
     "VisualSurprisePlugin",
     "VoiceprintPlugin",
+    "WireDialect",
     "ZoomResolution",
     "ZoomResult",
+    "allocentric_to_egocentric",
     "build_memory_composition",
+    "compile_to_cascade_prompt",
+    "compile_to_mcp_result",
+    "compile_to_openai_messages",
+    "compile_to_realtime_payload",
     "default_builtin_plugins",
+    "egocentric_to_allocentric",
+    "extract_multimodal_uuids",
+    "gwcc_ask",
     "operate_over_hits",
     "validate_plugin_output",
 ]

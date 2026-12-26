@@ -91,6 +91,7 @@ SHARED_OPERATIONS: dict[str, tuple[str | None, str | None]] = {
     "associative_recall": ("associativeRecall", "associative_recall"),
     "search_context": ("searchContext", "search_context"),
     "ask_context": ("askContext", "ask_context"),
+    "compile_context": ("compileContext", None),
     "list_plugins": ("listPlugins", "list_plugins"),
     "plugin_breaker": ("pluginBreaker", None),
     "run_plugin_on_span": ("runPluginOnSpan", None),
@@ -100,14 +101,18 @@ MCP_TRANSPORT_TOOLS: frozenset[str] = frozenset({"capture"})
 # Operations no transport exposes, each with the reason.
 UNEXPOSED_OPERATIONS: dict[str, str] = {
     "active_policy": "Returns an in-process PolicyPlugin instance outside network serialization",
+    "append_claims": "Direct claim drafting is an in-process kernel helper; plugins emit claims via ClaimGraph",
     "backpressure_stats": "Stream backpressure counters reflect host-local EvidenceAxis queues",
     "claim_views_for_key": "Internal key-level ClaimView history lookup; use query_claims over transports",
     "configure_channel_backpressure": "Per-channel backpressure configuration alters in-process ingestion policy",
     "discover_mcp_plugins": "MCP capability discovery instantiates local plugin callables on the in-process host",
     "attach_mcp_discovery": "attaching live MCP capability discovery registers local plugin callables on the in-process host",
     "get_claims_by_ids": "Batch internal primary-key lookup used by in-process tool plugins",
+    "inspect_raw": "Returns local AssetRef paths to raw evidence bytes; use read_asset over transports",
+    "query_bitemporal": "Bitemporal claim projection stays on the in-process Python SDK; use query_claims over transports",
     "register_plugin": "OmniPlugin code registration grants host callables outside fixed transports",
     "register_read_policy": "ReadPolicyPlugin code registration grants host callables outside fixed transports",
+    "scan_timeline": "Read-only timeline window scan stays on the in-process Python SDK",
     "tool_projector": "Returns an in-process PluginToolProjector handle outside network serialization",
     "unregister_plugin": "OmniPlugin removal stays on the in-process host",
     "run_plugin": "direct OmniPlugin invocation stays on the in-process host",
@@ -145,6 +150,7 @@ REST_REQUEST_MODELS: dict[str, type[BaseModel]] = {
     "associativeRecall": schemas.AssociativeQueryRequest,
     "searchContext": schemas.ContextSearchRequest,
     "askContext": schemas.ContextAskRequest,
+    "compileContext": schemas.ContextCompileRequest,
     "runPluginOnSpan": schemas.RunPluginOnSpanRequest,
 }
 _FLATTENED_QUERY_OPS = frozenset({"associative_recall", "search_context", "ask_context"})
@@ -259,6 +265,8 @@ def test_transport_fields_name_sdk_arguments(operation: str) -> None:
         allowed = set(schemas.StreamFrameRequest.model_fields)
     elif operation == "associative_recall":
         allowed = set(schemas.AssociativeQueryRequest.model_fields)
+    elif operation == "compile_context":
+        allowed = set(schemas.ContextCompileRequest.model_fields)
 
     if operation_id is not None:
         assert _rest_fields(operation_id) <= allowed, operation

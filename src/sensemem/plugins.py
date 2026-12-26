@@ -428,6 +428,8 @@ class VisionCaptionPlugin:
             timeout_ms=60_000,
             max_concurrency=2,
             produces_predicates=frozenset({"visual_description"}),
+            produced_media_types=frozenset({"text/plain"}),
+            fidelity_loss_rank=3,
         )
 
     @property

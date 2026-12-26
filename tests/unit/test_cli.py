@@ -147,6 +147,7 @@ def _run(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, object, l
 # so a gap needs an entry here and a row in docs/api/cli.md rather than disappearing silently.
 # silence. Everything else must be a command.
 UNEXPOSED_OPERATIONS: dict[str, str] = {
+    "append_claims": "direct claim drafting is an in-process kernel helper; use `claims` for CLI queries",
     "ask_stream": (
         "incremental delivery cannot survive one stable JSON document per invocation; `ask` "
         "returns the same answer"
@@ -158,9 +159,12 @@ UNEXPOSED_OPERATIONS: dict[str, str] = {
     "discover_mcp_plugins": "MCP capability discovery instantiates local plugin callables in the owning process",
     "attach_mcp_discovery": "attaching live MCP capability discovery registers local plugin callables in the owning process",
     "get_claims_by_ids": "batch internal primary-key lookup used by in-process tool plugins",
+    "inspect_raw": "returns local AssetRef paths to raw evidence bytes outside single-shot CLI JSON",
+    "query_bitemporal": "bitemporal claim projection stays on the in-process Python SDK; use `claims` for CLI queries",
     "read_asset": "returns retained media bytes rather than the descriptor JSON printed by commands",
     "register_plugin": "OmniPlugin code registration grants host callables outside a single CLI invocation",
     "register_read_policy": "ReadPolicyPlugin code registration grants host callables outside a single CLI invocation",
+    "scan_timeline": "read-only timeline window scan stays on the in-process Python SDK",
     "tool_projector": "returns an in-process PluginToolProjector handle outside CLI serialization",
     "unregister_plugin": "OmniPlugin removal stays in the owning Python process",
     "run_plugin": "direct ad-hoc OmniPlugin invocation takes Python objects rather than stored span IDs",

@@ -621,7 +621,7 @@ class EvidenceAxis:
                     item.mono_start_ns,
                     item.mono_end_ns,
                     item.wall_corrected,
-                    item.wall_corrected,
+                    item.wall_corrected + max(0, item.mono_end_ns - item.mono_start_ns),
                 )
                 for item, blob_id in zip(items, blob_ids, strict=True)
             ]
@@ -634,7 +634,7 @@ class EvidenceAxis:
                 mono_start_ns=item.mono_start_ns,
                 mono_end_ns=item.mono_end_ns,
                 wall_start_ns=item.wall_corrected,
-                wall_end_ns=item.wall_corrected,
+                wall_end_ns=item.wall_corrected + max(0, item.mono_end_ns - item.mono_start_ns),
             )
             for item, blob_id in zip(items, blob_ids, strict=True)
         )
@@ -659,7 +659,7 @@ class EvidenceAxis:
             created_at_ns=item.wall_corrected,
         )
         record_sb = getattr(self._store, "record_stream_blobs", None)
-        if callable(record_sb):
+        if record_sb is not None:
             record_sb(
                 [
                     (
@@ -670,7 +670,7 @@ class EvidenceAxis:
                         item.mono_start_ns,
                         item.mono_end_ns,
                         item.wall_corrected,
-                        item.wall_corrected,
+                        item.wall_corrected + max(0, item.mono_end_ns - item.mono_start_ns),
                     )
                 ]
             )
@@ -681,7 +681,7 @@ class EvidenceAxis:
             mono_start_ns=item.mono_start_ns,
             mono_end_ns=item.mono_end_ns,
             wall_start_ns=item.wall_corrected,
-            wall_end_ns=item.wall_corrected,
+            wall_end_ns=item.wall_corrected + max(0, item.mono_end_ns - item.mono_start_ns),
         )
 
     def _write_chunk_batch(self, items: Sequence[_WalChunkItem]) -> None:
@@ -1342,6 +1342,51 @@ class EvidenceAxis:
             merged_rollup["asset_paths"] = combined_paths
             result[cid] = replace(sl, rollup=merged_rollup)
 
+    def _load_window_blobs_merged(
+        self, sid: str, mono_start_ns: int, mono_end_ns: int
+    ) -> list[SpanBlobLink]:
+        sealed_blob_rows = self._store.load_blobs_for_window(sid, mono_start_ns, mono_end_ns)
+        merged_links: dict[tuple[str, str, int], SpanBlobLink] = {
+            (link.blob_id, link.channel_id, link.mono_start_ns): link for link in sealed_blob_rows
+        }
+        load_sb = getattr(self._store, "load_stream_blobs", None)
+        if callable(load_sb):
+            for bid, ch_id, mtype, m_s, m_e, w_s, w_e in load_sb(sid, mono_start_ns, mono_end_ns):
+                merged_links.setdefault(
+                    (bid, ch_id, m_s),
+                    SpanBlobLink(
+                        blob_id=bid,
+                        channel_id=ch_id,
+                        media_type=mtype,
+                        mono_start_ns=m_s,
+                        mono_end_ns=m_e,
+                        wall_start_ns=w_s,
+                        wall_end_ns=w_e,
+                        span_id="",
+                    ),
+                )
+        with self._wal_cond:
+            pending_refs = list(self._pending_blobs.get(sid, ()))
+        for ref in pending_refs:
+            if ref.mono_end_ns >= mono_start_ns and ref.mono_start_ns <= mono_end_ns:
+                merged_links.setdefault(
+                    (ref.blob_id, ref.channel_id, ref.mono_start_ns),
+                    SpanBlobLink(
+                        blob_id=ref.blob_id,
+                        channel_id=ref.channel_id,
+                        media_type=ref.media_type,
+                        mono_start_ns=ref.mono_start_ns,
+                        mono_end_ns=ref.mono_end_ns,
+                        wall_start_ns=ref.wall_start_ns,
+                        wall_end_ns=ref.wall_end_ns,
+                        span_id="",
+                    ),
+                )
+        return sorted(
+            merged_links.values(),
+            key=lambda item: (item.mono_start_ns, item.mono_end_ns, item.channel_id, item.blob_id),
+        )
+
     def load_window(
         self,
         stream_id: str,
@@ -1360,7 +1405,7 @@ class EvidenceAxis:
         channel_meta = self._store.load_channel_metadata(sid)
         chunks = self._store.load_sensor_chunks(sid, mono_start_ns, mono_end_ns, channels=channels)
         rollups = self._store.load_rollups_for_window(sid, mono_start_ns, mono_end_ns)
-        blob_rows = self._store.load_blobs_for_window(sid, mono_start_ns, mono_end_ns)
+        blob_rows = self._load_window_blobs_merged(sid, mono_start_ns, mono_end_ns)
 
         by_channel: dict[str, list[StoredSensorChunk]] = {}
         for chunk in chunks:

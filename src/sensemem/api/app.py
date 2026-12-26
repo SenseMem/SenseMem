@@ -65,6 +65,7 @@ from sensemem.api.schemas import (
     BackfillStepRequest,
     BoostSalienceRequest,
     ContextAskRequest,
+    ContextCompileRequest,
     ContextSearchRequest,
     CounterEvidenceRequest,
     EvidenceRetentionRequest,
@@ -866,6 +867,44 @@ def _add_claim_and_recall_routes(
             read_policy_id=request.read_policy_id,
         )
         return ContextAskResponse.model_validate(result)
+
+    @router.post(
+        "/context/compile",
+        operation_id="compileContext",
+        responses=model_errors,
+    )
+    def compile_context(request: ContextCompileRequest) -> dict[str, object]:
+        from dataclasses import asdict
+
+        from sensemem.kernel.context_ir import ConsumerCapabilities
+        from sensemem.serving import compile_to_cascade_prompt
+
+        consumer = ConsumerCapabilities(
+            accepted_media_types=frozenset(request.accepted_media_types),
+            max_tokens=request.max_tokens,
+            max_media_items=request.max_media_items,
+            max_video_items=request.max_video_items,
+            max_audio_items=request.max_audio_items,
+            ordering_profile=request.ordering_profile,
+        )
+        compiled = memory.compile_context(
+            request.query,
+            limit=request.limit,
+            consumer=consumer,
+            max_tier=request.max_tier,
+            deadline_ms=request.deadline_ms,
+        )
+        if request.render_format == "cascade_text":
+            return {
+                "query": compiled.query,
+                "prompt": compile_to_cascade_prompt(compiled),
+                "total_estimated_tokens": compiled.total_estimated_tokens,
+                "native_media_ratio": compiled.native_media_ratio,
+                "average_loss_rank": compiled.average_loss_rank,
+                "stopped_at_tier": compiled.stopped_at_tier,
+                "metacognitive_state": compiled.metacognitive_state,
+            }
+        return asdict(compiled)
 
 
 def _add_plugin_routes(

@@ -138,6 +138,7 @@ The following illustrates the part shapes; replace the abbreviated media strings
 | `POST /v1/recall/associative` | `associativeRecall` | `AssociativeQueryRequest` | `200 RecallHitListResponse` |
 | `POST /v1/context/search` | `searchContext` | `ContextSearchRequest` | `200 RecallHitListResponse` |
 | `POST /v1/context/ask` | `askContext` | `ContextAskRequest` | `200 ContextAskResponse` |
+| `POST /v1/context/compile` | `compileContext` | `ContextCompileRequest` | `200 CompiledContext \| cascade_text` |
 | `GET /v1/plugins` | `listPlugins` | none | `200 PluginManifestListResponse` |
 | `GET /v1/plugins/{plugin_id}/breaker` | `pluginBreaker` | non-empty `plugin_id` path value | `200 PluginBreakerResponse` |
 | `POST /v1/plugins/{plugin_id}/spans/{span_id}/run` | `runPluginOnSpan` | `plugin_id`, `span_id` paths + `RunPluginOnSpanRequest` | `200 PluginExecutionResponse` |
@@ -155,7 +156,8 @@ Request fields and defaults are:
 | `StreamFrameRequest` | required `stream_id`, `channel_id`, `mono_ns`, `wall_utc_ns`, `media_type`; exactly one of `payload_base64` or `samples` (requires `sample_rate_hz`); optional `mono_end_ns`; `sample_count=0`; `axis_count=0`; `metadata={}`; `auto_seal=true` |
 | `FlushEvidenceRequest` | optional `stream_id`, `before_mono_ns` |
 | `LoadWindowRequest` | required `mono_start_ns`, `mono_end_ns`; optional `channels` |
-| `SealSpanRequest` | required `stream_id`, `mono_start_ns`, `mono_end_ns`; optional `span_id`; `initial_surprise=0.0`; `run_plugins=false` |
+| `SealSpanRequest` | required `stream_id`, `mono_start_ns`, `mono_end_ns`; optional `span_id`, `initial_surprise=null`; `run_plugins=false` |
+| `ContextCompileRequest` | required `query`; `limit=24`; `accepted_media_types=["text/*"]`; `max_tokens=24000`; `max_media_items=12`; `max_video_items=4`; `max_audio_items=8`; `ordering_profile="two_zone_radix"`; `max_tier="L2"`; optional `deadline_ms`; `render_format="ir"` |
 | `ZoomSpanRequest` | optional `plugin_ids` |
 | `BoostSalienceRequest` | required `delta`; `related_span_ids=()`; `decay=0.5` |
 | `EvidenceRetentionRequest` | required `budget_bytes`; optional `span_sizes` |

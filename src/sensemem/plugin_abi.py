@@ -7,6 +7,7 @@ import re
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Generic, Literal, Protocol, TypeAlias, TypeVar, runtime_checkable
 
 import numpy as np
@@ -51,7 +52,14 @@ PolicyKind: TypeAlias = Literal[
 ]
 ToolPhase: TypeAlias = Literal["listening", "speaking"]
 EphemeralHandleMode: TypeAlias = Literal["none", "outbound", "bidirectional"]
-DeviceProfile: TypeAlias = Literal["glasses", "mobile", "edge_host"]
+DeviceProfile: TypeAlias = Literal[
+    "glasses",
+    "mobile",
+    "edge_host",
+    "voice_companion",
+    "embodied_robot",
+    "desktop_assistant",
+]
 BackpressurePolicy: TypeAlias = Literal["drop_oldest", "drop_non_keyframe", "spill_wal", "reject"]
 ConflictPolicyTier: TypeAlias = Literal[
     "evolvable_single",
@@ -84,7 +92,16 @@ _POLICY_KINDS = frozenset(
 )
 _TOOL_PHASES = frozenset({"listening", "speaking"})
 _EPHEMERAL_HANDLE_MODES = frozenset({"none", "outbound", "bidirectional"})
-_DEVICE_PROFILES: frozenset[DeviceProfile] = frozenset({"glasses", "mobile", "edge_host"})
+_DEVICE_PROFILES: frozenset[DeviceProfile] = frozenset(
+    {
+        "glasses",
+        "mobile",
+        "edge_host",
+        "voice_companion",
+        "embodied_robot",
+        "desktop_assistant",
+    }
+)
 _BACKPRESSURE_POLICIES = frozenset({"drop_oldest", "drop_non_keyframe", "spill_wal", "reject"})
 _MIME_PATTERN_RE = re.compile(r"(?:\*/\*|[!#$&^_.+0-9A-Za-z-]+/(?:\*|[!#$&^_.+0-9A-Za-z-]+))\Z")
 
@@ -191,7 +208,9 @@ class DeviceProfileConfig:
 
     def __post_init__(self) -> None:
         if self.profile not in _DEVICE_PROFILES:
-            raise ValidationError("device profile must be glasses, mobile, or edge_host")
+            raise ValidationError(
+                "device profile must be one of " + ", ".join(sorted(_DEVICE_PROFILES))
+            )
         if self.default_isolation not in _ISOLATION_MODES:
             raise ValidationError("default_isolation must be inline, thread, or process")
         non_negative_int(self.max_standby, "max_standby")
@@ -202,7 +221,7 @@ class DeviceProfileConfig:
 
     @classmethod
     def for_profile(cls, profile: DeviceProfile) -> DeviceProfileConfig:
-        """Return the locked V1 configuration preset for glasses, mobile, or edge_host."""
+        """Return the configuration preset for one supported hardware envelope."""
         if profile == "glasses":
             return cls(
                 profile="glasses",
@@ -211,6 +230,16 @@ class DeviceProfileConfig:
                 batch_window_ns=1_000_000_000,
                 backfill_rate_ms_per_s=0.0,
                 backfill_capacity_ms=0.0,
+                max_concurrency=2,
+            )
+        if profile == "voice_companion":
+            return cls(
+                profile="voice_companion",
+                default_isolation="thread",
+                max_standby=0,
+                batch_window_ns=500_000_000,
+                backfill_rate_ms_per_s=50.0,
+                backfill_capacity_ms=500.0,
                 max_concurrency=2,
             )
         if profile == "mobile":
@@ -223,9 +252,19 @@ class DeviceProfileConfig:
                 backfill_capacity_ms=1_000.0,
                 max_concurrency=4,
             )
-        if profile == "edge_host":
+        if profile == "embodied_robot":
             return cls(
-                profile="edge_host",
+                profile="embodied_robot",
+                default_isolation="thread",
+                max_standby=1,
+                batch_window_ns=1_000_000_000,
+                backfill_rate_ms_per_s=200.0,
+                backfill_capacity_ms=2_000.0,
+                max_concurrency=6,
+            )
+        if profile in {"edge_host", "desktop_assistant"}:
+            return cls(
+                profile=profile,
                 default_isolation="thread",
                 max_standby=1,
                 batch_window_ns=1_000_000_000,
@@ -233,7 +272,61 @@ class DeviceProfileConfig:
                 backfill_capacity_ms=2_000.0,
                 max_concurrency=8,
             )
-        raise ValidationError("device profile must be glasses, mobile, or edge_host")
+        raise ValidationError(
+            "device profile must be one of " + ", ".join(sorted(_DEVICE_PROFILES))
+        )
+
+    def default_consumer_profile(self) -> dict[str, object]:
+        """Return default downstream consumer capabilities matched to this hardware profile."""
+        if self.profile == "voice_companion":
+            return {
+                "accepted_media_types": frozenset({"audio/*", "text/*"}),
+                "max_tokens": 12_000,
+                "max_media_items": 8,
+                "max_video_items": 0,
+                "max_audio_items": 8,
+                "latency_budget_ms": 150.0,
+                "supports_tool_loop": False,
+            }
+        if self.profile == "glasses":
+            return {
+                "accepted_media_types": frozenset({"text/*", "image/*", "audio/*"}),
+                "max_tokens": 8_000,
+                "max_media_items": 6,
+                "max_video_items": 1,
+                "max_audio_items": 4,
+                "latency_budget_ms": 250.0,
+                "supports_tool_loop": False,
+            }
+        if self.profile == "embodied_robot":
+            return {
+                "accepted_media_types": frozenset({"text/*", "image/*", "audio/*", "video/*"}),
+                "max_tokens": 24_000,
+                "max_media_items": 12,
+                "max_video_items": 4,
+                "max_audio_items": 8,
+                "latency_budget_ms": 400.0,
+                "supports_tool_loop": True,
+            }
+        if self.profile == "desktop_assistant":
+            return {
+                "accepted_media_types": frozenset({"*/*"}),
+                "max_tokens": 64_000,
+                "max_media_items": 16,
+                "max_video_items": 4,
+                "max_audio_items": 8,
+                "latency_budget_ms": None,
+                "supports_tool_loop": True,
+            }
+        return {
+            "accepted_media_types": frozenset({"text/*", "image/*", "audio/*", "video/*"}),
+            "max_tokens": 24_000,
+            "max_media_items": 12,
+            "max_video_items": 4,
+            "max_audio_items": 8,
+            "latency_budget_ms": None,
+            "supports_tool_loop": False,
+        }
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -499,6 +592,9 @@ class PluginManifest:
     role: PluginRole = "stream"
     depends_on_capabilities: frozenset[str] = frozenset()
     produces_predicates: frozenset[str] = frozenset()
+    produced_media_types: frozenset[str] = frozenset()
+    # 0 = native lossless pass-through, 1 = compressed/preview native, 2 = task transduction, 3 = generic caption
+    fidelity_loss_rank: int = 0
     tool_specs: tuple[ToolSpec, ...] = ()
     policy_kind: PolicyKind | None = None
     supported_profiles: frozenset[DeviceProfile] = _DEVICE_PROFILES
@@ -555,6 +651,11 @@ class PluginManifest:
             nonempty_text(pred, "produces_predicate") for pred in self.produces_predicates
         )
         object.__setattr__(self, "produces_predicates", preds)
+        prod_patterns = frozenset(
+            _validate_mime_pattern(item) for item in self.produced_media_types
+        )
+        object.__setattr__(self, "produced_media_types", prod_patterns)
+        non_negative_int(self.fidelity_loss_rank, "fidelity_loss_rank")
 
     def with_tool_specs(self, tool_specs: Sequence[ToolSpec]) -> PluginManifest:
         """Return a copy of this manifest declaring additional or replacement ToolSpecs."""
@@ -990,6 +1091,20 @@ class ReadProposal:
             "expanded_query",
             optional_text(self.expanded_query, "expanded_query"),
         )
+
+
+@runtime_checkable
+class PreviewMaterializer(Protocol):
+    """Plugin capability for materializing bounded visual JPEG previews on disk."""
+
+    def materialize_preview(
+        self,
+        source_path: Path,
+        media_type: str,
+        cache_dir: Path,
+        *,
+        content_sha256: str = "",
+    ) -> Path | None: ...
 
 
 @runtime_checkable

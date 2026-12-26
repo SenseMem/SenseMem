@@ -12,8 +12,9 @@ from opentelemetry.trace import Tracer
 from sensemem.builtin_plugins import MCPCapabilityDiscovery
 from sensemem.capabilities import MemoryCapabilities
 from sensemem.configuration import MemorySpec, PluginFactory
-from sensemem.content import Blob, ContentInput
+from sensemem.content import AssetRef, Blob, ContentInput
 from sensemem.exceptions import ValidationError
+from sensemem.kernel.context_ir import CompiledContext, ConsumerCapabilities
 from sensemem.kernel.tool_projector import PluginToolProjector
 from sensemem.memory import Memory
 from sensemem.plugin_abi import (
@@ -207,6 +208,43 @@ class AsyncMemory:
             max_tier=max_tier,
             deadline_ms=deadline_ms,
         )
+
+    async def compile_context(
+        self,
+        query: ContentInput,
+        *,
+        limit: int = 24,
+        consumer: ConsumerCapabilities | None = None,
+        scope: RetrievalScope | None = None,
+        max_tier: RecallTier = "L2",
+        deadline_ms: float | None = None,
+    ) -> CompiledContext:
+        return await self._memory._execution.run_in_worker(
+            self._memory.compile_context,
+            query,
+            limit=limit,
+            consumer=consumer,
+            scope=scope,
+            max_tier=max_tier,
+            deadline_ms=deadline_ms,
+        )
+
+    async def scan_timeline(
+        self,
+        *,
+        anchor_span_id: str | None = None,
+        stream_id: str | None = None,
+        window: int = 6,
+    ) -> tuple[MemoryRecord, ...]:
+        return await self._memory._execution.run_in_worker(
+            self._memory.scan_timeline,
+            anchor_span_id=anchor_span_id,
+            stream_id=stream_id,
+            window=window,
+        )
+
+    async def inspect_raw(self, span_id: str) -> tuple[AssetRef, ...]:
+        return await self._memory._execution.run_in_worker(self._memory.inspect_raw, span_id)
 
     def ask_stream(
         self,

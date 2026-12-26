@@ -562,6 +562,7 @@ def test_p6_isolation_acl_redaction_and_zvec_rebuild(tmp_path: pathlib.Path) -> 
     assert is_remote_endpoint("http://localhost:8000/v1") is False
     assert is_remote_endpoint("wss://api.modelbest.cn/v1/realtime") is True
     assert is_remote_plugin(MiniCPMO5RealtimeClient(api_key="sk-test")) is True
+    # Default redaction is strictly opt-in; even when enabled, spatial/DoA/prosody survive.
     redacted = redact_biometric_mapping(
         {
             "pitch_hz": 215.0,
@@ -571,10 +572,10 @@ def test_p6_isolation_acl_redaction_and_zvec_rebuild(tmp_path: pathlib.Path) -> 
             "note": "face_cluster_0 spoke",
         }
     )
-    assert redacted["pitch_hz"] == REDACTED_PERSON
-    assert redacted["bbox"] == REDACTED_PERSON
+    assert redacted["pitch_hz"] == 215.0
+    assert redacted["bbox"] == [1, 2, 3, 4]
     assert redacted["embedding"] == REDACTED_PERSON
-    assert redacted["azimuth_deg"] == REDACTED_PERSON
+    assert redacted["azimuth_deg"] == 32.0
     assert REDACTED_PERSON in str(redacted["note"])
     assert REDACTED_PERSON in redact_biometric_text("Alice said hi", aliases=("Alice",))
 

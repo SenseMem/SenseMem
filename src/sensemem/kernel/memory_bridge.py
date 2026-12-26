@@ -817,9 +817,15 @@ class MemoryBridge(Traced):
             initial_surprise = 0.50 if len(media_items) == 1 else 0.70
         self._salience.record_span_salience(memory_id, initial_surprise)
         if prepared.content.text.strip():
+            l0_text = prepared.content.text
+        elif frame_media_types:
+            l0_text = f"[media:{','.join(sorted(set(frame_media_types)))}]"
+        else:
+            l0_text = ""
+        if l0_text:
             self._unified_recall.record_l0_entry(
                 memory_id,
-                prepared.content.text,
+                l0_text,
                 score_hint=max(0.5, min(0.95, 0.5 + initial_surprise * 0.5)),
             )
         return (
@@ -883,7 +889,7 @@ class MemoryBridge(Traced):
         self._embed_and_index_batch(((prepared_with_id, record.assets, record.created_at),))
         return True
 
-    def add_many(
+    def add_many(  # noqa: C901 - single transaction batch ingest with seal-before-embed
         self,
         contents: Sequence[ContentInput],
         *,
@@ -961,10 +967,26 @@ class MemoryBridge(Traced):
                     )
                 results.append(rec)
 
-            if to_embed:
-                self._embed_and_index_batch(to_embed)
             for span_id, media_types in plugins_to_run:
                 self._trigger_seal_plugins(span_id, media_types)
+            if to_embed:
+                # Re-attach any seal-time derived views so media-only dumps on text-only
+                # embedders become retrievable instead of unindexed black holes.
+                enriched_to_embed: builtins.list[
+                    tuple[PreparedMemory, tuple[AssetRef, ...], datetime]
+                ] = []
+                for prep, assets, created in to_embed:
+                    dviews = self._derived_views_for_span(prep.memory_id)
+                    if dviews and not prep.content.text.strip():
+                        dv_text = "\n".join(dv.text for dv in dviews if dv.text.strip())
+                        prep = replace(
+                            prep,
+                            content=replace(prep.content, text=dv_text, derived_views=dviews),
+                        )
+                    elif dviews:
+                        prep = replace(prep, content=replace(prep.content, derived_views=dviews))
+                    enriched_to_embed.append((prep, assets, created))
+                self._embed_and_index_batch(enriched_to_embed)
             if not plugins_to_run:
                 return tuple(results)
             return tuple(
@@ -1542,7 +1564,11 @@ class MemoryBridge(Traced):
         candidates = [
             (rhit, rec)
             for rhit in recall_hits
-            if (rec := get_cached(rhit.span_id)) is not None or rhit.summary.strip()
+            if (rec := get_cached(rhit.span_id)) is not None
+            or rhit.summary.strip()
+            or (
+                (sp := self._evidence_axis.get_span(rhit.span_id)) is not None and bool(sp.blob_ids)
+            )
         ]
         max_score = max((rhit.score for rhit, _ in candidates), default=0.0)
         divisor = max_score if max_score > 1.0 else 1.0
@@ -1894,6 +1920,10 @@ class MemoryBridge(Traced):
         target_spans: list[str] = []
         if effective_zoom == "plan":
             target_spans.extend(hit.id for hit in hits[:limit])
+        elif effective_zoom == "gwcc":
+            target_spans.extend(
+                hit.id for hit in hits[: min(limit, 4)] if hit.assets and not hit.derived_views
+            )
         elif not hits:
             recent = self._evidence_axis.list_spans(limit=max(limit, 5), newest_first=True)
             lazy_only = [
@@ -1970,8 +2000,8 @@ class MemoryBridge(Traced):
         effective_zoom = (
             self._settings.progressive_zoom if progressive_zoom is None else progressive_zoom
         )
-        if effective_zoom not in {"reactive", "plan"}:
-            raise ValidationError("progressive_zoom must be 'reactive' or 'plan'")
+        if effective_zoom not in {"reactive", "plan", "gwcc"}:
+            raise ValidationError("progressive_zoom must be 'reactive', 'plan', or 'gwcc'")
         if (
             not self._plugin_runtime.plugins_by_role("generation")
             and self._backends.answerer is None
@@ -2028,10 +2058,19 @@ class MemoryBridge(Traced):
                     max_tier=max_tier,
                 ).hits
             _record_retrieval_results(ranked_hits)
-            hits = _pack_evidence_budget(
-                ranked_hits,
-                limit=limit,
-                budget_chars=self._settings.evidence_budget,
+            hits = (
+                self._gwcc_pack_hits(
+                    q_text,
+                    ranked_hits,
+                    limit=limit,
+                    norm_scope=norm_scope,
+                )
+                if effective_zoom == "gwcc"
+                else _pack_evidence_budget(
+                    ranked_hits,
+                    limit=limit,
+                    budget_chars=self._settings.evidence_budget,
+                )
             )
             if not hits and answer_policy == "strict":
                 result = AnswerResult(
@@ -2065,6 +2104,483 @@ class MemoryBridge(Traced):
                     self._commit_answer_writeback(question_text=q_text, result=result)
         yield AnswerChunk(result=result)
         return result
+
+    @staticmethod
+    def _extract_spatial_fields(
+        obj: Mapping[object, object],
+        place_id: str | None,
+        azimuth_deg: float | None,
+        in_fov: bool | None,
+    ) -> tuple[str | None, float | None, bool | None]:
+        raw_place = obj.get("place_id", obj.get("place"))
+        if place_id is None and isinstance(raw_place, str) and raw_place.strip():
+            place_id = raw_place.strip()
+        raw_az = obj.get("azimuth_deg", obj.get("visual_azimuth_deg"))
+        if isinstance(raw_az, int | float) and not isinstance(raw_az, bool):
+            azimuth_deg = float(raw_az)
+        raw_fov = obj.get("in_fov")
+        if isinstance(raw_fov, bool):
+            in_fov = raw_fov
+        return place_id, azimuth_deg, in_fov
+
+    @staticmethod
+    def _extract_span_claim_atoms(
+        span_claims: Sequence[ClaimView],
+        *,
+        initial_place_id: str | None,
+    ) -> tuple[
+        builtins.list[object],
+        builtins.list[object],
+        builtins.list[object],
+        str | None,
+        float | None,
+        bool | None,
+    ]:
+        from sensemem.kernel.context_ir import AffectiveArcAtom, ClaimAtom, IdentityAtom
+
+        claim_atoms: list[object] = []
+        aff_atoms: list[object] = []
+        id_atoms: list[object] = []
+        place_id = initial_place_id
+        azimuth_deg: float | None = None
+        in_fov: bool | None = None
+        for c in span_claims:
+            if c.kind == _MEMORY_RECORD_KIND:
+                # Raw record JSON dicts belong on EvidenceAxis/claim_text, never raw repr spam.
+                continue
+            if c.kind == "affect" and isinstance(c.object_value, Mapping):
+                aff_atoms.append(
+                    AffectiveArcAtom(
+                        label=str(c.object_value.get("label", "unknown")),
+                        valence=float(c.object_value.get("valence", 0.0) or 0.0),
+                        arousal=float(c.object_value.get("arousal", 0.0) or 0.0),
+                        cue_source=str(c.object_value.get("cue_source", "lexical")),
+                        valid_from_ns=c.valid_from_ns,
+                        valid_until_ns=c.valid_until_ns,
+                    )
+                )
+            elif c.kind in {"identity_binding", "entity_label"}:
+                disp = (
+                    str(c.object_value.get("name", c.object_value.get("label", "")))
+                    if isinstance(c.object_value, Mapping)
+                    else str(c.object_value)
+                )
+                id_atoms.append(
+                    IdentityAtom(
+                        entity_id=c.subject_id,
+                        display_name=disp or None,
+                        confidence=c.confidence,
+                    )
+                )
+                if isinstance(c.object_value, Mapping):
+                    place_id, azimuth_deg, in_fov = MemoryBridge._extract_spatial_fields(
+                        c.object_value, place_id, azimuth_deg, in_fov
+                    )
+            elif c.kind in {"spatial", "doa", "spatial_doa"} or any(
+                tok in c.predicate.lower() for tok in ("doa", "azimuth", "location", "place")
+            ):
+                if isinstance(c.object_value, Mapping):
+                    place_id, azimuth_deg, in_fov = MemoryBridge._extract_spatial_fields(
+                        c.object_value, place_id, azimuth_deg, in_fov
+                    )
+            else:
+                val_txt = (
+                    str(
+                        c.object_value.get(
+                            "text", c.object_value.get("content", c.object_value.get("summary", ""))
+                        )
+                    )
+                    if isinstance(c.object_value, Mapping)
+                    else str(c.object_value)
+                ).strip()
+                if not val_txt:
+                    continue
+                claim_atoms.append(
+                    ClaimAtom(
+                        claim_id=c.claim_id,
+                        kind=c.kind,
+                        predicate=c.predicate,
+                        value_text=val_txt,
+                        confidence=c.confidence,
+                        status=c.status,
+                        valid_from_ns=c.valid_from_ns,
+                        valid_until_ns=c.valid_until_ns,
+                        known_at_ns=c.known_at_ns,
+                    )
+                )
+        return claim_atoms, aff_atoms, id_atoms, place_id, azimuth_deg, in_fov
+
+    def _build_compiler_candidates(
+        self,
+        hits: Sequence[SearchHit],
+        *,
+        recall_voi: float = 0.0,
+    ) -> Sequence[object]:
+        from sensemem.kernel.context_compiler import CompilerCandidate
+        from sensemem.kernel.context_ir import (
+            AffectiveArcAtom,
+            ClaimAtom,
+            IdentityAtom,
+            MediaAtom,
+            SpatialDoAAtom,
+        )
+
+        candidates: builtins.list[CompilerCandidate] = []
+        for hit in hits:
+            span = self._evidence_axis.get_span(hit.id)
+            occ_dt = hit.occurred_at or hit.created_at
+            occ_ns = (
+                _datetime_to_ns(occ_dt)
+                if occ_dt is not None
+                else (span.wall_start_ns if span is not None else 0)
+            )
+            media_atoms = tuple(
+                MediaAtom(
+                    blob_id=a.id,
+                    media_type=a.media_type or "application/octet-stream",
+                    modality=(a.modality.value if a.modality is not None else "omni"),
+                    path=str(a.path) if a.path is not None else None,
+                    size_bytes=a.size_bytes or 0,
+                    duration_ms=(
+                        float(raw_dur) * 1_000.0
+                        if isinstance(
+                            (raw_dur := hit.metadata.get("duration_seconds")), int | float
+                        )
+                        and not isinstance(raw_dur, bool)
+                        else None
+                    ),
+                    content_sha256=a.sha256,
+                )
+                for a in hit.assets
+            )
+            span_claims = self._claim_graph.query_claims(subject_id=hit.id, status="active")
+            has_conflict = bool(
+                self._claim_graph.query_claims(subject_id=hit.id, status="contested")
+            )
+            claim_atoms, aff_atoms, id_atoms, place_id, azimuth_deg, in_fov = (
+                self._extract_span_claim_atoms(span_claims, initial_place_id=hit.place_id)
+            )
+            rec = self._get_optional(hit.id)
+            spatial = None if rec is None else rec.spatial
+            sp_atom = (
+                SpatialDoAAtom(
+                    place_id=place_id,
+                    azimuth_deg=azimuth_deg,
+                    in_fov=in_fov,
+                    frame_id=spatial.frame_id if spatial else None,
+                    xyz=(spatial.x, spatial.y, spatial.z) if spatial else None,
+                )
+                if (place_id or azimuth_deg is not None or spatial is not None)
+                else None
+            )
+            cid = (
+                self._latent_cause.span_cause_of(hit.id) if self._latent_cause is not None else None
+            )
+            ptr = hit.content[:140].replace("\n", " ").strip()
+            if not ptr and media_atoms:
+                ptr = f"media:{media_atoms[0].media_type} ({len(media_atoms)} asset(s))"
+            needs_zoom = bool(
+                media_atoms and self._unified_recall._span_needs_modality_zoom(hit.id)
+            )
+            item_voi = (
+                max(recall_voi, 0.45)
+                if needs_zoom
+                else (max(recall_voi * 0.5, 0.35) if has_conflict else 0.05)
+            )
+            candidates.append(
+                CompilerCandidate(
+                    span_id=hit.id,
+                    relevance_score=hit.score,
+                    voi_score=item_voi,
+                    occurred_at_ns=occ_ns,
+                    occurred_at_iso=datetime_text(occ_dt) if occ_dt is not None else None,
+                    cause_id=-1 if cid is None else cid,
+                    pointer_text=ptr,
+                    claim_text=hit.content,
+                    media_atoms=media_atoms,
+                    claim_atoms=cast(tuple[ClaimAtom, ...], tuple(claim_atoms)),
+                    spatial_doa=sp_atom,
+                    identities=cast(tuple[IdentityAtom, ...], tuple(id_atoms)),
+                    affective_arcs=cast(tuple[AffectiveArcAtom, ...], tuple(aff_atoms)),
+                    has_conflict=has_conflict,
+                )
+            )
+        return candidates
+
+    def _find_preview_materializer(self, media_type: str) -> object | None:
+        from sensemem.plugin_abi import PreviewMaterializer
+
+        route = self._plugin_runtime.negotiate_modality_route(
+            media_type, frozenset({"image/jpeg"}), max_loss_rank=1
+        )
+        for pid in route.steps:
+            plugin = self._plugin_runtime.get_plugin(pid)
+            if isinstance(plugin, PreviewMaterializer):
+                return plugin
+        # When source is already JPEG (native_passthrough) or no multi-hop route exists,
+        # pick any active stream plugin advertising `preview.contact_sheet` on this profile.
+        for manifest in self._plugin_runtime.list_plugins():
+            if "preview.contact_sheet" not in manifest.capabilities:
+                continue
+            if not manifest.accepts_media_type(media_type):
+                continue
+            if self._plugin_runtime.profile.profile not in manifest.supported_profiles:
+                continue
+            plugin = self._plugin_runtime.get_plugin(manifest.plugin_id)
+            if isinstance(plugin, PreviewMaterializer):
+                return plugin
+        return None
+
+    def _materialize_compiled_routes(self, compiled: object) -> object:  # noqa: C901
+        """Execute negotiated preview and non-native transduction routes lazily with memoization."""
+        from sensemem.kernel.context_ir import CompiledContext, ContextFrame
+        from sensemem.plugin_abi import PreviewMaterializer
+
+        assert isinstance(compiled, CompiledContext)
+        cache_dir = self._store.data_dir / "previews"
+        updated_frames: builtins.list[ContextFrame] = []
+        changed = False
+        for frame in compiled.frames:
+            if not frame.media_atoms:
+                updated_frames.append(frame)
+                continue
+            cur_atoms = list(frame.media_atoms)
+            frame_changed = False
+            if compiled.consumer.accepts("image/jpeg"):
+                for idx_a, atom in enumerate(cur_atoms):
+                    needs_preview = (
+                        (
+                            atom.is_preview
+                            or (
+                                not compiled.consumer.accepts(atom.media_type)
+                                and atom.modality.lower() in {"image", "video"}
+                            )
+                        )
+                        and atom.preview_bytes_path is None
+                        and atom.path is not None
+                    )
+                    if not needs_preview or atom.path is None:
+                        continue
+                    materializer = self._find_preview_materializer(atom.media_type)
+                    if not isinstance(materializer, PreviewMaterializer):
+                        continue
+                    preview_path = materializer.materialize_preview(
+                        Path(atom.path),
+                        atom.media_type,
+                        cache_dir,
+                        content_sha256=atom.content_sha256 or atom.blob_id,
+                    )
+                    if preview_path is not None:
+                        cur_atoms[idx_a] = replace(
+                            atom,
+                            is_preview=True,
+                            preview_bytes_path=str(preview_path),
+                        )
+                        frame_changed = True
+            if not frame.route_plugin_ids:
+                if frame_changed:
+                    changed = True
+                    updated_frames.append(replace(frame, media_atoms=tuple(cur_atoms)))
+                else:
+                    updated_frames.append(frame)
+                continue
+            dviews = self._derived_views_for_span(frame.span_id)
+            dv_by_plugin = {dv.text for dv in dviews if dv.text.strip()}
+            if not dv_by_plugin and self._run_plugin_on_span is not None:
+                for pid in frame.route_plugin_ids:
+                    if self._plugin_runtime.get_plugin(pid) is None:
+                        continue
+                    res = self._run_plugin_on_span(pid, frame.span_id, "lazy_read_time")
+                    if getattr(res, "ok", False):
+                        dviews = self._derived_views_for_span(frame.span_id)
+                        dv_by_plugin = {dv.text for dv in dviews if dv.text.strip()}
+            transduced_summary = " | ".join(sorted(dv_by_plugin)) if dv_by_plugin else None
+            if transduced_summary is None:
+                if frame_changed:
+                    changed = True
+                    updated_frames.append(replace(frame, media_atoms=tuple(cur_atoms)))
+                else:
+                    updated_frames.append(frame)
+                continue
+            changed = True
+            new_atoms = tuple(
+                replace(atom, transduced_text=transduced_summary)
+                if (not compiled.consumer.accepts(atom.media_type) and atom.transduced_text is None)
+                else atom
+                for atom in cur_atoms
+            )
+            merged_claim = (
+                f"{frame.claim_text}\n[transduced]: {transduced_summary}".strip()
+                if frame.claim_text
+                else transduced_summary
+            )
+            updated_frames.append(replace(frame, media_atoms=new_atoms, claim_text=merged_claim))
+        if not changed:
+            return compiled
+        return replace(compiled, frames=tuple(updated_frames))
+
+    def compile_context(
+        self,
+        query: ContentInput,
+        *,
+        limit: int = 24,
+        consumer: object | None = None,
+        scope: RetrievalScope | None = None,
+        max_tier: Literal["L0", "L1", "L2", "L3"] = "L2",
+        deadline_ms: float | None = None,
+    ) -> object:
+        """Compile multi-axis memory recall into a Pareto-optimal `CompiledContext` IR."""
+        from sensemem.kernel.context_compiler import CompilerCandidate, OmniContextCompiler
+        from sensemem.kernel.context_ir import ConsumerCapabilities
+
+        search_res = self.search(
+            query,
+            limit=limit,
+            scope=scope,
+            max_tier=max_tier,
+            deadline_ms=deadline_ms,
+        )
+        if isinstance(consumer, ConsumerCapabilities):
+            target = consumer
+        else:
+            caps = (
+                self._backends.answerer.generation_capabilities
+                if self._backends.answerer
+                else frozenset({Modality.TEXT})
+            )
+            accept = frozenset(
+                "*/*" if m is Modality.OMNI else f"{m.value}/*" for m in caps
+            ) or frozenset({"text/*"})
+            target = ConsumerCapabilities(accepted_media_types=accept)
+        tel = self._unified_recall.last_search_telemetry
+        candidates = cast(
+            list[CompilerCandidate],
+            self._build_compiler_candidates(
+                search_res.hits,
+                recall_voi=0.0 if tel is None else tel.voi_score,
+            ),
+        )
+        compiler = OmniContextCompiler(self._plugin_runtime)
+        meta_state: dict[str, object] = {}
+        if tel is not None:
+            meta_state = {
+                "cue_familiarity": tel.cue_familiarity,
+                "trace_accessibility": tel.trace_accessibility,
+                "contested_ratio": tel.contested_ratio,
+                "modality_coverage": tel.modality_coverage,
+                "efe_action": tel.efe_action,
+                "voi_score": tel.voi_score,
+            }
+        q_str = query if isinstance(query, str) else ""
+        compiled = compiler.compile(
+            q_str,
+            candidates,
+            target,
+            stopped_at_tier=tel.stopped_at_tier if tel else max_tier,
+            epistemic_margin=tel.epistemic_margin if tel else 0.0,
+            metacognitive_state=meta_state,
+        )
+        return self._materialize_compiled_routes(compiled)
+
+    def scan_timeline(
+        self,
+        *,
+        anchor_span_id: str | None = None,
+        stream_id: str | None = None,
+        window: int = 6,
+    ) -> tuple[MemoryRecord, ...]:
+        """Read-only chronological neighborhood scan around an anchor span on EvidenceAxis."""
+        spans = self._evidence_axis.list_spans(stream_id=stream_id, limit=5000, newest_first=False)
+        if not spans:
+            return ()
+        if anchor_span_id is None:
+            selected = spans[-max(1, window) :]
+        else:
+            idx = next((i for i, sp in enumerate(spans) if sp.span_id == anchor_span_id), -1)
+            if idx < 0:
+                return ()
+            lo = max(0, idx - window)
+            hi = min(len(spans), idx + window + 1)
+            selected = spans[lo:hi]
+        out: list[MemoryRecord] = []
+        for sp in selected:
+            rec = self._get_optional(sp.span_id)
+            if rec is not None:
+                out.append(rec)
+        return tuple(out)
+
+    def inspect_raw(self, span_id: str) -> tuple[AssetRef, ...]:
+        """Read-only access to raw immutable media assets attached to `span_id`."""
+        span = self._evidence_axis.get_span(span_id)
+        if span is None:
+            return ()
+        return self._resolve_span_assets(span)
+
+    def _gwcc_pack_hits(
+        self,
+        q_text: str,
+        ranked_hits: tuple[SearchHit, ...],
+        *,
+        limit: int,
+        norm_scope: RetrievalScope | None,
+    ) -> tuple[SearchHit, ...]:
+        """Cost-adaptive GWCC hit packing: chronological neighborhood for text-only cheap archives,
+        RD-allocated native media priority for multimodal archives.
+        """
+        del q_text, norm_scope
+        if not ranked_hits:
+            return ()
+        has_media = any(bool(h.assets) for h in ranked_hits[: max(limit * 2, 16)])
+        if not has_media:
+            # Regime A (cheap text-only): chronological expansion around top hits (MultiAxis_Chrono).
+            anchors = [h.id for h in ranked_hits[: min(8, len(ranked_hits))]]
+            spans = self._evidence_axis.list_spans(limit=5000, newest_first=False)
+            pos_by_id = {sp.span_id: i for i, sp in enumerate(spans)}
+            neighbor_ids: set[str] = {h.id for h in ranked_hits[: max(limit, 24)]}
+            for aid in anchors:
+                idx = pos_by_id.get(aid)
+                if idx is None:
+                    continue
+                for j in range(max(0, idx - 3), min(len(spans), idx + 4)):
+                    neighbor_ids.add(spans[j].span_id)
+            by_id: dict[str, SearchHit] = {h.id: h for h in ranked_hits}
+            expanded: list[SearchHit] = []
+            for sid in neighbor_ids:
+                if sid in by_id:
+                    expanded.append(by_id[sid])
+                else:
+                    rec = self._get_optional(sid)
+                    if rec is not None:
+                        expanded.append(
+                            SearchHit(
+                                id=rec.id,
+                                content=rec.content,
+                                score=0.25,
+                                metadata=rec.metadata,
+                                occurred_at=rec.occurred_at,
+                                occurred_end=rec.occurred_end,
+                                created_at=rec.created_at,
+                                modality=rec.modality,
+                                assets=rec.assets,
+                                parts=rec.parts,
+                                memory_type=rec.memory_type,
+                            )
+                        )
+            expanded.sort(
+                key=lambda h: (
+                    _datetime_to_ns(h.occurred_at or h.created_at)
+                    if (h.occurred_at or h.created_at)
+                    else 0,
+                    h.id,
+                )
+            )
+            return tuple(expanded[: max(limit, 48)])
+        # Regime B (multimodal): preserve raw asset-bearing top hits cleanly within budget.
+        return _pack_evidence_budget(
+            ranked_hits,
+            limit=limit,
+            budget_chars=self._settings.evidence_budget,
+        )
 
     def _collect_remote_aliases(self) -> tuple[str, ...]:
         all_aliases: list[str] = []

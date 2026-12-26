@@ -178,3 +178,68 @@ class RetrievalScope:
             object.__setattr__(
                 self, "radius_m", non_negative_finite(self.radius_m, "scope radius_m")
             )
+
+
+def _normalize_deg(angle_deg: float) -> float:
+    return ((angle_deg + 180.0) % 360.0) - 180.0
+
+
+def egocentric_to_allocentric(
+    *,
+    azimuth_deg: float,
+    elevation_deg: float = 0.0,
+    range_m: float = 1.0,
+    origin_xyz: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    yaw_deg: float = 0.0,
+) -> tuple[tuple[float, float, float], float]:
+    """Project an egocentric spherical bearing (e.g. DoA ray) into allocentric SE(3) space.
+
+    Convention: azimuth/yaw are counter-clockwise in the XY plane (0 deg = +X forward,
+    +90 deg = +Y left), elevation = +Z up. Returns `(target_xyz, allocentric_azimuth_deg)`.
+    """
+    if not all(
+        math.isfinite(v) for v in (azimuth_deg, elevation_deg, range_m, yaw_deg, *origin_xyz)
+    ):
+        raise ValidationError("egocentric_to_allocentric inputs must be finite")
+    r = non_negative_finite(range_m, "range_m")
+    az_ego = math.radians(azimuth_deg)
+    el_ego = math.radians(elevation_deg)
+    cos_el = math.cos(el_ego)
+    x_ego = r * cos_el * math.cos(az_ego)
+    y_ego = r * cos_el * math.sin(az_ego)
+    z_ego = r * math.sin(el_ego)
+    yaw = math.radians(yaw_deg)
+    cos_y = math.cos(yaw)
+    sin_y = math.sin(yaw)
+    ox, oy, oz = origin_xyz
+    tx = ox + cos_y * x_ego - sin_y * y_ego
+    ty = oy + sin_y * x_ego + cos_y * y_ego
+    tz = oz + z_ego
+    return (tx, ty, tz), _normalize_deg(yaw_deg + azimuth_deg)
+
+
+def allocentric_to_egocentric(
+    *,
+    target_xyz: tuple[float, float, float],
+    origin_xyz: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    yaw_deg: float = 0.0,
+) -> tuple[float, float, float]:
+    """Inverse-project an allocentric 3D point into the agent's current egocentric frame.
+
+    Returns `(azimuth_deg, elevation_deg, range_m)` relative to `(origin_xyz, yaw_deg)`.
+    """
+    if not all(math.isfinite(v) for v in (*target_xyz, *origin_xyz, yaw_deg)):
+        raise ValidationError("allocentric_to_egocentric inputs must be finite")
+    dx = target_xyz[0] - origin_xyz[0]
+    dy = target_xyz[1] - origin_xyz[1]
+    dz = target_xyz[2] - origin_xyz[2]
+    yaw = math.radians(yaw_deg)
+    cos_y = math.cos(yaw)
+    sin_y = math.sin(yaw)
+    x_ego = cos_y * dx + sin_y * dy
+    y_ego = -sin_y * dx + cos_y * dy
+    horiz = math.hypot(x_ego, y_ego)
+    dist = math.hypot(horiz, dz)
+    az_deg = math.degrees(math.atan2(y_ego, x_ego)) if horiz > 0.0 else 0.0
+    el_deg = math.degrees(math.atan2(dz, horiz)) if dist > 0.0 else 0.0
+    return (_normalize_deg(az_deg), el_deg, dist)

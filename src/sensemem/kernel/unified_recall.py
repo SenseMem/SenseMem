@@ -255,6 +255,10 @@ class _MergedCandidate:
     summary: str = ""
     hybrid_dense_active: bool = False
     full_lexical_match: bool = False
+    affective_gain: float = 0.0
+    affective_arousal: float = 0.0
+    cause_affinity: float = 0.0
+    abc_centered_score: float | None = None
 
     @property
     def base_score(self) -> float:
@@ -276,8 +280,12 @@ class _MergedCandidate:
                     if self.full_lexical_match
                     else _LEXICAL_ONLY_SCALE * graph
                 )
-            return semantic + salience_bonus
-        return self.graph_score + self.dense_score + salience_bonus
+            core = semantic + salience_bonus + self.cause_affinity
+        else:
+            core = self.graph_score + self.dense_score + salience_bonus + self.cause_affinity
+        if self.abc_centered_score is not None:
+            return self.abc_centered_score
+        return core * (1.0 + max(0.0, self.affective_gain))
 
     @property
     def effective_score(self) -> float:
@@ -424,7 +432,7 @@ class _L0Entry:
 
 @dataclass(frozen=True, slots=True)
 class RecallTelemetry:
-    """Timing, anytime tier-stop, and epistemic calibration telemetry for UnifiedRecall.search."""
+    """Timing, anytime tier-stop, and Koriat-Yonelinas metacognitive EFE telemetry."""
 
     stopped_at_tier: Literal["L0", "L1", "L2", "L3"]
     l0_hits: int
@@ -434,6 +442,11 @@ class RecallTelemetry:
     epistemic_margin: float = 0.0
     voi_score: float = 0.0
     l3_zoomed_spans: tuple[str, ...] = ()
+    cue_familiarity: float = 0.0
+    trace_accessibility: float = 0.0
+    contested_ratio: float = 0.0
+    modality_coverage: float = 1.0
+    efe_action: Literal["answer_direct", "active_zoom", "abstain_fast"] = "answer_direct"
 
 
 class UnifiedRecall:
@@ -451,7 +464,7 @@ class UnifiedRecall:
         space_id: str | None = None,
         answer_fn: Callable[[str, tuple[RecallHit, ...]], str] | None = None,
         zoom_fn: Callable[[str], Sequence[PluginExecutionResult]] | None = None,
-        redact_biometrics_for_remote: bool = True,
+        redact_biometrics_for_remote: bool = False,
         latent_cause: ConsolidationIndex | None = None,
         latent_cause_page_budget: int | None = None,
         latent_cause_thread_chronologically: bool = False,
@@ -470,7 +483,6 @@ class UnifiedRecall:
         self._latent_cause = latent_cause
         self._latent_cause_page_budget = latent_cause_page_budget
         self._latent_cause_thread_chronologically = bool(latent_cause_thread_chronologically)
-        self._zoom_fn = zoom_fn
         self._zoom_accepts_timeout = False
         if zoom_fn is not None:
             try:
@@ -626,7 +638,7 @@ class UnifiedRecall:
         scored.sort(key=lambda h: (-h.score, h.span_id))
         return tuple(scored[: query.limit])
 
-    def search(
+    def search(  # noqa: C901 - anytime L0-L3 recall + metacognitive EFE telemetry
         self,
         query: AssociativeQuery,
         *,
@@ -778,6 +790,34 @@ class UnifiedRecall:
         merged_hits.sort(key=lambda h: (-h.score, h.span_id))
 
         hits = tuple(merged_hits[: query.limit])
+        top_slice = ordered[:3]
+        familiarity = max(0.0, min(1.0, ordered[0].effective_score)) if ordered else 0.0
+        n_top = max(1, len(top_slice))
+        contested_count = sum(
+            1
+            for cand in top_slice
+            if self._claim_graph.query_claims(subject_id=cand.span_id, status="contested")
+        )
+        contested_ratio = contested_count / n_top
+        covered_count = sum(
+            1 for cand in top_slice if not self._span_needs_modality_zoom(cand.span_id)
+        )
+        modality_cov = (covered_count / len(top_slice)) if top_slice else 1.0
+        accessibility = max(
+            0.0,
+            min(
+                1.0,
+                0.45 * epistemic_margin + 0.35 * modality_cov + 0.20 * (1.0 - contested_ratio),
+            ),
+        )
+        if not ordered or (minimum_relevance > 0.0 and familiarity < minimum_relevance):
+            efe_action: Literal["answer_direct", "active_zoom", "abstain_fast"] = "abstain_fast"
+        elif voi_score >= query.voi_zoom_threshold and (
+            modality_cov < 1.0 or contested_ratio > 0.0
+        ):
+            efe_action = "active_zoom"
+        else:
+            efe_action = "answer_direct"
         self.last_search_telemetry = RecallTelemetry(
             stopped_at_tier=stopped_tier,
             l0_hits=len(l0_hits),
@@ -787,6 +827,11 @@ class UnifiedRecall:
             epistemic_margin=round(epistemic_margin, 4),
             voi_score=round(voi_score, 4),
             l3_zoomed_spans=l3_zoomed,
+            cue_familiarity=round(familiarity, 4),
+            trace_accessibility=round(accessibility, 4),
+            contested_ratio=round(contested_ratio, 4),
+            modality_coverage=round(modality_cov, 4),
+            efe_action=efe_action,
         )
         if self._latent_cause is not None and self._latent_cause_thread_chronologically:
             return self._linearize_hits(hits)
@@ -936,10 +981,18 @@ class UnifiedRecall:
                     )
                 )
                 cand.summary = merged_summary
+                cand.matched_axes = (
+                    cand.matched_axes if "l3" in cand.matched_axes else (*cand.matched_axes, "l3")
+                )
                 if q_toks:
                     hit_toks = len(q_toks & frozenset(tokenize_unicode_text(merged_summary)))
                     if hit_toks > 0:
-                        cand.graph_score = max(cand.graph_score, hit_toks / len(q_toks))
+                        new_graph = max(cand.graph_score, hit_toks / len(q_toks))
+                        if new_graph > cand.graph_score:
+                            cand.graph_score = new_graph
+                            # Clear stale pre-zoom L2 policy_score so zoomed evidence can re-rank.
+                            if cand.policy_score is not None:
+                                cand.policy_score = max(cand.policy_score, cand.base_score)
         if not l3_zoomed:
             return epistemic_margin, voi_score, has_contested, (), ordered, 0.0
         reordered = self._sort_candidates(candidates.values())
@@ -958,6 +1011,44 @@ class UnifiedRecall:
             not sl.media_type.lower().startswith("text/") and bool(span_blobs & set(sl.blob_ids))
             for sl in slices.values()
         )
+
+    def _span_needs_modality_zoom(self, span_id: str) -> bool:
+        """Check per-modality fidelity coverage rather than mere presence of any derived_view.
+
+        A lightweight `affective_episode` tag or partial OCR snippet must NOT suppress L3 raw
+        visual/audio/video inspection when a span holds un-transcribed non-text media.
+        """
+        span = self._evidence_axis.get_span(span_id)
+        if span is None or not span.blob_ids:
+            return False
+        span_blobs = set(span.blob_ids)
+        slices = self._evidence_axis.load_window(
+            span.stream_id, span.mono_start_ns, span.mono_end_ns
+        )
+        non_text_prefixes = {
+            sl.media_type.split("/", 1)[0].strip().lower()
+            for sl in slices.values()
+            if not sl.media_type.lower().startswith("text/") and bool(span_blobs & set(sl.blob_ids))
+        }
+        if not non_text_prefixes:
+            return False
+        active_claims = self._claim_graph.query_claims(subject_id=span_id, status="active")
+        covered_modalities: set[str] = set()
+        for clm in active_claims:
+            if clm.kind != "derived_view":
+                continue
+            pred = clm.predicate.lower()
+            val = clm.object_value if isinstance(clm.object_value, Mapping) else {}
+            dv_kind = str(val.get("kind", pred)).lower()
+            if any(tok in dv_kind for tok in ("vision", "caption", "visual", "image", "frame")):
+                covered_modalities.add("image")
+            if any(tok in dv_kind for tok in ("video", "keyframe", "scene")):
+                covered_modalities.add("video")
+            if any(tok in dv_kind for tok in ("transcript", "asr", "audio", "speech")):
+                covered_modalities.add("audio")
+            if "ocr" in dv_kind:
+                continue
+        return any(mod not in covered_modalities for mod in non_text_prefixes)
 
     def _compute_epistemic_voi(
         self, ordered: Sequence[_MergedCandidate]
@@ -980,14 +1071,9 @@ class UnifiedRecall:
         for rank, cand in enumerate(ordered[:3]):
             if rank > 0 and (top1_score - cand.effective_score) > 0.12:
                 continue
-            span = self._evidence_axis.get_span(cand.span_id)
-            if span is not None and self._span_has_non_text_media(span):
-                active_claims = self._claim_graph.query_claims(
-                    subject_id=cand.span_id, status="active"
-                )
-                if not any(c.kind == "derived_view" for c in active_claims):
-                    missing_media_detail = True
-                    break
+            if self._span_needs_modality_zoom(cand.span_id):
+                missing_media_detail = True
+                break
         voi = max(
             0.0,
             min(
@@ -1007,13 +1093,9 @@ class UnifiedRecall:
         for rank, cand in enumerate(ordered):
             if rank > 0 and (top1_score - cand.effective_score) > 0.12:
                 continue
-            span = self._evidence_axis.get_span(cand.span_id)
-            if span is None:
+            if self._evidence_axis.get_span(cand.span_id) is None:
                 continue
-            active_claims = self._claim_graph.query_claims(subject_id=cand.span_id, status="active")
-            needs_media_zoom = self._span_has_non_text_media(span) and not any(
-                c.kind == "derived_view" for c in active_claims
-            )
+            needs_media_zoom = self._span_needs_modality_zoom(cand.span_id)
             if needs_media_zoom or not cand.summary.strip():
                 targets.append(cand.span_id)
             if len(targets) >= max_spans:
@@ -1075,7 +1157,9 @@ class UnifiedRecall:
             )
             redacted.append(replace(hit, summary=clean_summary))
         unique_aliases = tuple(dict.fromkeys(all_aliases))
-        clean_question = _redact_biometric_text(question, unique_aliases)
+        clean_question = _redact_biometric_text(
+            question, unique_aliases, pseudonym_map=pseudonym_map
+        )
         return clean_question, tuple(redacted)
 
     def _generate_answer(
@@ -1286,11 +1370,68 @@ class UnifiedRecall:
             self._merge_dense_hits(candidates, query, effective_embedding, recall_limit)
 
         hybrid_dense = retrieval_mode is RetrievalMode.HYBRID and dense_active
+        self._apply_gwcc_modulation(candidates, hybrid_dense=hybrid_dense)
+        return candidates
+
+    def _apply_gwcc_modulation(
+        self,
+        candidates: Mapping[str, _MergedCandidate],
+        *,
+        hybrid_dense: bool,
+    ) -> None:
+        now_ns = time.time_ns()
         for span_id, cand in candidates.items():
             cand.hybrid_dense_active = hybrid_dense
             snap = self._salience.get_salience(span_id)
             cand.salience = 0.0 if snap is None else snap.salience
-        return candidates
+            gain, arousal = self._affective_signal_for_span(span_id, now_ns)
+            cand.affective_gain = gain
+            cand.affective_arousal = arousal
+        if self._latent_cause is not None and candidates:
+            ranked_pre = sorted(candidates.values(), key=lambda c: (-c.base_score, c.span_id))
+            anchor_cid = self._latent_cause.span_cause_of(ranked_pre[0].span_id)
+            if anchor_cid is not None and anchor_cid >= 0:
+                for cand in candidates.values():
+                    cid = self._latent_cause.span_cause_of(cand.span_id)
+                    if cid is not None and cid >= 0 and cid != anchor_cid:
+                        aff = self._latent_cause.transition_affinity(anchor_cid, cid)
+                        if aff > 0.0:
+                            cand.cause_affinity = min(0.12, 0.12 * aff)
+        # ABC/GANE precision-sharpened competition (Mather & Sutherland 2011; Mather et al. 2016):
+        # Arousal boosts above-mean priority candidates and suppresses low-priority distractors
+        # instead of uniformly inflating every emotional trace.
+        cands = tuple(candidates.values())
+        if len(cands) >= 2 and any(c.affective_arousal > 0.05 for c in cands):
+            raw_scores = [c.base_score for c in cands]
+            mean_s = sum(raw_scores) / len(raw_scores)
+            for cand, raw in zip(cands, raw_scores, strict=True):
+                if cand.affective_arousal <= 0.05:
+                    continue
+                delta = raw - mean_s
+                sharp = 0.35 * cand.affective_arousal * delta
+                cand.abc_centered_score = max(0.0, raw + sharp)
+
+    def _affective_signal_for_span(self, span_id: str, now_ns: int) -> tuple[float, float]:
+        affect_claims = self._claim_graph.query_claims(
+            subject_id=span_id, kind="affect", status="active"
+        )
+        best_gain = 0.0
+        best_arousal = 0.0
+        for ac in affect_claims:
+            if not isinstance(ac.object_value, Mapping):
+                continue
+            arousal = min(1.0, abs(float(ac.object_value.get("arousal", 0.0) or 0.0)))
+            valence = min(1.0, abs(float(ac.object_value.get("valence", 0.0) or 0.0)))
+            age_s = max(0.0, (now_ns - ac.valid_from_ns) / 1_000_000_000.0)
+            half_life_s = 86_400.0 * (1.0 + 2.0 * arousal)
+            decay = math.exp(-age_s / max(1.0, half_life_s))
+            gain = min(0.20, (0.08 * arousal + 0.06 * valence) * decay)
+            eff_arousal = arousal * decay
+            if gain > best_gain:
+                best_gain = gain
+            if eff_arousal > best_arousal:
+                best_arousal = eff_arousal
+        return best_gain, best_arousal
 
     @staticmethod
     def _prepare_candidates(

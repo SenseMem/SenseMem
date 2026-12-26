@@ -798,6 +798,40 @@ def _run_plugin_span(memory: Memory, arguments: argparse.Namespace) -> _Document
     return _dump_model(plugin_execution_response(result))
 
 
+def _compile_context(memory: Memory, arguments: argparse.Namespace) -> _Document:
+    from dataclasses import asdict
+
+    from sensemem.kernel.context_ir import ConsumerCapabilities
+    from sensemem.serving import compile_to_cascade_prompt
+
+    accepted = frozenset(
+        item.strip() for item in arguments.accept.split(",") if item.strip()
+    ) or frozenset({"text/*"})
+    consumer = ConsumerCapabilities(
+        accepted_media_types=accepted,
+        max_tokens=arguments.max_tokens,
+        max_media_items=arguments.max_media_items,
+        ordering_profile=arguments.ordering,
+    )
+    compiled = memory.compile_context(
+        arguments.query,
+        limit=arguments.limit,
+        consumer=consumer,
+        max_tier=arguments.max_tier,
+    )
+    if arguments.format == "cascade":
+        return {
+            "query": compiled.query,
+            "prompt": compile_to_cascade_prompt(compiled),
+            "total_estimated_tokens": compiled.total_estimated_tokens,
+            "native_media_ratio": compiled.native_media_ratio,
+            "average_loss_rank": compiled.average_loss_rank,
+            "stopped_at_tier": compiled.stopped_at_tier,
+            "metacognitive_state": compiled.metacognitive_state,
+        }
+    return asdict(compiled)
+
+
 def _revoke_plugin(memory: Memory, arguments: argparse.Namespace) -> _Document:
     report = memory.revoke_plugin_claims(
         arguments.plugin_id,
@@ -834,6 +868,7 @@ _LOCAL: Mapping[str, _LocalCommand] = {
     "associative-recall": _associative_recall,
     "search-context": _search_context,
     "ask-context": _ask_context,
+    "compile-context": _compile_context,
     "plugins": _plugins,
     "plugin-breaker": _plugin_breaker,
     "run-plugin-span": _run_plugin_span,
@@ -1147,6 +1182,21 @@ _REMOTE: Mapping[str, _RemoteCommand] = {
         },
     ),
     "ask-context": _remote_ask_context,
+    "compile-context": lambda a: (
+        "POST",
+        "/v1/context/compile",
+        {
+            "query": a.query,
+            "limit": a.limit,
+            "accepted_media_types": [item.strip() for item in a.accept.split(",") if item.strip()]
+            or ["text/*"],
+            "max_tokens": a.max_tokens,
+            "max_media_items": a.max_media_items,
+            "ordering_profile": a.ordering,
+            "max_tier": a.max_tier,
+            "render_format": "cascade_text" if a.format == "cascade" else "ir",
+        },
+    ),
     "plugins": lambda _a: ("GET", "/v1/plugins", None),
     "plugin-breaker": lambda a: ("GET", f"/v1/plugins/{_segment(a.plugin_id)}/breaker", None),
     "run-plugin-span": lambda a: (
@@ -1749,6 +1799,22 @@ def _claim_and_recall_commands(
     actx.add_argument("question", metavar="QUESTION")
     _add_associative_args(actx, default_limit=5)
     actx.add_argument("--read-policy-id")
+
+    cctx = commands.add_parser(
+        "compile-context", help="compile Pareto-optimal multi-axis CompiledContext IR"
+    )
+    cctx.add_argument("query", metavar="QUERY")
+    cctx.add_argument("--accept", default="text/*", help="comma-separated consumer MIME patterns")
+    cctx.add_argument("--max-tokens", type=int, default=24_000)
+    cctx.add_argument("--max-media-items", type=int, default=12)
+    cctx.add_argument("--limit", type=int, default=24)
+    cctx.add_argument(
+        "--ordering",
+        choices=("chronological", "u_shape", "recency", "cause_threaded", "two_zone_radix"),
+        default="two_zone_radix",
+    )
+    cctx.add_argument("--max-tier", choices=("L0", "L1", "L2", "L3"), default="L2")
+    cctx.add_argument("--format", choices=("ir", "cascade"), default="ir")
 
 
 def _plugin_commands(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:

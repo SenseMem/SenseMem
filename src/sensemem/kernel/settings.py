@@ -26,7 +26,7 @@ class ResolvedSettings:
     decay_half_life: timedelta | None
     writeback: bool
     access_reinforcement: bool
-    progressive_zoom: Literal["reactive", "plan"]
+    progressive_zoom: Literal["reactive", "plan", "gwcc"]
     device_profile: DeviceProfileConfig
     enable_default_plugins: bool
     auto_span_segmentation: bool

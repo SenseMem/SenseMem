@@ -15,15 +15,19 @@ from sensemem._validation import (
     unit_interval,
 )
 from sensemem.exceptions import ValidationError
-from sensemem.plugin_abi import DEFAULT_DEVICE_PROFILE, DeviceProfile, DeviceProfileConfig
+from sensemem.plugin_abi import (
+    _DEVICE_PROFILES,
+    DEFAULT_DEVICE_PROFILE,
+    DeviceProfile,
+    DeviceProfileConfig,
+)
 from sensemem.types import ConsolidationMode, IndexQuantization, RetrievalMode
 
-ProgressiveZoomMode: TypeAlias = Literal["reactive", "plan"]
+ProgressiveZoomMode: TypeAlias = Literal["reactive", "plan", "gwcc"]
 _StrictBool = Annotated[bool, Field(strict=True)]
 _UnitInterval = Annotated[float, Field(strict=True, ge=0, le=1)]
 _PositiveFloat = Annotated[float, Field(strict=True, gt=0)]
 _PositiveInt = Annotated[int, Field(strict=True, gt=0)]
-_DEVICE_PROFILES = frozenset({"glasses", "mobile", "edge_host"})
 _CONSOLIDATION_MODES = frozenset({"fan_ward", "ward", "cosine"})
 
 
@@ -52,7 +56,7 @@ class MemorySettings:
     device_profile: DeviceProfile | DeviceProfileConfig = DEFAULT_DEVICE_PROFILE
     enable_default_plugins: _StrictBool = False
     auto_span_segmentation: _StrictBool = True
-    redact_biometrics_for_remote: _StrictBool = True
+    redact_biometrics_for_remote: _StrictBool = False
     latent_cause_max_causes: _PositiveInt | None = None
     latent_cause_mode: ConsolidationMode = "fan_ward"
     latent_cause_page_budget: _PositiveInt | None = None
@@ -88,12 +92,14 @@ class MemorySettings:
             raise ValidationError("index_quantization must be an IndexQuantization")
         if not isinstance(self.retrieval_mode, RetrievalMode):
             raise ValidationError("retrieval_mode must be a RetrievalMode")
-        if self.progressive_zoom not in {"reactive", "plan"}:
-            raise ValidationError("progressive_zoom must be 'reactive' or 'plan'")
+        if self.progressive_zoom not in {"reactive", "plan", "gwcc"}:
+            raise ValidationError("progressive_zoom must be 'reactive', 'plan', or 'gwcc'")
         if self.latent_cause_mode not in _CONSOLIDATION_MODES:
             raise ValidationError("latent_cause_mode must be 'fan_ward', 'ward', or 'cosine'")
         if (
             not isinstance(self.device_profile, DeviceProfileConfig)
             and self.device_profile not in _DEVICE_PROFILES
         ):
-            raise ValidationError("device_profile must be glasses, mobile, or edge_host")
+            raise ValidationError(
+                "device_profile must be one of " + ", ".join(sorted(_DEVICE_PROFILES))
+            )

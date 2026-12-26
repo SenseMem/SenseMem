@@ -192,8 +192,14 @@ class SalienceBudgetScheduler:
         half_life_ns: int | None = None,
         max_neighbors: int = 8,
         now_ns: int | None = None,
+        semantic_affinity_fn: Callable[[str, str], float] | None = None,
+        semantic_weight: float = 0.5,
     ) -> tuple[SalienceSnapshot, ...]:
-        """Synaptic Tagging & Capture (STC): time-decayed retroactive boost within `lookback_ns`."""
+        """Synaptic Tagging & Capture (STC): conceptually selective retroactive consolidation.
+
+        Combines temporal proximity decay within `lookback_ns` with optional latent-cause or
+        entity affinity `(1 + semantic_weight * sim(anchor, rel))` (Dunsmoor et al. 2015).
+        """
         sid = nonempty_text(anchor_span_id, "anchor_span_id")
         boost_delta = _finite_float(delta, "delta")
         t_anchor = non_negative_int(anchor_time_ns, "anchor_time_ns")
@@ -204,6 +210,7 @@ class SalienceBudgetScheduler:
         )
         cap = positive_int(max_neighbors, "max_neighbors")
         ts = time.time_ns() if now_ns is None else non_negative_int(now_ns, "now_ns")
+        mu_sem = max(0.0, float(semantic_weight))
 
         in_window: list[tuple[int, str]] = []
         seen: set[str] = {sid}
@@ -220,7 +227,11 @@ class SalienceBudgetScheduler:
         updates: dict[str, float] = {sid: boost_delta}
         for dt, rel_id in in_window[:cap]:
             factor = 0.5 ** (float(dt) / float(hl))
-            decayed = boost_delta * factor
+            sem_mult = 1.0
+            if semantic_affinity_fn is not None and mu_sem > 0.0:
+                sim = max(0.0, min(1.0, float(semantic_affinity_fn(sid, rel_id))))
+                sem_mult = 1.0 + mu_sem * sim
+            decayed = boost_delta * factor * sem_mult
             if abs(decayed) >= 1e-4:
                 updates[rel_id] = decayed
 

@@ -331,6 +331,16 @@ def resolve_hf_revision(
     try:
         return commit_revision(hub.model_info(model_id).sha)
     except Exception:
+        # Offline fallback: resolve cached snapshot SHA from local HF hub refs/main.
+        import os
+        from pathlib import Path
+
+        hf_home = Path(os.environ.get("HF_HOME", str(Path.home() / ".cache" / "huggingface")))
+        ref_file = hf_home / "hub" / f"models--{model_id.replace('/', '--')}" / "refs" / "main"
+        if ref_file.is_file():
+            cached_sha = ref_file.read_text(encoding="utf-8").strip()
+            if cached_sha:
+                return commit_revision(cached_sha)
         raise ModelError(
             f"failed to resolve an immutable {kind} model revision", stage=stage
         ) from None

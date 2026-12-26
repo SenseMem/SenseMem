@@ -853,7 +853,7 @@ def test_memory_routes_are_sync_for_fastapi_threadpool_execution() -> None:
     ]
 
     assert routes
-    assert len(routes) == 33
+    assert len(routes) == 34
     assert {
         route.operation_id for route in routes if inspect.iscoroutinefunction(route.endpoint)
     } == {"askStream"}

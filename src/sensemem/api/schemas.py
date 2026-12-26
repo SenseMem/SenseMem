@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import (
     AwareDatetime,
@@ -175,7 +175,7 @@ class SealSpanRequest(StrictModel):
     mono_start_ns: _NonNegativeInt
     mono_end_ns: _NonNegativeInt
     span_id: Identifier | None = None
-    initial_surprise: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] = 0.0
+    initial_surprise: Annotated[float, Field(ge=0.0, allow_inf_nan=False)] | None = None
     run_plugins: Annotated[bool, Field(strict=True)] = False
 
     @model_validator(mode="after")
@@ -307,3 +307,21 @@ class RunPluginOnSpanRequest(StrictModel):
 class RevokePluginRequest(StrictModel):
     plugin_version: Identifier | None = None
     reason: Identifier = "plugin_unloaded"
+
+
+class ContextCompileRequest(StrictModel):
+    """Request body for capability-negotiated `POST /v1/context/compile`."""
+
+    query: Identifier
+    limit: Annotated[int, Field(strict=True, ge=1, le=200)] = 24
+    accepted_media_types: tuple[str, ...] = ("text/*",)
+    max_tokens: Annotated[int, Field(strict=True, ge=64, le=1_000_000)] = 24_000
+    max_media_items: Annotated[int, Field(strict=True, ge=0, le=64)] = 12
+    max_video_items: Annotated[int, Field(strict=True, ge=0, le=16)] = 4
+    max_audio_items: Annotated[int, Field(strict=True, ge=0, le=32)] = 8
+    ordering_profile: Literal[
+        "chronological", "u_shape", "recency", "cause_threaded", "two_zone_radix"
+    ] = "two_zone_radix"
+    max_tier: RecallTier = "L2"
+    deadline_ms: Annotated[float, Field(gt=0)] | None = None
+    render_format: Literal["ir", "cascade_text"] = "ir"

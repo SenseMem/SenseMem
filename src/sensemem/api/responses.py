@@ -299,6 +299,8 @@ class PluginManifestResponse(_ResponseModel):
     version: str
     capabilities: tuple[str, ...]
     accepted_media_types: tuple[str, ...]
+    produced_media_types: tuple[str, ...] = ()
+    fidelity_loss_rank: int = 0
     trigger_tiers: tuple[TriggerTier, ...]
     isolation: IsolationMode
     timeout_ms: int
@@ -473,6 +475,8 @@ def plugin_manifest_response(manifest: PluginManifest) -> PluginManifestResponse
         version=manifest.version,
         capabilities=tuple(sorted(manifest.capabilities)),
         accepted_media_types=tuple(sorted(manifest.accepted_media_types)),
+        produced_media_types=tuple(sorted(manifest.produced_media_types)),
+        fidelity_loss_rank=manifest.fidelity_loss_rank,
         trigger_tiers=tuple(sorted(manifest.trigger_tiers)),
         isolation=manifest.isolation,
         timeout_ms=manifest.timeout_ms,

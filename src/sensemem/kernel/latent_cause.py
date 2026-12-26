@@ -307,6 +307,39 @@ class LatentCauseIndex:
                 return 0.0
             return float(self._trans_mat[from_cause, to_cause]) / row_sum
 
+    def cause_similarity(self, span_a: str, span_b: str) -> float:
+        """Return cosine similarity between the latent-cause centroids of two spans in [0, 1]."""
+        ca = self.span_cause_of(span_a)
+        cb = self.span_cause_of(span_b)
+        if ca is None or cb is None:
+            return 0.0
+        if ca == cb:
+            return 1.0
+        with self._lock:
+            if not (0 <= ca < self._m and 0 <= cb < self._m):
+                return 0.0
+            raw = float(self._cause_mu[ca] @ self._cause_mu[cb])
+            return max(0.0, min(1.0, raw))
+
+    def update_affect(
+        self, valence: float, arousal: float, *, decay: float = 0.85, rate: float = 0.35
+    ) -> tuple[float, float]:
+        """Drift optional eCMR affective context state (valence, arousal) with geometric decay."""
+        rho = max(0.0, min(1.0, float(decay)))
+        beta = max(0.0, min(1.0, float(rate)))
+        with self._lock:
+            prev_v, prev_a = getattr(self, "_affect_state", (0.0, 0.0))
+            nv = max(-1.0, min(1.0, rho * prev_v + beta * float(valence)))
+            na = max(0.0, min(1.0, rho * prev_a + beta * float(arousal)))
+            self._affect_state: tuple[float, float] = (round(nv, 4), round(na, 4))
+            return self._affect_state
+
+    @property
+    def affect_state(self) -> tuple[float, float]:
+        """Current drifting eCMR affective context `(valence, arousal)`."""
+        with self._lock:
+            return getattr(self, "_affect_state", (0.0, 0.0))
+
     def causes(self) -> tuple[LatentCauseSummary, ...]:
         with self._lock:
             summaries: list[LatentCauseSummary] = []
@@ -757,16 +790,27 @@ class LatentCauseIndex:
         paged: list[int],
         seen: set[int],
     ) -> None:
-        if len(paged) >= budget:
+        if len(paged) >= budget or not cause_order:
             return
-        for cid in cause_order:
-            for item_idx in self._cause_members[cid]:
-                if item_idx in seen:
-                    continue
-                paged.append(item_idx)
-                seen.add(item_idx)
-                if len(paged) >= budget:
-                    return
+        # Cause-proportional round-robin sampling so secondary causes aren't starved.
+        cursors: list[int] = [0] * len(cause_order)
+        active = True
+        while active and len(paged) < budget:
+            active = False
+            for pos, cid in enumerate(cause_order):
+                members = self._cause_members[cid]
+                idx_pos = cursors[pos]
+                while idx_pos < len(members) and members[idx_pos] in seen:
+                    idx_pos += 1
+                cursors[pos] = idx_pos
+                if idx_pos < len(members):
+                    item_idx = members[idx_pos]
+                    cursors[pos] = idx_pos + 1
+                    paged.append(item_idx)
+                    seen.add(item_idx)
+                    active = True
+                    if len(paged) >= budget:
+                        return
 
     def _expand_temporal_contiguity(
         self,
@@ -780,19 +824,25 @@ class LatentCauseIndex:
         anchor_ord = np.argsort(-v_scores, kind="mergesort")[: self._contiguity_anchors]
         anchors = [paged[int(pos)] for pos in anchor_ord]
         deltas = _contiguity_deltas(self._contiguity_radius)
-        n_total = len(self._item_ids)
+        # Chronologically order active items by occurred_at_ns so temporal contiguity
+        # reflects real event time rather than insertion order.
+        active_indices = [i for i in range(len(self._item_ids)) if self._item_causes[i] >= 0]
+        active_indices.sort(key=lambda i: (self._item_times[i], i))
+        pos_of = {idx: pos for pos, idx in enumerate(active_indices)}
+        n_total = len(active_indices)
         for anchor_idx in anchors:
+            anchor_pos = pos_of.get(anchor_idx)
+            if anchor_pos is None:
+                continue
             for delta in deltas:
-                neighbor = anchor_idx + delta
-                if (
-                    0 <= neighbor < n_total
-                    and neighbor not in seen
-                    and self._item_causes[neighbor] >= 0
-                ):
-                    paged.append(neighbor)
-                    seen.add(neighbor)
-                    if len(paged) >= page_budget:
-                        return
+                neighbor_pos = anchor_pos + delta
+                if 0 <= neighbor_pos < n_total:
+                    neighbor = active_indices[neighbor_pos]
+                    if neighbor not in seen:
+                        paged.append(neighbor)
+                        seen.add(neighbor)
+                        if len(paged) >= page_budget:
+                            return
 
     def _append_item(self, item_id: str, unit_vec: NDArray[np.float32], ts_ns: int) -> int:
         assert self._item_vecs is not None

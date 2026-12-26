@@ -95,16 +95,12 @@ _LOCAL_BIO_ID_RE = re.compile(r"\b(?:face_cluster|voice_cluster|speaker|doa)_[A-
 _OPAQUE_HANDLE_RE = re.compile(r"\bcand_\d+\b")
 _REMOTE_STRIP_KEYS: frozenset[str] = frozenset(
     {
-        "azimuth_deg",
-        "bbox",
         "descriptor",
         "embedding",
-        "f0_hz",
+        "face_embedding",
         "face_vector",
-        "mouth_activity",
-        "pitch",
-        "pitch_hz",
-        "visual_azimuth_deg",
+        "speaker_embedding",
+        "voice_embedding",
         "voice_vector",
     }
 )
@@ -655,6 +651,24 @@ class KVWindowTracker:
         with self._lock:
             self._unit_salience[unit_index] = max(self._unit_salience.get(unit_index, 0.0), clean)
 
+    def ack_playback(self, played_up_to_unit: int, *, unplayed_tokens_trimmed: int = 0) -> int:
+        """Roll back unplayed trailing assistant units on barge-in playback acknowledgment.
+
+        Returns the number of trailing units removed from active KV tracking.
+        """
+        cutoff = non_negative_int(played_up_to_unit, "played_up_to_unit")
+        trim_tok = non_negative_int(unplayed_tokens_trimmed, "unplayed_tokens_trimmed")
+        removed = 0
+        with self._lock:
+            while self._active_units and self._active_units[-1][0] > cutoff:
+                idx, tok = self._active_units.pop()
+                self._unit_salience.pop(idx, None)
+                self._total_tokens = max(self._system_tokens, self._total_tokens - tok)
+                removed += 1
+            if trim_tok > 0:
+                self._total_tokens = max(self._system_tokens, self._total_tokens - trim_tok)
+        return removed
+
     def sync_server_tokens(
         self, server_kv_length: int, *, unit_index: int | None = None
     ) -> KVEvictionEvent | None:
@@ -693,21 +707,47 @@ class KVWindowTracker:
 
     def _handle_server_kv_drop_locked(self, before: int, after: int) -> KVEvictionEvent | None:
         drop = before - after
-        if not self._active_units or drop < self._active_units[0][1]:
+        if not self._active_units or drop <= 0:
             return None
+        scored = [(uid, tok, self._unit_salience.get(uid, 0.0)) for uid, tok in self._active_units]
+        chosen = self._select_policy_evictions_locked(scored)
         evicted: list[int] = []
-        evicted_sum = 0
-        while self._active_units and (evicted_sum + self._active_units[0][1]) <= drop:
-            unit_idx, unit_tok = self._active_units.popleft()
-            self._unit_salience.pop(unit_idx, None)
-            evicted.append(unit_idx)
-            evicted_sum += unit_tok
+        if chosen is not None:
+            kept: deque[tuple[int, int]] = deque()
+            evicted_sum = 0
+            for unit_idx, unit_tok in self._active_units:
+                if unit_idx in chosen and (evicted_sum + unit_tok) <= drop:
+                    evicted.append(unit_idx)
+                    evicted_sum += unit_tok
+                    self._unit_salience.pop(unit_idx, None)
+                else:
+                    kept.append((unit_idx, unit_tok))
+            self._active_units = kept
+        else:
+            # Prefer evicting lowest-salience units (FIFO tie-break) rather than blind oldest-first.
+            order = sorted(
+                range(len(self._active_units)),
+                key=lambda i: (self._unit_salience.get(self._active_units[i][0], 0.0), i),
+            )
+            drop_indices: set[int] = set()
+            evicted_sum = 0
+            for i in order:
+                uid, utok = self._active_units[i]
+                if evicted_sum + utok <= drop:
+                    drop_indices.add(i)
+                    evicted.append(uid)
+                    evicted_sum += utok
+                    self._unit_salience.pop(uid, None)
+            if drop_indices:
+                self._active_units = deque(
+                    item for i, item in enumerate(self._active_units) if i not in drop_indices
+                )
         if not evicted:
             return None
         return KVEvictionEvent(
             evicted_unit_start=min(evicted),
             evicted_unit_end=max(evicted),
-            evicted_units=tuple(evicted),
+            evicted_units=tuple(sorted(evicted)),
             tokens_before=before,
             tokens_after=after,
         )
@@ -3094,7 +3134,7 @@ class DuplexMemorySession:
 
     def _should_redact_remote(self) -> bool:
         settings = getattr(self._memory, "_settings", None)
-        redact_enabled = getattr(settings, "redact_biometrics_for_remote", True) is True
+        redact_enabled = getattr(settings, "redact_biometrics_for_remote", False) is True
         return redact_enabled and is_remote_plugin(self._transport)
 
     async def _send_tool_error(self, tool_call_id: str, code: str, message: str) -> None:

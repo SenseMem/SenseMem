@@ -1310,7 +1310,26 @@ class ClaimGraph:
             rows = tuple(c for c in rows if c.predicate == clean_predicate)
         if not rows:
             return ()
-        if mode in {"current", "contested"}:
+        if mode == "current":
+            now_ns = (
+                time.time_ns()
+                if valid_at_ns is None
+                else non_negative_int(valid_at_ns, "valid_at_ns")
+            )
+            # Closed bounded_episode affective states remain in trajectory history, not current.
+            filtered = [
+                c
+                for c in rows
+                if not (
+                    self._classify(c.kind, c.predicate) == "bounded_episode"
+                    and c.valid_until_ns is not None
+                    and c.valid_until_ns < now_ns
+                )
+            ]
+            return tuple(
+                sorted(filtered, key=lambda c: (c.valid_from_ns, c.known_at_ns, c.claim_id))
+            )
+        if mode == "contested":
             return tuple(sorted(rows, key=lambda c: (c.valid_from_ns, c.known_at_ns, c.claim_id)))
         if mode == "as_of_known":
             return self._query_as_of_known(rows, known_at_ns)
@@ -1526,6 +1545,7 @@ class ClaimGraph:
                 self._store.search_fts(
                     query.text,
                     limit=max(query.limit * 20, 200),
+                    include_history=want_history,
                     connection=conn,
                 )
                 if query_text_present

@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import suppress
 from contextvars import copy_context
+from dataclasses import dataclass
 from multiprocessing.connection import Connection
 from multiprocessing.context import SpawnProcess
 from typing import TypeVar, cast
@@ -46,6 +47,7 @@ from sensemem.plugin_abi import (
     ToolPhase,
     ToolSpec,
     TriggerTier,
+    _mime_matches,
     validate_plugin_output,
 )
 
@@ -1042,6 +1044,25 @@ class _RegisteredPlugin:
             self.plugin.close()
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ModalityRoute:
+    """Result of Blackwell-monotone minimum-loss modality routing over active plugins."""
+
+    source_media_type: str
+    target_media_type: str
+    steps: tuple[str, ...] = ()
+    max_loss_rank: int = 0
+    total_loss_rank: int = 0
+    estimated_latency_ms: float = 0.0
+    estimated_cost_units: float = 0.0
+    native_passthrough: bool = True
+    degraded: bool = False
+
+    @property
+    def plugin_ids(self) -> tuple[str, ...]:
+        return self.steps
+
+
 class PluginRuntime:
     """Trusted-default plugin registry and fault-isolated dispatcher for OmniPluginABI."""
 
@@ -1687,6 +1708,150 @@ class PluginRuntime:
         elapsed_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
         entry.breaker.record(
             ok=ok, timed_out=timed_out, elapsed_ms=elapsed_ms, now_ns=time.time_ns()
+        )
+
+    def _expand_modality_neighbors(
+        self,
+        *,
+        active_manifests: Sequence[PluginManifest],
+        cost_key: tuple[int, int, float, float, int],
+        cur_mt: str,
+        path: tuple[str, ...],
+        max_loss_rank: int,
+        latency_budget_ms: float | None,
+        best_cost: dict[str, tuple[int, int, float, float, int]],
+        heap: list[tuple[int, int, float, float, int, str, str, tuple[str, ...]]],
+    ) -> None:
+        import heapq
+
+        cur_max, cur_sum, cur_lat, cur_cost, cur_hops = cost_key
+        for manifest in active_manifests:
+            if manifest.plugin_id in path or not manifest.accepts_media_type(cur_mt):
+                continue
+            nxt_max = max(cur_max, manifest.fidelity_loss_rank)
+            nxt_sum = cur_sum + manifest.fidelity_loss_rank
+            if nxt_max > max_loss_rank:
+                continue
+            nxt_lat = cur_lat + float(manifest.timeout_ms) * 0.25
+            if latency_budget_ms is not None and nxt_lat > latency_budget_ms:
+                continue
+            nxt_units = cur_cost + float(manifest.cost_units)
+            nxt_hops = cur_hops + 1
+            cand_cost = (nxt_max, nxt_sum, nxt_lat, nxt_units, nxt_hops)
+            for prod in sorted(manifest.produced_media_types):
+                if prod == "*/*":
+                    continue
+                nxt_mt = "text/plain" if prod == "text/*" else prod
+                prev_best = best_cost.get(nxt_mt)
+                if prev_best is None or cand_cost < prev_best:
+                    best_cost[nxt_mt] = cand_cost
+                    heapq.heappush(
+                        heap,
+                        (
+                            nxt_max,
+                            nxt_sum,
+                            nxt_lat,
+                            nxt_units,
+                            nxt_hops,
+                            manifest.plugin_id,
+                            nxt_mt,
+                            (*path, manifest.plugin_id),
+                        ),
+                    )
+
+    @staticmethod
+    def _matches_any_accept(media_type: str, accept: frozenset[str]) -> bool:
+        if any(_mime_matches(pat, media_type) for pat in accept):
+            return True
+        if media_type.endswith("/*"):
+            prefix = media_type.split("/", 1)[0]
+            return any(
+                pat == "*/*" or pat == media_type or pat.split("/", 1)[0] == prefix
+                for pat in accept
+            )
+        return False
+
+    def negotiate_modality_route(
+        self,
+        source_media_type: str,
+        consumer_accept_media_types: frozenset[str],
+        *,
+        max_loss_rank: int = 3,
+        device_profile: str | None = None,
+        latency_budget_ms: float | None = None,
+    ) -> ModalityRoute:
+        """Compute Blackwell-monotone minimum-loss modality path over active plugins.
+
+        Orders routes lexicographically by `(max_loss_rank, sum_loss_rank, latency_ms,
+        cost_units, hops)` so bottleneck distortion dominates hop count. Zero-loss direct
+        passthrough is always chosen whenever `source_media_type` is natively accepted.
+        """
+        import heapq
+
+        norm_src = source_media_type.strip().lower()
+        accept = frozenset(p.strip().lower() for p in consumer_accept_media_types if p.strip())
+        if any(_mime_matches(pat, norm_src) for pat in accept):
+            return ModalityRoute(
+                source_media_type=norm_src,
+                target_media_type=norm_src,
+                steps=(),
+                max_loss_rank=0,
+                total_loss_rank=0,
+                estimated_latency_ms=0.0,
+                estimated_cost_units=0.0,
+                native_passthrough=True,
+                degraded=False,
+            )
+        eff_profile = self._profile.profile if device_profile is None else device_profile
+        with self._lock:
+            active_manifests = [
+                entry.manifest
+                for entry in self._plugins.values()
+                if entry.manifest.produced_media_types
+                and entry.breaker.snapshot().state != "open"
+                and eff_profile in entry.manifest.supported_profiles
+            ]
+        # (max_loss_rank, sum_loss_rank, est_latency_ms, est_cost_units, hops, last_pid, mime, path)
+        heap: list[tuple[int, int, float, float, int, str, str, tuple[str, ...]]] = [
+            (0, 0, 0.0, 0.0, 0, "", norm_src, ())
+        ]
+        best_cost: dict[str, tuple[int, int, float, float, int]] = {norm_src: (0, 0, 0.0, 0.0, 0)}
+        while heap:
+            max_l, sum_l, est_lat, est_cost, hops, _last_pid, cur_mt, path = heapq.heappop(heap)
+            if max_l > max_loss_rank or hops > 4:
+                continue
+            if hops > 0 and self._matches_any_accept(cur_mt, accept):
+                return ModalityRoute(
+                    source_media_type=norm_src,
+                    target_media_type=cur_mt,
+                    steps=path,
+                    max_loss_rank=max_l,
+                    total_loss_rank=sum_l,
+                    estimated_latency_ms=round(est_lat, 2),
+                    estimated_cost_units=round(est_cost, 3),
+                    native_passthrough=False,
+                    degraded=False,
+                )
+            self._expand_modality_neighbors(
+                active_manifests=active_manifests,
+                cost_key=(max_l, sum_l, est_lat, est_cost, hops),
+                cur_mt=cur_mt,
+                path=path,
+                max_loss_rank=max_loss_rank,
+                latency_budget_ms=latency_budget_ms,
+                best_cost=best_cost,
+                heap=heap,
+            )
+        return ModalityRoute(
+            source_media_type=norm_src,
+            target_media_type=norm_src,
+            steps=(),
+            max_loss_rank=max_loss_rank,
+            total_loss_rank=max_loss_rank,
+            estimated_latency_ms=0.0,
+            estimated_cost_units=0.0,
+            native_passthrough=False,
+            degraded=True,
         )
 
     def close(self) -> None:

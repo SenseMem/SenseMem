@@ -40,7 +40,7 @@ Look up the fields returned by memory and microkernel operations and the values 
 | `SalienceSnapshot` | `span_id`, `initial_surprise`, `boost_score`, `access_count`, `salience`, `pinned`, `updated_at_ns` |
 | `BackfillReport` | `executed`, `succeeded`, `failed`, `preempted`, `remaining`, `budget_exhausted` |
 | `RetentionOutcome` | `kept_hot`, `demoted_warm`, `deferred_unconsolidated`, `hot_bytes_after` |
-| `PluginManifest` | `plugin_id`, `version`, `capabilities`, `accepted_media_types`, `trigger_tiers`, `isolation`, `timeout_ms`, `max_concurrency`, `cost_units`, `embedding_space_id`, `max_standby`, `role`, `depends_on_capabilities`, `produces_predicates` |
+| `PluginManifest` | `plugin_id`, `version`, `capabilities`, `accepted_media_types`, `produced_media_types`, `fidelity_loss_rank`, `trigger_tiers`, `isolation`, `timeout_ms`, `max_concurrency`, `cost_units`, `embedding_space_id`, `max_standby`, `role`, `depends_on_capabilities`, `produces_predicates` |
 | `PluginInput` | `span_id`, `mono_window_ns`, `wall_window_ns`, `channel_slices`, `env_bucket`, `existing_claims`; `allowed_evidence_refs()` |
 | `PluginDerivedView` | `kind`, `text`, `evidence_refs`, `metadata` |
 | `PluginOutput` | `claims`, `surprise_signal`, `derived_views`; `is_empty` property |
@@ -49,7 +49,7 @@ Look up the fields returned by memory and microkernel operations and the values 
 | `ReadCandidate` | `span_id`, `dense_score`, `lexical_score`, `salience`, `matched_axes`, `summary`, `evidence_refs` |
 | `ReadContext` | `query_text`, `candidates`, `limit`, `metadata` |
 | `ReadProposal` | `ranked_scores`, `expanded_query` |
-| `DeviceProfileConfig` | `profile`, `default_isolation`, `max_standby`, `batch_window_ns`, `backfill_rate_ms_per_s`, `backfill_capacity_ms`; `for_profile("glasses" \| "mobile" \| "edge_host")` |
+| `DeviceProfileConfig` | `profile`, `default_isolation`, `max_standby`, `batch_window_ns`, `backfill_rate_ms_per_s`, `backfill_capacity_ms`; `for_profile("glasses" \| "mobile" \| "edge_host" \| "voice_companion" \| "embodied_robot" \| "desktop_assistant")` |
 
 ## Context, scope, and perception
 
@@ -66,7 +66,7 @@ Look up the fields returned by memory and microkernel operations and the values 
 | Value | Fields |
 | --- | --- |
 | `EmbeddingRoute` | exact `modalities`, `max_assets_per_modality=None` |
-| `MemorySettings` | `index_quantization`, `retrieval_mode`, `minimum_relevance`, `ambiguity_margin`, `evidence_budget_chars`, `decay_half_life_days`, `writeback`, `access_reinforcement`, `progressive_zoom`, `device_profile` (`DeviceProfile \| DeviceProfileConfig`, default `"edge_host"`), `enable_default_plugins` (default `False`), `auto_span_segmentation`, `redact_biometrics_for_remote` (default `True`) |
+| `MemorySettings` | `index_quantization`, `retrieval_mode`, `minimum_relevance`, `ambiguity_margin`, `evidence_budget_chars`, `decay_half_life_days`, `writeback`, `access_reinforcement`, `progressive_zoom`, `device_profile` (`DeviceProfile \| DeviceProfileConfig`, default `"edge_host"`), `enable_default_plugins` (default `False`), `auto_span_segmentation`, `redact_biometrics_for_remote` (default `False`) |
 | `MemorySpec` | `data_dir`, `embedding`, `embedding_routes`, `generation`, `reranking`, `vision`, `speech`, `stream_plugins`, `read_policies`, `plugins`, `device_profile` (`DeviceProfile \| DeviceProfileConfig \| None`), `settings` |
 | `MemoryCapabilities` | `embedding`, `embedding_model`, `embedding_space`, `embedding_dimension`, `embedding_routes`, `embedding_spaces`, `generation`, `generation_routes`, `transcription`, `vision`, `reranking`, `reranking_model`, `generation_model`, `transcription_space`, `vision_model`, `dynamic_capabilities`; `operations` property, `supports_embedding(modalities, assets_per_modality=1)`, `supports_generation(modalities)` and `document()` |
 
@@ -95,7 +95,7 @@ Look up the fields returned by memory and microkernel operations and the values 
 | `TriggerTier` (literal alias) | `hot_path`, `seal_time`, `idle_backfill`, `lazy_read_time` |
 | `IsolationMode` (literal alias) | `inline`, `thread`, `process` |
 | `PluginRole` (literal alias) | `stream`, `agent_tool`, `policy`, `read_policy`, `embedding`, `generation` |
-| `DeviceProfile` (literal alias) | `glasses`, `mobile`, `edge_host` (`DEFAULT_DEVICE_PROFILE = "edge_host"`) |
+| `DeviceProfile` (literal alias) | `glasses`, `mobile`, `edge_host`, `voice_companion`, `embodied_robot`, `desktop_assistant` (`DEFAULT_DEVICE_PROFILE = "edge_host"`) |
 | `BackpressurePolicy` (literal alias) | `drop_oldest`, `drop_non_keyframe`, `spill_wal`, `reject` |
 | `ConflictPolicyTier` (literal alias) | `evolvable_single`, `multi_valued`, `conservative_identity` |
 | `BreakerStatus` (literal alias) | `closed`, `open`, `half_open` |
@@ -139,4 +139,5 @@ The supported names exported by `sensemem` (`sensemem.__all__`) are:
 - Policy and consolidation protocols: `PolicyKind`, `PolicyPlugin`, `SpanCutterPolicy`, `ConsolidationPolicy`, `ConsolidationIndex`, `ConsolidationHit`, `ConsolidationResult`, `ConflictPolicy`, `ProactiveGatePolicy`, `KVPagingPolicy`.
 - Agent tool and recall types: `AgentToolContext`, `AgentToolPlugin`, `EphemeralHandleMode`, `PluginToolProjector`, `ToolPhase`, `ToolSpec`, `RecallTier`, `RecallTelemetry`.
 - Full-duplex session and realtime client: `DuplexMemorySession`, `DuplexSessionConfig`, `DuplexSessionMetrics`, `DuplexUnitInput`, `MiniCPMO5RealtimeClient`, `MiniCPMO5SessionConfig`.
-- Built-in spatial and identity exports: `MicArrayGeometry`, `AGENTIC_IDENTITY_PLUGIN_ID`, `DOA_PLUGIN_ID`.
+- Built-in spatial and identity exports: `MicArrayGeometry`, `AGENTIC_IDENTITY_PLUGIN_ID`, `DOA_PLUGIN_ID`, `egocentric_to_allocentric`, `allocentric_to_egocentric`.
+- Context compilation, serving, and GWCC exports: `AffectiveArcAtom`, `AffectiveProsodyPlugin`, `ClaimAtom`, `CompiledContext`, `CompilerCandidate`, `ConsumerCapabilities`, `ContactSheetPlugin`, `ContextFrame`, `GWCCConfig`, `GWCCResult`, `IdentityAtom`, `MediaAtom`, `OmniContextCompiler`, `RealtimeProtocol`, `SpatialDoAAtom`, `WireDialect`, `compile_to_cascade_prompt`, `compile_to_mcp_result`, `compile_to_openai_messages`, `compile_to_realtime_payload`, `extract_multimodal_uuids`, `gwcc_ask`.

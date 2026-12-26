@@ -15,7 +15,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event, RLock, Thread
-from typing import Protocol, runtime_checkable
+from typing import Protocol, cast, runtime_checkable
 
 from opentelemetry import trace
 from opentelemetry.trace import Tracer
@@ -42,7 +42,7 @@ from sensemem.configuration import (
     PluginFactory,
     build_memory_composition,
 )
-from sensemem.content import Blob, ContentInput
+from sensemem.content import AssetRef, Blob, ContentInput
 from sensemem.exceptions import (
     IndexUnavailableError,
     ModelError,
@@ -54,6 +54,7 @@ from sensemem.infrastructure.local.store import LocalStore
 from sensemem.infrastructure.local.store.rows import IndexDocument, StoredEmbedding
 from sensemem.infrastructure.local.zvec_index import ZvecIndex, validate_index_configuration
 from sensemem.kernel.claim_graph import ClaimGraph
+from sensemem.kernel.context_ir import CompiledContext, ConsumerCapabilities
 from sensemem.kernel.contracts import resolve_backends
 from sensemem.kernel.evidence_axis import EvidenceAxis
 from sensemem.kernel.execution import Execution, StreamWorkers
@@ -384,7 +385,13 @@ class Memory:
                 args=(kind, predicate),
                 validator=lambda v: (
                     v
-                    if v in {"evolvable_single", "multi_valued", "conservative_identity"}
+                    if v
+                    in {
+                        "evolvable_single",
+                        "multi_valued",
+                        "conservative_identity",
+                        "bounded_episode",
+                    }
                     else "multi_valued"
                 ),
             )
@@ -570,8 +577,6 @@ class Memory:
                 context=context,
                 defer=defer,
             )
-            if record.content.strip():
-                self._unified_recall.record_l0_entry(record.id, record.content, score_hint=0.85)
             return record
 
     def add_many(
@@ -689,6 +694,48 @@ class Memory:
                     deadline_ms=deadline_ms,
                 )
             )
+
+    def compile_context(
+        self,
+        query: ContentInput,
+        *,
+        limit: int = 24,
+        consumer: ConsumerCapabilities | None = None,
+        scope: RetrievalScope | None = None,
+        max_tier: RecallTier = "L2",
+        deadline_ms: float | None = None,
+    ) -> CompiledContext:
+        """Compile multi-axis memory recall into a Pareto-optimal CompiledContext IR."""
+        with self._salience.foreground():
+            return cast(
+                CompiledContext,
+                self._bridge.compile_context(
+                    query,
+                    limit=limit,
+                    consumer=consumer,
+                    scope=scope,
+                    max_tier=max_tier,
+                    deadline_ms=deadline_ms,
+                ),
+            )
+
+    def scan_timeline(
+        self,
+        *,
+        anchor_span_id: str | None = None,
+        stream_id: str | None = None,
+        window: int = 6,
+    ) -> tuple[MemoryRecord, ...]:
+        """Read-only chronological neighborhood scan around an anchor span."""
+        return self._bridge.scan_timeline(
+            anchor_span_id=anchor_span_id,
+            stream_id=stream_id,
+            window=window,
+        )
+
+    def inspect_raw(self, span_id: str) -> tuple[AssetRef, ...]:
+        """Read-only raw immutable media asset lookup for a sealed span."""
+        return self._bridge.inspect_raw(span_id)
 
     def _embed_unified_query(self, text: str) -> tuple[float, ...]:
         emb_plugins = self._plugin_runtime.plugins_by_role("embedding")

@@ -91,6 +91,7 @@ Local `--app` and `--config` commands open one `Memory`, perform one operation, 
 | `associative-recall` | `--text`; `--mono-from-ns`; `--mono-until-ns`; `--place`; `--trajectory-from`; `--trajectory-to`; `--activity`; repeatable `--co-present-entity`; repeatable `--entity-id`; `--limit`; `--max-tier`; `--deadline-ms`; `--include-history`; `--valid-at-ns` | `{"hits":[...]}` | yes |
 | `search-context` | associative recall options + `--read-policy-id` | `{"hits":[...]}` | yes |
 | `ask-context` | `QUESTION`; associative recall options + `--read-policy-id` | `{"abstained":bool,"answer":...,"hits":[...]}` | yes |
+| `compile-context` | `QUERY`; `--accept`; `--max-tokens`; `--max-media-items`; `--limit`; `--ordering`; `--max-tier`; `--format` (`ir` or `cascade`) | compiled context IR or cascade prompt JSON | yes |
 | `plugins` | none | `{"plugins":[...]}` | yes |
 | `plugin-breaker` | `PLUGIN_ID` | `{"breaker":...}` | yes |
 | `run-plugin-span` | `PLUGIN_ID` `SPAN_ID`; `--tier`; `--env-bucket` | plugin execution result | yes |
@@ -121,7 +122,7 @@ sensemem --app my_application:build_memory search "Where is the mug?" \
 
 ### Operations without a command
 
-`ask_stream` is not a CLI command because each invocation returns one JSON document; use `ask` for completed answers or SDK `ask_stream()` / REST `POST /v1/ask/stream` for streaming. `register_plugin`, `register_read_policy`, `unregister_plugin`, `run_plugin`, `discover_mcp_plugins`, `attach_mcp_discovery`, `configure_channel_backpressure`, `backpressure_stats`, and `read_asset` remain Python SDK operations.
+`ask_stream` is not a CLI command because each invocation returns one JSON document; use `ask` for completed answers or SDK `ask_stream()` / REST `POST /v1/ask/stream` for streaming. `append_claims`, `register_plugin`, `register_read_policy`, `unregister_plugin`, `run_plugin`, `discover_mcp_plugins`, `attach_mcp_discovery`, `configure_channel_backpressure`, `backpressure_stats`, `inspect_raw`, `query_bitemporal`, `scan_timeline`, and `read_asset` remain Python SDK operations.
 
 ### Output
 

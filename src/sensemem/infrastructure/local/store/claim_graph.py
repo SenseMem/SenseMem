@@ -1470,9 +1470,10 @@ class ClaimGraphStore:
         query_text: str,
         *,
         limit: int = 50,
+        include_history: bool = False,
         connection: sqlite3.Connection | None = None,
     ) -> list[tuple[str, str, float]]:
-        """Search active claims in `claims_fts` via Unicode61 FTS5 and BM25 ranking."""
+        """Search claims in `claims_fts` via Unicode61 FTS5 and BM25 ranking."""
         if limit <= 0:
             return []
         unique_tokens = tuple(dict.fromkeys(tokenize_unicode_text(query_text)))
@@ -1481,9 +1482,13 @@ class ClaimGraphStore:
             return []
         match_expr = " OR ".join('"' + tok.replace('"', '""') + '"' for tok in tokens)
         if connection is not None:
-            return self._search_fts_conn(connection, match_expr, limit=limit)
+            return self._search_fts_conn(
+                connection, match_expr, limit=limit, include_history=include_history
+            )
         with self._connections.read_transaction() as conn:
-            return self._search_fts_conn(conn, match_expr, limit=limit)
+            return self._search_fts_conn(
+                conn, match_expr, limit=limit, include_history=include_history
+            )
 
     @staticmethod
     def _search_fts_conn(
@@ -1491,13 +1496,16 @@ class ClaimGraphStore:
         match_expr: str,
         *,
         limit: int,
+        include_history: bool = False,
     ) -> list[tuple[str, str, float]]:
+        status_filter = "" if include_history else " AND c.status = 'active'"
         rows = connection.execute(
-            """
-            SELECT claim_id, span_id, -bm25(claims_fts) AS score
-            FROM claims_fts
-            WHERE claims_fts MATCH ?
-            ORDER BY bm25(claims_fts) ASC, claim_id ASC
+            f"""
+            SELECT f.claim_id, f.span_id, -bm25(claims_fts) AS score
+            FROM claims_fts AS f
+            JOIN claims AS c ON c.claim_id = f.claim_id
+            WHERE claims_fts MATCH ?{status_filter}
+            ORDER BY bm25(claims_fts) ASC, f.claim_id ASC
             LIMIT ?
             """,
             (match_expr, limit),

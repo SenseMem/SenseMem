@@ -327,6 +327,8 @@ class OCRPlugin:
             cost_units=cost_units,
             max_standby=max_standby,
             produces_predicates=frozenset({"ocr_text"}),
+            produced_media_types=frozenset({"text/plain"}),
+            fidelity_loss_rank=2,
         )
         self._reader = resolved_reader
         self._backend = resolved_backend

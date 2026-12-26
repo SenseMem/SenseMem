@@ -7,6 +7,7 @@ from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from typing import cast
 
+from sensemem.builtin_plugins.affective import AffectiveProsodyPlugin
 from sensemem.builtin_plugins.agentic_identity import (
     AGENTIC_IDENTITY_PLUGIN_ID,
     AgenticIdentityPlugin,
@@ -19,6 +20,7 @@ from sensemem.builtin_plugins.asr import (
 from sensemem.builtin_plugins.asr import (
     _SpeechAnalyzeCallable as _ASRSpeechAnalyzeCallable,
 )
+from sensemem.builtin_plugins.contact_sheet import ContactSheetPlugin, render_contact_sheet_jpeg
 from sensemem.builtin_plugins.doa import DOA_PLUGIN_ID, DoAPlugin, MicArrayGeometry
 from sensemem.builtin_plugins.face import FaceDetector, FacePlugin, _FaceAnalyzeCallable
 from sensemem.builtin_plugins.grounding import GroundingPlugin
@@ -143,6 +145,8 @@ def default_builtin_plugins(
         OCRPlugin(),
         GroundingPlugin(gazetteer=gazetteer, radius_m=place_radius_m),
         VisualSurprisePlugin(),
+        ContactSheetPlugin(),
+        AffectiveProsodyPlugin(),
         DoAPlugin(),
         AgenticIdentityPlugin(),
     )
@@ -159,8 +163,10 @@ __all__ = [
     "ASRPlugin",
     "AdaptiveSpanCutter",
     "AdaptiveSpanCutterPolicyPlugin",
+    "AffectiveProsodyPlugin",
     "AgenticIdentityPlugin",
     "BLCICMRConsolidationPlugin",
+    "ContactSheetPlugin",
     "DoAPlugin",
     "FacePlugin",
     "GroundingPlugin",
@@ -175,4 +181,5 @@ __all__ = [
     "VisualSurprisePlugin",
     "VoiceprintPlugin",
     "default_builtin_plugins",
+    "render_contact_sheet_jpeg",
 ]
