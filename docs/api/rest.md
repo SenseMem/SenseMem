@@ -7,7 +7,7 @@ Jump to [startup](#start-the-adapter), [content](#content-input), [endpoints](#e
 
 ## Surface
 
-The optional FastAPI adapter exposes 34 HTTP route operations (`GET /healthz` plus 33 routes under `/v1`) across 32 paths. It validates transport input, calls the injected synchronous `Memory`, and serializes the public SDK values; it is not a separate storage or retrieval implementation.
+The optional FastAPI adapter exposes 35 HTTP route operations (`GET /healthz` plus 34 routes under `/v1`) across 33 paths. It validates transport input, calls the injected synchronous `Memory`, and serializes the public SDK values; it is not a separate storage or retrieval implementation.
 
 REST accepts finalized media as inline base64 or existing asset IDs, plus dual-clock `StreamFrame` payloads on `POST /v1/streams/frames`.
 

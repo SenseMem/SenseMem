@@ -4,7 +4,7 @@ Build agents that remember across sessions and continuous multi-rate streams thr
 
 ## Start here
 
-1. **[Architecture](architecture.md):** four-primitive microkernel, `MemoryBridge`, unified `PluginRuntime`, and Schema v31.
+1. **[Architecture](architecture.md):** four-primitive microkernel, `MemoryBridge`, unified `PluginRuntime`, and Schema v33.
 2. **[Quick start](quickstart.md):** install SenseMem, store a fact, and retrieve it.
 3. **[Configuration](configuration.md):** choose models and enable the capabilities you need.
 4. **[Integrate](api/python-sdk.md):** connect your application through the SDK, REST, MCP, or CLI.

@@ -8,7 +8,7 @@ See [construction and content](python-sdk.md) for related APIs.
 | --- | --- |
 | Write records | [add](#add), [add_many](#add_many) |
 | Search and answer | [search](#search), [ask](#ask), [ask_stream](#ask_stream) |
-| Unified 4-axis context recall | [search_context](#search_context), [ask_context](#ask_context), [associative_recall](#associative_recall) |
+| Unified 4-axis context recall | [search_context](#search_context), [ask_context](#ask_context), [compile_context](#compile_context), [associative_recall](#associative_recall) |
 | EvidenceAxis streaming & windows | [ingest_frame](#ingest_frame), [flush_evidence](#flush_evidence), [seal_evidence_span](#seal_evidence_span), [load_evidence_window](#load_evidence_window), [evidence_clock_report](#evidence_clock_report), [configure_channel_backpressure](#configure_channel_backpressure), [backpressure_stats](#backpressure_stats) |
 | ClaimGraph beliefs & identity | [query_claims](#query_claims), [claim_view](#claim_view), [claim_views_for_key](#claim_views_for_key), [entity_clusters](#entity_clusters), [inject_counter_evidence](#inject_counter_evidence), [revoke_plugin_claims](#revoke_plugin_claims) |
 | PluginRuntime & read policies | [register_plugin](#register_plugin), [register_read_policy](#register_read_policy), [unregister_plugin](#unregister_plugin), [discover_mcp_plugins](#discover_mcp_plugins), [attach_mcp_discovery](#attach_mcp_discovery), [list_plugins](#list_plugins), [plugin_breaker](#plugin_breaker), [run_plugin](#run_plugin), [run_plugin_on_span](#run_plugin_on_span) |
@@ -164,6 +164,22 @@ ask_context(
 ```
 
 Answers `question` strictly from active `UnifiedRecall` hits and `ClaimView` evidence, returning `{"abstained": bool, "answer": str, "hits": tuple[RecallHit, ...]}`.
+
+### compile_context
+
+```text
+compile_context(
+    query: ContentInput,
+    *,
+    limit: int = 24,
+    consumer: ConsumerCapabilities | None = None,
+    scope: RetrievalScope | None = None,
+    max_tier: RecallTier = "L2",
+    deadline_ms: float | None = None,
+) -> CompiledContext
+```
+
+Compiles multi-axis recall into an immutable `CompiledContext` IR using `OmniContextCompiler` and the caller's `ConsumerCapabilities` budgets (tokens, media caps, foveal cap, and ordering profile). See [public values](python-values.md) for `ConsumerCapabilities`, `CompiledContext`, and `ContextFrame`.
 
 ### associative_recall
 

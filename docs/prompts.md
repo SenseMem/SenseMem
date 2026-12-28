@@ -6,15 +6,15 @@ SenseMem's built-in model instructions and text composers live in [`src/sensemem
 
 | Component | Owns |
 | --- | --- |
-| `generation.py` | Answers, event segmentation, vision descriptions, recall plans, output protocols, and conditional instructions. |
-| `recall.py` | Recall coverage, evidence expansion, replanning, reference time, and host query-budget explanations. |
-| `events.py` | Evidence boundaries for event summaries, grouped media, and unfinished-event continuation. |
-| `evidence_operations.py` | The native evidence tool's instructions, examples, description, and recovery composition. |
 | `agent.py` | The bundled agent's default system instructions. |
+| `duplex.py` | Default full-duplex memory instructions, tool-scoped instruction composition, and structured event formatting. |
 | `embedding.py` | Checkpoint-defined query and document prefixes. |
-| `reranking.py` | The checkpoint classification template and media-query fallback text. |
-| `tools.py` | Descriptions of agent memory and read/write tools. |
+| `evidence_operations.py` | The native evidence tool's instructions, examples, description, and recovery composition. |
+| `generation.py` | Answers, event segmentation, vision descriptions, recall plans, output protocols, and conditional instructions. |
+| `gwcc.py` | GWCC-ALC read-only tool prompts, Regime-A and SMCKP omnimodal prompts, focal spotlight prompts, and CEVG / `DP-CRC` verifier instructions. |
 | `mcp.py` | MCP server instructions, tool descriptions, parameter guidance, and resource descriptions. |
+| `recall.py` | Recall coverage, evidence expansion, replanning, reference time, and host query-budget explanations. |
+| `reranking.py` | The checkpoint classification template and media-query fallback text. |
 
 Prompt components are pure: they do not open storage, call a model, or import the kernel, provider adapters, API transports, or benchmark package. The kernel decides retrieval scope, budgets, evidence membership, and authority; components render those decisions and adapters encode them in the provider's request format.
 
@@ -24,15 +24,15 @@ The text-only recall backend contract carries a host-generated capability suffix
 
 | Component | What to check |
 | --- | --- |
-| `generation.py` | Evidence policy remains consistent across fragments; JSON types match the schema; unreadable or irrelevant inputs produce a non-fabricating response. |
-| `recall.py` | Read coverage stays distinct from answer-set completeness; trusted budgets and reference time remain explicit. |
-| `events.py` | Model summaries are quoted data with separate original-media context; an unfinished synopsis cannot establish completion. |
-| `evidence_operations.py` | Instructions describe function arguments rather than invented executor results; uncertainty remains represented in the schema. |
 | `agent.py` | Tools serve the user's task, arguments follow their schemas, and errors are handled by their actual meaning. |
+| `duplex.py` | Projected tool names match actual registered tools, retrieved events stay untrusted evidence, and KV-PageOut instructions reference `span_id` digests. |
 | `embedding.py` | Prefixes match the checkpoint's trained format. |
-| `reranking.py` | Instruction and chat template match the checkpoint rather than general generation instructions. |
-| `tools.py` | Descriptions state when to use each tool, where IDs come from, and what returned references mean. |
+| `evidence_operations.py` | Instructions describe function arguments rather than invented executor results; uncertainty remains represented in the schema. |
+| `generation.py` | Evidence policy remains consistent across fragments; JSON types match the schema; unreadable or irrelevant inputs produce a non-fabricating response. |
+| `gwcc.py` | Strict and best-effort policies match the caller's mode; JSON schemas match the `gwcc.py` parser; verifier prompts keep `[insufficient_evidence]` fail-closed. |
 | `mcp.py` | Descriptions match the runtime, optional planners, and host-selected authority switches. |
+| `recall.py` | Read coverage stays distinct from answer-set completeness; trusted budgets and reference time remain explicit. |
+| `reranking.py` | Instruction and chat template match the checkpoint rather than general generation instructions. |
 
 Keep tasks and contracts direct. Use headings or quoted structured values to separate instructions, examples, and dynamic evidence. Retain examples that clarify a wire contract and verify them against the actual parser. State what the model should do when evidence is insufficient under both strict and best-effort policies.
 
