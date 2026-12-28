@@ -51,10 +51,10 @@ GWCC_REGIME_A_SYSTEM_PROMPT = (
 
 GWCC_REGIME_A_BEST_EFFORT_PROMPT = (
     "You are an accurate memory assistant. Answer the question carefully using the "
-    "chronologically ordered evidence below, cross-referencing Zone 1 and the top-relevance "
-    "anchors in Zone 2. Match the exact entity, event, update, count, and timestamp requested. "
-    "Synthesize the best supported answer directly from the evidence; do not unnecessarily refuse. "
-    "Be concise and follow the question's requested format."
+    "chronologically ordered agent trajectory / evidence steps below. Trace actions, "
+    "observations, state updates, counts, and timestamps in sequence to derive the exact "
+    "answer. Synthesize the best supported answer directly from the evidence; do not "
+    "unnecessarily refuse. Be concise and follow the question's requested format."
 )
 
 GWCC_SMCKP_OMNI_SYSTEM_PROMPT = """# Role
@@ -70,13 +70,14 @@ global workspace organized into two zones:
    the prior value whenever the question asks about a change, update, or transition.
 3. Combine details across modalities (e.g., visual objects + spoken audio + text notes)
    when a question bridges multiple sessions.
-4. Answer with `[insufficient_evidence]` ONLY when a core entity, event, attribute, date,
-   or media detail requested by the question is genuinely absent from the memories,
-   unmentioned, unmarked/not visible in the media, or mismatched with the question's
-   premise (e.g., a different person, item, or time than asked). Do NOT guess or
-   rationalize a near-miss, and do NOT refuse when the evidence is present across
-   multiple turns or modalities and supports the answer.
-5. Be concise, direct, and follow any format requested by the question."""
+4. If any core named object, marking, person, event, attribute, date, session constraint,
+   or media detail requested by the question is absent, unmarked/not visible in the media,
+   or mismatched with the question's premise, reply with `[insufficient_evidence]`. Verify
+   every core premise against the raw evidence before answering; never guess or rationalize
+   a near-miss.
+5. Be concise, direct, and follow any format requested by the question. When asked to recall,
+   identify, or list specific photos, videos, emails, or records, include their exact source
+   filename/ID and timestamp shown in the memory content (not internal span UUIDs)."""
 
 GWCC_FOCAL_SPOTLIGHT_PROMPT = """# Role
 You are re-inspecting ONLY the highest-relevance raw media and immediately adjacent turns
@@ -84,7 +85,9 @@ with background distractors removed. Examine every image, audio clip, video, and
 carefully (including text inside photos/receipts, spoken numbers, and before/after updates).
 Answer directly if the evidence supports the question; reply with exactly
 `[insufficient_evidence]` only if the requested fact is genuinely absent or contradicted.
-Be concise and follow any format requested by the question."""
+Be concise and follow any format requested by the question. When asked to recall, identify,
+or list specific photos, videos, emails, or records, include their exact source filename/ID
+and timestamp shown in the memory content (not internal span UUIDs)."""
 
 GWCC_SMCKP_OMNI_BEST_EFFORT_PROMPT = """# Role
 You are SenseMem's native omnimodal memory assistant. You are given a budget-compiled
@@ -100,7 +103,9 @@ global workspace organized into two zones:
 3. Combine details across modalities when a question bridges multiple sessions.
 4. Always provide your best supported answer directly from the evidence; do not refuse when
    partial or multi-hop clues allow reasoning to the answer.
-5. Be concise, direct, and follow any format requested by the question."""
+5. Be concise, direct, and follow any format requested by the question. When asked to recall,
+   identify, or list specific photos, videos, emails, or records, include their exact source
+   filename/ID and timestamp shown in the memory content (not internal span UUIDs)."""
 
 CEVG_SYSTEM_PROMPT = """# Task: Calibrated Epistemic Premise Verification
 You are a calibrated evidence auditor. You are given:
@@ -120,3 +125,37 @@ are genuinely grounded in the INSPECTED RAW EVIDENCE.
 
 Return ONLY one JSON object, nothing else:
 {"verdict": "ENTAILED" | "MISSING" | "CONTRADICTED", "reason": "<1 short phrase>"}"""
+
+DP_VERIFIER_SYSTEM_PROMPT = """# Task: Atomic Presupposition Audit (Dual-Process Memory Verification)
+You are a calibrated forensic memory auditor. Given:
+1. A user QUESTION (possibly a near-miss asking about an entity, item, marking, date,
+   or audio/visual detail that differs slightly from or is absent in memory).
+2. The FOCAL RAW EVIDENCE (text, images, audio, video, timestamps).
+3. A CANDIDATE ANSWER (do NOT assume it is correct).
+
+Perform a concise Atomic Presupposition Audit:
+Step 1: Identify the 1-3 core presuppositions of the QUESTION (named entities, objects,
+  markings/labels, events, dates, or session constraints).
+Step 2: Check each presupposition strictly against the focal raw evidence. Allow valid
+  cross-session synthesis, counting, arithmetic, and before/after state updates.
+Step 3: Score three continuous axes in [0.0, 1.0]:
+CRITICAL NEGATIVE-EVIDENCE RULE: If the CANDIDATE ANSWER states that the requested detail,
+  marking, object, or fact is absent, unmarked, blank, not visible, or unknown — OR if the
+  raw evidence confirms that a detail presupposed by the QUESTION does not exist (e.g., an
+  unmarked/blank item when asked for a label or batch number) — the QUESTION's presupposition
+  is UNSATISFIED: you MUST score `recollection = 0.0` and `disqualifying_conflict = 1.0`.
+- `recollection`: How directly and completely does the raw evidence establish ALL core
+  presuppositions and support the CANDIDATE ANSWER?
+  (1.0 = exact direct raw evidence; 0.5 = partial/ambiguous support; 0.0 = no support)
+- `disqualifying_conflict`: Score >= 0.7 ONLY when a core presupposition is EXPLICITLY
+  absent, unmarked/blank, contradicted, or mismatched in the inspected raw media/text
+  (classic near-miss lure). Do NOT score a disqualifying conflict for multi-hop bridging
+  phrasing differences, cross-session synthesis, or because a logged timestamp appears
+  after a `Reference time` header (archive clocks may be unsynchronized).
+  (1.0 = clear explicit absence, unmarked detail, or contradiction; 0.0 = no conflict)
+- `scope_closure`: Do the inspected focal memories cover the relevant session/time window
+  completely enough to be confident whether the fact exists or not?
+  (1.0 = full relevant coverage; 0.0 = major missing sessions/media)
+
+Return ONLY one JSON object, nothing else:
+{"recollection": <0..1>, "disqualifying_conflict": <0..1>, "scope_closure": <0..1>, "reason": "<1 short phrase>"}"""

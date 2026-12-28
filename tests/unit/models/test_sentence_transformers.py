@@ -952,3 +952,293 @@ def _asset(
         sha256="0" * 64,
         path=directory / asset_id,
     )
+
+
+class JinaRecordingEncoder:
+    def __init__(
+        self,
+        values: list[list[float]],
+        *,
+        native_dimension: int = 1024,
+    ) -> None:
+        self.values = values
+        self.native_dimension = native_dimension
+        self.config = SimpleNamespace(is_matryoshka=False, matryoshka_dimensions=())
+        self.calls: list[tuple[str, list[object], int | None, str | None]] = []
+
+    def supports(self, modality: str | tuple[str, ...]) -> bool:
+        del modality
+        return False
+
+    def get_embedding_dimension(self) -> int:
+        return self.native_dimension
+
+    def encode_query(
+        self,
+        sentences: list[object],
+        *,
+        batch_size: int,
+        convert_to_numpy: bool,
+        normalize_embeddings: bool,
+        truncate_dim: int | None,
+        task: str | None = None,
+    ) -> Matrix:
+        assert batch_size >= 1
+        assert convert_to_numpy is True
+        assert normalize_embeddings is False
+        self.calls.append(("query", sentences, truncate_dim, task))
+        return Matrix(self.values)
+
+    def encode_document(
+        self,
+        sentences: list[object],
+        *,
+        batch_size: int,
+        convert_to_numpy: bool,
+        normalize_embeddings: bool,
+        truncate_dim: int | None,
+        task: str | None = None,
+    ) -> Matrix:
+        assert batch_size >= 1
+        assert convert_to_numpy is True
+        assert normalize_embeddings is False
+        self.calls.append(("document", sentences, truncate_dim, task))
+        return Matrix(self.values)
+
+
+def test_is_jina_v5_omni_model_matches_name_and_local_dir(tmp_path: Path) -> None:
+    assert sentence_transformers._is_jina_v5_omni_model("jinaai/Jina-Embeddings-v5-Omni") is True
+    assert sentence_transformers._is_jina_v5_omni_model("google/embeddinggemma-2") is False
+
+    incomplete = tmp_path / "incomplete"
+    incomplete.mkdir()
+    (incomplete / "modules.json").write_text('[{"type": "custom_st.Transformer"}]', "utf-8")
+    assert sentence_transformers._is_jina_v5_omni_model(str(incomplete)) is False
+
+    complete = tmp_path / "complete"
+    complete.mkdir()
+    (complete / "modules.json").write_text('[{"type": "custom_st.Transformer"}]', "utf-8")
+    (complete / "modeling_jina_embeddings_v5_omni.py").write_text("# stub\n", "utf-8")
+    assert sentence_transformers._is_jina_v5_omni_model(str(complete)) is True
+
+
+def test_local_dir_revision_is_deterministic_and_tracks_changes(tmp_path: Path) -> None:
+    model_dir = tmp_path / "local-model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text('{"hidden_size": 1024}', "utf-8")
+    weights = model_dir / "model.safetensors"
+    weights.write_bytes(b"1234")
+
+    first = sentence_transformers.resolve_hf_revision(str(model_dir), None, kind="embedding")
+    second = sentence_transformers._local_dir_revision(model_dir)
+    assert first == second
+    assert len(first) == 40
+    assert all(ch in "0123456789abcdef" for ch in first)
+
+    (model_dir / "config.json").write_text('{"hidden_size": 512}', "utf-8")
+    after_config = sentence_transformers.resolve_hf_revision(str(model_dir), None, kind="embedding")
+    assert after_config != first
+
+    weights.write_bytes(b"12345678")
+    after_weights = sentence_transformers.resolve_hf_revision(
+        str(model_dir), None, kind="embedding"
+    )
+    assert after_weights != after_config
+
+
+def test_jina_v5_omni_matryoshka_dimensions() -> None:
+    for dim in (32, 64, 128, 256, 512, 768, 1024):
+        embedder = SentenceTransformersEmbedder(
+            JinaRecordingEncoder([[1.0] * dim]),
+            model_id="jinaai/jina-embeddings-v5-omni",
+            revision=REVISION,
+            dimension=dim,
+        )
+        assert embedder.embedding_dimension == dim
+
+    with pytest.raises(ModelError, match="Matryoshka dimension"):
+        SentenceTransformersEmbedder(
+            JinaRecordingEncoder([[1.0] * 1024]),
+            model_id="jinaai/jina-embeddings-v5-omni",
+            revision=REVISION,
+            dimension=100,
+        )
+
+
+def test_load_encoder_local_dir_and_jina_omni_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    model_dir = tmp_path / "jina-local"
+    model_dir.mkdir()
+    captured: list[tuple[str, dict[str, object]]] = []
+
+    class DummyFirstModule:
+        pass
+
+    class DummyLoadedEncoder:
+        def __init__(self) -> None:
+            self._first = DummyFirstModule()
+
+        def __getitem__(self, index: int) -> object:
+            assert index == 0
+            return self._first
+
+    loaded = DummyLoadedEncoder()
+    import sys
+
+    owner_module = sys.modules[DummyFirstModule.__module__]
+    old_frames = owner_module.__dict__.get("EVAL_VIDEO_NUM_FRAMES", _SENTINEL)
+    old_pixels = owner_module.__dict__.get("EVAL_VIDEO_MAX_PIXELS", _SENTINEL)
+
+    def fake_factory(model_id: str, **kwargs: object) -> object:
+        captured.append((model_id, dict(kwargs)))
+        return loaded
+
+    monkeypatch.setattr(
+        sentence_transformers,
+        "import_module",
+        lambda name: (
+            SimpleNamespace(SentenceTransformer=fake_factory)
+            if name == "sentence_transformers"
+            else (_ for _ in ()).throw(AssertionError(name))
+        ),
+    )
+    try:
+        sentence_transformers._load_encoder(
+            str(model_dir),
+            revision=REVISION,
+            device="cpu",
+            dtype="bfloat16",
+            modalities=None,
+            trust_remote_code=True,
+            is_jina_omni=True,
+            video_max_frames=6,
+        )
+        assert len(captured) == 1
+        called_id, kwargs = captured[0]
+        assert called_id == str(model_dir)
+        assert "revision" not in kwargs
+        assert kwargs["trust_remote_code"] is True
+        assert kwargs["model_kwargs"] == {"dtype": "bfloat16", "default_task": "retrieval"}
+        assert owner_module.__dict__["EVAL_VIDEO_NUM_FRAMES"] == 6
+        assert owner_module.__dict__["EVAL_VIDEO_MAX_PIXELS"] == 6 * 256 * 256 * 2
+    finally:
+        if old_frames is _SENTINEL:
+            owner_module.__dict__.pop("EVAL_VIDEO_NUM_FRAMES", None)
+        else:
+            owner_module.__dict__["EVAL_VIDEO_NUM_FRAMES"] = old_frames
+        if old_pixels is _SENTINEL:
+            owner_module.__dict__.pop("EVAL_VIDEO_MAX_PIXELS", None)
+        else:
+            owner_module.__dict__["EVAL_VIDEO_MAX_PIXELS"] = old_pixels
+
+
+_SENTINEL = object()
+
+
+def test_jina_v5_omni_prepares_single_and_multimodal_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pil_image = pytest.importorskip("PIL.Image")
+    img_path = tmp_path / "photo.png"
+    pil_image.new("RGBA", (8, 8), (10, 20, 30, 255)).save(img_path)
+
+    wav_path = tmp_path / "tone.wav"
+    with wave.open(str(wav_path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(16000)
+        handle.writeframes(b"\x00\x00" * 160)
+
+    vid_path = tmp_path / "clip.mp4"
+    vid_path.write_bytes(b"fake-video")
+    fake_frames = np.zeros((2, 4, 4, 3), dtype=np.uint8)
+    monkeypatch.setattr(
+        sentence_transformers,
+        "_load_video_frames_uint8",
+        lambda path, *, max_frames=8, max_side=448: fake_frames,
+    )
+
+    encoder = JinaRecordingEncoder([[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]], native_dimension=2)
+    embedder = SentenceTransformersEmbedder(
+        encoder,
+        model_id="jinaai/jina-embeddings-v5-omni",
+        revision=REVISION,
+        dimension=2,
+        video_max_frames=4,
+    )
+    img_ref = AssetRef(
+        id="img",
+        modality=Modality.IMAGE,
+        media_type="image/png",
+        size_bytes=img_path.stat().st_size,
+        sha256="1" * 64,
+        path=img_path,
+    )
+    wav_ref = AssetRef(
+        id="wav",
+        modality=Modality.AUDIO,
+        media_type="audio/wav",
+        size_bytes=wav_path.stat().st_size,
+        sha256="2" * 64,
+        path=wav_path,
+    )
+    vid_ref = AssetRef(
+        id="vid",
+        modality=Modality.VIDEO,
+        media_type="video/mp4",
+        size_bytes=vid_path.stat().st_size,
+        sha256="3" * 64,
+        path=vid_path,
+    )
+
+    embedder.embed(
+        (
+            ModelInput(text="hello"),
+            ModelInput(text="scene", assets=(img_ref, wav_ref)),
+            ModelInput(assets=(vid_ref,)),
+        ),
+        EmbedTask.QUERY,
+    )
+
+    assert len(encoder.calls) == 1
+    kind, prepared, truncate_dim, task = encoder.calls[0]
+    assert kind == "query"
+    assert truncate_dim is None
+    assert task == "retrieval"
+    assert prepared[0] == "hello"
+    combo = prepared[1]
+    assert isinstance(combo, tuple)
+    assert len(combo) == 3
+    assert combo[0] == "scene"
+    assert combo[1].mode == "RGB"
+    assert isinstance(combo[2], np.ndarray)
+    assert prepared[2] is fake_frames
+
+
+def test_load_video_frames_uint8_rejects_missing_video_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vid_path = tmp_path / "audio_only.mp4"
+    vid_path.write_bytes(b"stub")
+
+    class EmptyContainer:
+        streams = SimpleNamespace(video=[])
+
+        def __enter__(self) -> EmptyContainer:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            del args
+
+    from importlib import import_module as real_import
+
+    fake_av = SimpleNamespace(open=lambda path: EmptyContainer())
+    monkeypatch.setattr(
+        sentence_transformers,
+        "import_module",
+        lambda name: fake_av if name == "av" else real_import(name),
+    )
+
+    with pytest.raises(ModelError, match="no video stream"):
+        sentence_transformers._load_video_frames_uint8(vid_path)

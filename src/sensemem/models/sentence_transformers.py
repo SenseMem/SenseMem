@@ -36,7 +36,95 @@ def _effective_batch_size(configured: int, batch: Sequence[ModelInput]) -> int:
 _STANDARD_RECIPE = "sentence-transformers-ordered-input-v2"
 _EMBEDDINGGEMMA2_DIMENSIONS = (128, 256, 512, 768)
 _EMBEDDINGGEMMA2_RECIPE = "embeddinggemma2-ordered-text-prompts-pyav-audio16k-v3"
+_JINA_V5_OMNI_DIMENSIONS = (32, 64, 128, 256, 512, 768, 1024)
+_JINA_V5_OMNI_RECIPE = "jina-v5-omni-retrieval-cap8f-v1"
 _MISSING = object()
+
+
+class _ShapedArray(Protocol):
+    @property
+    def shape(self) -> tuple[int, ...]: ...
+
+
+def _load_video_frames_uint8(  # noqa: C901 - handles known/unknown frame counts cleanly
+    path: Path, *, max_frames: int = 8, max_side: int = 448
+) -> object:
+    """Decode up to `max_frames` uniformly sampled RGB frames resized to `max_side`."""
+    av = import_module("av")
+    np = import_module("numpy")
+    pil_mod = import_module("PIL.Image")
+    frames: list[_ShapedArray] = []
+    with av.open(str(path)) as container:
+        if not container.streams.video:
+            raise ModelError("embedding video has no video stream")
+        stream = container.streams.video[0]
+        total = int(stream.frames or 0)
+        if total > max_frames:
+            wanted = {int(i * (total - 1) / max(1, max_frames - 1)) for i in range(max_frames)}
+            for idx, frame in enumerate(container.decode(video=0)):
+                if idx in wanted:
+                    img = frame.to_image().convert("RGB")
+                    img.thumbnail((max_side, max_side))
+                    frames.append(cast(_ShapedArray, np.asarray(img, dtype=np.uint8)))
+                if len(frames) >= max_frames:
+                    break
+        else:
+            raw_imgs = [f.to_image().convert("RGB") for f in container.decode(video=0)]
+            if not raw_imgs:
+                raise ModelError("embedding video has no frames")
+            if len(raw_imgs) > max_frames:
+                idxs = [
+                    int(i * (len(raw_imgs) - 1) / max(1, max_frames - 1)) for i in range(max_frames)
+                ]
+                raw_imgs = [raw_imgs[j] for j in idxs]
+            for img in raw_imgs:
+                img.thumbnail((max_side, max_side))
+                frames.append(cast(_ShapedArray, np.asarray(img, dtype=np.uint8)))
+    if not frames:
+        raise ModelError("embedding video has no frames")
+    # Ensure identical H, W across frames (in case of dynamic resolution) and stack (T, H, W, 3).
+    first_shape = frames[0].shape[:2]
+    normed: list[object] = []
+    for arr in frames:
+        if arr.shape[:2] != first_shape:
+            im = pil_mod.fromarray(arr).resize((first_shape[1], first_shape[0]))
+            normed.append(np.asarray(im, dtype=np.uint8))
+        else:
+            normed.append(arr)
+    return np.stack(normed, axis=0)
+
+
+def _is_jina_v5_omni_model(model_id: str) -> bool:
+    low = model_id.lower()
+    if "jina-embeddings-v5" in low and "omni" in low:
+        return True
+    p = Path(model_id)
+    if p.is_dir():
+        mod_file = p / "modules.json"
+        if mod_file.is_file():
+            try:
+                raw = mod_file.read_text(encoding="utf-8")
+                if (
+                    "custom_st.Transformer" in raw
+                    and (p / "modeling_jina_embeddings_v5_omni.py").is_file()
+                ):
+                    return True
+            except OSError:
+                return False
+    return False
+
+
+def _local_dir_revision(model_dir: Path) -> str:
+    h = hashlib.sha256()
+    for name in ("config.json", "modules.json", "config_sentence_transformers.json"):
+        fp = model_dir / name
+        if fp.is_file():
+            h.update(name.encode("utf-8"))
+            h.update(fp.read_bytes())
+    for fp in sorted(model_dir.glob("*.safetensors")):
+        h.update(fp.name.encode("utf-8"))
+        h.update(str(fp.stat().st_size).encode("utf-8"))
+    return h.hexdigest()[:40]
 
 
 @runtime_checkable
@@ -92,10 +180,15 @@ class SentenceTransformersEmbedder:
         batch_size: int = 32,
         dtype: Literal["auto", "float32", "bfloat16"] = "auto",
         modalities: Iterable[Modality] | None = None,
+        trust_remote_code: bool = False,
+        video_max_frames: int = 8,
     ) -> None:
         self._model_id = nonempty_text(model_id, "model_id")
         self._device = optional_text(device, "device")
         self._batch_size = positive_int(batch_size, "batch_size")
+        self._is_jina_omni = _is_jina_v5_omni_model(self._model_id)
+        self._trust_remote_code = bool(trust_remote_code) or self._is_jina_omni
+        self._video_max_frames = positive_int(video_max_frames, "video_max_frames")
         if dtype not in ("auto", "float32", "bfloat16"):
             raise ValidationError("dtype must be auto, float32, or bfloat16")
         selected = None if modalities is None else _modalities(modalities, "embedding")
@@ -117,7 +210,7 @@ class SentenceTransformersEmbedder:
         recipe = _STANDARD_RECIPE
         precision: str | None = None if dtype == "auto" else dtype
         if encoder is None:
-            if self._model_id == EMBEDDINGGEMMA2_MODEL and dtype == "auto":
+            if (self._model_id == EMBEDDINGGEMMA2_MODEL or self._is_jina_omni) and dtype == "auto":
                 precision, self._device = _embeddinggemma2_precision(self._device)
             encoder = _load_encoder(
                 self._model_id,
@@ -125,6 +218,9 @@ class SentenceTransformersEmbedder:
                 device=self._device,
                 dtype=precision,
                 modalities=selected,
+                trust_remote_code=self._trust_remote_code,
+                is_jina_omni=self._is_jina_omni,
+                video_max_frames=self._video_max_frames,
             )
         self._encoder = encoder
         self._dimension, self._truncate_dim = _dimensions(encoder, dimension, self._model_id)
@@ -134,15 +230,19 @@ class SentenceTransformersEmbedder:
         self._encode_query = encoder.encode_query
         self._encode_document = encoder.encode_document
         self._capabilities = self._discover_capabilities(selected)
-        self._message_inputs = self._supports("message")
+        self._message_inputs = False if self._is_jina_omni else self._supports("message")
         combinations = EmbeddingRoute.combinations(
-            self._capabilities, max_assets_per_modality=None if self._message_inputs else 1
+            self._capabilities,
+            max_assets_per_modality=None if (self._message_inputs or self._is_jina_omni) else 1,
         )
         self._compound_inputs = frozenset(
             route.modalities
             for route in combinations
             if len(route.modalities) > 1
-            and self._supports(tuple(sorted(value.value for value in route.modalities)))
+            and (
+                self._is_jina_omni
+                or self._supports(tuple(sorted(value.value for value in route.modalities)))
+            )
         )
         self._embedding_routes = tuple(
             route
@@ -154,6 +254,9 @@ class SentenceTransformersEmbedder:
         if self._model_id == EMBEDDINGGEMMA2_MODEL:
             recipe = _EMBEDDINGGEMMA2_RECIPE
             # BF16 is a distinct numerical recipe even when all other input settings match.
+            precision = None if precision == "float32" else precision
+        elif self._is_jina_omni:
+            recipe = _JINA_V5_OMNI_RECIPE
             precision = None if precision == "float32" else precision
         self._space_id = _recipe_space(
             recipe, self._model_id, self._revision, self._dimension, dtype=precision
@@ -179,7 +282,7 @@ class SentenceTransformersEmbedder:
     def embedding_routes(self) -> tuple[EmbeddingRoute, ...]:
         return self._embedding_routes
 
-    def embed(
+    def embed(  # noqa: C901 - handles model-specific prompt/task routing
         self,
         inputs: Sequence[ModelInput],
         task: EmbedTask = EmbedTask.DOCUMENT,
@@ -207,6 +310,8 @@ class SentenceTransformersEmbedder:
             # ST applies batch prompts to media too; this model prefixes text only.
             batch = tuple(prefix_model_input_text(value, prefix) for value in batch)
             encoding_kwargs["prompt"] = ""
+        elif self._is_jina_omni:
+            encoding_kwargs["task"] = "retrieval"
         prepared = [self._prepare(value) for value in batch]
         mark_model_requests(1 if batch else 0, token_usage_expected=0)
         with self._lock:
@@ -247,19 +352,45 @@ class SentenceTransformersEmbedder:
                     raise ModelError("failed to close embedding model") from None
 
     def _discover_capabilities(self, selected: frozenset[Modality] | None) -> frozenset[Modality]:
-        capabilities = frozenset(
-            modality for modality in _ATOMIC_MODALITIES if self._supports(modality.value)
-        )
+        if self._is_jina_omni:
+            capabilities = frozenset(_ATOMIC_MODALITIES)
+        else:
+            capabilities = frozenset(
+                modality for modality in _ATOMIC_MODALITIES if self._supports(modality.value)
+            )
         if not capabilities:
             raise ModelError("embedding model does not advertise a supported modality")
         if selected is not None and not selected <= capabilities:
             raise ModelError("embedding model does not support the selected modalities")
         return capabilities if selected is None else selected
 
-    def _prepare(self, value: ModelInput) -> object:
+    def _prepare(self, value: ModelInput) -> object:  # noqa: C901 - dispatches text/media/Jina inputs
         for kind in value.modalities:
             if kind not in self._capabilities:
                 raise ModelError(f"embedding model does not support {kind.value} input")
+        if self._is_jina_omni:
+            jina_parts: list[object] = []
+            for item in value.ordered_content:
+                if isinstance(item, str):
+                    if item.strip():
+                        jina_parts.append(item)
+                elif item.modality is Modality.IMAGE:
+                    pil_mod = import_module("PIL.Image")
+                    with pil_mod.open(cast(Path, item.path)) as img:
+                        jina_parts.append(img.convert("RGB"))
+                elif item.modality is Modality.AUDIO:
+                    jina_parts.append(load_mono_audio(cast(Path, item.path), sampling_rate=16000))
+                elif item.modality is Modality.VIDEO:
+                    jina_parts.append(
+                        _load_video_frames_uint8(
+                            cast(Path, item.path), max_frames=self._video_max_frames
+                        )
+                    )
+                else:
+                    jina_parts.append(str(item.path))
+            if not jina_parts:
+                return ""
+            return jina_parts[0] if len(jina_parts) == 1 else tuple(jina_parts)
         parts: list[tuple[str, object]] = []
         for item in value.ordered_content:
             if isinstance(item, str):
@@ -317,6 +448,9 @@ def resolve_hf_revision(
     """Resolve and validate an immutable Hugging Face commit revision."""
     if revision is not None:
         return commit_revision(revision)
+    local_path = Path(model_id)
+    if local_path.is_dir():
+        return _local_dir_revision(local_path)
     try:
         hub = import_module("huggingface_hub")
     except ImportError:
@@ -333,7 +467,6 @@ def resolve_hf_revision(
     except Exception:
         # Offline fallback: resolve cached snapshot SHA from local HF hub refs/main.
         import os
-        from pathlib import Path
 
         hf_home = Path(os.environ.get("HF_HOME", str(Path.home() / ".cache" / "huggingface")))
         ref_file = hf_home / "hub" / f"models--{model_id.replace('/', '--')}" / "refs" / "main"
@@ -365,13 +498,16 @@ def _embeddinggemma2_precision(device: str | None) -> tuple[str, str | None]:
         raise ModelError("failed to select embedding precision") from None
 
 
-def _load_encoder(
+def _load_encoder(  # noqa: C901 - handles local dir, Jina v5 omni, and EmbeddingGemma 2
     model_id: str,
     *,
     revision: str,
     device: str | None,
     dtype: str | None,
     modalities: frozenset[Modality] | None,
+    trust_remote_code: bool = False,
+    is_jina_omni: bool = False,
+    video_max_frames: int = 8,
 ) -> _SentenceEncoder:
     try:
         module = import_module("sentence_transformers")
@@ -388,14 +524,31 @@ def _load_encoder(
                 config_kwargs["vision_config"] = None
             if Modality.AUDIO not in modalities:
                 config_kwargs["audio_config"] = None
-        encoder = factory(
-            model_id,
-            revision=revision,
-            trust_remote_code=False,
-            device=device,
-            **({"model_kwargs": {"dtype": dtype}} if dtype is not None else {}),
-            **({"config_kwargs": config_kwargs} if config_kwargs else {}),
-        )
+        model_kwargs: dict[str, object] = {}
+        if dtype is not None:
+            model_kwargs["dtype"] = dtype
+        if is_jina_omni:
+            model_kwargs["default_task"] = "retrieval"
+        load_kwargs: dict[str, object] = {
+            "trust_remote_code": trust_remote_code,
+            "device": device,
+        }
+        if not Path(model_id).is_dir():
+            load_kwargs["revision"] = revision
+        if model_kwargs:
+            load_kwargs["model_kwargs"] = model_kwargs
+        if config_kwargs:
+            load_kwargs["config_kwargs"] = config_kwargs
+        encoder = factory(model_id, **load_kwargs)
+        if is_jina_omni:
+            import sys
+
+            first_mod = _first_module(encoder)
+            if first_mod is not None:
+                cmod = sys.modules.get(first_mod.__class__.__module__)
+                if cmod is not None:
+                    cmod.__dict__["EVAL_VIDEO_NUM_FRAMES"] = video_max_frames
+                    cmod.__dict__["EVAL_VIDEO_MAX_PIXELS"] = video_max_frames * 256 * 256 * 2
         if model_id == EMBEDDINGGEMMA2_MODEL:
             processor = getattr(_first_module(encoder), "processor", None)
             video_processor = getattr(processor, "video_processor", None)
@@ -430,6 +583,9 @@ def _dimensions(
         and native == 768
     ):
         advertised = _EMBEDDINGGEMMA2_DIMENSIONS
+        matryoshka = True
+    elif _is_jina_v5_omni_model(model_id) and native == 1024:
+        advertised = _JINA_V5_OMNI_DIMENSIONS
         matryoshka = True
     if (
         requested > native

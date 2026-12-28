@@ -1,9 +1,11 @@
 """Pure Global-Workspace Rate-Distortion Context Compiler (`OmniContextCompiler`).
 
-Implements a cause-factorized Submodular Multiple-Choice Knapsack (SMCKP) allocator over
-fidelity tiers `{POINTER=0, CLAIM=1, PREVIEW=2, NATIVE_RAW=3}` with minimum-loss
-Blackwell-monotone modality routing and a single-best-feasible-upgrade guard yielding the
-standard `0.5 * (1 - 1/e)` Pareto approximation guarantee.
+Implements a cause-factorized, bundle-lifted heuristic inspired by Submodular Multiple-Choice
+Knapsack (SMCKP) over fidelity tiers `{POINTER=0, CLAIM=1, PREVIEW=2, NATIVE_RAW=3}` with
+minimum-loss modality routing across five simultaneous resource caps (tokens, total media,
+video, audio, and visual-only foveal cap). The classical `0.5 * (1 - 1/e)` guarantee applies
+only to the idealized single-constraint, monotone-submodular, disjoint-bundle special case
+(Khuller et al., 1999), not to this multi-constraint heuristic.
 
 Zero codec, model-weight, prompt, or storage imports belong in this module.
 """
@@ -11,7 +13,7 @@ Zero codec, model-weight, prompt, or storage imports belong in this module.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 
 from sensemem.kernel.context_ir import (
@@ -20,6 +22,7 @@ from sensemem.kernel.context_ir import (
     TIER_POINTER,
     TIER_PREVIEW,
     AffectiveArcAtom,
+    BundleKind,
     ClaimAtom,
     CompiledContext,
     ConsumerCapabilities,
@@ -87,6 +90,16 @@ class CompilerCandidate:
     affective_arcs: tuple[AffectiveArcAtom, ...] = ()
     raw_token_estimate_override: int | None = None
     has_conflict: bool = False
+    supersedes_span_ids: tuple[str, ...] = ()
+    entity_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _CA3Bundle:
+    bundle_id: str
+    kind: BundleKind
+    member_indices: tuple[int, ...]
+    synergy_bonus: float
 
 
 def _estimate_text_tokens(text: str) -> int:
@@ -231,8 +244,8 @@ def _submodular_objective(
 
 
 def _within_budget(
-    spent: tuple[int, int, int, int],
-    delta: tuple[int, int, int, int],
+    spent: tuple[int, int, int, int, int],
+    delta: tuple[int, int, int, int, int],
     consumer: ConsumerCapabilities,
 ) -> bool:
     return (
@@ -240,30 +253,172 @@ def _within_budget(
         and spent[1] + delta[1] <= consumer.max_media_items
         and spent[2] + delta[2] <= consumer.max_video_items
         and spent[3] + delta[3] <= consumer.max_audio_items
+        and spent[4] + delta[4] <= consumer.effective_foveal_cap
     )
 
 
-def _find_best_upgrade(  # noqa: C901 - SMCKP marginal slope scan with preview eligibility
+def _cost_with_foveal(
+    cost_fn: CostOracle,
+    cand: CompilerCandidate,
+    tier: FidelityTier,
+) -> tuple[int, int, int, int, int]:
+    tok, med, vid, aud = cost_fn(cand, tier)
+    # Only visual media (image/video) compete for the visual foveal crowding cap because
+    # audio clips have no visual contact-sheet preview fallback.
+    fov = (
+        sum(1 for m in cand.media_atoms if m.modality.lower() in {"image", "video"})
+        if tier == TIER_NATIVE_RAW
+        else 0
+    )
+    return (tok, med, vid, aud, fov)
+
+
+def _candidate_modality_set(cand: CompilerCandidate) -> frozenset[str]:
+    if not cand.media_atoms:
+        return frozenset({"text"})
+    mods = {m.modality.lower() for m in cand.media_atoms}
+    if cand.claim_text.strip():
+        mods.add("text")
+    return frozenset(mods)
+
+
+def _build_ca3_bundles(  # noqa: C901 - supersession + cross-modal entity bridge detection
+    candidates: Sequence[CompilerCandidate],
+    *,
+    eta_voi: float,
+) -> tuple[
+    dict[int, str],
+    dict[int, BundleKind],
+    dict[int, set[int]],
+    list[_CA3Bundle],
+]:
+    """Identify CA3 associative bundles and supersession dominance constraints.
+
+    Returns `(bundle_id_by_idx, bundle_kind_by_idx, required_partners_by_idx, bundles)`.
+    - `supersession`: `(stale_idx, new_idx)` where `new` supersedes `stale`; prevents
+      promoting `stale` alone without `new` (Theorem 2 temporal non-monotonicity fix).
+    - `entity_bridge`: complementary-modality pairs sharing an active entity ID (or
+      non-negative latent cause ID), lifting synergistic 2-hop pairs into atomic choices.
+    """
+    idx_by_span = {c.span_id: i for i, c in enumerate(candidates)}
+    bundle_id_by_idx: dict[int, str] = {}
+    bundle_kind_by_idx: dict[int, BundleKind] = {}
+    required_partners: dict[int, set[int]] = {}
+    bundles: list[_CA3Bundle] = []
+    seen_pairs: set[tuple[int, int]] = set()
+
+    # 1. Supersession / state-delta bundles.
+    sup_n = 0
+    for new_i, cand in enumerate(candidates):
+        for old_sid in cand.supersedes_span_ids:
+            old_i = idx_by_span.get(old_sid)
+            if old_i is None or old_i == new_i:
+                continue
+            pair = (min(old_i, new_i), max(old_i, new_i))
+            if pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
+            sup_n += 1
+            bid = f"sup:{sup_n}"
+            bundle_id_by_idx[old_i] = bid
+            bundle_id_by_idx[new_i] = bid
+            bundle_kind_by_idx[old_i] = "supersession"
+            bundle_kind_by_idx[new_i] = "supersession"
+            # Do not upgrade stale evidence without its superseding update.
+            required_partners.setdefault(old_i, set()).add(new_i)
+            a_old = _item_weight(candidates[old_i], eta_voi=eta_voi)
+            a_new = _item_weight(candidates[new_i], eta_voi=eta_voi)
+            bundles.append(
+                _CA3Bundle(
+                    bundle_id=bid,
+                    kind="supersession",
+                    member_indices=(old_i, new_i),
+                    synergy_bonus=0.18 * min(a_old, a_new),
+                )
+            )
+
+    # 2. Cross-modal entity bridge bundles (cap at 12 highest-weight pairs).
+    bridge_cands: list[tuple[float, int, int]] = []
+    mod_sets = [_candidate_modality_set(c) for c in candidates]
+    for i in range(len(candidates)):
+        ci = candidates[i]
+        ents_i = set(ci.entity_ids)
+        for j in range(i + 1, len(candidates)):
+            if (i, j) in seen_pairs:
+                continue
+            cj = candidates[j]
+            shared_ent = bool(ents_i and (ents_i & set(cj.entity_ids)))
+            shared_cause = ci.cause_id >= 0 and ci.cause_id == cj.cause_id
+            if not (shared_ent or shared_cause):
+                continue
+            # Require complementary media/modality signal so single-modality repeats aren't bundled.
+            if mod_sets[i] == mod_sets[j]:
+                continue
+            if not (ci.media_atoms or cj.media_atoms):
+                continue
+            w = min(
+                _item_weight(ci, eta_voi=eta_voi),
+                _item_weight(cj, eta_voi=eta_voi),
+            )
+            if shared_ent:
+                w *= 1.25
+            bridge_cands.append((w, i, j))
+    bridge_cands.sort(key=lambda t: (-t[0], t[1], t[2]))
+    br_n = 0
+    for _w, i, j in bridge_cands[:12]:
+        if i in bundle_id_by_idx or j in bundle_id_by_idx:
+            continue
+        seen_pairs.add((i, j))
+        br_n += 1
+        bid = f"br:{br_n}"
+        bundle_id_by_idx[i] = bid
+        bundle_id_by_idx[j] = bid
+        bundle_kind_by_idx[i] = "entity_bridge"
+        bundle_kind_by_idx[j] = "entity_bridge"
+        a_i = _item_weight(candidates[i], eta_voi=eta_voi)
+        a_j = _item_weight(candidates[j], eta_voi=eta_voi)
+        bundles.append(
+            _CA3Bundle(
+                bundle_id=bid,
+                kind="entity_bridge",
+                member_indices=(i, j),
+                synergy_bonus=0.14 * min(a_i, a_j),
+            )
+        )
+    return bundle_id_by_idx, bundle_kind_by_idx, required_partners, bundles
+
+
+def _find_best_upgrade(  # noqa: C901 - BL-FPMCKP marginal slope scan with bundles & foveal cap
     candidates: Sequence[CompilerCandidate],
     tiers: Sequence[FidelityTier],
     max_tier_for: Sequence[FidelityTier],
     group_ids: Sequence[int],
     group_sums: dict[int, float],
     group_weights: dict[int, float],
-    spent: tuple[int, int, int, int],
+    spent: tuple[int, int, int, int, int],
     consumer: ConsumerCapabilities,
     *,
     eta_voi: float,
     fidelity_fn: FidelityOracle,
     cost_fn: CostOracle,
-) -> tuple[int, FidelityTier, tuple[int, int, int, int], float, float] | None:
+    required_partners: Mapping[int, set[int]] | None = None,
+    bundles: Sequence[_CA3Bundle] = (),
+) -> tuple[list[tuple[int, FidelityTier]], tuple[int, int, int, int, int], float] | None:
     best_slope = 0.0
-    best_choice: tuple[int, FidelityTier, tuple[int, int, int, int], float, float] | None = None
+    best_choice: (
+        tuple[list[tuple[int, FidelityTier]], tuple[int, int, int, int, int], float] | None
+    ) = None
+    req_map = {} if required_partners is None else required_partners
+
+    # 1. Single-item upgrades (respecting supersession dominance and foveal cap).
     for i, cand in enumerate(candidates):
         cur = tiers[i]
         if cur >= max_tier_for[i]:
             continue
-        cur_cost = cost_fn(cand, cur)
+        partners = req_map.get(i)
+        if partners and any(tiers[p] == TIER_POINTER for p in partners):
+            continue
+        cur_cost = _cost_with_foveal(cost_fn, cand, cur)
         alpha = _item_weight(cand, eta_voi=eta_voi)
         if alpha <= 0.0:
             continue
@@ -281,12 +436,13 @@ def _find_best_upgrade(  # noqa: C901 - SMCKP marginal slope scan with preview e
                 _is_visually_previewable(m, consumer) for m in cand.media_atoms
             ):
                 continue
-            nxt_cost = cost_fn(cand, nxt)
+            nxt_cost = _cost_with_foveal(cost_fn, cand, nxt)
             delta = (
                 nxt_cost[0] - cur_cost[0],
                 nxt_cost[1] - cur_cost[1],
                 nxt_cost[2] - cur_cost[2],
                 nxt_cost[3] - cur_cost[3],
+                nxt_cost[4] - cur_cost[4],
             )
             if not _within_budget(spent, delta, consumer):
                 continue
@@ -297,11 +453,61 @@ def _find_best_upgrade(  # noqa: C901 - SMCKP marginal slope scan with preview e
             slope = du / max(1.0, float(delta[0]))
             if du > 0.0 and slope > best_slope:
                 best_slope = slope
-                best_choice = (i, nxt, delta, d_mass, du)
+                best_choice = ([(i, nxt)], delta, du)
+
+    # 2. Atomic CA3 bundle co-upgrades (lifting synergistic/supersession pairs above myopic trap).
+    for bundle in bundles:
+        m_idxs = bundle.member_indices
+        if not any(
+            tiers[idx] == TIER_POINTER and max_tier_for[idx] > TIER_POINTER for idx in m_idxs
+        ):
+            continue
+        upgrades_list: list[tuple[int, FidelityTier]] = []
+        delta_acc = [0, 0, 0, 0, 0]
+        group_deltas: dict[int, float] = {}
+        feasible = True
+        for idx in m_idxs:
+            if tiers[idx] > TIER_POINTER:
+                continue
+            cand = candidates[idx]
+            target_t = max_tier_for[idx]
+            if target_t == TIER_PREVIEW and not any(
+                _is_visually_previewable(m, consumer) for m in cand.media_atoms
+            ):
+                target_t = TIER_CLAIM
+            if target_t <= TIER_POINTER:
+                feasible = False
+                break
+            c0 = _cost_with_foveal(cost_fn, cand, tiers[idx])
+            cn = _cost_with_foveal(cost_fn, cand, target_t)
+            for k in range(5):
+                delta_acc[k] += cn[k] - c0[k]
+            alpha = _item_weight(cand, eta_voi=eta_voi)
+            d_mass = alpha * (
+                fidelity_fn(cand, target_t, consumer) - fidelity_fn(cand, tiers[idx], consumer)
+            )
+            if d_mass > 0.0:
+                gid = group_ids[idx]
+                group_deltas[gid] = group_deltas.get(gid, 0.0) + d_mass
+            upgrades_list.append((idx, target_t))
+        if not feasible or not upgrades_list:
+            continue
+        delta_t = (delta_acc[0], delta_acc[1], delta_acc[2], delta_acc[3], delta_acc[4])
+        if not _within_budget(spent, delta_t, consumer):
+            continue
+        du_bundle = bundle.synergy_bonus
+        for gid, d_mass in group_deltas.items():
+            gw = group_weights[gid]
+            cm = group_sums[gid]
+            du_bundle += gw * (math.log1p(max(0.0, cm + d_mass)) - math.log1p(max(0.0, cm)))
+        slope = du_bundle / max(1.0, float(delta_t[0]))
+        if du_bundle > 0.0 and slope > best_slope:
+            best_slope = slope
+            best_choice = (upgrades_list, delta_t, du_bundle)
     return best_choice
 
 
-def allocate_rd_tiers(  # noqa: C901 - SMCKP greedy + single-best-upgrade guard
+def allocate_rd_tiers(  # noqa: C901 - BL-FPMCKP greedy + single-best-upgrade guard
     candidates: Sequence[CompilerCandidate],
     consumer: ConsumerCapabilities,
     *,
@@ -309,11 +515,14 @@ def allocate_rd_tiers(  # noqa: C901 - SMCKP greedy + single-best-upgrade guard
     fidelity_fn: FidelityOracle | None = None,
     cost_fn: CostOracle | None = None,
 ) -> tuple[list[FidelityTier], dict[str, object]]:
-    """Cause-factorized Submodular Multiple-Choice Knapsack allocator over tiers 0..3.
+    """CA3 Bundle-Lifted, Crowding-Constrained Foveal-Peripheral MCKP (`BL-FPMCKP`).
 
-    Optimizes `sum_k w_k * log(1 + sum_{i in C_k} alpha_{q,i} * phi_{i,M}(f_i))` starting
-    from `POINTER` (0). Compares the greedy density solution against the best feasible
-    single-item upgrade, securing the standard `0.5 * (1 - 1/e)` approximation guarantee.
+    Extends cause-factorized SMCKP with:
+    1. Foveal media capacity constraint (`consumer.effective_foveal_cap`) preventing
+       cross-media visual crowding while keeping overflow candidates at PREVIEW/CLAIM.
+    2. Atomic CA3 supersession & cross-modal entity-bridge bundle lifting (Theorem 2).
+    3. Single-best feasible non-partner upgrade guard (inspired by the idealized
+       single-constraint `0.5 * (1 - 1/e)` guard of Khuller et al., 1999).
     """
     n = len(candidates)
     if n == 0:
@@ -323,25 +532,31 @@ def allocate_rd_tiers(  # noqa: C901 - SMCKP greedy + single-best-upgrade guard
             "objective_value": 0.0,
             "single_best_override": False,
             "deduplicated_media": 0,
+            "bundles_lifted": 0,
+            "supersession_bundles": 0,
+            "bridge_bundles": 0,
+            "foveal_media_used": 0,
+            "foveal_media_cap": consumer.effective_foveal_cap,
         }
     deduped, dup_count = _deduplicate_candidate_media(candidates)
     eff_fid: FidelityOracle = _default_fidelity if fidelity_fn is None else fidelity_fn
     eff_cost: CostOracle = _tier_costs if cost_fn is None else cost_fn
+    _bid_map, _bkind_map, required_partners, bundles = _build_ca3_bundles(deduped, eta_voi=eta_voi)
 
     base_tiers: list[FidelityTier] = [TIER_POINTER] * n
     group_ids = [_group_key(c, i) for i, c in enumerate(deduped)]
     group_sums: dict[int, float] = {}
     group_weights: dict[int, float] = {}
-    spent = [0, 0, 0, 0]
+    spent = [0, 0, 0, 0, 0]
     for i, cand in enumerate(deduped):
-        c0 = eff_cost(cand, TIER_POINTER)
-        for j in range(4):
+        c0 = _cost_with_foveal(eff_cost, cand, TIER_POINTER)
+        for j in range(5):
             spent[j] += c0[j]
         gid = group_ids[i]
         alpha = _item_weight(cand, eta_voi=eta_voi)
         group_sums[gid] = group_sums.get(gid, 0.0) + alpha * eff_fid(cand, TIER_POINTER, consumer)
         group_weights[gid] = max(group_weights.get(gid, 0.0), max(0.25, cand.relevance_score))
-    base_spent = (spent[0], spent[1], spent[2], spent[3])
+    base_spent = (spent[0], spent[1], spent[2], spent[3], spent[4])
     base_obj = _submodular_objective(group_sums, group_weights)
 
     max_tier_for: list[FidelityTier] = []
@@ -355,13 +570,17 @@ def allocate_rd_tiers(  # noqa: C901 - SMCKP greedy + single-best-upgrade guard
         else:
             max_tier_for.append(TIER_CLAIM)
 
-    # Single-best feasible upgrade guard (SMCKP 0.5*(1 - 1/e) guarantee).
+    # Single-best feasible non-partner upgrade guard (inspired by Khuller et al., 1999;
+    # heuristic extension under five simultaneous caps and partner bundles).
     best_single_obj = base_obj
-    best_single_choice: tuple[int, FidelityTier, tuple[int, int, int, int]] | None = None
+    best_single_choice: tuple[int, FidelityTier, tuple[int, int, int, int, int]] | None = None
     for i, cand in enumerate(deduped):
         if max_tier_for[i] <= TIER_POINTER:
             continue
-        c0 = eff_cost(cand, TIER_POINTER)
+        partners = required_partners.get(i)
+        if partners:
+            continue
+        c0 = _cost_with_foveal(eff_cost, cand, TIER_POINTER)
         alpha = _item_weight(cand, eta_voi=eta_voi)
         gid = group_ids[i]
         gw = group_weights[gid]
@@ -374,8 +593,8 @@ def allocate_rd_tiers(  # noqa: C901 - SMCKP greedy + single-best-upgrade guard
                 _is_visually_previewable(m, consumer) for m in cand.media_atoms
             ):
                 continue
-            cn = eff_cost(cand, nxt)
-            delta = (cn[0] - c0[0], cn[1] - c0[1], cn[2] - c0[2], cn[3] - c0[3])
+            cn = _cost_with_foveal(eff_cost, cand, nxt)
+            delta = (cn[0] - c0[0], cn[1] - c0[1], cn[2] - c0[2], cn[3] - c0[3], cn[4] - c0[4])
             if not _within_budget(base_spent, delta, consumer):
                 continue
             d_mass = alpha * (eff_fid(cand, nxt, consumer) - phi0)
@@ -403,21 +622,31 @@ def allocate_rd_tiers(  # noqa: C901 - SMCKP greedy + single-best-upgrade guard
             eta_voi=eta_voi,
             fidelity_fn=eff_fid,
             cost_fn=eff_cost,
+            required_partners=required_partners,
+            bundles=bundles,
         )
         if choice is None:
             saturated = upgrades > 0 or g_spent[0] >= consumer.max_tokens
             break
-        best_i, best_next, delta, d_mass, _du = choice
-        tiers[best_i] = best_next
+        upgrade_list, delta, _du = choice
+        for best_i, best_next in upgrade_list:
+            cand = deduped[best_i]
+            prev_t = tiers[best_i]
+            if best_next <= prev_t:
+                continue
+            alpha = _item_weight(cand, eta_voi=eta_voi)
+            d_mass = alpha * (eff_fid(cand, best_next, consumer) - eff_fid(cand, prev_t, consumer))
+            tiers[best_i] = best_next
+            gid = group_ids[best_i]
+            g_sums[gid] = g_sums.get(gid, 0.0) + d_mass
+            upgrades += 1
         g_spent = (
             g_spent[0] + delta[0],
             g_spent[1] + delta[1],
             g_spent[2] + delta[2],
             g_spent[3] + delta[3],
+            g_spent[4] + delta[4],
         )
-        gid = group_ids[best_i]
-        g_sums[gid] = g_sums.get(gid, 0.0) + d_mass
-        upgrades += 1
 
     greedy_obj = _submodular_objective(g_sums, group_weights)
     single_override = False
@@ -430,11 +659,14 @@ def allocate_rd_tiers(  # noqa: C901 - SMCKP greedy + single-best-upgrade guard
             base_spent[1] + s_delta[1],
             base_spent[2] + s_delta[2],
             base_spent[3] + s_delta[3],
+            base_spent[4] + s_delta[4],
         )
         greedy_obj = best_single_obj
         upgrades = 1
         single_override = True
 
+    sup_count = sum(1 for b in bundles if b.kind == "supersession")
+    br_count = sum(1 for b in bundles if b.kind == "entity_bridge")
     return tiers, {
         "upgrades_applied": upgrades,
         "budget_saturated": saturated,
@@ -442,6 +674,11 @@ def allocate_rd_tiers(  # noqa: C901 - SMCKP greedy + single-best-upgrade guard
         "spent_media": g_spent[1],
         "spent_video": g_spent[2],
         "spent_audio": g_spent[3],
+        "foveal_media_used": g_spent[4],
+        "foveal_media_cap": consumer.effective_foveal_cap,
+        "bundles_lifted": len(bundles),
+        "supersession_bundles": sup_count,
+        "bridge_bundles": br_count,
         "objective_value": round(greedy_obj, 5),
         "single_best_override": single_override,
         "deduplicated_media": dup_count,
@@ -544,6 +781,9 @@ class OmniContextCompiler:
         """Allocate per-span fidelity tiers, negotiate plugin routes, and emit CompiledContext."""
         target = ConsumerCapabilities() if consumer is None else consumer
         deduped, _dup_count = _deduplicate_candidate_media(candidates)
+        bundle_id_by_idx, bundle_kind_by_idx, _req_map, _bundles = _build_ca3_bundles(
+            deduped, eta_voi=eta_voi
+        )
         tiers, diag = allocate_rd_tiers(
             deduped,
             target,
@@ -619,6 +859,8 @@ class OmniContextCompiler:
                     route_plugin_ids=tuple(dict.fromkeys(frame_plugins)),
                     ref_index=idx,
                     zone=zone,
+                    bundle_id=bundle_id_by_idx.get(idx - 1),
+                    bundle_kind=bundle_kind_by_idx.get(idx - 1, "none"),
                 )
             )
 

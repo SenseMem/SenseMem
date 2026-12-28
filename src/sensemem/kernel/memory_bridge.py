@@ -2254,11 +2254,45 @@ class MemoryBridge(Traced):
                 for a in hit.assets
             )
             span_claims = self._claim_graph.query_claims(subject_id=hit.id, status="active")
+            retracted_claims = self._claim_graph.query_claims(subject_id=hit.id, status="retracted")
             has_conflict = bool(
                 self._claim_graph.query_claims(subject_id=hit.id, status="contested")
             )
+            supersedes_ids: builtins.list[str] = []
+            for sc in retracted_claims:
+                if sc.valid_until_ns is None:
+                    continue
+                for ref in sc.evidence_refs:
+                    rid = ref.removeprefix("span:").split(":", 1)[0].strip()
+                    if rid and rid != hit.id and rid not in supersedes_ids:
+                        supersedes_ids.append(rid)
+            for ac in span_claims:
+                sup_by = (
+                    ac.object_value.get("supersedes_span_id")
+                    if isinstance(ac.object_value, Mapping)
+                    else None
+                )
+                if isinstance(sup_by, str) and sup_by.strip() and sup_by.strip() != hit.id:
+                    sid_clean = sup_by.strip()
+                    if sid_clean not in supersedes_ids:
+                        supersedes_ids.append(sid_clean)
             claim_atoms, aff_atoms, id_atoms, place_id, azimuth_deg, in_fov = (
                 self._extract_span_claim_atoms(span_claims, initial_place_id=hit.place_id)
+            )
+            typed_ids = cast(tuple[IdentityAtom, ...], tuple(id_atoms))
+            entity_ids = tuple(
+                dict.fromkeys(
+                    [
+                        *(ia.entity_id for ia in typed_ids if ia.entity_id),
+                        *(
+                            str(raw_e).strip()
+                            for c in span_claims
+                            if isinstance(c.object_value, Mapping)
+                            and isinstance((raw_e := c.object_value.get("entity_id")), str)
+                            and raw_e.strip()
+                        ),
+                    ]
+                )
             )
             rec = self._get_optional(hit.id)
             spatial = None if rec is None else rec.spatial
@@ -2303,6 +2337,8 @@ class MemoryBridge(Traced):
                     identities=cast(tuple[IdentityAtom, ...], tuple(id_atoms)),
                     affective_arcs=cast(tuple[AffectiveArcAtom, ...], tuple(aff_atoms)),
                     has_conflict=has_conflict,
+                    supersedes_span_ids=tuple(supersedes_ids),
+                    entity_ids=entity_ids,
                 )
             )
         return candidates

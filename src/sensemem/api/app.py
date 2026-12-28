@@ -876,7 +876,7 @@ def _add_claim_and_recall_routes(
     def compile_context(request: ContextCompileRequest) -> dict[str, object]:
         from dataclasses import asdict
 
-        from sensemem.kernel.context_ir import ConsumerCapabilities
+        from sensemem import ConsumerCapabilities
         from sensemem.serving import compile_to_cascade_prompt
 
         consumer = ConsumerCapabilities(

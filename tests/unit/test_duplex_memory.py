@@ -696,3 +696,15 @@ async def test_session_closed_protocol_error_updates_phase_and_last_error(
                 assert metrics.last_error is not None
                 assert "model_protocol_error" in metrics.last_error
                 assert "not_allowed" in metrics.last_error
+
+
+def test_proactive_gate_tri_state_injection_scheduling() -> None:
+    from sensemem.duplex import ProactiveEventGate
+
+    gate = ProactiveEventGate(listening_threshold=0.45, speaking_threshold=0.80, cooldown_units=2)
+    low = gate.evaluate(phase="listening", salience=0.2, unit_index=1)
+    assert low.allowed is False and low.scheduling == "SILENT"
+    mid_spk = gate.evaluate(phase="speaking", salience=0.6, unit_index=2)
+    assert mid_spk.deferred is True and mid_spk.scheduling == "WHEN_IDLE"
+    high_spk = gate.evaluate(phase="speaking", salience=0.95, unit_index=3)
+    assert high_spk.allowed is True and high_spk.scheduling == "INTERRUPT"

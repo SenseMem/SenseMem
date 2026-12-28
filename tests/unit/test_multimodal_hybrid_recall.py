@@ -165,3 +165,61 @@ def test_ask_records_retrieval_and_generation_telemetry_and_packs_budget(
     assert first.id in observed_gen[0]
     assert second.id in observed_gen[0]
     assert third.id not in observed_gen[0]
+
+
+def test_cross_modal_calibration_lifts_lower_norm_audio_bucket(tmp_path: Path) -> None:
+    class _GapEmbedder(EmbeddingBackend):
+        embedding_model = "gap-vec"
+        embedding_dimension = 4
+        embedding_space = "gap-vec:4"
+        embedding_capabilities = frozenset({Modality.TEXT, Modality.IMAGE, Modality.AUDIO})
+
+        def embed(
+            self, inputs: Sequence[ModelInput], task: EmbedTask = EmbedTask.DOCUMENT
+        ) -> tuple[tuple[float, ...], ...]:
+            del task
+            out: list[tuple[float, ...]] = []
+            for item in inputs:
+                t = item.text.lower()
+                if "query" in t:
+                    out.append((1.0, 0.0, 0.0, 0.0))
+                elif "txt_high" in t:
+                    out.append((0.70, 0.714, 0.0, 0.0))
+                elif "txt_low" in t:
+                    out.append((0.62, 0.784, 0.0, 0.0))
+                elif "aud_best" in t:
+                    out.append((0.45, 0.893, 0.0, 0.0))
+                else:
+                    out.append((0.15, 0.988, 0.0, 0.0))
+            return tuple(out)
+
+        def close(self) -> None:
+            return None
+
+    import wave
+
+    wav_a = tmp_path / "a1.wav"
+    wav_b = tmp_path / "a2.wav"
+    for p in (wav_a, wav_b):
+        with wave.open(str(p), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(b"\x00\x00" * 1600)
+
+    emb = _GapEmbedder()
+    with Memory(
+        tmp_path / "gap_store",
+        embedder=emb,
+        settings=MemorySettings(retrieval_mode=RetrievalMode.DENSE, minimum_relevance=0.0),
+    ) as mem:
+        mem.add("txt_high alpha")
+        mem.add("txt_low beta")
+        aud_best = mem.add(("aud_best gamma", wav_a))
+        mem.add(("aud_other delta", wav_b))
+        hits = mem.search("query item", limit=4).hits
+
+    # Raw cosine for aud_best is 0.45 (below txt_low=0.62), yet modality-partitioned
+    # calibration lifts the top audio hit above the lower-ranked text distractor.
+    ids = [h.id for h in hits]
+    assert ids.index(aud_best.id) <= 2

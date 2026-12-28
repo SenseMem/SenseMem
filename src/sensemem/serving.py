@@ -29,6 +29,54 @@ RealtimeProtocol: TypeAlias = Literal["minicpm_o5", "gemini_live", "openai_realt
 
 _MAX_INLINE_ITEM_BYTES = 20 * 1024 * 1024
 _MAX_INLINE_TOTAL_BYTES = 64 * 1024 * 1024
+_MIN_NATIVE_VIDEO_DURATION_S = 1.5
+
+
+def video_duration_seconds(path: Path) -> float | None:
+    """Return video container or stream duration in seconds using PyAV, or None if unavailable."""
+    try:
+        import av
+    except ImportError:
+        return None
+    try:
+        with av.open(str(path)) as container:
+            if container.duration is not None and container.duration > 0:
+                return float(container.duration) / float(av.time_base)
+            for stream in container.streams.video:
+                if stream.duration is not None and stream.time_base is not None:
+                    return float(stream.duration * stream.time_base)
+    except Exception:
+        return None
+    return None
+
+
+def encode_video_or_keyframe_part(
+    path: Path,
+    media_type: str,
+    raw: bytes,
+) -> dict[str, object]:
+    """Encode a video as `video_url`, or degrade sub-second clips to a JPEG keyframe.
+
+    Sub-1.5s clips (e.g., Apple Live Photo motion snippets) are rejected with HTTP 400 by
+    omni APIs such as DashScope; degrading them to a high-res JPEG keyframe preserves visual
+    evidence without aborting the turn.
+    """
+    duration = video_duration_seconds(path)
+    if duration is not None and duration < _MIN_NATIVE_VIDEO_DURATION_S:
+        from sensemem.builtin_plugins.contact_sheet import render_preview_jpeg
+
+        jpeg = render_preview_jpeg(path, media_type or "video/mp4", max_dim=1024, quality=85)
+        if jpeg is not None:
+            return {
+                "type": "image_url",
+                "image_url": {
+                    "url": f"data:image/jpeg;base64,{base64.b64encode(jpeg).decode('ascii')}"
+                },
+            }
+    return {
+        "type": "video_url",
+        "video_url": {"url": _data_url_from_bytes(raw, media_type, path)},
+    }
 
 
 def format_frame_header(
@@ -141,10 +189,7 @@ def _encode_atom_part(  # noqa: C901 - handles preview and 4 OpenAI-compatible w
         remaining_bytes[0] -= len(raw)
         if uuids is not None:
             uuids.append(_media_uuid(atom, raw))
-        return {
-            "type": "video_url",
-            "video_url": {"url": _data_url_from_bytes(raw, atom.media_type, p)},
-        }
+        return encode_video_or_keyframe_part(p, atom.media_type, raw)
     if mod == "audio":
         remaining_bytes[0] -= len(raw)
         if uuids is not None:

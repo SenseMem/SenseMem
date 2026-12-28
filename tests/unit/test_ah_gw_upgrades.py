@@ -530,3 +530,155 @@ def test_two_zone_radix_keeps_media_chronological_in_single_user_message(tmp_pat
     assert isinstance(parts, list)
     assert "ref=" not in str(parts[0]["text"])
     assert any("ref=" in str(p.get("text", "")) for p in parts if isinstance(p, dict))
+
+
+def test_bl_fpmckp_foveal_cap_and_ca3_bundles() -> None:
+    # 1. Foveal cap bounds TIER_NATIVE_RAW while keeping overflow images at TIER_PREVIEW.
+    cands = [
+        CompilerCandidate(
+            span_id=f"img_{i}",
+            relevance_score=0.95 - i * 0.05,
+            claim_text=f"scene photo {i}",
+            media_atoms=(
+                MediaAtom(
+                    blob_id=f"b{i}",
+                    media_type="image/png",
+                    modality="image",
+                    size_bytes=2048,
+                    content_sha256=f"{i:02x}" * 32,
+                ),
+            ),
+        )
+        for i in range(4)
+    ]
+    cap = ConsumerCapabilities(
+        accepted_media_types=frozenset({"text/*", "image/*"}),
+        max_tokens=20_000,
+        max_media_items=4,
+        foveal_media_cap=2,
+    )
+    tiers, diag = allocate_rd_tiers(cands, cap)
+    assert sum(1 for t in tiers if t == 3) == 2
+    assert sum(1 for t in tiers if t == TIER_PREVIEW) == 2
+    assert diag["foveal_media_used"] == 2
+    assert diag["foveal_media_cap"] == 2
+
+    # 2. Supersession dominance prevents upgrading stale span without its newer update.
+    sup_cands = [
+        CompilerCandidate(
+            span_id="old_s",
+            relevance_score=0.92,
+            claim_text="meeting on Friday",
+            occurred_at_ns=100,
+        ),
+        CompilerCandidate(
+            span_id="new_s",
+            relevance_score=0.70,
+            claim_text="meeting moved to Tuesday",
+            occurred_at_ns=200,
+            supersedes_span_ids=("old_s",),
+        ),
+    ]
+    compiled_sup = OmniContextCompiler().compile(
+        "meeting?", sup_cands, ConsumerCapabilities(max_tokens=2_000)
+    )
+    by_id = {f.span_id: f for f in compiled_sup.frames}
+    assert by_id["old_s"].bundle_kind == "supersession"
+    assert by_id["new_s"].bundle_kind == "supersession"
+    assert by_id["new_s"].fidelity_tier >= TIER_CLAIM
+    assert by_id["old_s"].fidelity_tier >= TIER_CLAIM
+
+    # 3. Cross-modal entity bridge lifts complementary modalities sharing an entity ID.
+    bridge_cands = [
+        CompilerCandidate(
+            span_id="aud_s",
+            relevance_score=0.75,
+            claim_text="voice note mentioning badge 42",
+            entity_ids=("alice",),
+            media_atoms=(
+                MediaAtom(
+                    blob_id="a1", media_type="audio/mpeg", modality="audio", duration_ms=4000
+                ),
+            ),
+        ),
+        CompilerCandidate(
+            span_id="img_s",
+            relevance_score=0.72,
+            claim_text="photo of badge 42",
+            entity_ids=("alice",),
+            media_atoms=(
+                MediaAtom(blob_id="i1", media_type="image/png", modality="image", size_bytes=1024),
+            ),
+        ),
+    ]
+    compiled_br = OmniContextCompiler().compile(
+        "alice badge?",
+        bridge_cands,
+        ConsumerCapabilities(
+            accepted_media_types=frozenset({"text/*", "image/*", "audio/*"}),
+            max_tokens=10_000,
+            max_media_items=4,
+        ),
+    )
+    assert compiled_br.budget_diagnostics["bridge_bundles"] == 1
+    assert all(f.bundle_kind == "entity_bridge" for f in compiled_br.frames)
+
+    # 4. Audio is protected from the visual foveal crowding cap (no visual contact-sheet fallback).
+    av_cands = [
+        CompilerCandidate(
+            span_id="img_top",
+            relevance_score=0.95,
+            claim_text="top photo",
+            media_atoms=(
+                MediaAtom(
+                    blob_id="iv1",
+                    media_type="image/png",
+                    modality="image",
+                    size_bytes=1024,
+                    content_sha256="aa" * 32,
+                ),
+            ),
+        ),
+        CompilerCandidate(
+            span_id="aud_second",
+            relevance_score=0.90,
+            claim_text="important spoken note",
+            media_atoms=(
+                MediaAtom(
+                    blob_id="au1",
+                    media_type="audio/mpeg",
+                    modality="audio",
+                    duration_ms=4000,
+                    content_sha256="bb" * 32,
+                ),
+            ),
+        ),
+        CompilerCandidate(
+            span_id="img_overflow",
+            relevance_score=0.80,
+            claim_text="overflow photo",
+            media_atoms=(
+                MediaAtom(
+                    blob_id="iv2",
+                    media_type="image/png",
+                    modality="image",
+                    size_bytes=1024,
+                    content_sha256="cc" * 32,
+                ),
+            ),
+        ),
+    ]
+    av_tiers, av_diag = allocate_rd_tiers(
+        av_cands,
+        ConsumerCapabilities(
+            accepted_media_types=frozenset({"text/*", "image/*", "audio/*"}),
+            max_tokens=10_000,
+            max_media_items=4,
+            foveal_media_cap=1,
+            max_audio_items=2,
+        ),
+    )
+    assert av_tiers[0] == 3  # image uses the 1 visual foveal slot
+    assert av_tiers[1] == 3  # audio still upgrades to TIER_NATIVE_RAW!
+    assert av_tiers[2] == TIER_PREVIEW  # overflow image falls back to contact-sheet preview
+    assert av_diag["foveal_media_used"] == 1

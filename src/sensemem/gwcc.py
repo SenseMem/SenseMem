@@ -1,14 +1,17 @@
 """Product-grade Cost-Adaptive GWCC-ALC + Calibrated Epistemic Verification Gate (CEVG).
 
-Calls ONLY public `sensemem.Memory` APIs (`search`, `scan_timeline`, `inspect_raw`) plus
-`ContactSheetPlugin` (`render_contact_sheet_jpeg`) and an OpenAI-compatible multimodal HTTP
-client. Never writes to memory on read-only inspection and keeps `sensemem.kernel` pure.
+Orchestrates public `sensemem.Memory` APIs (`search`, `compile_context`, `scan_timeline`,
+`inspect_raw`), `ContactSheetPlugin` (`render_contact_sheet_jpeg`), pure kernel modules
+(`sensemem.kernel.context_ir`, `sensemem.kernel.epistemic`), `sensemem.serving`,
+`tokenize_unicode_text`, and an OpenAI-compatible multimodal HTTP client. Never writes to memory
+on read-only inspection and keeps `sensemem.kernel` pure.
 """
 
 from __future__ import annotations
 
 import base64
 import json
+import math
 import mimetypes
 import re
 import time
@@ -21,10 +24,17 @@ from urllib.request import Request, urlopen
 
 from sensemem.builtin_plugins.contact_sheet import ContactSheetTile, render_contact_sheet_jpeg
 from sensemem.content import AssetRef
+from sensemem.infrastructure.local.store.claim_graph import tokenize_unicode_text
 from sensemem.kernel.context_ir import TIER_NATIVE_RAW, ConsumerCapabilities, ContextFrame
+from sensemem.kernel.epistemic import (
+    DualProcessScores,
+    dual_process_sufficiency,
+    select_hysteresis_action,
+)
 from sensemem.memory import Memory
 from sensemem.prompts.gwcc import (
     CEVG_SYSTEM_PROMPT,
+    DP_VERIFIER_SYSTEM_PROMPT,
     GWCC_FOCAL_SPOTLIGHT_PROMPT,
     GWCC_REGIME_A_BEST_EFFORT_PROMPT,
     GWCC_REGIME_A_SYSTEM_PROMPT,
@@ -38,6 +48,7 @@ from sensemem.serving import (
     WireDialect,
     audio_format_from_mime,
     compile_to_openai_messages,
+    encode_video_or_keyframe_part,
     format_frame_header,
 )
 from sensemem.types import Modality
@@ -67,14 +78,27 @@ class GWCCConfig:
     regime_a_cap: int = 48
     max_tokens: int = 24_000
     max_media_items: int = 12
+    foveal_media_cap: int | None = None
     max_video_items: int = 4
     max_audio_items: int = 6
     max_text_items: int = 16
     contact_sheet_cols: int = 4
-    contact_sheet_tile_px: int = 224
+    contact_sheet_tile_px: int = 288
     audio_as_data_url: bool = True
     enable_cevg: bool = False
     cevg_mode: Literal["metacognitive", "always"] = "metacognitive"
+    enable_dp_verifier: bool = False
+    dp_lambda_hat: float = 0.45
+    dp_lambda_low: float = 0.20
+    dp_disq_veto: float = 0.65
+    dp_kappa_disq: float = 1.0
+    dp_kappa_scope: float = 0.25
+    dp_focal_max_spans: int = 6
+    dp_use_hard_veto: bool = False
+    dp_gate_mode: Literal["always", "selective"] = "selective"
+    use_streaming: bool = True
+    enable_thinking: bool | None = None
+    verifier_enable_thinking: bool = False
     enable_contact_sheet: bool = True
     enable_timeline: bool = True
     enable_turn0_guard: bool = True
@@ -129,10 +153,8 @@ def _asset_to_part(asset: AssetRef, *, audio_as_data_url: bool = False) -> dict[
             "image_url": {"url": _encode_data_url(asset.path, mt or "image/png")},
         }
     if mod is Modality.VIDEO or mt.startswith("video/"):
-        return {
-            "type": "video_url",
-            "video_url": {"url": _encode_data_url(asset.path, mt or "video/mp4")},
-        }
+        raw = asset.path.read_bytes()
+        return encode_video_or_keyframe_part(asset.path, mt or "video/mp4", raw)
     if mod is Modality.AUDIO or mt.startswith("audio/"):
         fmt = _audio_format(mt, asset.path)
         data = (
@@ -163,22 +185,126 @@ def _parse_json_obj(raw: str) -> dict[str, object] | None:
             return None
 
 
+def _parse_chat_usage(usage_raw: dict[str, object]) -> dict[str, int]:
+    prompt_tok = int(str(usage_raw.get("prompt_tokens", 0) or 0))
+    comp_tok = int(str(usage_raw.get("completion_tokens", 0) or 0))
+    details_raw = usage_raw.get("prompt_tokens_details")
+    details = details_raw if isinstance(details_raw, dict) else {}
+    cached = int(str(details.get("cached_tokens", 0) or 0))
+    return {
+        "prompt_tokens": prompt_tok,
+        "completion_tokens": comp_tok,
+        "uncached_prompt_tokens": max(0, prompt_tok - cached),
+    }
+
+
+def _extract_choice_text(content: object) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            str(p.get("text", ""))
+            for p in content
+            if isinstance(p, dict) and p.get("type") == "text"
+        )
+    return "" if content is None else str(content)
+
+
+def _parse_json_chat_payload(raw_bytes: bytes | str) -> tuple[str, dict[str, int]]:
+    raw = json.loads(raw_bytes.decode("utf-8") if isinstance(raw_bytes, bytes) else raw_bytes)
+    content = raw["choices"][0]["message"]["content"]
+    usage_raw = raw.get("usage") if isinstance(raw.get("usage"), dict) else {}
+    return _extract_choice_text(content), _parse_chat_usage(usage_raw)
+
+
+def _apply_sse_chunk(chunk: dict[str, object], text_parts: list[str]) -> dict[str, object] | None:
+    choices = chunk.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        delta = choices[0].get("delta")
+        if isinstance(delta, dict) and "content" in delta:
+            text_parts.append(_extract_choice_text(delta.get("content")))
+        elif isinstance(choices[0].get("message"), dict):
+            msg = choices[0]["message"]
+            if "content" in msg:
+                text_parts.append(_extract_choice_text(msg.get("content")))
+    usage_chunk = chunk.get("usage")
+    return usage_chunk if isinstance(usage_chunk, dict) and usage_chunk else None
+
+
+def _read_openai_response(resp: object, *, expect_sse: bool) -> tuple[str, dict[str, int]]:
+    headers = getattr(resp, "headers", None)
+    content_type = str(headers.get("Content-Type", "")).casefold() if headers is not None else ""
+    if not expect_sse or (content_type and "text/event-stream" not in content_type):
+        body_bytes: bytes = resp.read()  # type: ignore[attr-defined]
+        return _parse_json_chat_payload(body_bytes)
+
+    text_parts: list[str] = []
+    raw_lines: list[str] = []
+    saw_sse = False
+    usage_raw_sse: dict[str, object] = {}
+    for raw_line in resp:  # type: ignore[attr-defined]
+        line_str = (
+            raw_line.decode("utf-8", errors="replace")
+            if isinstance(raw_line, bytes | bytearray)
+            else str(raw_line)
+        ).strip()
+        if not line_str or line_str.startswith(":"):
+            continue
+        raw_lines.append(line_str)
+        if not line_str.startswith("data:"):
+            continue
+        saw_sse = True
+        data_str = line_str[5:].strip()
+        if data_str == "[DONE]":
+            break
+        try:
+            chunk = json.loads(data_str)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(chunk, dict):
+            usage_chunk = _apply_sse_chunk(chunk, text_parts)
+            if usage_chunk is not None:
+                usage_raw_sse = usage_chunk
+
+    if not saw_sse and raw_lines:
+        return _parse_json_chat_payload("".join(raw_lines))
+
+    return "".join(text_parts), _parse_chat_usage(usage_raw_sse)
+
+
+def _build_openai_payload(
+    config: GWCCConfig,
+    messages: list[dict[str, object]],
+    reasoning_effort: str | None,
+    enable_thinking: bool | None,
+) -> bytes:
+    body: dict[str, object] = {"model": config.model, "messages": messages}
+    if not config.omit_max_tokens:
+        body["max_tokens"] = 1024
+    if reasoning_effort is not None:
+        body["reasoning_effort"] = reasoning_effort
+    eff_thinking = config.enable_thinking if enable_thinking is None else enable_thinking
+    if eff_thinking is not None:
+        body["enable_thinking"] = eff_thinking
+    if config.use_streaming:
+        body["stream"] = True
+        body["stream_options"] = {"include_usage": True}
+    return json.dumps(body).encode("utf-8")
+
+
 def _default_openai_transport(
     config: GWCCConfig,
     messages: list[dict[str, object]],
     reasoning_effort: str | None = None,
+    *,
+    enable_thinking: bool | None = None,
 ) -> tuple[str, dict[str, int]]:
     if not config.base_url.strip() or not config.model.strip():
         raise ValueError(
             "GWCCConfig.base_url and GWCCConfig.model must be set when no transport is supplied"
         )
     url = config.base_url.rstrip("/") + "/chat/completions"
-    body: dict[str, object] = {"model": config.model, "messages": messages}
-    if not config.omit_max_tokens:
-        body["max_tokens"] = 1024
-    if reasoning_effort is not None:
-        body["reasoning_effort"] = reasoning_effort
-    payload = json.dumps(body).encode("utf-8")
+    payload = _build_openai_payload(config, messages, reasoning_effort, enable_thinking)
     last_err: Exception | None = None
     for attempt in range(config.max_retries):
         req = Request(
@@ -192,29 +318,7 @@ def _default_openai_transport(
         )
         try:
             with urlopen(req, timeout=config.timeout_s) as resp:
-                raw = json.loads(resp.read().decode("utf-8"))
-            content = raw["choices"][0]["message"]["content"]
-            text = (
-                content
-                if isinstance(content, str)
-                else "".join(
-                    p.get("text", "")
-                    for p in content
-                    if isinstance(p, dict) and p.get("type") == "text"
-                )
-                if isinstance(content, list)
-                else str(content)
-            )
-            usage_raw = raw.get("usage") or {}
-            prompt_tok = int(usage_raw.get("prompt_tokens", 0) or 0)
-            comp_tok = int(usage_raw.get("completion_tokens", 0) or 0)
-            details = usage_raw.get("prompt_tokens_details") or {}
-            cached = int(details.get("cached_tokens", 0) or 0)
-            return text, {
-                "prompt_tokens": prompt_tok,
-                "completion_tokens": comp_tok,
-                "uncached_prompt_tokens": max(0, prompt_tok - cached),
-            }
+                return _read_openai_response(resp, expect_sse=config.use_streaming)
         except HTTPError as err:
             last_err = err
             if err.code in {429, 500, 502, 503, 504} and attempt + 1 < config.max_retries:
@@ -297,13 +401,35 @@ def _collect_usage(acc: dict[str, int], delta: dict[str, int]) -> None:
         acc[k] = acc.get(k, 0) + int(delta.get(k, 0))
 
 
+_ABSTENTION_PHRASES: tuple[str, ...] = (
+    "there is no mention",
+    "do not mention",
+    "does not mention",
+    "do not contain",
+    "does not contain",
+    "no information",
+    "not mentioned in",
+    "not shown in",
+    "not visible in",
+    "not provided in",
+    "cannot be determined",
+    "unable to determine",
+    "no record of",
+    "missing from the",
+    "not present in the",
+    "insufficient information",
+)
+
+
 def _is_abstention_text(text: str) -> bool:
     low = text.strip().casefold()
     if not low or _ABSTENTION_MARKER in low:
         return True
-    return low.startswith(
+    if low.startswith(
         ("i don't know", "i do not know", "insufficient evidence", "cannot determine")
-    )
+    ):
+        return True
+    return len(low) <= 320 and any(phrase in low for phrase in _ABSTENTION_PHRASES)
 
 
 def _run_cevg(
@@ -314,6 +440,7 @@ def _run_cevg(
     candidate_answer: str,
     inspected_parts: list[dict[str, object]],
     usage_acc: dict[str, int],
+    use_default_transport: bool = False,
 ) -> tuple[str, str]:
     """Run non-reasoning Calibrated Epistemic Verification Gate over inspected raw evidence."""
     user_parts: list[dict[str, object]] = [
@@ -330,19 +457,199 @@ def _run_cevg(
         model=config.verifier_model or config.model,
         reasoning_effort=None,
     )
-    if config.verifier_model and config.verifier_model != config.model:
-        raw, delta = _default_openai_transport(ver_cfg, msgs, None)
+    if use_default_transport or (config.verifier_model and config.verifier_model != config.model):
+        raw, delta = _default_openai_transport(
+            ver_cfg, msgs, None, enable_thinking=config.verifier_enable_thinking
+        )
     else:
         raw, delta = call_llm(msgs, None)
     _collect_usage(usage_acc, delta)
     parsed = _parse_json_obj(raw)
     if parsed is None:
-        return "ENTAILED", "parse_fallback"
-    verdict = str(parsed.get("verdict", "ENTAILED")).strip().upper()
+        return "MISSING", "parse_fallback"
+    verdict = str(parsed.get("verdict", "MISSING")).strip().upper()
     reason = str(parsed.get("reason", "")).strip()[:120]
     if verdict not in {"ENTAILED", "MISSING", "CONTRADICTED"}:
-        verdict = "ENTAILED"
+        verdict = "MISSING"
     return verdict, reason
+
+
+def _frame_modalities(frame: ContextFrame) -> tuple[str, ...]:
+    if not frame.media_atoms:
+        return ("text",)
+    mods = {m.modality.lower() for m in frame.media_atoms if m.modality}
+    ordered = [m for m in ("image", "audio", "video", "text") if m in mods]
+    return tuple(ordered) if ordered else ("text",)
+
+
+def _select_dp_focal_frames(
+    frames: Sequence[ContextFrame],
+    top_k: int,
+    candidate_answer: str,
+) -> list[ContextFrame]:
+    ans_tokens = {tok for tok in tokenize_unicode_text(candidate_answer) if len(tok) >= 3}
+    scored: list[tuple[float, int, str, ContextFrame]] = []
+    for frame in frames:
+        bonus = 0.0
+        if ans_tokens:
+            haystack = " ".join(
+                [
+                    frame.claim_text,
+                    frame.pointer_text,
+                    *(a.path or "" for a in frame.media_atoms),
+                    *(a.transduced_text or "" for a in frame.media_atoms),
+                ]
+            )
+            f_tokens = {tok for tok in tokenize_unicode_text(haystack) if len(tok) >= 3}
+            if f_tokens:
+                bonus = 0.60 * (len(ans_tokens & f_tokens) / len(ans_tokens))
+        scored.append((frame.relevance_score + bonus, frame.occurred_at_ns, frame.span_id, frame))
+
+    ranked = sorted(scored, key=lambda item: (-item[0], item[1], item[2]))
+    chosen_ids: set[str] = set()
+    picked: list[ContextFrame] = []
+    # Guarantee top-1 highest-scoring frame per distinct modality present first.
+    for mod_key in ("image", "audio", "video", "text"):
+        if len(picked) >= top_k:
+            break
+        match = next(
+            (
+                (sid, frame)
+                for _sc, _ns, sid, frame in ranked
+                if sid not in chosen_ids and mod_key in _frame_modalities(frame)
+            ),
+            None,
+        )
+        if match is not None:
+            chosen_ids.add(match[0])
+            picked.append(match[1])
+    for _sc, _ns, sid, frame in ranked:
+        if len(picked) >= top_k:
+            break
+        if sid not in chosen_ids:
+            chosen_ids.add(sid)
+            picked.append(frame)
+    return sorted(picked, key=lambda f: (f.occurred_at_ns, f.span_id))
+
+
+def _build_dp_focal_parts(
+    compiled: object,
+    memory: Memory,
+    config: GWCCConfig,
+    *,
+    candidate_answer: str = "",
+) -> tuple[list[dict[str, object]], int]:
+    """Build answer-grounded, modality-diverse focal raw-evidence slice for DP-CRC."""
+    frames: Sequence[ContextFrame] = getattr(compiled, "frames", ())
+    top_k = max(1, config.dp_focal_max_spans)
+    selected = _select_dp_focal_frames(frames, top_k, candidate_answer)
+
+    parts: list[dict[str, object]] = []
+    seen_sha: set[str] = set()
+    media_count = 0
+    video_count = 0
+    max_media = min(top_k, config.max_media_items)
+    max_video = min(2, config.max_video_items)
+    audio_as_url = config.audio_as_data_url or config.wire_dialect == "dashscope_qwen_omni"
+    for frame in selected:
+        ts_iso = frame.occurred_at_iso or "?"
+        text_body = frame.claim_text or frame.pointer_text
+        parts.append(
+            {"type": "text", "text": f"[FOCAL span={frame.span_id} | t={ts_iso}]\n{text_body}"}
+        )
+        for asset in memory.inspect_raw(frame.span_id):
+            if media_count >= max_media:
+                break
+            key = asset.sha256 or asset.id
+            if key in seen_sha:
+                continue
+            if asset.modality is Modality.VIDEO and video_count >= max_video:
+                continue
+            part = _asset_to_part(asset, audio_as_data_url=audio_as_url)
+            if part is None:
+                continue
+            seen_sha.add(key)
+            parts.append(part)
+            media_count += 1
+            if asset.modality is Modality.VIDEO:
+                video_count += 1
+    return parts, media_count
+
+
+def _run_dp_verifier(
+    config: GWCCConfig,
+    call_llm: TransportFn,
+    *,
+    question: str,
+    candidate_answer: str,
+    inspected_parts: list[dict[str, object]],
+    familiarity: float,
+    usage_acc: dict[str, int],
+    use_default_transport: bool = False,
+) -> tuple[DualProcessScores, float, str, dict[str, int]]:
+    """Run non-reasoning Dual-Process Recollection & Disqualifying Monitor (`DP-CRC`)."""
+    user_parts: list[dict[str, object]] = [
+        {"type": "text", "text": f"QUESTION: {question}\n\nINSPECTED RAW EVIDENCE:"},
+        *inspected_parts,
+        {"type": "text", "text": f"\nCANDIDATE ANSWER: {candidate_answer}\n\nAudit now."},
+    ]
+    msgs: list[dict[str, object]] = [
+        {"role": "system", "content": DP_VERIFIER_SYSTEM_PROMPT},
+        {"role": "user", "content": user_parts},
+    ]
+    ver_cfg = replace(
+        config,
+        model=config.verifier_model or config.model,
+        reasoning_effort=None,
+    )
+    if use_default_transport or (config.verifier_model and config.verifier_model != config.model):
+        raw, delta = _default_openai_transport(
+            ver_cfg,
+            msgs,
+            None,
+            enable_thinking=config.verifier_enable_thinking,
+        )
+    else:
+        raw, delta = call_llm(msgs, None)
+    _collect_usage(usage_acc, delta)
+    parsed = _parse_json_obj(raw)
+    if parsed is None or not {"recollection", "disqualifying_conflict", "scope_closure"}.issubset(
+        parsed.keys()
+    ):
+        scores = DualProcessScores(
+            familiarity=familiarity,
+            recollection=0.0,
+            disqualifying_conflict=0.5,
+            scope_closure=0.5,
+        )
+        return (
+            scores,
+            dual_process_sufficiency(
+                scores, kappa_disq=config.dp_kappa_disq, kappa_scope=config.dp_kappa_scope
+            ),
+            "parse_fallback",
+            delta,
+        )
+
+    def _f(key: str, default: float) -> float:
+        raw_v = parsed.get(key, default)
+        try:
+            val = float(str(raw_v))
+        except ValueError:
+            return default
+        return max(0.0, min(1.0, val)) if math.isfinite(val) else default
+
+    scores = DualProcessScores(
+        familiarity=familiarity,
+        recollection=_f("recollection", 0.0),
+        disqualifying_conflict=_f("disqualifying_conflict", 0.5),
+        scope_closure=_f("scope_closure", 0.5),
+    )
+    tau = dual_process_sufficiency(
+        scores, kappa_disq=config.dp_kappa_disq, kappa_scope=config.dp_kappa_scope
+    )
+    reason = str(parsed.get("reason", "")).strip()[:120]
+    return scores, tau, reason, delta
 
 
 def _execute_regime_a(
@@ -353,7 +660,7 @@ def _execute_regime_a(
     call_llm: TransportFn,
     t0: float,
 ) -> GWCCResult:
-    """Regime A: Two-Zone Radix layout preserving top-32 hits + selective +/-1 neighbors."""
+    """Regime A: chronological primary-32 hits + selective +/-1 Action->Observation neighbors."""
     target_primary = max(1, min(config.regime_a_primary_limit, config.regime_a_cap))
     expanded_hits = (
         memory.search(question, limit=target_primary).hits
@@ -363,9 +670,9 @@ def _execute_regime_a(
     primary_slice = expanded_hits[:target_primary]
     by_id: dict[str, SearchHit] = {h.id: h for h in primary_slice}
     primary_ids = {h.id for h in primary_slice}
-    # Expand only immediate window=1 causal neighbors for the top 4 anchors to preserve
-    # Action->Observation continuity without drowning high-relevance ranks.
-    for hit in primary_slice[:4]:
+    # Expand immediate window=1 causal neighbors for top 6 anchors to preserve
+    # Action->Observation continuity without drowning high-relevance steps.
+    for hit in primary_slice[:6]:
         if not config.enable_timeline:
             break
         for rec in memory.scan_timeline(anchor_span_id=hit.id, window=1):
@@ -383,7 +690,6 @@ def _execute_regime_a(
                     parts=rec.parts,
                     memory_type=rec.memory_type,
                 )
-    # Keep ALL primary hits first when capping; allow at most 8 timeline neighbors.
     extra_cap = max(0, min(config.regime_a_cap - len(primary_ids), 8))
     extras = [h for hid, h in by_id.items() if hid not in primary_ids][:extra_cap]
     selected = [by_id[h.id] for h in primary_slice] + extras
@@ -397,33 +703,15 @@ def _execute_regime_a(
         ),
     )
     lines: list[str] = []
-    idx_by_id: dict[str, int] = {}
     for idx, hit in enumerate(ordered, start=1):
-        idx_by_id[hit.id] = idx
         ts = (
             (hit.occurred_at or hit.created_at).isoformat()
             if (hit.occurred_at or hit.created_at)
             else "?"
         )
-        lines.append(f"[{idx} | t={ts}] {hit.content}")
-    # Zone 2 recency pin: reiterate top-6 peak-relevance entries adjacent to the question.
-    anchor_lines: list[str] = []
-    for rank, hit in enumerate(primary_slice[:6], start=1):
-        ts = (
-            (hit.occurred_at or hit.created_at).isoformat()
-            if (hit.occurred_at or hit.created_at)
-            else "?"
-        )
-        snippet = " ".join(hit.content.split())[:140]
-        anchor_lines.append(
-            f"(top#{rank} -> [{idx_by_id.get(hit.id, '?')}] | t={ts} | score={hit.score:.3f}) {snippet}"
-        )
-    ctx = (
-        "ZONE 1 — CHRONOLOGICAL CONTEXT:\n"
-        + "\n\n".join(lines)
-        + "\n\nZONE 2 — TOP-RELEVANCE ANCHORS:\n"
-        + "\n".join(anchor_lines)
-    )
+        star = "*" if hit.id in primary_ids else ""
+        lines.append(f"[{idx}{star} | t={ts}] {hit.content}")
+    ctx = "\n\n".join(lines)
     sys_prompt = (
         GWCC_REGIME_A_BEST_EFFORT_PROMPT
         if config.answer_policy == "best_effort"
@@ -634,12 +922,15 @@ def _execute_smckp_omni(  # noqa: C901 - unified SMCKP Pass-1 + uncertainty zoom
     config: GWCCConfig,
     call_llm: TransportFn,
     t0: float,
+    *,
+    use_default_transport: bool = False,
 ) -> GWCCResult:
     """SMCKP-first AH-GW: pack full text + native media in Pass 1, zoom only on uncertainty."""
     consumer = ConsumerCapabilities(
         accepted_media_types=frozenset({"text/*", "image/*", "audio/*", "video/*"}),
         max_tokens=config.max_tokens,
         max_media_items=config.max_media_items,
+        foveal_media_cap=config.foveal_media_cap,
         max_video_items=config.max_video_items,
         max_audio_items=config.max_audio_items,
         ordering_profile="two_zone_radix",
@@ -691,6 +982,7 @@ def _execute_smckp_omni(  # noqa: C901 - unified SMCKP Pass-1 + uncertainty zoom
     )
     if config.enable_contact_sheet and overflow_frames:
         overflow_tiles: list[ContactSheetTile] = []
+        overflow_legend: list[str] = []
         for idx_ov, ov_f in enumerate(overflow_frames[:16], start=1):
             for asset in memory.inspect_raw(ov_f.span_id):
                 if asset.path is None or not asset.path.is_file():
@@ -699,6 +991,8 @@ def _execute_smckp_omni(  # noqa: C901 - unified SMCKP Pass-1 + uncertainty zoom
                 if asset.modality in {Modality.IMAGE, Modality.VIDEO} or mt.startswith(
                     ("image/", "video/")
                 ):
+                    ts_iso = ov_f.occurred_at_iso or "?"
+                    snippet = " ".join((ov_f.claim_text or ov_f.pointer_text).split())[:160]
                     overflow_tiles.append(
                         ContactSheetTile(
                             ref_index=idx_ov,
@@ -708,6 +1002,7 @@ def _execute_smckp_omni(  # noqa: C901 - unified SMCKP Pass-1 + uncertainty zoom
                             label=f"ov{idx_ov}",
                         )
                     )
+                    overflow_legend.append(f"- ov{idx_ov}: [t={ts_iso}] {snippet}")
                     break
         if overflow_tiles:
             sheet_jpeg = render_contact_sheet_jpeg(
@@ -718,12 +1013,14 @@ def _execute_smckp_omni(  # noqa: C901 - unified SMCKP Pass-1 + uncertainty zoom
             if sheet_jpeg is not None:
                 tail_content = pass1_msgs[-1]["content"]
                 if isinstance(tail_content, list):
+                    legend_text = "\n".join(overflow_legend)
                     tail_content.append(
                         {
                             "type": "text",
                             "text": (
                                 "OVERFLOW VISUAL CONTACT SHEET (lower-tier candidate media not "
-                                "loaded at full resolution; inspect carefully if relevant):"
+                                "loaded at full resolution; inspect carefully if relevant):\n"
+                                f"{legend_text}"
                             ),
                         }
                     )
@@ -737,11 +1034,18 @@ def _execute_smckp_omni(  # noqa: C901 - unified SMCKP Pass-1 + uncertainty zoom
                     )
     raw1, u1 = call_llm(pass1_msgs, config.reasoning_effort)
     _collect_usage(usage_acc, u1)
+    pass1_prompt_tokens = int(u1.get("prompt_tokens", 0))
+    verifier_prompt_tokens = 0
+    verifier_media_count = 0
+    verifier_latency_ms = 0.0
     ans = raw1.strip()
     turns_used = 1
     audit_parts = _extract_user_parts(pass1_msgs)
     inspected_ids = [f.span_id for f in compiled.frames if f.media_atoms]
-    media_loaded = compiled.total_media_items
+    seen_media_keys: set[str] = {
+        (a.content_sha256 or a.blob_id) for f in compiled.frames for a in f.media_atoms
+    }
+    media_loaded = len(seen_media_keys) if seen_media_keys else compiled.total_media_items
     tool_trace = [f"smckp_pass1(frames={len(compiled.frames)},media={media_loaded})"]
 
     # Pass 2: De-noised Hippocampal Focal Spotlight Zoom on abstention.
@@ -795,11 +1099,15 @@ def _execute_smckp_omni(  # noqa: C901 - unified SMCKP Pass-1 + uncertainty zoom
                 if asset.modality is Modality.VIDEO and spot_video >= spot_max_video:
                     continue
                 part = _asset_to_part(
-                    asset, audio_as_data_url=(config.wire_dialect == "dashscope_qwen_omni")
+                    asset,
+                    audio_as_data_url=(
+                        config.audio_as_data_url or config.wire_dialect == "dashscope_qwen_omni"
+                    ),
                 )
                 if part is None:
                     continue
                 seen_sha.add(key)
+                seen_media_keys.add(key)
                 spot_parts.append(part)
                 spot_media += 1
                 if asset.modality is Modality.VIDEO:
@@ -827,7 +1135,7 @@ def _execute_smckp_omni(  # noqa: C901 - unified SMCKP Pass-1 + uncertainty zoom
             _collect_usage(usage_acc, u2)
             ans = raw2.strip()
             turns_used = 2
-            media_loaded += spot_media
+            media_loaded = len(seen_media_keys)
             audit_parts = spot_parts
 
     abstained = _is_abstention_text(ans)
@@ -836,15 +1144,76 @@ def _execute_smckp_omni(  # noqa: C901 - unified SMCKP Pass-1 + uncertainty zoom
     cevg_verdict: str | None = None
     cevg_reason: str | None = None
     cevg_triggered = False
+    dp_scores_dict: dict[str, object] | None = None
+    dp_action: str | None = None
     meta = compiled.metacognitive_state
+    fam_score = float(str(meta.get("cue_familiarity", 0.5)))
     low_conf = (
         float(str(meta.get("cue_familiarity", 1.0))) < 0.55
         or float(compiled.epistemic_margin) < 0.04
         or float(str(meta.get("contested_ratio", 0.0))) > 0.0
         or turns_used > 1
     )
+    should_dp = (
+        config.enable_dp_verifier
+        and config.answer_policy == "strict"
+        and not abstained
+        and (config.dp_gate_mode == "always" or low_conf)
+    )
+    if should_dp:
+        focal_parts, verifier_media_count = _build_dp_focal_parts(
+            compiled, memory, config, candidate_answer=ans
+        )
+        dp_audit_parts = focal_parts if focal_parts else audit_parts
+        t_ver0 = time.perf_counter()
+        dp_scores, dp_tau, dp_reason, ver_usage = _run_dp_verifier(
+            config,
+            call_llm,
+            question=q_with_ref,
+            candidate_answer=ans,
+            inspected_parts=dp_audit_parts,
+            familiarity=fam_score,
+            usage_acc=usage_acc,
+            use_default_transport=use_default_transport,
+        )
+        verifier_latency_ms = round((time.perf_counter() - t_ver0) * 1000.0, 1)
+        verifier_prompt_tokens = int(ver_usage.get("prompt_tokens", 0))
+        effective_disq_veto = config.dp_disq_veto if config.dp_use_hard_veto else 1.01
+        dp_action = (
+            "reject"
+            if dp_reason == "parse_fallback"
+            else select_hysteresis_action(
+                dp_tau,
+                s_disq=dp_scores.disqualifying_conflict,
+                scope_closed=dp_scores.scope_closure >= 0.5,
+                lambda_low=config.dp_lambda_low,
+                lambda_hat=config.dp_lambda_hat,
+                disq_veto=effective_disq_veto,
+            )
+        )
+        dp_scores_dict = {
+            "familiarity": round(dp_scores.familiarity, 4),
+            "recollection": round(dp_scores.recollection, 4),
+            "disqualifying_conflict": round(dp_scores.disqualifying_conflict, 4),
+            "scope_closure": round(dp_scores.scope_closure, 4),
+            "tau": round(dp_tau, 4),
+            "action": dp_action,
+            "reason": dp_reason,
+            "verifier_media_count": verifier_media_count,
+            "verifier_latency_ms": verifier_latency_ms,
+        }
+        cevg_reason = dp_reason
+        if dp_action == "reject":
+            cevg_verdict = "MISSING"
+            abstained = True
+            ans = "I don't know based on the available memories."
+        elif dp_action == "accept":
+            cevg_verdict = "ENTAILED"
+        else:
+            cevg_verdict = "HYSTERESIS"
     should_cevg = (
-        config.enable_cevg
+        not config.enable_dp_verifier
+        and config.enable_cevg
         and config.answer_policy == "strict"
         and not abstained
         and (config.cevg_mode == "always" or low_conf)
@@ -858,12 +1227,27 @@ def _execute_smckp_omni(  # noqa: C901 - unified SMCKP Pass-1 + uncertainty zoom
             candidate_answer=ans,
             inspected_parts=audit_parts,
             usage_acc=usage_acc,
+            use_default_transport=use_default_transport,
         )
         if cevg_verdict in {"MISSING", "CONTRADICTED"}:
             abstained = True
             ans = "I don't know based on the available memories."
 
     uniq_ids = tuple(sorted(set(inspected_ids)))
+    diag_payload: dict[str, object] = {
+        **compiled.metacognitive_state,
+        "pre_cevg_answer": pre_cevg_answer,
+        "pre_cevg_abstained": pre_cevg_abstained,
+        "cevg_triggered": cevg_triggered,
+        "dp_triggered": should_dp,
+        "pass1_prompt_tokens": pass1_prompt_tokens,
+        "verifier_prompt_tokens": verifier_prompt_tokens,
+        "verifier_media_count": verifier_media_count,
+        "verifier_latency_ms": verifier_latency_ms,
+        "smckp_budget": dict(compiled.budget_diagnostics),
+    }
+    if dp_scores_dict is not None:
+        diag_payload["dp_scores"] = dp_scores_dict
     return GWCCResult(
         answer="I don't know based on the available memories." if abstained else ans,
         abstained=abstained,
@@ -879,13 +1263,7 @@ def _execute_smckp_omni(  # noqa: C901 - unified SMCKP Pass-1 + uncertainty zoom
         cevg_verdict=cevg_verdict,
         cevg_reason=cevg_reason,
         tool_trace=tuple(tool_trace),
-        diagnostics={
-            **compiled.metacognitive_state,
-            "pre_cevg_answer": pre_cevg_answer,
-            "pre_cevg_abstained": pre_cevg_abstained,
-            "cevg_triggered": cevg_triggered,
-            "smckp_budget": dict(compiled.budget_diagnostics),
-        },
+        diagnostics=diag_payload,
     )
 
 
@@ -899,6 +1277,7 @@ def gwcc_ask(  # noqa: C901 - unified GWCC loop with SMCKP-first, fast-reject, a
 ) -> GWCCResult:
     """Run Cost-Adaptive GWCC-ALC + optional CEVG over public `Memory` APIs."""
     t0 = time.perf_counter()
+    use_default_transport = transport is None
     call_llm: TransportFn = (
         transport
         if transport is not None
@@ -906,7 +1285,15 @@ def gwcc_ask(  # noqa: C901 - unified GWCC loop with SMCKP-first, fast-reject, a
     )
     q_with_ref = f"{question}\nReference time: {reference_at}" if reference_at else question
     if config.execution_mode == "smckp_first":
-        return _execute_smckp_omni(memory, question, q_with_ref, config, call_llm, t0)
+        return _execute_smckp_omni(
+            memory,
+            question,
+            q_with_ref,
+            config,
+            call_llm,
+            t0,
+            use_default_transport=use_default_transport,
+        )
     compiled = memory.compile_context(question, limit=config.turn0_candidates, max_tier="L2")
     frame_by_span = {f.span_id: f for f in compiled.frames}
     initial_hits = memory.search(question, limit=config.turn0_candidates).hits

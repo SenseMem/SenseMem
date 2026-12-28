@@ -312,6 +312,9 @@ class KVEvictionEvent:
     tokens_after: int
 
 
+InjectionSchedule: TypeAlias = Literal["SILENT", "WHEN_IDLE", "INTERRUPT"]
+
+
 @dataclass(frozen=True, slots=True)
 class ProactiveEventDecision:
     """Result of evaluating one asynchronous notification against `ProactiveEventGate`."""
@@ -319,6 +322,7 @@ class ProactiveEventDecision:
     allowed: bool
     reason: str
     deferred: bool = False
+    scheduling: InjectionSchedule = "SILENT"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1113,20 +1117,31 @@ class ProactiveEventGate:
             return ProactiveEventDecision(False, "duplicate_event")
         if phase == "speaking":
             if score >= self._speaking_threshold:
-                return self._accept_or_cooldown(unit_index, dedup_key, bypass_cooldown)
+                return self._accept_or_cooldown(
+                    unit_index, dedup_key, bypass_cooldown, scheduling="INTERRUPT"
+                )
             if defer_when_speaking and score >= self._listening_threshold:
                 self._remember_key(dedup_key)
-                return ProactiveEventDecision(False, "deferred_while_speaking", deferred=True)
-            return ProactiveEventDecision(False, "below_speaking_threshold")
+                return ProactiveEventDecision(
+                    False, "deferred_while_speaking", deferred=True, scheduling="WHEN_IDLE"
+                )
+            return ProactiveEventDecision(False, "below_speaking_threshold", scheduling="SILENT")
         if score < self._listening_threshold:
-            return ProactiveEventDecision(False, "below_listening_threshold")
-        return self._accept_or_cooldown(unit_index, dedup_key, bypass_cooldown)
+            return ProactiveEventDecision(False, "below_listening_threshold", scheduling="SILENT")
+        return self._accept_or_cooldown(
+            unit_index,
+            dedup_key,
+            bypass_cooldown,
+            scheduling="INTERRUPT" if score >= self._speaking_threshold else "WHEN_IDLE",
+        )
 
     def _accept_or_cooldown(
         self,
         unit_index: int | None,
         dedup_key: str | None,
         bypass_cooldown: bool,
+        *,
+        scheduling: InjectionSchedule = "WHEN_IDLE",
     ) -> ProactiveEventDecision:
         if (
             not bypass_cooldown
@@ -1134,11 +1149,11 @@ class ProactiveEventGate:
             and self._last_sent_unit is not None
             and (unit_index - self._last_sent_unit) < self._cooldown_units
         ):
-            return ProactiveEventDecision(False, "cooldown_active")
+            return ProactiveEventDecision(False, "cooldown_active", scheduling="SILENT")
         self._remember_key(dedup_key)
         if unit_index is not None:
             self._last_sent_unit = unit_index
-        return ProactiveEventDecision(True, "allowed")
+        return ProactiveEventDecision(True, "allowed", scheduling=scheduling)
 
     def _remember_key(self, dedup_key: str | None) -> None:
         if dedup_key is None:

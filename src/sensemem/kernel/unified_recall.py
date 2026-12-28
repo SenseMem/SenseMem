@@ -1370,8 +1370,71 @@ class UnifiedRecall:
             self._merge_dense_hits(candidates, query, effective_embedding, recall_limit)
 
         hybrid_dense = retrieval_mode is RetrievalMode.HYBRID and dense_active
+        if dense_active:
+            self._calibrate_cross_modal_dense_scores(candidates)
         self._apply_gwcc_modulation(candidates, hybrid_dense=hybrid_dense)
         return candidates
+
+    def _primary_modality_bucket(self, span_id: str) -> str:
+        span = self._evidence_axis.get_span(span_id)
+        if span is None or not span.blob_ids:
+            return "text"
+        span_blobs = set(span.blob_ids)
+        slices = self._evidence_axis.load_window(
+            span.stream_id, span.mono_start_ns, span.mono_end_ns
+        )
+        prefixes = {
+            sl.media_type.split("/", 1)[0].strip().lower()
+            for sl in slices.values()
+            if bool(span_blobs & set(sl.blob_ids)) and sl.media_type
+        }
+        for key in ("video", "audio", "image"):
+            if key in prefixes:
+                return key
+        if any(p and p != "text" for p in prefixes):
+            return "omni"
+        return "text"
+
+    def _calibrate_cross_modal_dense_scores(
+        self,
+        candidates: Mapping[str, _MergedCandidate],
+        *,
+        k_rrf: float = 12.0,
+        blend: float = 0.30,
+    ) -> None:
+        """Modality-partitioned robust z + RRF calibration mitigating Liang et al. modality gap.
+
+        Activates strictly when >= 2 distinct modality buckets hold dense hits and at least
+        one non-text bucket contains >= 2 dense hits, preserving single-modality text recall
+        bit-for-bit.
+        """
+        buckets: dict[str, list[_MergedCandidate]] = {}
+        for cand in candidates.values():
+            if cand.dense_score <= 0.0:
+                continue
+            bucket = self._primary_modality_bucket(cand.span_id)
+            buckets.setdefault(bucket, []).append(cand)
+        if len(buckets) < 2:
+            return
+        if not any(len(items) >= 2 for mod, items in buckets.items() if mod != "text"):
+            return
+        for items in buckets.values():
+            n = len(items)
+            if n == 0:
+                continue
+            scores = sorted(c.dense_score for c in items)
+            mid = n // 2
+            median = scores[mid] if (n % 2 == 1) else 0.5 * (scores[mid - 1] + scores[mid])
+            abs_devs = sorted(abs(s - median) for s in scores)
+            mad = abs_devs[mid] if (n % 2 == 1) else 0.5 * (abs_devs[mid - 1] + abs_devs[mid])
+            scale = max(0.05, 1.4826 * mad)
+            ranked = sorted(items, key=lambda c: (-c.dense_score, c.span_id))
+            for rank, cand in enumerate(ranked, start=1):
+                z = max(-6.0, min(6.0, (cand.dense_score - median) / scale))
+                sig_z = 1.0 / (1.0 + math.exp(-z))
+                rrf_norm = (k_rrf + 1.0) / (k_rrf + float(rank))
+                cal = 0.5 * sig_z + 0.5 * rrf_norm
+                cand.dense_score = (1.0 - blend) * cand.dense_score + blend * cal
 
     def _apply_gwcc_modulation(
         self,

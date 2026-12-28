@@ -13,6 +13,7 @@ OrderingProfile: TypeAlias = Literal[
     "chronological", "u_shape", "recency", "cause_threaded", "two_zone_radix"
 ]
 FrameZone: TypeAlias = Literal["prefix_stable", "recency_dynamic"]
+BundleKind: TypeAlias = Literal["none", "supersession", "entity_bridge", "cause_thread"]
 
 TIER_POINTER: FidelityTier = 0
 TIER_CLAIM: FidelityTier = 1
@@ -27,11 +28,18 @@ class ConsumerCapabilities:
     accepted_media_types: frozenset[str] = frozenset({"text/*"})
     max_tokens: int = 24_000
     max_media_items: int = 12
+    foveal_media_cap: int | None = None
     max_video_items: int = 4
     max_audio_items: int = 8
     latency_budget_ms: float | None = None
     ordering_profile: OrderingProfile = "chronological"
     supports_tool_loop: bool = False
+
+    @property
+    def effective_foveal_cap(self) -> int:
+        if self.foveal_media_cap is None:
+            return self.max_media_items
+        return max(0, min(self.max_media_items, self.foveal_media_cap))
 
     def accepts(self, media_type: str) -> bool:
         norm = media_type.strip().lower()
@@ -141,6 +149,8 @@ class ContextFrame:
     route_plugin_ids: tuple[str, ...] = ()
     ref_index: int = 0
     zone: FrameZone = "prefix_stable"
+    bundle_id: str | None = None
+    bundle_kind: BundleKind = "none"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
