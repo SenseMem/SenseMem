@@ -52,7 +52,7 @@ from sensemem.memory import Memory
 from sensemem.models.base import EmbedTask, ModelInput, StreamingGenerationBackend
 from sensemem.models.openai_completion import OpenAICompletion
 from sensemem.plugin_abi import StreamFrame
-from sensemem.records import AnswerResult, SearchHit
+from sensemem.records import AnswerResult, MemoryRecord, SearchHit
 from sensemem.spatial import ObservationContext, RetrievalScope
 from sensemem.types import (
     AbstentionReason,
@@ -1326,6 +1326,28 @@ def test_search_does_not_serialize_callers(
 
         assert all(concurrent)
         assert index.dense_search_calls == 2
+
+
+def test_default_search_batches_summaries_without_hydrating_every_candidate(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    with _memory(tmp_path, _FakeModels()) as memory:
+        memory.add_many(tuple(f"shared memory {index}" for index in range(120)))
+        bridge = memory._bridge
+        original = bridge._get_optional
+        calls = 0
+
+        def counted_get(memory_id: str) -> MemoryRecord | None:
+            nonlocal calls
+            calls += 1
+            return original(memory_id)
+
+        monkeypatch.setattr(bridge, "_get_optional", counted_get)
+        result = memory.search("shared memory", limit=10)
+
+        assert result.hits
+        assert calls <= 40
 
 
 def test_equal_scores_use_memory_id_as_a_stable_tiebreaker(tmp_path: Path) -> None:

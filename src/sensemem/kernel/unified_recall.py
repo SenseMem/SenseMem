@@ -645,7 +645,7 @@ class UnifiedRecall:
         query_embedding: Sequence[float] | None = None,
         read_policy_id: str | None = None,
         candidate_filter: Callable[[RecallHit], bool] | None = None,
-        summary_resolver: Callable[[str], str | None] | None = None,
+        summary_resolver: Callable[[Sequence[str]], Mapping[str, str]] | None = None,
         raise_reranker_errors: bool = False,
         rerank_span_factory: Callable[[int], AbstractContextManager[object]] | None = None,
         retrieval_mode: RetrievalMode = RetrievalMode.HYBRID,
@@ -1502,7 +1502,7 @@ class UnifiedRecall:
         candidates: dict[str, _MergedCandidate],
         *,
         candidate_filter: Callable[[RecallHit], bool] | None,
-        summary_resolver: Callable[[str], str | None] | None,
+        summary_resolver: Callable[[Sequence[str]], Mapping[str, str]] | None,
         minimum_relevance: float,
     ) -> dict[str, _MergedCandidate]:
         if candidate_filter is not None:
@@ -1520,10 +1520,10 @@ class UnifiedRecall:
                 )
             }
         if summary_resolver is not None:
+            resolved_summaries = summary_resolver(tuple(candidates))
             for cand in candidates.values():
-                resolved_summary = summary_resolver(cand.span_id)
-                if resolved_summary is not None:
-                    cand.summary = resolved_summary
+                if cand.span_id in resolved_summaries:
+                    cand.summary = resolved_summaries[cand.span_id]
         query_tokens = frozenset(tokenize_unicode_text(query.text))
         if query_tokens:
             for cand in candidates.values():
@@ -1682,8 +1682,9 @@ class UnifiedRecall:
         expanded: Mapping[str, _MergedCandidate],
         *,
         candidate_filter: Callable[[RecallHit], bool] | None,
-        summary_resolver: Callable[[str], str | None] | None,
+        summary_resolver: Callable[[Sequence[str]], Mapping[str, str]] | None,
     ) -> None:
+        added_ids: list[str] = []
         for sid, cand in expanded.items():
             if sid in candidates:
                 continue
@@ -1697,10 +1698,14 @@ class UnifiedRecall:
                 )
                 if not candidate_filter(probe):
                     continue
-            if summary_resolver is not None:
-                resolved_summary = summary_resolver(cand.span_id)
-                if resolved_summary is not None:
-                    cand.summary = resolved_summary
+            added_ids.append(sid)
+        if summary_resolver is not None and added_ids:
+            resolved_summaries = summary_resolver(tuple(added_ids))
+            for sid in added_ids:
+                if sid in resolved_summaries:
+                    expanded[sid].summary = resolved_summaries[sid]
+        for sid in added_ids:
+            cand = expanded[sid]
             candidates[sid] = cand
 
     def _redact_policy_inputs(
@@ -1768,7 +1773,7 @@ class UnifiedRecall:
         effective_embedding: tuple[float, ...] | None,
         recall_limit: int,
         candidate_filter: Callable[[RecallHit], bool] | None = None,
-        summary_resolver: Callable[[str], str | None] | None = None,
+        summary_resolver: Callable[[Sequence[str]], Mapping[str, str]] | None = None,
         raise_reranker_errors: bool = False,
         rerank_span_factory: Callable[[int], AbstractContextManager[object]] | None = None,
         retrieval_mode: RetrievalMode = RetrievalMode.HYBRID,
