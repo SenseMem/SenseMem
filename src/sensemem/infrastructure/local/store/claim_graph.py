@@ -1416,6 +1416,45 @@ class ClaimGraphStore:
                 since_epoch=since_epoch,
             )
 
+    def query_claims_for_subjects(
+        self,
+        subject_ids: Sequence[str],
+        *,
+        kind: str | None = None,
+        plugin_id: str | None = None,
+        status: ClaimStatus | None = None,
+    ) -> tuple[ClaimView, ...]:
+        """Query claims for many subjects without one SQLite transaction per subject."""
+        ids = tuple(dict.fromkeys(subject_ids))
+        if not ids:
+            return ()
+        claims: list[ClaimView] = []
+        with self._connections.read_transaction() as connection:
+            for batch, placeholders in batched_ids(ids):
+                clauses = ["subject_id IN (" + placeholders + ")"]
+                params: list[object] = list(batch)
+                if kind is not None:
+                    clauses.append("kind = ?")
+                    params.append(kind)
+                if plugin_id is not None:
+                    clauses.append("plugin_id = ?")
+                    params.append(plugin_id)
+                if status is not None:
+                    clauses.append("status = ?")
+                    params.append(status)
+                rows = connection.execute(
+                    f"""
+                    SELECT {_CLAIM_COLUMNS}
+                    FROM claims
+                    WHERE {" AND ".join(clauses)}
+                    ORDER BY claim_id
+                    """,
+                    tuple(params),
+                ).fetchall()
+                claims.extend(_claim_from_row(row) for row in rows)
+        claims.sort(key=lambda claim: claim.claim_id)
+        return tuple(claims)
+
     @staticmethod
     def _query_claims_conn(
         connection: sqlite3.Connection,

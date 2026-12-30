@@ -169,6 +169,64 @@ def test_append_deterministic_reduction_and_evidence_independence(tmp_path: Path
         assert [entry.epoch for entry in store.list_status_log()] == [1, 2, 3, 4]
 
 
+def test_query_claims_for_subjects_preserves_per_subject_order_and_filters(
+    tmp_path: Path,
+) -> None:
+    with _open_graph(tmp_path) as (_conns, _store, graph):
+        graph.append_claims(
+            "sensemem.sdk.memory",
+            "1.0.0",
+            [
+                _draft(
+                    kind="memory_record",
+                    subject_id=subject_id,
+                    predicate="memory",
+                    object_value={"text": subject_id},
+                    evidence_refs=(subject_id,),
+                )
+                for subject_id in ("a", "b", "c")
+            ],
+            known_at_ns=1_000,
+        )
+        graph.append_claims(
+            "plugin.other",
+            "1.0.0",
+            [
+                _draft(
+                    kind="observation",
+                    subject_id="a",
+                    predicate="observed",
+                    object_value={"text": "ignored"},
+                    evidence_refs=("a",),
+                )
+            ],
+            known_at_ns=2_000,
+        )
+
+        expected = sorted(
+            (
+                claim
+                for subject_id in ("missing", "b", "a")
+                for claim in graph.query_claims(
+                    subject_id=subject_id,
+                    kind="memory_record",
+                    plugin_id="sensemem.sdk.memory",
+                    status="active",
+                )
+            ),
+            key=lambda claim: claim.claim_id,
+        )
+        actual = graph.query_claims_for_subjects(
+            ("missing", "b", "a", "b"),
+            kind="memory_record",
+            plugin_id="sensemem.sdk.memory",
+            status="active",
+        )
+
+        assert actual == tuple(expected)
+        assert {claim.subject_id for claim in actual} == {"a", "b"}
+
+
 def test_store_status_lattice_forbids_downgrade(tmp_path: Path) -> None:
     with _open_graph(tmp_path) as (_conns, store, graph):
         (claim,) = graph.append_claims(

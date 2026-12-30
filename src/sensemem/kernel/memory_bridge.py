@@ -1441,6 +1441,25 @@ class MemoryBridge(Traced):
             return precomputed
         return self._embed_query_input(query_text, query_assets)
 
+    def _resolve_record_summaries(
+        self,
+        span_ids: Sequence[str],
+    ) -> Mapping[str, str]:
+        claims = self._claim_graph.query_claims_for_subjects(
+            span_ids,
+            kind=_MEMORY_RECORD_KIND,
+            plugin_id=_SDK_MEMORY_PLUGIN_ID,
+            status="active",
+        )
+        summaries: dict[str, str] = {}
+        for claim in claims:
+            if claim.subject_id in summaries:
+                continue
+            if not isinstance(claim.object_value, Mapping):
+                raise StorageError("stored memory_record claim payload is invalid")
+            summaries[claim.subject_id] = str(claim.object_value.get("text", ""))
+        return summaries
+
     def _search_prepared(
         self,
         *,
@@ -1513,9 +1532,9 @@ class MemoryBridge(Traced):
                 norm_scope=norm_scope,
             )
 
-        def _summary_resolver(span_id: str) -> str | None:
-            rec = _get_cached(span_id)
-            return None if rec is None else rec.content
+        has_record_filters = any(
+            value is not None for value in (norm_type, occ_from, occ_until, norm_scope)
+        )
 
         rerank_span = (
             (
@@ -1534,8 +1553,8 @@ class MemoryBridge(Traced):
         recall_hits = self._unified_recall.search(
             assoc_query,
             query_embedding=query_embedding,
-            candidate_filter=_candidate_filter,
-            summary_resolver=_summary_resolver,
+            candidate_filter=_candidate_filter if has_record_filters else None,
+            summary_resolver=self._resolve_record_summaries,
             raise_reranker_errors=deadline_ms is None,
             rerank_span_factory=rerank_span,
             retrieval_mode=mode,

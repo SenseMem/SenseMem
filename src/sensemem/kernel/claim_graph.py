@@ -1215,6 +1215,27 @@ class ClaimGraph:
             since_epoch=since_epoch,
         )
 
+    def query_claims_for_subjects(
+        self,
+        subject_ids: Sequence[str],
+        *,
+        kind: str | None = None,
+        plugin_id: str | None = None,
+        status: ClaimStatus | None = None,
+    ) -> tuple[ClaimView, ...]:
+        """Query claims for many subjects in one bounded store operation."""
+        ids = tuple(
+            dict.fromkeys(nonempty_text(subject_id, "subject_id") for subject_id in subject_ids)
+        )
+        if not ids:
+            return ()
+        return self._store.query_claims_for_subjects(
+            ids,
+            kind=optional_text(kind, "kind"),
+            plugin_id=optional_text(plugin_id, "plugin_id"),
+            status=status,
+        )
+
     def get_claims_by_ids(self, claim_ids: Sequence[str]) -> tuple[ClaimView, ...]:
         """Fetch claims by primary key without scanning the claims table."""
         return self._store.get_claims_by_ids(claim_ids)
